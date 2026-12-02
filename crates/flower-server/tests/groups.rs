@@ -96,6 +96,10 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
+        Self::start_with_recovery(false).await
+    }
+
+    async fn start_with_recovery(recovery: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new();
         let (mut hosts, mut bases, mut stops, mut served) = (vec![], vec![], vec![], vec![]);
@@ -121,10 +125,29 @@ impl Cluster {
             );
             let factory: StateFactory = {
                 let host = host.clone();
+                let key_dir = dir.path().to_path_buf();
                 Arc::new(move |node| {
-                    AppState::new(node)
+                    let state = AppState::new(node.clone())
                         .with_admin_token("secret".to_string())
-                        .with_host(host.clone())
+                        .with_host(host.clone());
+                    if recovery {
+                        let driver = flower_backup::Driver::memory(
+                            &key_dir.join(format!("key-{id}-{}.json", node.group().name)),
+                            [7; 32],
+                            node.engine().clone(),
+                            node.logs().clone(),
+                            Arc::new(|db, module, wasm, manifest| {
+                                App.build(db, module, wasm, manifest)
+                            }),
+                        )
+                        .unwrap()
+                        .with_recovery_group(node.group().clone());
+                        state
+                            .with_backup(Arc::new(driver))
+                            .with_recovery_capture(true)
+                    } else {
+                        state
+                    }
                 })
             };
             let api = HostApi::new(host.clone(), factory);
@@ -213,6 +236,72 @@ async fn post_ok(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("{url} never succeeded: {last}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distributed_base_requires_every_replica_even_when_a_quorum_is_ready() {
+    let c = Cluster::start_with_recovery(true).await;
+    let http = reqwest::Client::new();
+    'founding: for _ in 0..200 {
+        for h in &c.hosts {
+            if h.root()
+                .establish_incarnation()
+                .await
+                .is_ok_and(|inc| inc != 0)
+            {
+                break 'founding;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let base = format!("{}/v1/admin/recovery/base", c.bases[0]);
+    let (_, component) = post_ok(&http, base.clone(), serde_json::json!({})).await;
+    assert_eq!(component["recovery_protocol"], 2);
+    assert_eq!(component["members_attested"], true);
+    assert!(component["probe"].get("recovery_protocol").is_none());
+    let root = c.hosts[0].root();
+    let leader = root.status().leader.unwrap();
+    let replica = c
+        .hosts
+        .iter()
+        .map(|h| h.root())
+        .find(|n| n.id() != leader)
+        .unwrap();
+    // Before rollout an omitted capability must decode exactly as disabled.
+    let mut legacy = serde_json::to_value(replica.peer_info().await.unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("recovery_v1");
+    assert!(
+        !serde_json::from_value::<flower_cluster::network::PeerInfo>(legacy)
+            .unwrap()
+            .recovery_v1
+    );
+    replica.member_desk().set_recovery_ready(false);
+    let response = post(&http, base.clone(), serde_json::json!({})).await;
+    assert_eq!(response.status(), 503);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains(&format!("member {}", replica.id()))
+    );
+    // A quorum probe remains available. A full-fleet request needs the missing replica.
+    let url = format!("{}/v1/admin/recovery/probe", c.bases[0]);
+    let (_, ordinary) = post_ok(&http, url.clone(), serde_json::json!({})).await;
+    assert_eq!(ordinary["recovery_protocol"], 2);
+    assert!(ordinary.get("members_attested").is_none());
+    let response = post(
+        &http,
+        format!("{url}?attest_members=true"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), 503);
+    replica.member_desk().set_recovery_ready(true);
+    post_ok(&http, base, serde_json::json!({})).await;
+    drop(replica);
+    drop(root);
+    c.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

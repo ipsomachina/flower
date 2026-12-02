@@ -71,6 +71,22 @@ pub fn canonicalize(text: &[u8]) -> Result<Vec<u8>> {
         .map_err(|failure| Error::corrupt(format!("cannot canonicalize JSON: {}", failure.message)))
 }
 
+/// Whether the linked JSON decoder round-trips the engine's canonical
+/// floats. Cargo can unify serde_json features across otherwise separate crates.
+pub fn numbers_roundtrip() -> bool {
+    static ROUNDTRIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ROUNDTRIP.get_or_init(|| {
+        match canonicalize(b"1.9999999999999998")
+            .expect("valid numeric storage-format probe")
+            .as_slice()
+        {
+            b"2" => false,
+            b"1.9999999999999998" => true,
+            other => panic!("unrecognized numeric storage format: {other:?}"),
+        }
+    })
+}
+
 /// Render a value to canonical JSON bytes.
 pub fn render(value: &Value) -> Result<Vec<u8>> {
     value

@@ -13,6 +13,13 @@ endpoints accepting SQL text through ordinary module queries.
 See [SQL semantics and limits](SQL.md) and the
 [working example](examples/sql-queries/src/lib.rs).
 
+A deployment with multiple Raft groups can recover from a named point, an
+exact position between full backups, or the latest certified cut after losing
+all source members. Enable `serve --multi-group-recovery` on the source
+replicas and use `cargo flower recovery` to archive, plan, verify and install
+the replacement cluster. See the [recovery specification](spec.md#coordinated-multi-group-recovery)
+and the [operator drill](crates/flower-bench/recovery/README.md).
+
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
 [dependency forks](vendor/) and [Bodoni Moda font](web/fonts/OFL.txt).
@@ -36,7 +43,7 @@ Bundled third-party components retain their own licenses, including the
 - `crates/flower-crypto` — host crypto lane: hashing, content identity,
   versioned AEAD envelopes and the deployment keystore.
 - `crates/flower-backup` — encrypted backup, archive segments, retention,
-  re-encryption and point-in-time recovery over object storage.
+  re-encryption, certified multi-group archive components and offline finalization.
 - `crates/flower-server` — HTTP API over a cluster node: calls,
   transactions, sync, status, metrics, work-queue and timer endpoints,
   admin endpoints and the embedded admin dashboard at `/admin`.
@@ -58,7 +65,7 @@ Bundled third-party components retain their own licenses, including the
 - `crates/cargo-flower` — operator CLI: `build` (guest to inspected
   Wasm plus manifest), `plan` (offline deployment preflight), contract
   inspect/diff, deploy, call, transaction, status, membership, backup,
-  queue and timer operations and `serve` (with the timer sweep).
+  coordinated recovery, queue and timer operations and `serve` (with the timer sweep).
 - `crates/flower-bench` — the Goblin Pizza stress benchmark and live
   demo: real server processes, leader-kill chaos, an end-of-run business
   audit, JSON and HTML reports and a live view. `cargo run --release -p

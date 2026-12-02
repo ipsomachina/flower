@@ -1017,6 +1017,42 @@ async fn membership_changes_and_validates() {
 }
 
 #[tokio::test]
+async fn distributed_capture_requires_explicit_activation_and_admin() {
+    let (_off_dir, off) = serve_node().await;
+    let (_on_dir, on) = serve_configured(|state| state.with_recovery_capture(true)).await;
+    for op in ["base", "probe", "archive"] {
+        let path = format!("/v1/admin/recovery/{op}");
+        assert_eq!(
+            admin_http()
+                .post(format!("{}{path}", off.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            reqwest::Client::new()
+                .post(format!("{}{path}", on.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(
+        admin_http()
+            .post(format!("{}/v1/admin/recovery/probe", on.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+}
+
+#[tokio::test]
 async fn backup_needs_a_driver_then_reports() {
     let (dir, served) = serve_node().await;
     let http = admin_http();

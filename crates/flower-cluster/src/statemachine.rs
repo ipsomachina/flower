@@ -1083,6 +1083,36 @@ impl StateMachine {
         Self::reload_db(engine, runtimes, &fenced.db)
     }
 
+    /// Older restored members did not stamp their Raft file. Its recorded
+    /// snapshot checksum binds the log to an image containing the original
+    /// deployment/group digest. Read one database at a time for migration.
+    pub(crate) fn snapshot_restore_origin(
+        image: &crate::logstore::SnapshotImage,
+    ) -> Result<Option<Vec<u8>>, StorageError<NodeId>> {
+        let expected = Checksum::named_in(&image.meta.snapshot_id)
+            .ok_or_else(|| poison("restore snapshot lacks its checksum".into()))?;
+        let file = File::open(&image.path).map_err(read_err)?;
+        let mut reader = Checksummed::new(BufReader::with_capacity(IMAGE_BUFFER, file));
+        let mut origin = None;
+        let streamed = for_each_view(&mut reader, |view| {
+            if view.meta.db == CLUSTER_DB {
+                origin = flower_engine::snapshot::snapshot_meta_row(
+                    &view.payload,
+                    CLUSTER_DB,
+                    crate::group::RESTORE_ORIGIN,
+                )
+                .map_err(fail_map)?;
+            }
+            Ok(())
+        });
+        match streamed {
+            Err(ViewsError::Install(error)) => Err(error),
+            Err(ViewsError::Decode(error)) => Err(ser_read(error)),
+            Ok(()) if reader.checksum() == expected => Ok(origin),
+            Ok(()) => Err(poison("restore snapshot checksum mismatch".into())),
+        }
+    }
+
     /// Finish a snapshot install a crash interrupted, before Raft
     /// starts: the engine may hold some databases from the snapshot
     /// and others from before it. Returns whether one was pending.
@@ -1110,6 +1140,11 @@ impl StateMachine {
     /// reads its whole cut from one.
     pub fn group_applied_in(read: &ReadTxn) -> Result<Option<LogId<NodeId>>, Failure> {
         read_applied(read).map_err(|error| fail("corrupt", error.to_string()))
+    }
+
+    /// The membership applied at the same pinned cut as the database views.
+    pub fn membership_in(read: &ReadTxn) -> Result<StoredMembership<NodeId, BasicNode>, Failure> {
+        read_membership(read).map_err(|error| fail("corrupt", error.to_string()))
     }
 
     /// Read the expiry clock: the largest proposal stamp applied so

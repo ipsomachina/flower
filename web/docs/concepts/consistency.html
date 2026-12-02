@@ -6,6 +6,8 @@
 <p>A <strong>revision</strong> is a per-database counter that moves each time a mutation, transaction step, timer firing, task run or queue operation commits a change to that database. It identifies a state of one database; revisions of different databases are unrelated. A few things do <em>not</em> move it: deployments, business failures (which only record their outcome) and caches the engine fills while reading.</p>
 
 <p>A <strong>position</strong> is the index of the log entry a change committed in, in the log of the group that owns the database. Positions are what operators see in backups and Raft metrics; revisions are what applications usually care about.</p>
+<p>For a multi-group restore, one token records an inclusive position in each live group. A transaction’s durable coordinator decision and root’s partition cutover determine which effects and owner are visible after recovery. Keep the group alongside the position when recording a destructive mutation. See the <a href="../guides/recovery-contract.html">recovery contract</a> for exact prefixes and the guarantees of UTC selection.</p>
+
 
 <p>Where you see them:</p>
 

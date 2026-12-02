@@ -282,6 +282,16 @@ impl StreamOpener {
         })
     }
 
+    /// Ciphertext length for this header and a known plaintext length. A
+    /// short final frame, possibly empty, always terminates the stream.
+    pub fn sealed_len(&self, plaintext: u64) -> Option<u64> {
+        (plaintext / self.frame_len as u64)
+            .checked_add(1)?
+            .checked_mul(FRAME_OVERHEAD as u64)?
+            .checked_add(STREAM_HEADER_LEN as u64)?
+            .checked_add(plaintext)
+    }
+
     /// Add sealed bytes that follow the header, appending the plaintext
     /// of every frame they complete to `out`. A full-size frame is
     /// never the last, so each opens as soon as it is whole.

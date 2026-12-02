@@ -39,5 +39,7 @@ cargo flower call --db demo --module shop --name sql_explain --args-file query.j
 <p>The CLI command explains a named plan offline. For a request-time statement, call the module's <code>sql_explain</code> query.</p>
 <p><code>SQL_INVALID</code> covers syntax, binding and unsupported access paths. Parser diagnostics include zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code>; end-of-input failures have an empty span. <code>SQL_BUDGET</code> reports exhaustion; evaluator failures identify the dimension in <code>details.budget</code>. Parameter contract errors use <code>INVALID_ARGUMENT</code>. An endpoint scope refusal uses <code>ACCESS_DENIED</code>.</p>
 
+<p>SQL results on restored data follow the recovered database state. See <a href="backups.html#distributed">multi-group point-in-time recovery</a>.</p>
+
 <h2 id="compatibility">Compatibility</h2>
 <p>SQL host operations and decimal schemas require state-machine compatibility version 10. The stored value format remains 4. Existing store-contract checks require backup/restore into a fresh directory across a contract change; see <a href="../reference/cli.html#serve">the upgrade procedure</a>. Value-ordered indexes, snapshot-retaining pagination and cross-group recovery changes remain future work.</p>

@@ -176,6 +176,13 @@ struct Hosted {
     duties: Vec<JoinHandle<()>>,
 }
 
+/// Local bootstrap policy from one validated replacement marker.
+pub struct RestoredDeployment {
+    pub digest: [u8; 32],
+    pub installed: std::collections::BTreeSet<GroupId>,
+    pub founding: bool,
+}
+
 /// A process hosting any number of Raft groups.
 pub struct Host {
     id: NodeId,
@@ -186,6 +193,12 @@ pub struct Host {
     admission: Admission,
     settings: HostSettings,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
+    pub(crate) has_restored_receipts: bool,
+    pub(crate) check_native_transaction_receipts: bool,
+    pub(crate) restore_receipt_floors: BTreeMap<String, u64>,
+    restore: Option<RestoredDeployment>,
+    /// Restore bootstrap serves peers before permitting group duties.
+    duties_enabled: std::sync::atomic::AtomicBool,
     /// Serializes opening and closing groups.
     changing: AsyncMutex<()>,
     events: broadcast::Sender<GroupEvent>,
@@ -222,6 +235,20 @@ impl Host {
         transport: Transport,
         settings: HostSettings,
     ) -> Result<Host, NodeError> {
+        Self::open_deployment(id, dir, runtimes, transport, settings, None).await
+    }
+
+    /// Hold a replacement's scheduled work until its caller has checked every
+    /// local image and, on first startup, opened the deployment through Raft.
+    pub async fn open_deployment(
+        id: NodeId,
+        dir: &Path,
+        runtimes: Arc<dyn RuntimeFactory>,
+        transport: Transport,
+        settings: HostSettings,
+        restore: Option<RestoredDeployment>,
+    ) -> Result<Host, NodeError> {
+        let duties_enabled = restore.is_none();
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -232,6 +259,11 @@ impl Host {
             admission: Admission::new(settings.admission.clone()),
             settings,
             groups: RwLock::new(BTreeMap::new()),
+            has_restored_receipts: false,
+            check_native_transaction_receipts: restore.is_some(),
+            restore_receipt_floors: BTreeMap::new(),
+            restore,
+            duties_enabled: std::sync::atomic::AtomicBool::new(duties_enabled),
             changing: AsyncMutex::new(()),
             events,
             remote: Mutex::new(BTreeMap::new()),
@@ -246,6 +278,54 @@ impl Host {
         host.open_group(GroupId::root()).await?;
         host.refresh_catalog()?;
         Ok(host)
+    }
+
+    /// Preserve a colocated transaction's native receipt if later routing
+    /// spans groups. Replacement deployments also enable this at open.
+    pub fn enable_native_transaction_receipts(&mut self) {
+        self.check_native_transaction_receipts = true;
+        for hosted in self
+            .groups
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            hosted.node.member_desk().require_recovery_v2();
+        }
+    }
+
+    /// Enable the immutable index on an installed replacement generation.
+    /// Missing metadata refuses traffic until a wiped root has caught up.
+    pub fn enable_restored_receipts(&mut self) -> Result<(), NodeError> {
+        use flower_engine::txn::{RESTORED_RECEIPT_FLOORS, RESTORED_UNTIL, TXN_DB};
+        let root = self.root();
+        let read = root
+            .reader()
+            .store()
+            .begin_read()
+            .map_err(NodeError::engine)?;
+        if read
+            .meta(TXN_DB, RESTORED_UNTIL)
+            .map_err(NodeError::engine)?
+            .is_none()
+        {
+            return Err(NodeError::coded(
+                "restore_receipt",
+                "replacement root lacks its restore receipt index",
+            ));
+        }
+        let until = read
+            .meta_u64(TXN_DB, RESTORED_UNTIL)
+            .map_err(NodeError::engine)?;
+        if let Some(floors) = read
+            .meta(TXN_DB, RESTORED_RECEIPT_FLOORS)
+            .map_err(NodeError::engine)?
+        {
+            self.restore_receipt_floors = serde_json::from_slice(&floors)
+                .map_err(|e| NodeError::coded("transaction_history_unavailable", e))?;
+        }
+        self.has_restored_receipts = until != 0;
+        Ok(())
     }
 
     /// This process's node ID.
@@ -424,13 +504,23 @@ impl Host {
                 self.open_node(&group, &dir, factory).await?
             }
         };
+        if self.check_native_transaction_receipts {
+            node.member_desk().require_recovery_v2();
+        }
         let node = Arc::new(node);
         // Its leader answers other groups' control requests.
         let weak = Arc::downgrade(&node);
         let control: std::sync::Weak<dyn crate::peer::ControlHandler> = weak;
         node.member_desk().set_control(control);
         let (stop, stopped) = watch::channel(false);
-        let duties = self.start_duties(&node, stopped);
+        let duties = if self
+            .duties_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.start_duties(&node, stopped)
+        } else {
+            Vec::new()
+        };
         if let Transport::InProcess(registry) = &self.transport {
             registry.register_peer(node.peer_service());
         }
@@ -461,13 +551,20 @@ impl Host {
             Some(build) => build(group).map_err(|message| NodeError::coded("runtimes", message))?,
             None => self.runtimes.clone(),
         };
-        let node = Node::open_with_durability(
+        let node = Node::open_scoped(
             self.id,
             dir,
             self.settings.raft.clone(),
             factory,
             runtimes,
             self.settings.durability.clone(),
+            self.restore
+                .as_ref()
+                .map(|plan| crate::group::ExpectedOrigin {
+                    digest: group.restore_origin(plan.digest),
+                    installed: plan.installed.contains(group),
+                    require_open: group.is_root() && !plan.founding,
+                }),
         )
         .await?
         .with_flush(self.settings.flush)
@@ -480,6 +577,21 @@ impl Host {
             Some(configure) => configure(group, node),
             None => node,
         })
+    }
+
+    /// Start scheduled work after verifying the local replacement and its opening.
+    pub async fn enable_duties(&self) {
+        let _changing = self.changing.lock().await;
+        if self
+            .duties_enabled
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut groups = self.groups.write().unwrap_or_else(PoisonError::into_inner);
+        for hosted in groups.values_mut() {
+            hosted.duties = self.start_duties(&hosted.node, hosted.stop.subscribe());
+        }
     }
 
     /// Start a group's duties.

@@ -149,7 +149,7 @@ pub fn serve_since(
         return Ok(SyncBatch {
             since,
             entries: Vec::new(),
-            current: since,
+            current: last_index,
             snapshot: Some(SyncSnapshot {
                 last_index,
                 bytes: stored.bytes,

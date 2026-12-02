@@ -197,13 +197,23 @@ impl Hosts {
 
     /// Bring node `id` back over its files.
     pub async fn restart(&mut self, id: u64) {
-        let host = open(
+        self.restart_with_index(id, false).await;
+    }
+
+    /// Reopen a root image that contains a materialized recovery receipt index.
+    pub async fn restart_with_index(&mut self, id: u64, restored: bool) {
+        let mut host = open(
             id,
             &self.dir.path().join(format!("n{id}")),
             &self.registry,
             self.settings,
         )
         .await;
+        if restored {
+            let host = Arc::get_mut(&mut host).unwrap();
+            host.enable_native_transaction_receipts();
+            host.enable_restored_receipts().unwrap();
+        }
         for group in host.stored_groups().unwrap() {
             if !group.is_root() {
                 host.open_group(group).await.unwrap();

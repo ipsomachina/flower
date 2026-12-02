@@ -121,6 +121,9 @@ pub use txn::{LOCK_WAIT, PREPARE_PATIENCE};
 const GROUP_FILE: &str = "group.redb";
 /// Raft file name inside a node's directory.
 const RAFT_FILE: &str = "raft.redb";
+/// An offline restore owns this directory until publishing both data files is durable.
+pub const RESTORE_STAGING_DIR: &str = ".flower-restore-pending";
+
 /// Backfill records drained per staging call on deploy; the engine
 /// lock is released between pages.
 const DEPLOY_DRAIN: usize = 4096;
@@ -668,6 +671,32 @@ pub struct Node {
     apply_flusher: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// A fixed staging directory fences current restores. Earlier versions parked
+/// their log in a randomly named staging directory, leaving no fixed marker.
+fn interrupted_restore(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let pending = dir.join(RESTORE_STAGING_DIR);
+    match std::fs::symlink_metadata(&pending) {
+        Ok(_) => return Ok(Some(pending)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if !dir.join(RAFT_FILE).try_exists()? {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".flower-restore-")
+                && entry.file_type()?.is_dir()
+                && entry.path().join("previous-raft.redb").try_exists()?
+            {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl Node {
     /// Open or create a node in `dir`: recover the engine, finish any
     /// interrupted snapshot install, open the Raft log and start the
@@ -706,6 +735,21 @@ impl Node {
     where
         N: PeerFactory,
     {
+        Self::open_scoped(id, dir, config, network, runtimes, durability, None).await
+    }
+
+    pub(crate) async fn open_scoped<N>(
+        id: NodeId,
+        dir: &Path,
+        config: Arc<Config>,
+        network: N,
+        runtimes: Arc<dyn RuntimeFactory>,
+        durability: Durability,
+        origin: Option<crate::group::ExpectedOrigin>,
+    ) -> Result<Self, NodeError>
+    where
+        N: PeerFactory,
+    {
         let synced = durability.fsync;
         // A file an earlier boot left unsynced may lack writes this member
         // acknowledged: it rejoins its group (see `crate::fsync`).
@@ -725,7 +769,8 @@ impl Node {
         }
         let opener = durability.clone();
         let files: FileOpener = Arc::new(move |path| fsync::open(path, &opener));
-        let mut node = Self::open_files(id, dir, config, network, runtimes, files, lost).await?;
+        let mut node =
+            Self::open_files(id, dir, config, network, runtimes, files, (lost, origin)).await?;
         if lost {
             // The rejoining mark is in the Raft file, unsynced with fsync
             // off: make it durable before the markers that caught the loss
@@ -760,7 +805,7 @@ impl Node {
     where
         N: PeerFactory,
     {
-        Self::open_files(id, dir, config, network, runtimes, files, false).await
+        Self::open_files(id, dir, config, network, runtimes, files, (false, None)).await
     }
 
     /// [`Node::open_with`], rejoining whatever the files hold when they
@@ -772,7 +817,7 @@ impl Node {
         network: N,
         runtimes: Arc<dyn RuntimeFactory>,
         files: FileOpener,
-        lost: bool,
+        recovery: (bool, Option<crate::group::ExpectedOrigin>),
     ) -> Result<Self, NodeError>
     where
         N: PeerFactory,
@@ -791,7 +836,7 @@ impl Node {
         let (engine, logs, amnesiac, lost_tail, accounting, opened) =
             tokio::task::spawn_blocking(move || {
                 let (engine, logs, amnesiac, lost_tail) =
-                    Self::recover_storage(id, &recovery_dir, &recovery_runtimes, &files, lost)?;
+                    Self::recover_storage(id, &recovery_dir, &recovery_runtimes, &files, recovery)?;
                 // No applied entry is durable in the group file before it is
                 // in the log: the leader's own appends may be unflushed.
                 let log = logs.downgrade();
@@ -1038,9 +1083,20 @@ impl Node {
         dir: &Path,
         runtimes: &Arc<dyn RuntimeFactory>,
         files: &FileOpener,
-        lost: bool,
+        (lost, origin): (bool, Option<crate::group::ExpectedOrigin>),
     ) -> Result<(Engine, LogStore, bool, bool), NodeError> {
         std::fs::create_dir_all(dir).map_err(|error| NodeError::coded("io", error))?;
+        if let Some(staging) =
+            interrupted_restore(dir).map_err(|error| NodeError::coded("io", error))?
+        {
+            return Err(NodeError::coded(
+                "interrupted_restore",
+                format!(
+                    "interrupted restore at {}: finish an offline restore in a fresh directory before starting",
+                    staging.display()
+                ),
+            ));
+        }
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
         let store =
@@ -1051,6 +1107,7 @@ impl Node {
             .map_err(NodeError::engine)?;
         compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        Self::check_origin(&store, origin)?;
         let mut engine = Engine::new(store);
         StateMachine::recover(&mut engine, runtimes)
             .map_err(|message| NodeError::coded("recover", message))?;
@@ -1059,13 +1116,16 @@ impl Node {
             Self::reset_applied_positions(&engine)?;
         }
         let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
-        let logs = LogStore::from_database(raft, Some(&raft_path))
+        let logs = LogStore::open_before_recovery(raft, Some(&raft_path))
             .map_err(|error| NodeError::coded("raft_log", error))?;
         let claimed = logs
             .claim_contract(compat::storage_contract())
             .map_err(|error| NodeError::coded("raft_log", error))?;
         compat::check_store(&raft_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        Self::check_log_origin(&logs, origin, id)?;
+        logs.recover_images()
+            .map_err(|error| NodeError::coded("raft_log", error))?;
         StateMachine::resume_install(&mut engine, runtimes, &logs)
             .map_err(|error| NodeError::coded("install", error))?;
         let raft_log = |error| NodeError::coded("raft_log", error);
@@ -1085,6 +1145,105 @@ impl Node {
         let lost_tail = !logs.take_clean_shutdown().map_err(raft_log)?
             && logs.uncommit_own_vote(id).map_err(raft_log)?;
         Ok((engine, logs, amnesiac, lost_tail))
+    }
+
+    fn check_log_origin(
+        logs: &LogStore,
+        expected: Option<crate::group::ExpectedOrigin>,
+        id: NodeId,
+    ) -> Result<(), NodeError> {
+        let stored = logs
+            .restored_member()
+            .map_err(|e| NodeError::coded("raft_log", e))?;
+        let mismatch = || {
+            NodeError::coded(
+                "restore_origin",
+                "Raft log belongs to another member or restore, or lacks proof of ownership; reinstall this voter from its sealed plan in a fresh directory",
+            )
+        };
+        let Some(expected) = expected else {
+            return if stored.is_none() {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        };
+        let mut binding = [0; 40];
+        binding[..32].copy_from_slice(&expected.digest);
+        binding[32..].copy_from_slice(&id.to_be_bytes());
+        if let Some(stored) = stored {
+            return if stored == binding {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        }
+        if logs
+            .has_raft_state()
+            .map_err(|e| NodeError::coded("raft_log", e))?
+        {
+            let image = logs
+                .current_image()
+                .map_err(|e| NodeError::coded("raft_log", e))?
+                .ok_or_else(mismatch)?;
+            let found = StateMachine::snapshot_restore_origin(&image)
+                .map_err(|e| NodeError::coded("restore_origin", e))?;
+            if found.as_deref() != Some(expected.digest.as_slice()) {
+                return Err(mismatch());
+            }
+        }
+        logs.bind_restored_member(&binding)
+            .map_err(|e| NodeError::coded("raft_log", e))
+    }
+
+    fn check_origin(
+        store: &GroupStore,
+        expected: Option<crate::group::ExpectedOrigin>,
+    ) -> Result<(), NodeError> {
+        use crate::group::RESTORE_ORIGIN;
+        use flower_engine::txn::TXN_DB;
+        let read = store.begin_read().map_err(NodeError::engine)?;
+        let stored = read
+            .meta(TXN_DB, RESTORE_ORIGIN)
+            .map_err(NodeError::engine)?;
+        match (stored, expected) {
+            (None, None) => Ok(()),
+            (Some(found), Some(expected)) if found == expected.digest => {
+                if expected.require_open
+                    && read
+                        .meta(TXN_DB, flower_engine::txn::RESTORE_OPEN)
+                        .map_err(NodeError::engine)?
+                        .as_deref()
+                        != Some(expected.digest.as_slice())
+                {
+                    return Err(NodeError::coded(
+                        "restore_activation",
+                        "opened member lacks its committed root activation; reinstall its sealed plan in a fresh directory",
+                    ));
+                }
+                Ok(())
+            }
+            (None, Some(expected))
+                if !expected.installed
+                    && StateMachine::replicated_databases_in(&read)
+                        .map_err(NodeError::failure)?
+                        .is_empty()
+                    && StateMachine::group_applied_in(&read)
+                        .map_err(NodeError::failure)?
+                        .is_none() =>
+            {
+                drop(read);
+                let write = store.begin_write().map_err(NodeError::engine)?;
+                write
+                    .set_meta(TXN_DB, RESTORE_ORIGIN, &expected.digest)
+                    .map_err(NodeError::engine)?;
+                write.commit().map_err(NodeError::engine)
+            }
+            _ => Err(NodeError::coded(
+                "restore_origin",
+                "group data and restore operation differ; install this member's sealed plan before serving",
+            )),
+        }
     }
 
     /// Reset per-database applied-log positions when opening over a
@@ -1126,6 +1285,53 @@ impl Node {
             .await
             .map_err(NodeError::initialize)?;
         self.rejoin.settle(&self.raft, &self.logs).await;
+        Ok(())
+    }
+
+    /// Found a group after the restore controller verified every voter, or
+    /// finish an interrupted first election. Record the founding permission
+    /// before initializing so a second crash (even after appending the first
+    /// leader blank) cannot leave every voter barred from campaigning.
+    pub async fn found_restored_group(
+        &self,
+        members: BTreeMap<NodeId, BasicNode>,
+    ) -> Result<(), NodeError> {
+        let log_error = |e| NodeError::coded("raft_log", e);
+        if !self.is_initialized().await? {
+            self.logs.arm_restore_founder().map_err(log_error)?;
+            return self.initialize_nodes(members).await;
+        }
+        if !self.rejoining() {
+            return Ok(());
+        }
+        if !self.logs.restoring_founder().map_err(log_error)? {
+            // Recover an interrupted founder that predates the permission
+            // mark only when it retains the exact planned genesis entry.
+            if self.logs.last_log_index().map_err(log_error)? != Some(0) {
+                return Ok(());
+            }
+            let genesis = self.logs.read_entries(0, 1).map_err(log_error)?;
+            let expected =
+                openraft::Membership::new(vec![members.keys().copied().collect()], members);
+            if !matches!(genesis.as_slice(), [entry]
+                if entry.log_id == openraft::LogId::default()
+                    && matches!(&entry.payload, openraft::EntryPayload::Membership(m) if *m == expected))
+            {
+                return Ok(());
+            }
+            self.logs.arm_restore_founder().map_err(log_error)?;
+        }
+        // Keep withholding votes for non-bootstrap candidates and serving no
+        // local reads or sync until a quorum confirms the leader and this
+        // member has applied the fence. Settling clears both marks atomically.
+        self.raft.runtime_config().elect(true);
+        while self.rejoining() {
+            if self.read_barrier().await.is_ok() {
+                self.rejoin.settle(&self.raft, &self.logs).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Ok(())
     }
 
@@ -1390,11 +1596,22 @@ impl Node {
         steps: &[MultiStep],
         options: &MutationOptions,
     ) -> Result<WriteResponse, NodeError> {
+        self.transaction_at(steps, options, None).await
+    }
+
+    /// Check the exact routing epochs used by the retry-history lookup in
+    /// the writer's staged view, including moves back to the same group.
+    pub(crate) async fn transaction_at(
+        &self,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+        epochs: Option<Vec<u64>>,
+    ) -> Result<WriteResponse, NodeError> {
         // Linear, before the writer or any hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
         let started = Instant::now();
         loop {
-            let outcome = self.transaction_once(steps, options).await;
+            let outcome = self.transaction_once(steps, options, epochs.clone()).await;
             if !txn::locked_out(&outcome) || started.elapsed() >= txn::LOCK_WAIT {
                 return outcome;
             }
@@ -1417,6 +1634,7 @@ impl Node {
         &self,
         steps: &[MultiStep],
         options: &MutationOptions,
+        epochs: Option<Vec<u64>>,
     ) -> Result<WriteResponse, NodeError> {
         self.check_storage()?;
         self.forward_unless_leading()?;
@@ -1431,6 +1649,12 @@ impl Node {
         let written = self
             .writer
             .submit(Some(queued), move |engine| {
+                if let Some(epochs) = &epochs {
+                    let read = engine.snapshot().map_err(NodeError::engine)?;
+                    for (step, &epoch) in prepare_steps.iter().zip(epochs) {
+                        txn::check_routing_epoch(&read, &step.db, epoch)?;
+                    }
+                }
                 let prepared = engine
                     .prepare_transaction_multi(&prepare_steps, &prepare_options)
                     .map_err(NodeError::failure)?;
@@ -2925,7 +3149,7 @@ impl Node {
     /// its original is still committing, so this waits (bounded) for the
     /// committed receipt. Receipts written before they recorded either,
     /// and refusals, answer with the current revision and position 0.
-    async fn done_response(
+    pub(crate) async fn done_response(
         &self,
         db: &[u8],
         options: &MutationOptions,
@@ -2953,6 +3177,16 @@ impl Node {
                 (revision, 0)
             }
         };
+        Self::outcome_response(done, revision, position, duplicate)
+    }
+
+    /// Render coordinates already established by a proposal or a durable read.
+    pub(crate) fn outcome_response(
+        done: Result<Value, Failure>,
+        revision: u64,
+        position: u64,
+        duplicate: bool,
+    ) -> Result<WriteResponse, NodeError> {
         let mut response = match done {
             Ok(value) => {
                 let bytes = render(&value).map_err(NodeError::engine)?;

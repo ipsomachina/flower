@@ -410,3 +410,69 @@ fn untracked_reads_in_both_mutations_and_authorization_keep_the_fence() {
         member.finish();
     }
 }
+
+#[test]
+fn sealed_retirement_waits_for_replicated_commit_collection() {
+    use flower_engine::txn::{CoordinatorRecord, sealed_retirement_refusal};
+
+    let mut member = Member::new(false);
+    let read = |member: &Member| member.engine.store().begin_read().unwrap();
+    let seal = TxnCommand::DrainReceipts {
+        uid: 7,
+        revision: 3,
+    };
+    let record = |id: &str, decision| CoordinatorRecord {
+        id: id.into(),
+        key: None,
+        participants: vec![],
+        steps: 0,
+        decision: Some(decision),
+        results: vec![],
+        reason: None,
+        code: None,
+        details: None,
+        finished: vec![],
+        commits: vec![],
+        complete: true,
+        created_ms: 0,
+        decided_ms: Some(42),
+        completed_ms: Some(42),
+    };
+    member.command(&TxnCommand::Begin {
+        record: Box::new(record("unkeyed-abort", Decision::Abort)),
+    });
+    assert!(sealed_retirement_refusal(&read(&member)).unwrap().is_none());
+    member.command(&TxnCommand::Begin {
+        record: Box::new(record("unkeyed-commit", Decision::Commit)),
+    });
+    member.command(&seal);
+    let prior = read(&member)
+        .meta(
+            flower_engine::txn::TXN_DB,
+            flower_engine::txn::RECEIPT_DRAIN_ROW,
+        )
+        .unwrap();
+    assert!(
+        sealed_retirement_refusal(&read(&member))
+            .unwrap()
+            .unwrap()
+            .contains("committed coordinator history")
+    );
+    member = member.reopen();
+    member.command(&TxnCommand::Collect {
+        records_before_ms: 43,
+        tombstones_before_ms: 0,
+        limit: 3,
+    });
+    member.command(&seal);
+    assert!(sealed_retirement_refusal(&read(&member)).unwrap().is_none());
+    assert_eq!(
+        prior,
+        read(&member)
+            .meta(
+                flower_engine::txn::TXN_DB,
+                flower_engine::txn::RECEIPT_DRAIN_ROW
+            )
+            .unwrap()
+    );
+}

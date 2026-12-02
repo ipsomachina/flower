@@ -497,6 +497,33 @@ fn keystore_concurrent_handles_never_fork_versions() {
 }
 
 #[test]
+fn stale_wrapping_keys_cannot_rotate_or_retire_escrow_material() {
+    let path = scratch("ks-stale-wrapper");
+    let mut issuer = Keystore::open(&path, [1; 32]).unwrap();
+    issuer.ensure_current().unwrap();
+    issuer.rotate().unwrap();
+    let first = issuer.get(1).unwrap();
+    let stale = Keystore::open(&path, [1; 32]).unwrap();
+    issuer.rewrap([2; 32]).unwrap();
+    let previous = std::fs::read(&path).unwrap();
+    for key in [stale, Keystore::open(&path, [3; 32]).unwrap()] {
+        assert!(
+            key.rotate().is_err(),
+            "incorrect KEK changed the current version"
+        );
+        assert!(
+            key.retire(1).is_err(),
+            "incorrect KEK removed a retained key"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+    }
+    assert_eq!(issuer.get(1).unwrap(), first);
+    assert_eq!(issuer.rotate().unwrap(), 3);
+    assert!(issuer.retire(1).unwrap());
+    cleanup(&path);
+}
+
+#[test]
 fn keystore_failed_save_keeps_live_file() {
     let path = scratch("ks-save-fail");
     cleanup(&path);

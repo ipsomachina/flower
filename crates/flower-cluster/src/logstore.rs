@@ -118,6 +118,8 @@ const CLEAN_KEY: &[u8] = b"clean_shutdown";
 /// The storage contract the file was written under (see
 /// [`LogStore::claim_contract`]).
 const CONTRACT_KEY: &[u8] = b"contract";
+const RESTORED_MEMBER_KEY: &[u8] = b"restored_member_v1";
+const RESTORE_FOUNDER_KEY: &[u8] = b"restore_founder_v1";
 
 /// OpenRaft's snapshot metadata for this cluster.
 pub type RaftSnapshotMeta = openraft::SnapshotMeta<NodeId, openraft::BasicNode>;
@@ -535,6 +537,17 @@ impl LogStore {
         db: redb::Database,
         path: Option<&Path>,
     ) -> Result<Self, StorageIOError<NodeId>> {
+        let store = Self::open_before_recovery(db, path)?;
+        store.recover_images()?;
+        Ok(store)
+    }
+
+    /// Node checks a restored log's ownership before opening its snapshots
+    /// for replay or removing images which that log does not reference.
+    pub(crate) fn open_before_recovery(
+        db: redb::Database,
+        path: Option<&Path>,
+    ) -> Result<Self, StorageIOError<NodeId>> {
         let write = db.begin_write().map_err(write_logs)?;
         write.open_table(VOTE).map_err(write_logs)?;
         write.open_table(LOG).map_err(write_logs)?;
@@ -573,15 +586,19 @@ impl LogStore {
                 flush_task: Mutex::default(),
             }),
         };
-        store.migrate_legacy_snapshot()?;
-        store.inner.images.clear_parts();
-        let current = store.current_image()?;
+        Ok(store)
+    }
+
+    pub(crate) fn recover_images(&self) -> Result<(), StorageIOError<NodeId>> {
+        self.migrate_legacy_snapshot()?;
+        self.inner.images.clear_parts();
+        let current = self.current_image()?;
         let keep = current
             .as_ref()
             .and_then(|image| image.path.file_name())
             .and_then(|name| name.to_str());
-        store.inner.images.retain(keep);
-        Ok(store)
+        self.inner.images.retain(keep);
+        Ok(())
     }
 
     /// Report this store's work to `observer`, its group's instruments.
@@ -1257,6 +1274,31 @@ impl LogStore {
         Ok(claimed)
     }
 
+    /// Local-only ownership of a replacement Raft file. A replicated row
+    /// cannot carry this identity because the same snapshot goes to voters
+    /// with different local IDs.
+    pub(crate) fn restored_member(&self) -> Result<Option<Vec<u8>>, StorageIOError<NodeId>> {
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let meta = read.open_table(META).map_err(read_logs)?;
+        Ok(meta
+            .get(RESTORED_MEMBER_KEY)
+            .map_err(read_logs)?
+            .map(|v| v.value().to_vec()))
+    }
+
+    pub(crate) fn bind_restored_member(
+        &self,
+        binding: &[u8],
+    ) -> Result<(), StorageIOError<NodeId>> {
+        let write = self.inner.db.begin_write().map_err(write_logs)?;
+        write
+            .open_table(META)
+            .map_err(write_logs)?
+            .insert(RESTORED_MEMBER_KEY, binding)
+            .map_err(write_logs)?;
+        self.commit_durable(write).map_err(write_logs)
+    }
+
     /// Whether this file holds any Raft state: a vote, an entry, a purge
     /// position or a snapshot. A member opening a file without any
     /// cannot tell whether it is new or lost what it acknowledged (see
@@ -1283,6 +1325,16 @@ impl LogStore {
         let read = self.inner.db.begin_read().map_err(read_logs)?;
         let meta = read.open_table(META).map_err(read_logs)?;
         Ok(meta.get(REJOINING_KEY).map_err(read_logs)?.is_some())
+    }
+
+    pub(crate) fn restoring_founder(&self) -> Result<bool, StorageIOError<NodeId>> {
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let meta = read.open_table(META).map_err(read_logs)?;
+        Ok(meta.get(RESTORE_FOUNDER_KEY).map_err(read_logs)?.is_some())
+    }
+
+    pub(crate) fn arm_restore_founder(&self) -> Result<(), StorageIOError<NodeId>> {
+        self.set_mark(RESTORE_FOUNDER_KEY, true)
     }
 
     /// Store the saved vote as uncommitted, keeping its term and leader.
@@ -1328,6 +1380,9 @@ impl LogStore {
                 meta.insert(key, b"1".as_slice()).map_err(write_logs)?;
             } else {
                 meta.remove(key).map_err(write_logs)?;
+                if key == REJOINING_KEY {
+                    meta.remove(RESTORE_FOUNDER_KEY).map_err(write_logs)?;
+                }
             }
         }
         self.commit_durable(write).map_err(write_logs)

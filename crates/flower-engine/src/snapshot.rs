@@ -201,6 +201,23 @@ pub fn apply_snapshot(store: &GroupStore, meta: &SnapshotMeta, payload: &[u8]) -
     Ok(())
 }
 
+/// Read a metadata row from a validated snapshot payload for one database.
+pub fn snapshot_meta_row(payload: &[u8], db: &[u8], name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let decoded = decode_snapshot_payload(payload)?;
+    if decoded.db != db {
+        return Err(Error::corrupt(
+            "snapshot database does not match".to_string(),
+        ));
+    }
+    let key = crate::storage::keys::encode_meta_key(db, name)?;
+    Ok(decoded
+        .tables
+        .into_iter()
+        .filter(|(table, _)| *table == SnapshotTable::Meta)
+        .flat_map(|(_, rows)| rows)
+        .find_map(|(k, v)| (k == key).then_some(v)))
+}
+
 /// A decoded snapshot payload: header values plus table rows.
 struct DecodedSnapshot {
     db: Vec<u8>,

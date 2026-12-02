@@ -35,7 +35,7 @@
   <li><strong><code>f2:</code> IDs</strong> belong to a <strong>retry session</strong>: a numbered sequence of writes a client opens, acknowledges as it learns their outcomes, and closes. The server can then release acknowledged receipts early, and refuses IDs older than what was acknowledged (<code>already_acknowledged</code>). Sessions are for clients that issue many writes and track them, such as a device draining an offline queue.</li>
 </ul>
 
-<p>Scoped IDs are tied to the database's history. After a <a href="../guides/backups.html">restore</a> to an earlier point, the database starts a new history, and IDs minted before it are refused with <code>wrong_history</code> rather than silently replayed or re-run. Plain keys survive restores and partition moves.</p>
+<p>Scoped IDs are tied to the database's history. After a <a href="../guides/backups.html">restore</a> to an earlier point, the database starts a new history, and IDs minted before it are refused with <code>wrong_history</code> rather than silently replayed or re-run. Ordinary mutation keys follow the database and its retained receipts. A <a href="../guides/backups.html#distributed">coordinated restore</a> also recovers a cross-group transaction’s retained outcome. Retry the original request with the same plain key and arguments. During its receipt window a successful replay returns the original results and participant positions with <code>duplicate: true</code>, including after the first database moved. If the source itself accepted two different transactions with this key on different coordinators, recovery refuses the ambiguous target.</p>
 
 <h2 id="refusals">Refusals a receipt can decide</h2>
 

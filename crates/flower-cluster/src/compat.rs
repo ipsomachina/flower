@@ -220,7 +220,13 @@ pub fn compatibility() -> &'static Compatibility {
         // (`flower_engine::storage::codec::OutcomeTime`) behind a flag.
         // 4: the time follows the code identity with no flag, and the
         // decoder refuses format 3's flag as corrupt.
-        value_format: 4,
+        // Cargo feature unification can change how serde_json rounds indexed
+        // numbers. The value format identifies the decoder linked into the engine.
+        value_format: if flower_engine::json::numbers_roundtrip() {
+            5
+        } else {
+            4
+        },
         // flower-engine pins wasmtime exactly: bump with it.
         guest_runtime: "wasmtime-49.0.0".to_string(),
         build: env!("CARGO_PKG_VERSION").to_string(),
@@ -290,10 +296,8 @@ mod tests {
         layout.push(0x02);
         layout.extend_from_slice(&5u64.to_be_bytes());
         layout.extend_from_slice(b"v");
-        assert_eq!(
-            (compatibility().value_format, encode_outcome(&outcome)),
-            (4, layout)
-        );
+        assert!(matches!(compatibility().value_format, 4 | 5));
+        assert_eq!(encode_outcome(&outcome), layout);
     }
 
     #[test]
