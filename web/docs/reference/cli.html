@@ -39,6 +39,8 @@ cargo flower status</code></pre>
 cargo flower contract diff --from OLD --to NEW
 cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
 
+<p>For a browser example that imports the generated types, see <a href="../guides/browser-client.html#connect">Connect a typed client</a>.</p>
+
 <p><code>inspect</code> prints collections, indexes, references, definitions and triggers. <code>diff</code> marks lines <code>+</code> added, <code>-</code> removed, <code>~</code> changed and <code>!</code> incompatible; it always exits 0.</p>
 <p>Inspection and diff also include named SQL plans and scoped endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
 <h3 id="sql-explain">sql-explain</h3>

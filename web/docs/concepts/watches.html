@@ -32,19 +32,19 @@ data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code
   <li>The request's deadline (<code>x-flower-timeout-ms</code>) bounds the first snapshot only, and a trusted gateway's <code>timestamp_ms</code> likewise: later refreshes run on the serving member's clock, without a deadline from the request, and are shared with other subscribers.</li>
 </ul>
 
-<p>From Rust, <code>flower-client</code> wraps all of this in typed, reconnecting subscriptions; see <a href="../guides/rust-client.html#watches">Calling Flower from Rust</a>.</p>
+<p>Rust callers can use a <a href="../guides/rust-client.html#watches">typed, reconnecting subscription</a>. In the browser, <code>watch</code> follows a query while the page is open. Use <code>watchOffline</code> to reopen its last confirmed result after losing the network. See <a href="../guides/browser-client.html">Personal views in the browser</a>.</p>
 
 <h2 id="when-a-watch-wakes">When a watch wakes</h2>
 
 <p>Each evaluation of the query produces a <strong>dependency certificate</strong>: the records it read (present or absent), the scan and index ranges it covered (so an insertion into an empty range counts), and the derived values it read, expanded transitively. A commit wakes a watch only if it touched something in that certificate, or changed the module's code. Unrelated writes cost one check against the change journal.</p>
 
-<p>A woken watch re-evaluates its query and publishes only if the result's bytes changed. Values never go back in revision; several commits in quick succession may be coalesced into one event. Time also wakes watches: at an instant the query declared with <code>changes_at</code>, or every 250 ms for a query that read <code>now()</code>. See <a href="time.html">Time</a>.</p>
+<p>A woken watch re-evaluates its query and publishes only if the result's bytes changed. Revisions are ordered within one identified history. After a reset, a new history can start at a lower revision. Several commits in quick succession may be coalesced into one event. Time also wakes watches: at an instant the query declared with <code>changes_at</code>, or every 250 ms for a query that read <code>now()</code>. See <a href="time.html">Time</a>.</p>
 
 <p>Watches on the same query, arguments and principal share one evaluation per member, however many clients subscribe. Access is never shared: every subscriber is authorized separately.</p>
 
 <h2 id="reauthorization">Reauthorization</h2>
 
-<p>Every delivery is authorized at the revision it shows. Before publishing a refresh, the server re-runs each subscriber's authorization against the same view it evaluates the query on. It also rechecks when a commit touches what the decision read, at the decision's declared expiry, when a managed key the decision used changes, and at least every 30 seconds. A subscriber who is no longer allowed gets an <code>error</code> event with code <code>unauthorized</code>, and the stream ends; one whose principal changed gets <code>watch_scope_changed</code> and should reconnect.</p>
+<p>Every delivery is authorized at the revision it shows. Before publishing a refresh, the server re-runs each subscriber's authorization against the same view it evaluates the query on. It also rechecks when a commit touches what the decision read, at the decision's declared expiry, when a managed key the decision used changes, and at least every 30 seconds. A subscriber who is no longer allowed gets an <code>error</code> event with code <code>unauthorized</code>, and the stream ends; one whose principal changed gets <code>watch_scope_changed</code> and should reconnect with the current credentials. Reopen a personal offline view under the new principal’s local <a href="../guides/browser-client.html#sign-out">account scope</a>.</p>
 
 <h2 id="consistency-and-failover">Consistency and failover</h2>
 

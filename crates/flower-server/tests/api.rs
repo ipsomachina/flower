@@ -69,6 +69,9 @@ fn app_handler() -> Handler {
                             obj(vec![("key", s(&key))]),
                         ));
                     }
+                    if row == obj(vec![("title", s("forward"))]) {
+                        return Err(fail("forward", "application decision"));
+                    }
                     Ok(row)
                 }
                 _ => Err(fail("UNKNOWN_METHOD", "unknown definition")),
@@ -1226,6 +1229,38 @@ async fn a_watch_error_event_keeps_the_details() {
         serde_json::json!({"key": k("a")}),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_watch_refresh_preserves_a_payload_free_application_forward() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+    let body =
+        serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": k("a")}});
+    let mut watch = http
+        .post(format!("{}/v1/watch", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(read_dispatch(&mut watch).await.contains("event: snapshot"));
+
+    put_task(&http, &served.base, "a", "forward").await;
+    let event = read_dispatch(&mut watch).await;
+    assert!(event.contains("event: error"), "{event}");
+    let data = event
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let error: serde_json::Value = serde_json::from_str(data).unwrap();
+    let problem: flower_protocol::Problem =
+        serde_json::from_value(error["problem"].clone()).unwrap();
+    assert_eq!(problem.code, "forward");
+    assert_eq!(problem.status, 422);
+    assert_eq!(problem.origin, flower_protocol::Origin::Application);
+    assert_eq!(problem.execution, flower_protocol::Execution::Decided);
+    assert!(!problem.retryable);
 }
 
 #[tokio::test]

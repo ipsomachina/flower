@@ -46,7 +46,8 @@ use flower_engine::engine::{
 use flower_engine::error::IO_FAILURE;
 use flower_engine::json::{parse_value, render};
 use flower_engine::query_cache::Lookup;
-use flower_engine::retry::Committed;
+use flower_engine::retry::{Committed, HASH_LEN};
+use flower_engine::speculation::PrepareMutation;
 use flower_engine::staging::StagingPhase;
 use flower_engine::storage::compact::{CompactionSettings, CompactionStats, Compactor};
 use flower_engine::storage::{GroupStore, meta};
@@ -174,9 +175,46 @@ fn not_serving(code: &str) -> bool {
 pub(crate) enum Decided {
     /// Admission's answer: a refusal, or a decision on local state.
     Done(Result<Value, Failure>),
-    /// A stored receipt's outcome, and where it committed when the
-    /// receipt read records it.
-    Replayed(Result<Value, Failure>, Option<Committed>),
+    /// Replayed from a receipt already stamped with its commit location.
+    Replayed(Result<Value, Failure>, Committed),
+    /// The authorized outcome and its row's digest on the preparation snapshot.
+    /// The durable row must still prove this value or refusal before publication.
+    Unstamped(Result<Value, Failure>, [u8; HASH_LEN]),
+}
+
+impl Decided {
+    fn replay(
+        source: &dyn PrepareMutation,
+        db: &[u8],
+        options: &MutationOptions,
+        outcome: Result<Value, Failure>,
+        committed: Option<Committed>,
+    ) -> Result<Self, NodeError> {
+        if let Some(position) = committed {
+            return Ok(Self::Replayed(outcome, position));
+        }
+        let receipt = source
+            .replay_receipt(db, options)
+            .map_err(NodeError::engine)?
+            .ok_or_else(unavailable_receipt)?;
+        if receipt
+            .decoded_outcome()
+            .map_err(NodeError::engine)?
+            .as_ref()
+            != Some(&outcome)
+        {
+            return Err(unavailable_receipt());
+        }
+        let (evidence, _) = receipt.replay_evidence().map_err(NodeError::engine)?;
+        Ok(Self::Unstamped(outcome, evidence))
+    }
+}
+
+fn unavailable_receipt() -> NodeError {
+    NodeError::coded(
+        "outcome_unavailable",
+        "the authorized replay has no matching committed receipt",
+    )
 }
 
 /// Opens one of a member's redb files at a path, creating it when
@@ -1355,9 +1393,9 @@ impl Node {
                         None,
                     ),
                     PrepareOutcome::Done(done) => Prepared::Answer(Some(Decided::Done(done))),
-                    PrepareOutcome::Replayed(done, committed) => {
-                        Prepared::Answer(Some(Decided::Replayed(done, committed)))
-                    }
+                    PrepareOutcome::Replayed(done, committed) => Prepared::Answer(Some(
+                        Decided::replay(engine, &db_owned, &prepare_options, done, committed)?,
+                    )),
                 })
             })
             .await;
@@ -1443,7 +1481,15 @@ impl Node {
                     ),
                     PrepareOutcome::Done(done) => Prepared::Answer(Some(Decided::Done(done))),
                     PrepareOutcome::Replayed(done, committed) => {
-                        Prepared::Answer(Some(Decided::Replayed(done, committed)))
+                        Prepared::Answer(Some(Decided::replay(
+                            engine,
+                            prepare_steps
+                                .first()
+                                .map_or(&[][..], |step| step.db.as_slice()),
+                            &prepare_options,
+                            done,
+                            committed,
+                        )?))
                     }
                 })
             })
@@ -2933,10 +2979,10 @@ impl Node {
     ) -> Result<WriteResponse, NodeError> {
         let (done, committed, duplicate) = match decided {
             Decided::Done(done) => (done, None, false),
-            Decided::Replayed(done, Some(committed)) => (done, Some(committed), true),
-            Decided::Replayed(done, None) => {
-                let committed = self.committed_receipt(db, options).await?;
-                (done, committed, true)
+            Decided::Replayed(done, committed) => (done, Some(committed), true),
+            Decided::Unstamped(outcome, evidence) => {
+                let committed = self.committed_receipt(db, options, evidence).await?;
+                (outcome, committed, true)
             }
         };
         let (revision, position) = match committed {
@@ -2970,25 +3016,36 @@ impl Node {
     /// Where a replayed call's committed receipt says it committed,
     /// waiting up to [`RECEIPT_COMMIT_WAIT`] while none is committed yet
     /// (its original still in a batch being applied). `None` when the
-    /// committed receipt records nothing or none appears in time.
+    /// committed receipt predates location stamps. A timeout without a
+    /// committed receipt cannot confirm the staged result.
     async fn committed_receipt(
         &self,
         db: &[u8],
         options: &MutationOptions,
+        expected: [u8; HASH_LEN],
     ) -> Result<Option<Committed>, NodeError> {
         let deadline = tokio::time::Instant::now() + RECEIPT_COMMIT_WAIT;
         loop {
             let (read_db, read_options) = (db.to_vec(), options.clone());
             let found = self
                 .with_engine(move |engine| {
-                    engine
-                        .receipt_commit(&read_db, &read_options)
+                    let read = engine.store().begin_read().map_err(NodeError::engine)?;
+                    Engine::read_call_receipt(&read, &read_db, &read_options)
                         .map_err(NodeError::engine)
                 })
                 .await?;
             match found {
-                Some(committed) => return Ok(committed),
-                None if tokio::time::Instant::now() >= deadline => return Ok(None),
+                Some(durable) => {
+                    let (evidence, committed) =
+                        durable.replay_evidence().map_err(NodeError::engine)?;
+                    if evidence != expected {
+                        return Err(unavailable_receipt());
+                    }
+                    return Ok(committed);
+                }
+                None if tokio::time::Instant::now() >= deadline => {
+                    return Err(unavailable_receipt());
+                }
                 None => tokio::time::sleep(Duration::from_millis(10)).await,
             }
         }
@@ -3149,4 +3206,102 @@ pub struct NodeStatus {
     pub last_log: Option<u64>,
     /// Last applied log index.
     pub last_applied: Option<u64>,
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::network::{InProcessFactory, Registry};
+    use flower_engine::retry::Receipt;
+
+    #[tokio::test]
+    async fn staged_replay_without_a_committed_receipt_never_decides_an_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open(
+            1,
+            dir.path(),
+            Arc::new(Config::default()),
+            InProcessFactory::new(Registry::new()),
+            Arc::new(crate::wasm::WasmFactory::default()),
+        )
+        .await
+        .unwrap();
+        let options = MutationOptions {
+            idempotency_key: Some(b"unfinished".to_vec()),
+            ..Default::default()
+        };
+        let expected = Receipt {
+            result: Some(flower_engine::retry::Outcome::Value(b"null".to_vec())),
+            fingerprint: [3; 32],
+            expires_at: 0,
+            floor: 0,
+            committed: None,
+        };
+        let (evidence, _) = expected.clone().replay_evidence().unwrap();
+        let outcome = node
+            .done_response(
+                b"db",
+                &options,
+                Decided::Unstamped(Ok(Value::Null), evidence),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable"
+        ));
+        // A log entry can win with a different owner or a different result.
+        // Coordinates under the same key cannot prove the staged outcome.
+        let stamped = Some(Committed {
+            revision: 6,
+            position: 17,
+        });
+        for (fingerprint, value, stamp, accepted) in [
+            ([8; 32], b"null".as_slice(), stamped, false),
+            ([3; 32], b"true".as_slice(), stamped, false),
+            ([3; 32], b"null".as_slice(), stamped, true),
+            ([3; 32], b"null".as_slice(), None, true),
+        ] {
+            let row = Receipt {
+                fingerprint,
+                committed: stamp,
+                result: Some(flower_engine::retry::Outcome::Value(value.to_vec())),
+                ..expected.clone()
+            };
+            node.with_engine(move |engine| {
+                let tx = engine.store().begin_write().map_err(NodeError::engine)?;
+                let key = flower_engine::retry::unscoped_identity_key(b"unfinished");
+                tx.put_receipt(b"db", &key, &row.encode().map_err(NodeError::engine)?)
+                    .map_err(NodeError::engine)?;
+                tx.commit().map_err(NodeError::engine)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let reply = node
+                .done_response(
+                    b"db",
+                    &options,
+                    Decided::Unstamped(Ok(Value::Null), evidence),
+                )
+                .await;
+            if accepted {
+                let reply = reply.unwrap();
+                assert!(reply.duplicate);
+                assert_eq!(reply.position, stamp.map_or(0, |c| c.position));
+            } else {
+                assert!(
+                    matches!(reply, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")
+                );
+            }
+        }
+        let wrong_value = node
+            .with_engine(move |engine| {
+                Decided::replay(engine, b"db", &options, Ok(Value::Bool(true)), None)
+            })
+            .await;
+        assert!(
+            matches!(wrong_value, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")
+        );
+        node.shutdown().await.unwrap();
+    }
 }

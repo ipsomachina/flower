@@ -49,3 +49,8 @@ When the SDK or client changes, these builds are what keep the pages
 honest: fix the example, rebuild the site, and the page follows. Shown
 outputs (HTTP exchanges, CLI output) are pasted from a release
 `cargo flower serve`; re-run them when behavior changes.
+
+The browser guide includes TypeScript from the SDK's
+[compiled example](../../sdk/typescript/test/example.ts). From
+`sdk/typescript/`, run `npm ci` and `npm run test:pack` to check the guide
+and README examples against the installed package.

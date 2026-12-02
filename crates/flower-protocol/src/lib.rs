@@ -94,6 +94,9 @@ pub struct CallEnvelope {
     pub positions: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default)]
     pub duplicate: bool,
+    /// A failed mutation's own outcome was durably recorded. Absent on older peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt_recorded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_token: Option<ReadToken>,
 }
@@ -110,6 +113,11 @@ impl CallEnvelope {
         }
         if write && (self.revision.is_none() || self.position.is_none()) {
             return Err("write outcome has no ordering metadata".into());
+        }
+        if self.receipt_recorded
+            && (!write || self.ok || (self.position == Some(0) && !self.duplicate))
+        {
+            return Err("invalid recorded refusal".into());
         }
         if let Some(token) = &self.read_token {
             token.validate()?;
@@ -268,7 +276,13 @@ impl Problem {
             problem = explicit;
             problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
         }
-        if problem.code == "overloaded" {
+        let recorded_refusal = decided
+            && json["receipt_recorded"] == true
+            && json["revision"].as_u64().is_some()
+            && json["position"]
+                .as_u64()
+                .is_some_and(|p| p > 0 || json["duplicate"] == true);
+        if problem.code == "overloaded" && !recorded_refusal {
             problem.origin = Origin::Admission;
             problem.execution = Execution::NotStarted;
         }
