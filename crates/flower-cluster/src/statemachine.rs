@@ -710,15 +710,10 @@ impl StateMachine {
             outcome.revision,
             checked.records(outcome.revision),
         )];
-        if let Some(rejected) = &checked.rejected {
-            let response = WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                outcome.revision,
-                id.index,
-            );
-            return Ok((response, changes));
-        }
-        Ok((response_from(outcome, id.index)?, changes))
+        Ok((
+            response_from(outcome, checked.rejected.as_ref(), id.index)?,
+            changes,
+        ))
     }
 
     /// Apply a multi-database entry: check every participant, then
@@ -753,17 +748,10 @@ impl StateMachine {
             .zip(checked.records(&outcome.revisions))
             .map(|((db, revision), records)| (db, revision, records))
             .collect();
-        if let Some(rejected) = &checked.rejected {
-            let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-            let mut response = WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                revision,
-                id.index,
-            );
-            response.revisions = outcome.revisions;
-            return Ok((response, changes));
-        }
-        Ok((response_multi_from(outcome, id.index)?, changes))
+        Ok((
+            response_multi_from(outcome, checked.rejected.as_ref(), id.index)?,
+            changes,
+        ))
     }
 
     /// Apply a deployment entry: activate the staged bundle unless the
@@ -1383,19 +1371,36 @@ fn read_membership(
 }
 
 /// Map an applied patch outcome to its client response.
-fn response_from(outcome: ApplyOutcome, index: u64) -> Result<WriteResponse, StorageError<NodeId>> {
+fn response_from(
+    outcome: ApplyOutcome,
+    checked_rejection: Option<&Failure>,
+    index: u64,
+) -> Result<WriteResponse, StorageError<NodeId>> {
     let ApplyOutcome {
         result,
         revision,
         replayed_position,
         duplicate,
+        receipt_recorded,
     } = outcome;
     // A duplicate answers where its original committed.
-    let position = replayed_position.unwrap_or(index);
+    let position = if duplicate {
+        replayed_position.unwrap_or(0)
+    } else {
+        index
+    };
     let mut response = match result {
         Ok(value) => {
             let bytes = render(&value).map_err(fail_map)?;
             WriteResponse::value(bytes, revision, position)
+        }
+        // A live receipt takes precedence over a stale precondition found at check.
+        Err(failure) if !duplicate && !receipt_recorded && checked_rejection == Some(&failure) => {
+            WriteResponse::error(
+                format!("{}: {}", failure.code, failure.message),
+                revision,
+                position,
+            )
         }
         Err(failure) => {
             let bytes = render(&encode_err(&failure)).map_err(fail_map)?;
@@ -1403,6 +1408,7 @@ fn response_from(outcome: ApplyOutcome, index: u64) -> Result<WriteResponse, Sto
         }
     };
     response.duplicate = duplicate;
+    response.receipt_recorded = receipt_recorded;
     Ok(response)
 }
 
@@ -1418,27 +1424,12 @@ pub(crate) fn is_stale_batch(response: &WriteResponse) -> bool {
 /// have answered.
 fn item_response(item: Applied, index: u64) -> Result<WriteResponse, StorageError<NodeId>> {
     match item {
-        Applied::Patch { checked, outcome } => match &checked.rejected {
-            Some(rejected) => Ok(WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                outcome.revision,
-                index,
-            )),
-            None => response_from(outcome, index),
-        },
-        Applied::Multi { checked, outcome } => match &checked.rejected {
-            Some(rejected) => {
-                let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-                let mut response = WriteResponse::error(
-                    format!("{}: {}", rejected.code, rejected.message),
-                    revision,
-                    index,
-                );
-                response.revisions = outcome.revisions;
-                Ok(response)
-            }
-            None => response_multi_from(outcome, index),
-        },
+        Applied::Patch { checked, outcome } => {
+            response_from(outcome, checked.rejected.as_ref(), index)
+        }
+        Applied::Multi { checked, outcome } => {
+            response_multi_from(outcome, checked.rejected.as_ref(), index)
+        }
         Applied::Retention {
             result, revision, ..
         }
@@ -1482,14 +1473,26 @@ fn item_response(item: Applied, index: u64) -> Result<WriteResponse, StorageErro
 /// the full per-participant revision list.
 fn response_multi_from(
     outcome: MultiApplyOutcome,
+    checked_rejection: Option<&Failure>,
     index: u64,
 ) -> Result<WriteResponse, StorageError<NodeId>> {
     let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-    let index = outcome.replayed_position.unwrap_or(index);
+    let index = if outcome.duplicate {
+        outcome.replayed_position.unwrap_or(0)
+    } else {
+        index
+    };
     let mut response = match outcome.combined() {
         Ok(value) => {
             let bytes = render(&value).map_err(fail_map)?;
             WriteResponse::value(bytes, revision, index)
+        }
+        Err(failure) if !outcome.duplicate && checked_rejection == Some(&failure) => {
+            WriteResponse::error(
+                format!("{}: {}", failure.code, failure.message),
+                revision,
+                index,
+            )
         }
         Err(failure) => {
             let bytes = render(&encode_err(&failure)).map_err(fail_map)?;
@@ -2439,12 +2442,19 @@ mod tests {
                 .all(|item| matches!(item.outcome, ResponseOutcome::Value(_))),
             "{applied:?}"
         );
+        let BatchItem::Patch { db, patch } = scoped_patch(b"a", "new", "2", 1) else {
+            unreachable!();
+        };
+        let mut guarded = flower_engine::patch::decode_patch(&patch).unwrap();
+        guarded.expected_revision = Some(0);
+        let patch = flower_engine::patch::encode_patch(&guarded).unwrap();
+        let item = BatchItem::Patch {
+            db: db.clone(),
+            patch: patch.clone(),
+        };
         let writes = batch_entry(
             2,
-            vec![
-                scoped_patch(b"a", "old", "1", 0),
-                scoped_patch(b"a", "new", "2", 1),
-            ],
+            vec![scoped_patch(b"a", "old", "1", 0), item.clone()],
             Head::Batch { writer: 7, seq: 1 },
             2,
         );
@@ -2474,6 +2484,31 @@ mod tests {
         ));
         assert_eq!(value_at(&engine, b"a", "old"), None);
         assert_eq!(value_at(&engine, b"a", "new").as_deref(), Some("2"));
+        assert!(!applied.items[0].receipt_recorded);
+        assert!(applied.items[1].receipt_recorded);
+
+        // Both Raft encodings must replay the receipt even after the precondition changes.
+        let direct = openraft::Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 3),
+            payload: EntryPayload::Normal(ClusterWrite::Patch {
+                db,
+                patch,
+                proposed_ms: 103,
+            }),
+        };
+        let direct = StateMachine::apply_entry(&mut engine, &runtimes, &direct)
+            .unwrap()
+            .0;
+        let batch = batch_entry(4, vec![item], Head::Entry(3), 3);
+        let batch = StateMachine::apply_entry(&mut engine, &runtimes, &batch)
+            .unwrap()
+            .0;
+        for replay in [&direct, &batch.items[0]] {
+            assert!(replay.duplicate, "{replay:?}");
+            assert_eq!(replay.position, applied.items[1].position);
+            assert_eq!(replay.revision, applied.items[1].revision);
+            assert_eq!(replay.outcome, applied.items[1].outcome);
+        }
     }
 
     fn value_at(engine: &Engine, db: &[u8], key: &str) -> Option<String> {

@@ -201,6 +201,10 @@
         "duplicate": {
           "type": "boolean"
         },
+        "receipt_recorded": {
+          "type": "boolean",
+          "description": "True when Flower recorded or replayed this mutation refusal."
+        },
         "revisions": {
           "anyOf": [
             {
@@ -246,6 +250,54 @@
         "ok"
       ],
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "receipt_recorded"
+            ],
+            "properties": {
+              "receipt_recorded": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "revision",
+              "position"
+            ],
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "position": {
+                "type": "integer"
+              }
+            },
+            "anyOf": [
+              {
+                "properties": {
+                  "position": {
+                    "minimum": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "duplicate"
+                ],
+                "properties": {
+                  "duplicate": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
+        },
         {
           "if": {
             "properties": {

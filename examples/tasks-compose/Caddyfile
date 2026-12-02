@@ -1,0 +1,49 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	@tasks {
+		method POST
+		path /v1/mutate /v1/watch /v1/query
+		header Content-Type application/json
+		host localhost 127.0.0.1
+	}
+	handle @tasks {
+		reverse_proxy flower:8080 {
+			flush_interval -1
+			header_up -Authorization
+		}
+	}
+	@retry {
+		method GET
+		path /v1/retry
+		query db=demo
+		host localhost 127.0.0.1
+	}
+	handle @retry {
+		reverse_proxy flower:8080
+	}
+	@assignment {
+		method POST
+		path_regexp assign ^/demo/assign/(Alice|Karim)$
+		header Content-Type application/json
+		host localhost 127.0.0.1
+	}
+	handle @assignment {
+		route {
+			request_body {
+				set `\{"db":"demo","module":"routes","name":"assign","credentials":"{env.DEMO_DISPATCH_TOKEN}","args":\{"parcel":"COLIS-001","driver":"{re.assign.1}"}}`
+			}
+			reverse_proxy flower:8080 {
+				rewrite /v1/mutate
+				header_up -Authorization
+			}
+		}
+	}
+	handle {
+		root * /srv
+		file_server
+	}
+}

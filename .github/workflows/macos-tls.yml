@@ -1,0 +1,41 @@
+name: macOS TLS conformance
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-tls.yml'
+      - 'Cargo.lock'
+      - 'crates/flower-client/Cargo.toml'
+      - 'crates/flower-client/src/testing/conformance/**'
+      - 'crates/flower-client/src/transport/**'
+      - 'crates/flower-client/src/transport.rs'
+      - 'crates/flower-client/tests/transport.rs'
+      - 'crates/flower-bench/Cargo.toml'
+      - 'crates/flower-bench/tests/faults.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tls:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Check HTTP/2 transport against the native certificate verifier
+        run: cargo test --locked -p flower-client --test transport
+      - name: Check API and Raft TLS across leader failover
+        run: |
+          cargo build --locked -p cargo-flower
+          FLOWER_BENCH_SERVER_BINARY="$PWD/target/debug/cargo-flower" \
+            cargo test --locked -p flower-bench --test faults members_speak_tls_on_both_ports_through_forwarding_and_a_leader_kill -- --exact

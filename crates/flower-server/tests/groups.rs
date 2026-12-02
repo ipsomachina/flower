@@ -491,6 +491,58 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
             value["groups"]["east"]["prepared"] == serde_json::json!([])
         })
         .await;
+    // Node 1 must forward this read to east, then carry its bound across the move.
+    for group in ["east", "root"] {
+        let leader = cluster
+            .hosts
+            .iter()
+            .filter_map(|host| host.group(group))
+            .find(|node| node.status().leader == Some(node.id()))
+            .unwrap();
+        assert_ne!(leader.establish_incarnation().await.unwrap(), 0);
+    }
+    let key = serde_json::json!({"key": "\"causal\""});
+    let (_, receipt) = post_ok(
+        &http,
+        format!("{one}/v1/mutate"),
+        serde_json::json!({"db": "acme", "module": "app", "name": "incr", "args": key}),
+    )
+    .await;
+    let bound: flower_protocol::ReadToken =
+        serde_json::from_value(receipt["read_token"].clone()).unwrap();
+    assert!(bound.position.0 > 0);
+    let encoded = bound.encode().unwrap();
+    let read = async || {
+        let reply = http
+            .post(format!("{one}/v1/query"))
+            .bearer_auth("secret")
+            .header(flower_protocol::AT_LEAST_HEADER, &encoded)
+            .json(&serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": key}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            reply.headers()[flower_protocol::AT_LEAST_HEADER],
+            encoded.as_str()
+        );
+        let observed = flower_protocol::ReadToken::decode(
+            reply.headers()[flower_protocol::TOKEN_HEADER]
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(observed.revision >= bound.revision);
+        assert_eq!(
+            reply.json::<serde_json::Value>().await.unwrap()["value"].as_f64(),
+            Some(1.0)
+        );
+        observed
+    };
+    let same_group = read().await;
+    assert_eq!(same_group.group, bound.group);
+    assert!(same_group.position >= bound.position);
     // A move to the root: each phase arrives, then the cutover's epoch.
     post_ok(
         &http,
@@ -523,6 +575,10 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
         partition(&moved, "acme").unwrap()["movement"],
         serde_json::Value::Null
     );
+    let destination = read().await;
+    assert_eq!(destination.group, "root");
+    assert_ne!(destination.incarnation, bound.incarnation);
+    assert_eq!(destination.position.0, 0);
     // Quiet now: streams on every process cost no group a read proof or
     // a forward.
     tokio::time::sleep(Duration::from_millis(500)).await;

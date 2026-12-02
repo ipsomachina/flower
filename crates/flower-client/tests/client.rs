@@ -1658,6 +1658,52 @@ async fn acknowledged_intent_previews_until_receipt_syncs() {
 }
 
 #[tokio::test]
+async fn replica_intents_distinguish_recorded_refusals_from_a_new_history() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_engine::intent::IntentStatus;
+    let mut body = serde_json::json!({
+        "ok": false, "code": "wrong_history", "message": "refused",
+        "revision": 3, "position": 11, "duplicate": false
+    });
+    let restored = MockReply::json(422, &body);
+    body["receipt_recorded"] = true.into();
+    let transport = MockTransport::scripted([MockReply::json(422, &body), restored]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = device_engine(dir.path(), "queue.redb");
+    let queue = IntentQueue::new(transport.client(), engine.clone());
+    queue
+        .bind_identity(
+            b"db",
+            &flower_client::RetryIdentity {
+                incarnation: 9,
+                epoch: 0,
+                min_epoch: 0,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .await
+        .unwrap();
+    for key in ["recorded", "old-history"] {
+        queue
+            .enqueue(
+                b"db",
+                "app",
+                "put",
+                &obj(vec![("key", s(key)), ("title", s(key))]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let summary = queue.submit_pending(2).await.unwrap();
+    assert_eq!(summary.failed_business, 1);
+    let records = engine.lock().await.list_intents(None).unwrap();
+    assert!(matches!(records[0].status, IntentStatus::Failed { .. }));
+    assert!(matches!(records[1].status, IntentStatus::Unresolved { .. }));
+}
+
+#[tokio::test]
 async fn intent_queue_stops_at_first_unknown_outcome() {
     use flower_engine::intent::IntentStatus;
     let dir = tempfile::tempdir().unwrap();

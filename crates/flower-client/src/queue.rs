@@ -326,15 +326,20 @@ impl IntentQueue {
                         .await?;
                     submitted += 1;
                 }
+                Err(error) if error.is_transient() => {
+                    // Retain the original key and preserve delivery order.
+                    break;
+                }
                 Err(FlowerError::Business {
                     code,
                     message,
                     details,
+                    receipt_recorded,
                     ..
                 }) => {
                     let mut failure = fail(&code, &message);
                     failure.details = details.as_ref().map(crate::typed::json_value).transpose()?;
-                    if flower_protocol::unresolved_outcome(&code) {
+                    if !receipt_recorded && flower_protocol::unresolved_outcome(&code) {
                         self.mark(&intent.identity, IntentStatus::Unresolved { failure })
                             .await?;
                         break;
@@ -342,11 +347,6 @@ impl IntentQueue {
                     self.mark(&intent.identity, IntentStatus::Failed { failure })
                         .await?;
                     failed_business += 1;
-                }
-                Err(error) if error.is_transient() => {
-                    // Unknown outcome: this intent stays pending and
-                    // the run stops, preserving queue order.
-                    break;
                 }
                 Err(error) => return Err(error),
             }

@@ -23,7 +23,7 @@
 //! while it holds, without running the hook (see [`crate::decisions`]).
 //!
 //! Credentials reach the hook only: never the business arguments, the
-//! retry fingerprint or any receipt. Unscoped idempotency receipts belong
+//! retry fingerprint or any receipt. Unscoped and f1 idempotency receipts belong
 //! to the stable part of the principal that produced them, subject and
 //! tenant ([`receipt_owner`]), so a key reused by another principal never
 //! replays its result.
@@ -418,7 +418,7 @@ fn decode_decision(decision: Value) -> HostResult<Decided> {
     })
 }
 
-/// The owner of an unscoped idempotency receipt: zeros for anonymous
+/// The stable owner used in idempotency fingerprints: zeros for anonymous
 /// callers (the fingerprint such receipts always carried), else SHA-256
 /// over the framed subject and tenant. Claims own nothing: they change as
 /// tokens refresh, and a refreshed token must still recover its result.
