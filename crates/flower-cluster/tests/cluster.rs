@@ -2021,17 +2021,26 @@ async fn queue_and_timer_state_replicates_and_survives_failover() {
             survivors.push(node);
         }
     }
-    eventually("a new leader", || {
-        let elected = survivors
-            .iter()
-            .any(|node| node.status().leader == Some(node.id()));
-        async move { elected }
+    // A survivor can announce its election before its quorum fence succeeds.
+    // Wait on that read-only fence so the queue poll itself runs exactly once.
+    let leader = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(node) = survivors
+                .iter()
+                .find(|node| node.status().leader == Some(node.id()))
+            {
+                match node.ensure_leader().await {
+                    Ok(()) => break node,
+                    Err(NodeError::Forward { .. }) => {}
+                    Err(NodeError::Failure { code, .. }) if code == "quorum" => {}
+                    Err(error) => panic!("new leader failed its quorum fence: {error:?}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
-    .await;
-    let leader = survivors
-        .iter()
-        .find(|node| node.status().leader == Some(node.id()))
-        .unwrap();
+    .await
+    .expect("a new leader with a quorum");
     // Claiming is new work, shed like any write; settling a claim is
     // admitted as settling, never shed early.
     let settling = || leader.admission().metrics().settling;

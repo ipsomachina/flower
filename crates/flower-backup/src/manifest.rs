@@ -47,6 +47,10 @@ pub struct ManifestObject {
 pub struct BackupManifest {
     /// Wire version, always [`MANIFEST_VERSION`].
     pub version: u32,
+    /// Stored value and index encoding used by the source member. Older
+    /// v1 manifests leave it unknown, including after re-encryption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_format: Option<u32>,
     /// Opaque backup ID.
     pub backup_id: String,
     /// Creation time in ms since epoch.

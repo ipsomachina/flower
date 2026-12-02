@@ -59,8 +59,11 @@ backup_id=d004740955c0e17b282e95e7a5f9a94d manifest=flower-backup/v1/manifest/ac
 <p>The admin dashboard shows the same, and <code>/v1/metrics</code> reports the last backup.</p>
 
 <h2 id="restore">Restore</h2>
+<p>New backup manifests record the source value format. Restorers that support this field check it before installing any data. Older restorers ignore it. When restoring an older backup without this field, use the same JSON number decoder as its source. Cargo workspace builds that include <code>flower-bench</code> enable <code>serde_json/float_roundtrip</code>. Changing decoders can change which numeric secondary-index entries match stored rows.</p>
 
+<p>Offline restore builds a temporary group beside the destination, reloads the modules and replays the requested log before replacing the group. When replacing an existing store, allow disk space for both groups and the downloaded views. An authentication or replay failure leaves the existing group and Raft log in place. Publishing the files uses two renames. If the machine stops between them, the previous log can remain under <code>.flower-restore-*/previous-raft.redb</code>.</p>
 <p>Restore is offline: stop the member, restore into its directory, start it again with <code>--bootstrap</code>. To restore a whole cluster, stop <strong>every</strong> member, restore the same target on each, and start them together.</p>
+<p>If an in-place restore stops during publication, startup reports <code>.flower-restore-pending</code> and refuses to open the directory, including with <code>--bootstrap</code>. When an earlier version parked the missing Raft log, startup reports the <code>.flower-restore-*/previous-raft.redb</code> staging directory instead. Keep it for inspection and repeat the restore from the archive into a fresh directory before bootstrapping the restored member.</p>
 
 <pre><code class="language-bash"># with FLOWER_BACKUP_URL, FLOWER_BACKUP_KEYSTORE and FLOWER_BACKUP_KEK_FILE set as above
 cargo flower backup restore --dir data                          # the newest state the backups hold
@@ -94,5 +97,5 @@ start the node with --bootstrap to serve the restored state</code></pre>
 </ul>
 
 <div class="callout">
-<p><span class="callout-title">Upgrades across a compatibility contract</span> A member refuses to open data files written under another compatibility contract, so a Flower upgrade that changes the contract cannot reuse a member's directory. A backup is the way across: take one with the old build, stop every member, restore into fresh directories with the new build, and bootstrap. See <a href="operations.html#upgrades">Upgrading Flower</a>.</p>
+<p><span class="callout-title">Upgrades across a compatibility contract</span> A member refuses to open data files written under another compatibility contract, so a Flower upgrade that changes the contract cannot reuse a member's directory. To upgrade across a state-machine change, take a backup with the old build and stop every member. Restore into fresh directories with a new build using the same numeric decoder, then bootstrap. See <a href="operations.html#upgrades">Upgrading Flower</a>.</p>
 </div>

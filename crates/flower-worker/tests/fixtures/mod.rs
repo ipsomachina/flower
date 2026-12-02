@@ -8,8 +8,8 @@ use flower_cluster::node::Node;
 use flower_cluster::wasm::WasmFactory;
 use flower_engine::runtime::wasm::WasmBackend;
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn root() -> std::path::PathBuf {
@@ -54,9 +54,18 @@ pub async fn deploy_example(
     package: &'static str,
     module: &str,
 ) -> (tempfile::TempDir, Arc<Node>, FlowerClient) {
-    let wasm = tokio::task::spawn_blocking(move || example_wasm(package))
-        .await
-        .unwrap();
+    // Concurrent deployments must not rebuild a guest while another test reads its artifact.
+    static GUESTS: Mutex<BTreeMap<&str, Arc<[u8]>>> = Mutex::new(BTreeMap::new());
+    let wasm = tokio::task::spawn_blocking(move || {
+        GUESTS
+            .lock()
+            .unwrap()
+            .entry(package)
+            .or_insert_with(|| Arc::from(example_wasm(package)))
+            .clone()
+    })
+    .await
+    .unwrap();
     let manifest = {
         let mut backend = WasmBackend::new().unwrap();
         backend.register(module, &wasm).unwrap();

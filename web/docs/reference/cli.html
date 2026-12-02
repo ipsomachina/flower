@@ -40,10 +40,10 @@ cargo flower contract diff --from OLD --to NEW
 cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
 
 <p><code>inspect</code> prints collections, indexes, references, definitions and triggers. <code>diff</code> marks lines <code>+</code> added, <code>-</code> removed, <code>~</code> changed and <code>!</code> incompatible; it always exits 0.</p>
-<p>Inspection and diff also include named SQL plans and scoped endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
+<p>Inspection and diff include named SQL read and write plans and scoped read endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
 <h3 id="sql-explain">sql-explain</h3>
 <pre><code class="language-bash">cargo flower sql-explain --manifest M --plan PLAN</code></pre>
-<p>Explains a named SQL plan offline, including its access path and budgets. For dynamic SQL, call the module's explain query. See <a href="../guides/sql.html">SQL queries</a>.</p>
+<p>Explains a named SQL plan offline, including its access path and budgets. For a join it reports the driving access and the right primary-key lookup. For a write plan it also reports the operation and <code>max_targets</code>. For request-time reads, call the module's explain query. See <a href="../guides/sql.html">Bounded SQL</a>.</p>
 
 <h2 id="deploying">Deploying</h2>
 

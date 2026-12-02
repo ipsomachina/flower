@@ -38,6 +38,7 @@ getrandom = "0.2"
 rustc-demangle = "0.1"
 
 [dev-dependencies]
+flower-client = { version = "0.0.20261105", path = "../flower-client", features = ["conformance"] }
 reqwest = { version = "0.13", default-features = false }
 # The server's own JWT verifier checks the bench's tokens.
 flower-crypto = { path = "../flower-crypto" }

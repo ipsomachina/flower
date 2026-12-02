@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod sql;
+pub(crate) use sql::bounded_index_part;
 
 use flower_sdk::abi::{HostOp, encode_err, encode_ok, encode_recovered};
 use flower_sdk::error::codes;
@@ -195,6 +196,57 @@ impl From<Error> for OpError {
 
 pub(crate) type OpResult<T> = Result<T, OpError>;
 
+pub(crate) fn can_contain_number(schema: flower_sdk::schema::Schema) -> bool {
+    use flower_sdk::schema::Schema;
+    match schema {
+        Schema::Number { .. } | Schema::Int { .. } | Schema::Json => true,
+        Schema::Array { element } | Schema::Nullable { inner: element } => {
+            can_contain_number(*element)
+        }
+        Schema::Object { fields } => fields.iter().any(|f| can_contain_number(f.schema)),
+        Schema::Tuple { elements } => elements.iter().copied().any(can_contain_number),
+        _ => false,
+    }
+}
+
+/// Copy untouched fields as raw JSON so a float retains its stored value
+/// and index key across updates.
+pub(crate) fn patch_wire_fields<'a>(
+    stored: &[u8],
+    assignments: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    write: &mut impl FnMut(&str) -> flower_sdk::Result<()>,
+) -> OpResult<()> {
+    use serde_json::value::RawValue;
+    enum Field<'a> {
+        Raw(&'a str),
+        Assigned(&'a Value),
+    }
+
+    let original: BTreeMap<String, &RawValue> = serde_json::from_slice(stored)
+        .map_err(|_| Error::corrupt("stored row is not a JSON object"))?;
+    let mut fields: BTreeMap<_, _> = original
+        .into_iter()
+        .map(|(name, field)| (name, Field::Raw(field.get())))
+        .collect();
+    for (name, value) in assignments {
+        fields.insert(name.to_owned(), Field::Assigned(value));
+    }
+    write("{")?;
+    for (i, (name, field)) in fields.into_iter().enumerate() {
+        if i != 0 {
+            write(",")?;
+        }
+        Value::String(name).write_canonical_json(write)?;
+        write(":")?;
+        match field {
+            Field::Raw(raw) => write(raw)?,
+            Field::Assigned(value) => value.write_canonical_json(write)?,
+        }
+    }
+    write("}")?;
+    Ok(())
+}
+
 /// Envelope payload: a plain value wraps in `ok`, a prebuilt envelope
 /// (savepoint calls) passes through.
 enum Payload {
@@ -323,7 +375,14 @@ impl<'a> Host<'a> {
         }
         let saved_module = std::mem::replace(&mut self.session.module, module.to_string());
         let saved_caller = self.session.caller.replace(saved_module.clone());
+        // A query invoked inside a mutation or a planned transaction has its
+        // own read-only host context, including calls made through the raw ABI.
+        let saved_kind = self.session.kind;
+        if kind == CallKind::Query {
+            self.session.kind = CallerKind::Query;
+        }
         let outcome = self.invoke_runtime(kind, module, name, args);
+        self.session.kind = saved_kind;
         self.session.caller = saved_caller;
         self.session.module = saved_module;
         self.session.exit_call();
@@ -354,7 +413,13 @@ impl<'a> Host<'a> {
     }
 
     fn route(&mut self, op: u8, input: &[u8]) -> OpResult<Payload> {
-        self.session.spend(FUEL_OP)?;
+        // Charge write arguments before decoding, including malformed calls.
+        let fuel = if op == HostOp::SqlWrite as u8 {
+            FUEL_OP.saturating_add(input.len() as u64)
+        } else {
+            FUEL_OP
+        };
+        self.session.spend(fuel)?;
         let args = Value::decode_binary(input)
             .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "bad host-call input")))?;
         let op = HostOp::from_u32(op as u32)
@@ -367,6 +432,7 @@ impl<'a> Host<'a> {
             HostOp::RawScan => Payload::Value(self.op_scan(args, true)?),
             HostOp::Range => Payload::Value(self.op_range(args)?),
             HostOp::Sql => Payload::Value(self.op_sql(args)?),
+            HostOp::SqlWrite => Payload::Value(self.op_sql_write(args)?),
             HostOp::SqlDynamic => Payload::Value(self.op_sql_dynamic(args)?),
             HostOp::Call => Payload::Envelope(self.op_call(args)?),
             HostOp::Set => {
@@ -604,7 +670,7 @@ impl<'a> Host<'a> {
     }
 
     /// Look up a collection descriptor.
-    pub(crate) fn collection_def(&self, module: &str, name: &str) -> OpResult<&CollectionDef> {
+    pub(crate) fn collection_def(&self, module: &str, name: &str) -> OpResult<&'a CollectionDef> {
         self.descriptors
             .get(module)
             .and_then(|defs| defs.collection(name))
@@ -1419,9 +1485,7 @@ impl<'a> Host<'a> {
         let def = self.collection_def(&module, &name)?.clone();
         let key = self.canon_key(&key_text)?;
         let parsed_key = parse_value(&key)?;
-        if !def.key_schema.is(&parsed_key) {
-            return Err(OpError::from(schema_failure("key", &name)));
-        }
+        Self::validate_record_key(&def, &parsed_key)?;
         // Policy admission first: it may carry hidden fields over from the
         // stored row, and the schema then checks the value as stored.
         let value = match self.guard(&module, &name) {
@@ -1443,25 +1507,42 @@ impl<'a> Host<'a> {
                 )?
             }
         };
-        if let Err(error) = def.value_schema.parse(&value) {
-            return Err(OpError::from(fail(
-                codes::SCHEMA_MISMATCH,
-                format!(
-                    "value for `{name}` invalid at {}: {}",
-                    error.path, error.message
-                ),
-            )));
-        }
-        // Guest values that cannot render (non-finite numbers) are guest
-        // errors, not store corruption.
-        let json = render(&value)
-            .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "value is not storable")))?;
+        let json = Self::validated_record(&def, &value)?;
         let collection = self.collection_id(&module, &name)?;
         self.maintain_indexes(&module, &def, collection, &key, Some(&json))?;
         self.session
             .staged
             .stage_record(collection, key, Some(json));
         Ok(())
+    }
+
+    fn validate_record_key(def: &CollectionDef, key: &Value) -> OpResult<()> {
+        if def.key_schema.is(key) {
+            Ok(())
+        } else {
+            Err(schema_failure("key", &def.name).into())
+        }
+    }
+
+    fn validate_record(def: &CollectionDef, value: &Value) -> OpResult<()> {
+        if let Err(error) = def.value_schema.parse(value) {
+            return Err(OpError::from(fail(
+                codes::SCHEMA_MISMATCH,
+                format!(
+                    "value for `{}` invalid at {}: {}",
+                    def.name, error.path, error.message
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    fn validated_record(def: &CollectionDef, value: &Value) -> OpResult<Vec<u8>> {
+        Self::validate_record(def, value)?;
+        // Guest values that cannot render (non-finite numbers) are guest
+        // errors, not store corruption.
+        render(value)
+            .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "value is not storable")))
     }
 
     /// Stage the delete of a descriptor row, recording the removed row
@@ -1474,18 +1555,31 @@ impl<'a> Host<'a> {
         key: Vec<u8>,
         permanent: bool,
     ) -> OpResult<()> {
-        if let Some(value) = self.read_record(collection, &key)? {
-            self.session
-                .staged
-                .record_deletion(crate::session::Deletion {
+        let previous = self.read_record(collection, &key)?;
+        self.stage_deletion_from(collection, key, previous, permanent, false);
+        Ok(())
+    }
+
+    pub(crate) fn stage_deletion_from(
+        &mut self,
+        collection: u32,
+        key: Vec<u8>,
+        previous: Option<Vec<u8>>,
+        permanent: bool,
+        bounded: bool,
+    ) -> Option<Option<Vec<u8>>> {
+        if let Some(value) = previous {
+            self.session.staged.record_deletion_origin(
+                crate::session::Deletion {
                     collection,
                     key: key.clone(),
                     value,
                     permanent,
-                });
+                },
+                bounded,
+            );
         }
-        self.session.staged.stage_record(collection, key, None);
-        Ok(())
+        self.session.staged.replace_record(collection, key, None)
     }
 
     /// Stage index maintenance for a record write: drop entries derived
@@ -1500,6 +1594,29 @@ impl<'a> Host<'a> {
         new: Option<&[u8]>,
     ) -> OpResult<()> {
         let old = self.read_record(collection, key)?;
+        // Decode one image at a time to bound peak memory for ordinary writes.
+        self.maintain_indexes_from(
+            module,
+            def,
+            key,
+            old.as_deref(),
+            new,
+            |json, fields| Ok(index_components(json, fields)?),
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maintain_indexes_from<T: Copy>(
+        &mut self,
+        module: &str,
+        def: &CollectionDef,
+        key: &[u8],
+        old: Option<T>,
+        new: Option<T>,
+        mut components: impl FnMut(T, &[String]) -> OpResult<Option<Vec<Vec<u8>>>>,
+        mut displaced: impl FnMut(Option<bool>),
+    ) -> OpResult<()> {
         for index in &def.indexes {
             let qualified = qualify_index(module, &def.name, &index.name);
             let Some(id) = self
@@ -1508,19 +1625,16 @@ impl<'a> Host<'a> {
             else {
                 continue;
             };
-            if let Some(old) = old.as_ref()
-                && let Some(components) = index_components(old, &index.fields)?
-            {
-                self.session
-                    .staged
-                    .stage_index(id, components, key.to_vec(), false);
-            }
-            if let Some(new) = new
-                && let Some(components) = index_components(new, &index.fields)?
-            {
-                self.session
-                    .staged
-                    .stage_index(id, components, key.to_vec(), true);
+            for (image, present) in [(old, false), (new, true)] {
+                if let Some(image) = image
+                    && let Some(parts) = components(image, &index.fields)?
+                {
+                    displaced(
+                        self.session
+                            .staged
+                            .replace_index(id, parts, key.to_vec(), present),
+                    );
+                }
             }
         }
         Ok(())
@@ -2456,16 +2570,25 @@ pub(crate) fn index_components(
     json: &[u8],
     fields: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
-    let value = parse_value(json)?;
+    index_parts(&parse_value(json)?, fields, fields.len(), render)
+}
+
+pub(crate) fn index_parts<E: From<Error>>(
+    value: &Value,
+    fields: &[String],
+    capacity: usize,
+    mut encode: impl FnMut(&Value) -> Result<Vec<u8>, E>,
+) -> Result<Option<Vec<Vec<u8>>>, E> {
     let map = match value {
         Value::Object(map) => map,
-        _ => return Err(Error::corrupt("indexed row is not an object")),
+        Value::Null => return Ok(None),
+        _ => return Err(Error::corrupt("indexed row is not an object").into()),
     };
-    let mut components = Vec::with_capacity(fields.len());
+    let mut components = Vec::with_capacity(capacity);
     for field in fields {
         match map.get(field) {
             None | Some(Value::Null) => return Ok(None),
-            Some(value) => components.push(render(value)?),
+            Some(value) => components.push(encode(value)?),
         }
     }
     Ok(Some(components))

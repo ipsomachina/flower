@@ -71,7 +71,7 @@ pub use ctx::{
 };
 pub use error::{Failure, Result, fail, fail_with};
 pub use remote::{MutationOp, QueryOp};
-pub use sql::{SqlBudget, SqlDef, SqlEndpoint, SqlExplain, SqlQuery};
+pub use sql::{SqlBudget, SqlDef, SqlEndpoint, SqlExplain, SqlQuery, SqlWrite, SqlWriteDef};
 pub use typed::{BusinessError, FlowerType, Nullable, Omittable};
 pub use value::Value;
 

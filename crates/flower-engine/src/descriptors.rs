@@ -300,6 +300,8 @@ pub struct ModuleDef {
     pub queues: Vec<crate::work_queue::QueueDecl>,
     /// Named SQL plans, rebound against local collection schemas at deployment.
     pub sql: HashMap<String, flower_sql::Plan>,
+    /// Named write plans bound to this module's collections.
+    pub sql_writes: HashMap<String, Arc<flower_sql::WritePlan>>,
 }
 
 /// A deployed capability whose limits cannot be supplied by a SQL caller.
@@ -369,6 +371,20 @@ impl ModuleDef {
 
 fn manifest_error(what: &str) -> Error {
     Error::Manifest(format!("invalid manifest: {what}"))
+}
+
+fn sql_manifest_error(plan: &str, failure: flower_sdk::Failure) -> Error {
+    let message = failure.message;
+    if let Some(details) = failure.details.as_ref().and_then(Value::as_object)
+        && let (Some(Value::Number(start)), Some(Value::Number(end))) =
+            (details.get("start_byte"), details.get("end_byte"))
+    {
+        manifest_error(&format!(
+            "SQL `{plan}`: {message} (UTF-8 bytes {start}..{end})"
+        ))
+    } else {
+        manifest_error(&format!("SQL `{plan}`: {message}"))
+    }
 }
 
 fn get<'a>(map: &'a std::collections::BTreeMap<String, Value>, key: &str) -> Result<&'a Value> {
@@ -652,18 +668,33 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
         bindings,
         queues,
         sql: HashMap::new(),
+        sql_writes: HashMap::new(),
         sql_endpoints: HashMap::new(),
     };
     if let Some(plans) = root.get("sql") {
         for enc in as_array(plans, "sql must be an array")? {
             let def = as_object(enc, "SQL declaration must be an object")?;
             let name = as_str(get(def, "name")?, "SQL plan name must be text")?.to_string();
-            if name.is_empty() || module.sql.contains_key(&name) {
+            if name.is_empty()
+                || module.sql.contains_key(&name)
+                || module.sql_writes.contains_key(&name)
+            {
                 return Err(manifest_error("SQL plan names must be nonempty and unique"));
             }
             let statement = as_str(get(def, "statement")?, "SQL statement must be text")?;
-            let collection =
-                flower_sql::collection(statement).map_err(|e| manifest_error(&e.message))?;
+            let writing = match def.get("kind") {
+                None => false,
+                Some(Value::String(kind)) if kind == "write" => true,
+                _ => return Err(manifest_error("unknown SQL declaration kind")),
+            };
+            // The shared SQL declaration list lets older loaders reject
+            // unsupported writes at deployment.
+            let (collection, join) = if writing {
+                flower_sql::write_collection(statement).map(|name| (name, None))
+            } else {
+                flower_sql::named_sources(statement)
+            }
+            .map_err(|e| sql_manifest_error(&name, e))?;
             let source = module
                 .collection(&collection)
                 .ok_or_else(|| manifest_error("SQL source must be a declared local collection"))?;
@@ -672,38 +703,90 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
                 as_u32(get(def, "bytes")?, "SQL bytes must be u32")?,
                 as_u32(get(def, "work")?, "SQL work must be u32")?,
             );
-            let plan = flower_sql::Plan::bind(
-                statement,
-                source.key_schema,
-                source.value_schema,
-                load_schema(get(def, "params")?)?,
-                load_schema(get(def, "row")?)?,
-                budget,
-                source.access.is_some(),
-            )
-            .and_then(|plan| {
+            let indexes = source
+                .indexes
+                .iter()
+                .map(|i| flower_sql::Index {
+                    name: i.name.clone(),
+                    fields: i.fields.clone(),
+                })
+                .collect::<Vec<_>>();
+            let params = load_schema(get(def, "params")?)?;
+            let bind_error = |e: flower_sdk::Failure| sql_manifest_error(&name, e);
+            if writing {
+                if def.contains_key("row")
+                    || !matches!(def.get("allow_scan"), None | Some(Value::Bool(false)))
+                {
+                    return Err(manifest_error(
+                        "SQL writes require indexed access and return a count",
+                    ));
+                }
+                let targets = as_u32(get(def, "targets")?, "SQL targets must be u32")?;
+                let plan = flower_sql::WritePlan::bind(
+                    statement,
+                    source.key_schema,
+                    source.value_schema,
+                    params,
+                    budget,
+                    targets,
+                    &indexes,
+                )
+                .map_err(bind_error)?;
+                module.sql_writes.insert(name, Arc::new(plan));
+            } else {
+                let row = load_schema(get(def, "row")?)?;
+                let plan = if let Some(join) = join {
+                    let target = module.collection(&join.collection).ok_or_else(|| {
+                        manifest_error(&format!(
+                            "SQL `{name}`: JOIN target must be a declared local collection"
+                        ))
+                    })?;
+                    let declared = source.references.iter().any(|reference| {
+                        reference.discriminator.is_none()
+                            && matches!(reference.targets.as_slice(), [t] if t == &target.name)
+                            && matches!(&reference.place, PlaceDescriptor::Fields(fields)
+                            if matches!(fields.as_slice(), [f] if f == &join.foreign_key))
+                    });
+                    if !declared {
+                        return Err(manifest_error(&format!(
+                            "SQL `{name}`: JOIN requires a declared single-field reference from `{}.{}` to `{}._key`",
+                            source.name, join.foreign_key, target.name
+                        )));
+                    }
+                    let schema = |c: &CollectionDef| flower_sql::SourceSchema {
+                        key: c.key_schema,
+                        value: c.value_schema,
+                        redactable: c.access.as_deref().is_some_and(CollectionPolicy::redacts),
+                    };
+                    flower_sql::Plan::bind_join(
+                        statement,
+                        schema(source),
+                        schema(target),
+                        params,
+                        row,
+                        budget,
+                    )
+                } else {
+                    flower_sql::Plan::bind(
+                        statement,
+                        source.key_schema,
+                        source.value_schema,
+                        params,
+                        row,
+                        budget,
+                        source.access.is_some(),
+                    )
+                };
                 let allow_scan = match def.get("allow_scan") {
                     None | Some(Value::Bool(true)) => true,
                     Some(Value::Bool(false)) => false,
-                    _ => {
-                        return Err(flower_sdk::fail(
-                            flower_sql::SQL_INVALID,
-                            "SQL allow_scan must be boolean",
-                        ));
-                    }
+                    _ => return Err(manifest_error("SQL allow_scan must be boolean")),
                 };
-                let indexes = source
-                    .indexes
-                    .iter()
-                    .map(|i| flower_sql::Index {
-                        name: i.name.clone(),
-                        fields: i.fields.clone(),
-                    })
-                    .collect::<Vec<_>>();
-                plan.with_indexes(&indexes, allow_scan)
-            })
-            .map_err(|e| manifest_error(&format!("SQL `{name}`: {}", e.message)))?;
-            module.sql.insert(name, plan);
+                let plan = plan
+                    .and_then(|plan| plan.with_indexes(&indexes, allow_scan))
+                    .map_err(bind_error)?;
+                module.sql.insert(name, plan);
+            }
         }
     }
     if let Some(endpoints) = root.get("sql_endpoints") {

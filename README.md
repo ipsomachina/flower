@@ -8,10 +8,13 @@ devices follow as synced replicas with offline intent queues.
 
 See `spec.md` for the architecture and API specification.
 
-Bounded read-only SQL is available through typed named plans and scoped SDK
-endpoints accepting SQL text through ordinary module queries.
+Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
+a declared foreign key to a local collection's primary key. Scoped SDK
+endpoints accept single-collection SQL through ordinary module queries.
+Mutations can execute a deployment-bound indexed UPDATE or DELETE with a
+`SqlWrite` handle.
 See [SQL semantics and limits](SQL.md) and the
-[working example](examples/sql-queries/src/lib.rs).
+[read example](examples/sql-queries/src/lib.rs) and [task mutations](web/docs/examples/snippets/src/collections.rs).
 
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
@@ -23,8 +26,9 @@ Bundled third-party components retain their own licenses, including the
   descriptors, contexts, modules and policies. No runtime dependencies.
 - `crates/flower-sdk-macros` — derive/attribute macros expanding on the
   compiler host.
-- `crates/flower-sql` — read-only SQL parser, schema binder, logical ordering,
-  budgeted evaluator and explain output. Guests use the SDK's `SqlQuery` handle.
+- `crates/flower-sql` — SQL parser, schema binder, logical ordering and explain
+  output for bounded reads, reactive foreign-key joins and indexed set writes.
+  Guests use the SDK's `SqlQuery` and `SqlWrite` handles.
 - `crates/flower-protocol` — shared wire contracts, version/capability
   negotiation, structured problems, ordering tokens and sync coverage validation.
 - `crates/flower-engine` — engine core: wasmtime execution, evaluator,

@@ -105,6 +105,15 @@ mod app {
         SqlBudget::scan(3, 1_024, 1_000_000),
     )
     .require_index();
+    pub static SMALL_POINT: SqlQuery<IdParams, Projection> = SqlQuery::new(
+        "short_point",
+        "SELECT _key AS id, name, money FROM items WHERE _key = :id LIMIT 1",
+        SqlBudget::new(1, 1024, 20_000),
+    );
+    #[query]
+    pub fn short_probe(ctx: &mut QueryCtx<'_, '_>, id: String) -> Result<Option<String>> {
+        Ok(SMALL_POINT.run(ctx, &IdParams { id }).err().map(|e| e.code))
+    }
     const BUDGET: SqlBudget = SqlBudget::scan(100, 1_000_000, 1_000_000);
     pub static LIST: SqlQuery<(), Projection> = SqlQuery::new(
         "list",
@@ -428,6 +437,8 @@ mod app {
         &OWNER,
         &OWNER_SCAN,
         &ONE,
+        &SMALL_POINT,
+        &SHORT_PROBE,
         &EDIT_OWNER,
         &EDIT_ONE,
         &EXPLAIN_PLAN,
@@ -450,6 +461,9 @@ impl Fixture {
         Self::with_manifest(name, NativeRuntime::new(&app::APP).manifest().unwrap())
     }
     fn with_manifest(name: &str, manifest: Value) -> Self {
+        Self::with_app(name, manifest, &app::APP)
+    }
+    fn with_app(name: &str, manifest: Value, app: &'static flower_sdk::App) -> Self {
         let path = std::env::temp_dir().join(format!("flower-sql-{name}-{}", std::process::id()));
         let mut engine = Engine::new(GroupStore::create(&path).unwrap());
         engine
@@ -459,7 +473,7 @@ impl Fixture {
                 [91; 32],
                 b"",
                 &manifest,
-                Box::new(NativeRuntime::new(&app::APP)),
+                Box::new(NativeRuntime::new(app)),
             )
             .unwrap();
         Self { engine, path }
@@ -601,6 +615,17 @@ fn arbitrary_sql_keeps_named_policy_semantics_and_optional_typed_decoding() {
 #[test]
 fn arbitrary_sql_scope_and_limits_come_from_the_deployed_endpoint() {
     let f = Fixture::new("dynamic-capability");
+    for query in ["dynamic", "dynamic_explain", "dynamic_spoof"] {
+        for kind in ["INNER", "LEFT"] {
+            let join = format!(
+                "SELECT a._key AS id FROM items AS i {kind} JOIN audit AS a ON i.owner = a._key LIMIT 1"
+            );
+            let failure = f
+                .query(query, dynamic_args(&join, Value::Null))
+                .unwrap_err();
+            assert_eq!(failure.code, flower_sql::SQL_INVALID);
+        }
+    }
     for query in ["dynamic", "dynamic_spoof"] {
         assert_eq!(
             f.query(
@@ -1033,6 +1058,27 @@ fn nonunique_bucket_exhaustion_is_cached_and_repairs_when_a_member_leaves() {
 }
 
 #[test]
+fn rejected_oversized_point_key_registers_no_data_dependency() {
+    let f = Fixture::new("oversized-point");
+    let reader = f.engine.reader();
+    let view = reader.view().unwrap();
+    let opts = Fixture::who();
+    let probe = |id: String| {
+        let args = app::IdParams { id }.encode().unwrap();
+        let auth = view
+            .authorize(b"db", "sql", "short_probe", &args, &opts)
+            .unwrap();
+        let (result, certificate) = view.query_certified(b"db", &auth, &args, &opts).unwrap();
+        (result, certificate.dependencies())
+    };
+    assert_eq!(probe("absent".into()), (Value::Null, 1));
+    assert_eq!(
+        probe("\0".repeat(160)),
+        (Value::from(flower_sql::SQL_BUDGET), 0)
+    );
+}
+
+#[test]
 fn absent_point_dependencies_observe_insertion_and_deletion() {
     let mut f = Fixture::new("point-deps");
     let params = app::IdParams { id: "new".into() }.encode().unwrap();
@@ -1455,3 +1501,9 @@ fn manifest_rebinding_rejects_schema_drift_duplicates_and_invalid_source() {
         );
     }
 }
+
+#[path = "fixtures/sql_joins.rs"]
+mod joins;
+
+#[path = "fixtures/sql_signed_zero.rs"]
+mod signed_zero;

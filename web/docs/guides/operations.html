@@ -129,7 +129,9 @@ cargo flower membership \
 
 <p>Every member carries a <strong>compatibility contract</strong>: how entries apply, how snapshots and values encode, how peers frame messages, and the Wasm engine. <code>cargo flower membership</code> prints each member's:</p>
 
-<pre><code class="language-console">compatibility=wire7-state12-snapshot1-value4-wasmtime-49.0.0 build=0.1.0</code></pre>
+<pre><code class="language-console">compatibility=wire7-state22291-snapshot1-value4-wasmtime-49.0.0 build=0.0.20261105</code></pre>
+
+<p>The default JSON number decoder reports <code>value4</code>. Builds with <code>serde_json/float_roundtrip</code> report <code>value5</code>. Use the source decoder when restoring backups.</p>
 
 <ul>
   <li><strong>Same contract, new build</strong> (a bugfix release): roll the cluster one member at a time — move leadership away, stop the member, start the new binary on the same directory, wait for it to be ready. Members of one contract join each other whatever their build.</li>

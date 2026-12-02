@@ -1423,6 +1423,42 @@ fn planned_calls_never_outlast_their_transaction() {
 }
 
 #[test]
+fn a_planned_call_cannot_replace_fatal_sql_fuel_with_a_business_receipt() {
+    let manifest = manifest(
+        vec![],
+        vec![
+            definition("batch", "transaction"),
+            definition("step", "mutation"),
+        ],
+        vec![],
+    );
+    let runtime = ScriptRuntime {
+        plan_out: arr(vec![planned("app", "step", Value::Null, false)]),
+        handler: Arc::new(
+            |_: CallKind, _: &str, _: &str, _: &Value, host: &mut dyn HostCall| {
+                let input = vec![0; flower_engine::engine::DEFAULT_FUEL as usize + 1];
+                let _ = host.op(HostOp::SqlWrite as u8, &input);
+                Err(fail("canceled", "guest tried to replace the fuel failure"))
+            },
+        ),
+    };
+    let (mut engine, path) = setup("sql-planned-fuel-receipt", manifest, Box::new(runtime));
+    let options = MutationOptions {
+        idempotency_key: Some(b"same".to_vec()),
+        ..default_mutation()
+    };
+    let local = engine
+        .invoke_transaction(b"db", "app", "batch", &Value::Null, &options)
+        .unwrap_err();
+    assert_eq!(local.code, "budget_exhausted");
+    let prepared = engine
+        .prepare_transaction(b"db", "app", "batch", &Value::Null, &options)
+        .unwrap_err();
+    assert_eq!(prepared.code, "budget_exhausted");
+    teardown(engine, path);
+}
+
+#[test]
 fn transaction_commits_atomically() {
     let second = obj(vec![("key", s(&k("b"))), ("title", s("b"))]);
     let (mut engine, path) = transaction_fixture("txn-ok", second);

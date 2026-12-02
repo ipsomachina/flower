@@ -29,9 +29,9 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 rand = "0.9"
 zeroize = "1"
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["process", "io-util", "time", "net"] }
 # An in-process S3 server for `serve --backup-url s3://…`.
 s3s = "0.17"

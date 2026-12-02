@@ -58,7 +58,7 @@ data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code
 
 <ul>
   <li>Each subscriber has a 32-event queue. A subscriber that falls that far behind is dropped and its stream closes without an error event; reconnect.</li>
-  <li>A query that reads more than 4,096 dependencies gets a broad certificate: any change to its database wakes it. Keep watched queries focused.</li>
+  <li>A query that reads more than 4,096 dependencies gets a broad certificate: any change to its database wakes it. Clock and managed-key dependencies still wake the watch. If a derived dependency cannot be expanded within the limit, the watch also polls the clock and responds to managed-key changes.</li>
   <li>Each watch is an HTTP/2 stream. The Rust client opens another connection per 100 watches.</li>
   <li>A member holds at most 64 MiB of watches' arguments and credentials. Past that, a new watch is refused as an overload (503, retryable) until others end.</li>
 </ul>

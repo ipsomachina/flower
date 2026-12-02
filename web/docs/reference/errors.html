@@ -86,10 +86,10 @@
 
 <h2 id="sql">SQL failures</h2>
 <table><thead><tr><th>Code</th><th>HTTP</th><th>Meaning</th></tr></thead><tbody>
-<tr><td><code>SQL_INVALID</code></td><td>422</td><td>Invalid syntax, logical binding, plan name, limit or unsupported access path. Parser errors include zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code> offsets.</td></tr>
-<tr><td><code>SQL_BUDGET</code></td><td>422</td><td>A configured candidate, byte or work ceiling was exhausted. Evaluator failures identify the dimension in <code>details.budget</code>. No partial result is returned.</td></tr>
+<tr><td><code>SQL_INVALID</code></td><td>422</td><td>Invalid syntax, logical binding, plan name, limit or unsupported access path. When present, the parser span gives zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code> offsets.</td></tr>
+<tr><td><code>SQL_BUDGET</code></td><td>422</td><td>The statement exceeded its candidate, byte, work or write-target ceiling. Evaluator failures identify the dimension in <code>details.budget</code>. No partial result is returned.</td></tr>
 </tbody></table>
-<p>Parameter contract mismatches use <code>INVALID_ARGUMENT</code>; reading a collection outside an endpoint's scope uses <code>ACCESS_DENIED</code>. SQL failures are separate from the invocation's host-fuel exhaustion. See <a href="../guides/sql.html#budgets">SQL budgets and limits</a>.</p>
+<p>Invalid named plans fail deployment with <code>invalid_manifest</code>. At execution, parameter contract mismatches use <code>INVALID_ARGUMENT</code> and reads outside an endpoint's scope use <code>ACCESS_DENIED</code>. A recoverable write failure rolls back the statement. Exhausting invocation fuel aborts the mutation. See <a href="../guides/sql.html#budgets">SQL budgets and limits</a>.</p>
 <h2 id="retries">Retries and receipts</h2>
 
 <p>Recorded outcomes of a write, answered 422: <code>identity_conflict</code>, <code>epoch_retired</code>, <code>epoch_not_admitted</code>, <code>wrong_history</code>, <code>receipt_released</code>, <code>receipt_budget_exceeded</code>, <code>retry_session_unknown</code>, <code>retry_session_mismatch</code>, <code>retry_session_closed</code>, <code>retry_session_forbidden</code>, <code>retention_not_initialized</code>, <code>already_acknowledged</code>, <code>retry_ack_gap</code>, <code>retry_ack_budget</code>, <code>retention_epoch_moved</code>. See <a href="../concepts/retries.html#refusals">Retries and receipts</a>.</p>

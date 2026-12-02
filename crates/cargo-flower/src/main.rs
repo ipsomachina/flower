@@ -1,7 +1,7 @@
 //! `cargo-flower`: operator tooling for contracts, calls, membership,
 //! backups and serving a node.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -2205,11 +2205,10 @@ async fn run(command: Command) -> Result<(), String> {
             let plan = module
                 .sql
                 .get(&plan)
+                .map(|read| read.explain())
+                .or_else(|| module.sql_writes.get(&plan).map(|write| write.explain()))
                 .ok_or_else(|| "SQL plan is not declared".to_string())?;
-            println!(
-                "{}",
-                plan.explain().canonical_json().map_err(|e| e.message)?
-            );
+            println!("{}", plan.canonical_json().map_err(|e| e.message)?);
             Ok(())
         }
         Command::Contract { command } => run_contract(command),
@@ -3359,11 +3358,16 @@ fn run_contract(command: ContractCommand) -> Result<(), String> {
                 println!("  {}: {}", trigger.name, trigger.source);
             }
             println!("sql plans:");
-            let plans: BTreeMap<_, _> = module.sql.iter().collect();
+            let plans: BTreeMap<_, _> = module
+                .sql
+                .iter()
+                .map(|(n, p)| (n, p.explain()))
+                .chain(module.sql_writes.iter().map(|(n, p)| (n, p.explain())))
+                .collect();
             for (name, plan) in plans {
                 println!(
                     "  {name}: {}",
-                    plan.explain().canonical_json().map_err(|e| e.message)?
+                    plan.canonical_json().map_err(|e| e.message)?
                 );
             }
             println!("sql endpoints:");
@@ -3499,31 +3503,39 @@ fn diff_modules(old: &ModuleDef, current: &ModuleDef) -> bool {
             _ => {}
         }
     }
-    let mut plans = BTreeSet::new();
-    plans.extend(old.sql.keys());
-    plans.extend(current.sql.keys());
-    for name in plans {
-        match (old.sql.get(name), current.sql.get(name)) {
-            (None, Some(_)) => println!("+ SQL plan {name}"),
-            (Some(_), None) => println!("- SQL plan {name}"),
-            (Some(old), Some(current)) if old != current => println!("~ SQL plan {name} changed"),
-            _ => {}
-        }
-    }
-    let mut endpoints = BTreeSet::new();
-    endpoints.extend(old.sql_endpoints.keys());
-    endpoints.extend(current.sql_endpoints.keys());
-    for name in endpoints {
-        match (old.sql_endpoints.get(name), current.sql_endpoints.get(name)) {
-            (None, Some(_)) => println!("+ SQL endpoint {name}"),
-            (Some(_), None) => println!("- SQL endpoint {name}"),
+    diff_sql_entries(
+        "write plan",
+        &old.sql_writes,
+        &current.sql_writes,
+        "changed",
+    );
+    diff_sql_entries("plan", &old.sql, &current.sql, "changed");
+    diff_sql_entries(
+        "endpoint",
+        &old.sql_endpoints,
+        &current.sql_endpoints,
+        "scope or limits changed",
+    );
+    compatible
+}
+
+fn diff_sql_entries<T: PartialEq>(
+    kind: &str,
+    old: &HashMap<String, T>,
+    current: &HashMap<String, T>,
+    change: &str,
+) {
+    let names: BTreeSet<_> = old.keys().chain(current.keys()).collect();
+    for name in names {
+        match (old.get(name), current.get(name)) {
+            (None, Some(_)) => println!("+ SQL {kind} {name}"),
+            (Some(_), None) => println!("- SQL {kind} {name}"),
             (Some(old), Some(current)) if old != current => {
-                println!("~ SQL endpoint {name} scope or limits changed")
+                println!("~ SQL {kind} {name} {change}")
             }
             _ => {}
         }
     }
-    compatible
 }
 
 /// The replicated key catalog's runtime: the mounted wrapping keys and

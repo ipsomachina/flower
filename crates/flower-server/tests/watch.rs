@@ -4,6 +4,8 @@
 //! JSON Patch deltas against the value they hold.
 
 mod fixtures;
+#[path = "fixtures/sql_example.rs"]
+mod sql_example;
 
 use fixtures::{field, hc, obj, s};
 
@@ -183,6 +185,23 @@ struct Served {
 /// Serve an initialized single node with the test module deployed and
 /// `hub` built from it as the watch hub.
 async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served) {
+    serve_bundle(
+        hub,
+        Arc::new(TestFactory {
+            handler: handler(Arc::new(AtomicBool::new(false))),
+        }),
+        "e30=".to_owned(),
+        manifest(),
+    )
+    .await
+}
+
+async fn serve_bundle(
+    hub: impl FnOnce(Hub) -> Hub,
+    factory: Arc<dyn RuntimeFactory>,
+    wasm_b64: String,
+    manifest: serde_json::Value,
+) -> (tempfile::TempDir, Served) {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new();
     let node = Node::open(
@@ -190,9 +209,7 @@ async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served)
         &dir.path().join("n1"),
         Arc::new(openraft::Config::default()),
         InProcessFactory::new(registry.clone()),
-        Arc::new(TestFactory {
-            handler: handler(Arc::new(AtomicBool::new(false))),
-        }),
+        factory,
     )
     .await
     .unwrap();
@@ -224,8 +241,8 @@ async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served)
         .json(&serde_json::json!({
             "db": "db",
             "module": "app",
-            "wasm_b64": "e30=",
-            "manifest": manifest(),
+            "wasm_b64": wasm_b64,
+            "manifest": manifest,
         }))
         .send()
         .await
@@ -554,4 +571,151 @@ async fn sse_streams_carry_identities_and_patches_when_asked() {
         assert!(second.contains(event), "{text}");
     }
     assert!(patched_text.contains("\"base\":"), "{patched_text}");
+}
+
+/// A separate owner's subscription witnesses the unrelated commit before the shared parent is renamed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_key_joins_follow_parents_and_rights() {
+    use base64::Engine as _;
+    use flower_cluster::wasm::WasmFactory;
+    use flower_engine::runtime::wasm::WasmBackend;
+    use serde_json::{Value as Json, json};
+
+    let wasm = sql_example::wasm();
+    let mut guest = WasmBackend::new().unwrap();
+    guest.register("app", &wasm).unwrap();
+    let manifest = flower_engine::json::render(&guest.manifest("app").unwrap()).unwrap();
+    drop(guest);
+    let (_dir, served) = serve_bundle(
+        |hub| hub,
+        Arc::new(WasmFactory::default()),
+        base64::engine::general_purpose::STANDARD.encode(wasm),
+        serde_json::from_slice(&manifest).unwrap(),
+    )
+    .await;
+
+    let write = |subject: &str, name, args| {
+        let request = served
+            .http
+            .post(format!("{}/v1/mutate", served.base))
+            .bearer_auth("secret")
+            .json(&json!({"db":"db","module":"app","name":name,"args":args,
+                "principal":{"subject":subject}}));
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            assert!(
+                status.is_success(),
+                "{status}: {}",
+                response.text().await.unwrap()
+            );
+        }
+    };
+    let project = |id, name, shared: bool| json!({"id":id, "project":{"owner":"ada", "shared":shared, "show_name":true, "name":name}});
+    let task = |project: Option<&str>| json!({"id":"t", "task":{"title":"Draft","owner":"ada","project":project}});
+    struct Snapshots {
+        response: reqwest::Response,
+        pending: Vec<u8>,
+    }
+    let open = |name: &str, owner: &str, principal: Option<&str>| {
+        let mut call =
+            json!({"db":"db","module":"app","name":name,"args":{"owner":owner,"limit":10}});
+        if let Some(subject) = principal {
+            call["principal"] = json!({"subject":subject});
+        }
+        let request = served
+            .http
+            .post(format!("{}/v1/watch", served.base))
+            .bearer_auth("secret")
+            .json(&call);
+        async move {
+            let response = request.send().await.unwrap().error_for_status().unwrap();
+            Snapshots {
+                response,
+                pending: Vec::new(),
+            }
+        }
+    };
+    async fn rows(stream: &mut Snapshots) -> Json {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(end) = stream.pending.windows(2).position(|pair| pair == b"\n\n") {
+                    let frame: Vec<_> = stream.pending.drain(..end + 2).collect();
+                    let frame = std::str::from_utf8(&frame).unwrap();
+                    if frame
+                        .lines()
+                        .all(|line| line.is_empty() || line.starts_with(':'))
+                    {
+                        continue;
+                    }
+                    assert!(
+                        frame.lines().any(|line| line == "event: snapshot"),
+                        "{frame}"
+                    );
+                    let data = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap();
+                    return serde_json::from_str::<Json>(data).unwrap()["value"].clone();
+                }
+                let chunk = stream.response.chunk().await.unwrap().expect("watch ended");
+                stream.pending.extend_from_slice(&chunk);
+            }
+        })
+        .await
+        .expect("watch snapshot")
+    }
+    let named = |name: &str| json!([{"task_title":"Draft", "project_name":name}]);
+    write("ada", "put_project", project("p", "Original", true)).await;
+    write("ada", "put_project", project("unread", "Other", true)).await;
+    write("ada", "put_task", task(None)).await;
+    write(
+        "bea",
+        "put_task",
+        json!({"id":"witness","task":{"title":"Draft","owner":"bea","project":"unread"}}),
+    )
+    .await;
+    let mut anon = open("project_tasks", "ada", None).await;
+    let mut owner = open("project_tasks", "ada", Some("ada")).await;
+    let mut left_anon = open("all_project_tasks", "ada", None).await;
+    let mut left_owner = open("all_project_tasks", "ada", Some("ada")).await;
+    let mut witness = open("project_tasks", "bea", Some("bea")).await;
+    let unmatched = json!([{"task_title":"Draft", "project_name":null}]);
+    assert_eq!(rows(&mut anon).await, json!([]));
+    assert_eq!(rows(&mut owner).await, json!([]));
+    assert_eq!(rows(&mut left_anon).await, unmatched);
+    assert_eq!(rows(&mut left_owner).await, unmatched);
+    assert_eq!(rows(&mut witness).await, named("Other"));
+
+    write("ada", "put_task", task(Some("p"))).await;
+    for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
+        assert_eq!(rows(stream).await, named("Original"));
+    }
+
+    // The hub publishes a batch under its entry lock. Acquiring it after the
+    // expected snapshots includes every evaluation in that completed batch.
+    let completed_evaluations = || async {
+        assert_eq!(served.hub.keys().await, 5);
+        served.hub.evaluations()
+    };
+    let before = completed_evaluations().await;
+    write("ada", "put_project", project("unread", "Changed", true)).await;
+    assert_eq!(rows(&mut witness).await, named("Changed"));
+    let after_unrelated = completed_evaluations().await;
+    assert_eq!(after_unrelated - before, 1);
+    write("ada", "put_project", project("p", "Renamed", true)).await;
+    for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
+        assert_eq!(rows(stream).await, named("Renamed"));
+    }
+    assert_eq!(completed_evaluations().await - after_unrelated, 4);
+
+    write("ada", "put_project", project("p", "Private", false)).await;
+    assert_eq!(rows(&mut anon).await, json!([]));
+    assert_eq!(rows(&mut left_anon).await, unmatched);
+    assert_eq!(rows(&mut owner).await, named("Private"));
+    assert_eq!(rows(&mut left_owner).await, named("Private"));
+    write("ada", "put_project", project("p", "Restored", true)).await;
+    for stream in [&mut anon, &mut owner, &mut left_anon, &mut left_owner] {
+        assert_eq!(rows(stream).await, named("Restored"));
+    }
 }

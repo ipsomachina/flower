@@ -174,10 +174,19 @@ impl Value {
 
     /// Render canonical JSON. See the module documentation for the exact rules.
     pub fn canonical_json(&self) -> Result<String> {
-        self.validate()?;
         let mut out = String::new();
-        render_into(&mut out, self);
+        self.write_canonical_json(&mut |part| {
+            out.push_str(part);
+            Ok(())
+        })?;
         Ok(out)
+    }
+
+    /// Render canonical JSON in fragments. A writer can reject the next
+    /// fragment before allocating space for it; its error stops the encoder.
+    pub fn write_canonical_json(&self, write: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+        self.validate()?;
+        render_into(write, self)
     }
 
     /// Encode the tagged binary form.
@@ -298,61 +307,74 @@ impl Value {
 /// Minimal JSON string escaping into `out`: `"`, `\` and C0 controls escape;
 /// everything else, including `DEL` and non-ASCII text, passes through.
 pub(crate) fn escape_str_into(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let byte = c as u8;
-                out.push_str("\\u00");
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0F) as usize] as char);
-            }
-            c => out.push(c),
-        }
-    }
+    write_escaped(
+        &mut |part| {
+            out.push_str(part);
+            Ok(())
+        },
+        text,
+    )
+    .expect("appending to a String is infallible");
 }
 
-fn render_into(out: &mut String, value: &Value) {
+fn write_escaped(write: &mut impl FnMut(&str) -> Result<()>, text: &str) -> Result<()> {
+    const CONTROLS: [&str; 32] = [
+        "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
+        "\\b", "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f", "\\u0010", "\\u0011",
+        "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019",
+        "\\u001a", "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+    ];
+    let mut start = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0..=31 => CONTROLS[usize::from(byte)],
+            _ => continue,
+        };
+        // An ASCII escape always starts and ends on UTF-8 boundaries.
+        if start < i {
+            write(&text[start..i])?;
+        }
+        write(escape)?;
+        start = i + 1;
+    }
+    write(&text[start..])
+}
+
+fn render_into(write: &mut impl FnMut(&str) -> Result<()>, value: &Value) -> Result<()> {
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(value) => out.push_str(&value.to_string()),
+        Value::Null => write("null"),
+        Value::Bool(true) => write("true"),
+        Value::Bool(false) => write("false"),
+        Value::Number(value) => write(&value.to_string()),
         Value::String(value) => {
-            out.push('"');
-            escape_str_into(out, value);
-            out.push('"');
+            write("\"")?;
+            write_escaped(write, value)?;
+            write("\"")
         }
         Value::Array(items) => {
-            out.push('[');
+            write("[")?;
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    write(",")?;
                 }
-                render_into(out, item);
+                render_into(write, item)?;
             }
-            out.push(']');
+            write("]")
         }
         Value::Object(map) => {
-            out.push('{');
+            write("{")?;
             for (index, (key, value)) in map.iter().enumerate() {
                 if index > 0 {
-                    out.push(',');
+                    write(",")?;
                 }
-                out.push('"');
-                escape_str_into(out, key);
-                out.push('"');
-                out.push(':');
-                render_into(out, value);
+                write("\"")?;
+                write_escaped(write, key)?;
+                write("\":")?;
+                render_into(write, value)?;
             }
-            out.push('}');
+            write("}")
         }
     }
 }
@@ -502,6 +524,18 @@ mod tests {
             .canonical_json()
             .unwrap();
         assert_eq!(rendered, "\"\\\"\\n\\té𝄞\u{7f}\\u0001\"");
+        let controls = Value::String((0u8..32).map(char::from).collect());
+        assert_eq!(
+            controls.canonical_json().unwrap(),
+            concat!(
+                "\"",
+                r"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007",
+                r"\b\t\n\u000b\f\r\u000e\u000f",
+                r"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017",
+                r"\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
+                "\"",
+            )
+        );
     }
 
     #[test]

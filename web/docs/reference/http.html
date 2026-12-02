@@ -101,7 +101,7 @@
 <h2 id="calls">Calls</h2>
 
 <h3 id="query"><span class="method">POST</span> /v1/query</h3>
-<p>Modules can expose request-time SQL through a normal query backed by <code>SqlEndpoint</code>. Its arguments typically contain <code>statement</code> and <code>params</code>; the module fixes the allowed collections, budgets and access rules. This uses the same query envelope and authentication as other methods. There is no generic <code>/v1/sql</code> route. See <a href="../guides/sql.html">SQL queries</a>.</p>
+<p>Modules can expose request-time SQL through a normal query backed by <code>SqlEndpoint</code>. Its arguments typically contain <code>statement</code> and <code>params</code>; the module fixes the allowed collections, budgets and access rules. Use <code>POST /v1/query</code> for the wrapping query. To execute a named UPDATE or DELETE, call its public mutation through <code>POST /v1/mutate</code> with the parameters declared by that mutation. See <a href="../guides/sql.html#writes">Indexed SQL writes</a>.</p>
 
 <table>
   <thead><tr><th>Field</th><th>Type</th><th></th></tr></thead>

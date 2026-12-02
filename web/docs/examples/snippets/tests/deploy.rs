@@ -9,14 +9,6 @@ use flower_sdk::{App, FlowerType, Value};
 
 use doc_snippets::{auth, collections, crypto, derived, methods, modules, queues, time};
 
-static COLLECTIONS: App = App::new(&[
-    &collections::Projects,
-    &collections::Tasks,
-    &collections::RENAME_TASK,
-    &collections::DUE_BETWEEN,
-    &collections::PROJECT_NAMES,
-]);
-
 static TIME: App = App::new(&[&time::Coupons, &time::DISCOUNT, &time::SECONDS_LEFT]);
 
 fn http_aliases(app: &'static App) -> Vec<String> {
@@ -48,7 +40,7 @@ fn every_app_deploys() {
     let mut engine = Engine::new(GroupStore::create(&path).unwrap());
     let apps: [(&str, &'static App); 10] = [
         ("sql", &doc_snippets::sql::shop::APP),
-        ("collections", &COLLECTIONS),
+        ("collections", &collections::APP),
         ("methods", &methods::APP),
         ("derived", &derived::APP),
         ("time", &TIME),

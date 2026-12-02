@@ -121,6 +121,9 @@ pub use txn::{LOCK_WAIT, PREPARE_PATIENCE};
 const GROUP_FILE: &str = "group.redb";
 /// Raft file name inside a node's directory.
 const RAFT_FILE: &str = "raft.redb";
+/// An offline restore owns this directory until publishing both data files is durable.
+pub const RESTORE_STAGING_DIR: &str = ".flower-restore-pending";
+
 /// Backfill records drained per staging call on deploy; the engine
 /// lock is released between pages.
 const DEPLOY_DRAIN: usize = 4096;
@@ -668,6 +671,32 @@ pub struct Node {
     apply_flusher: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// A fixed staging directory fences current restores. Earlier versions parked
+/// their log in a randomly named staging directory, leaving no fixed marker.
+fn interrupted_restore(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let pending = dir.join(RESTORE_STAGING_DIR);
+    match std::fs::symlink_metadata(&pending) {
+        Ok(_) => return Ok(Some(pending)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if !dir.join(RAFT_FILE).try_exists()? {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".flower-restore-")
+                && entry.file_type()?.is_dir()
+                && entry.path().join("previous-raft.redb").try_exists()?
+            {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl Node {
     /// Open or create a node in `dir`: recover the engine, finish any
     /// interrupted snapshot install, open the Raft log and start the
@@ -1041,6 +1070,17 @@ impl Node {
         lost: bool,
     ) -> Result<(Engine, LogStore, bool, bool), NodeError> {
         std::fs::create_dir_all(dir).map_err(|error| NodeError::coded("io", error))?;
+        if let Some(staging) =
+            interrupted_restore(dir).map_err(|error| NodeError::coded("io", error))?
+        {
+            return Err(NodeError::coded(
+                "interrupted_restore",
+                format!(
+                    "interrupted restore at {}: finish an offline restore in a fresh directory before starting",
+                    staging.display()
+                ),
+            ));
+        }
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
         let store =

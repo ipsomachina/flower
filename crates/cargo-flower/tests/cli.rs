@@ -1220,6 +1220,57 @@ async fn serve_member(
     Booted::start(node_dir, &args, envs).await
 }
 
+#[tokio::test]
+async fn interrupted_in_place_restore_blocks_restart_and_bootstrap() {
+    let _serial = SERVER_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let node_dir = dir.path().join("node");
+    let mut server = serve_node(&node_dir, &[]).await;
+    server.child.kill().await.unwrap();
+
+    // Reproduce the persistent state immediately after parking the old log.
+    let group = node_dir.join("group.redb");
+    let raft = node_dir.join("raft.redb");
+    let old_group = std::fs::read(&group).unwrap();
+    for staging_name in [".flower-restore-pending", ".flower-restore-LegtX0"] {
+        let staging = node_dir.join(staging_name);
+        let parked = staging.join("previous-raft.redb");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::rename(&raft, &parked).unwrap();
+        for bootstrap in [true, false] {
+            let mut command = tokio::process::Command::new(bin());
+            command
+                .args(["serve", "--dir"])
+                .arg(&node_dir)
+                .args([
+                    "--id",
+                    "1",
+                    "--http",
+                    "127.0.0.1:0",
+                    "--raft",
+                    "127.0.0.1:0",
+                ])
+                .env("FLOWER_ADMIN_TOKEN", "secret")
+                .kill_on_drop(true);
+            if bootstrap {
+                command.args(["--bootstrap", "1"]);
+            }
+            let output = tokio::time::timeout(Duration::from_secs(8), command.output())
+                .await
+                .expect("server stayed up over the pre-restore group")
+                .unwrap();
+            assert!(!output.status.success());
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains("interrupted restore"), "{message}");
+            assert!(!raft.exists(), "startup created a fresh history");
+            assert!(parked.is_file());
+            assert_eq!(std::fs::read(&group).unwrap(), old_group);
+        }
+        std::fs::rename(&parked, &raft).unwrap();
+        std::fs::remove_dir(staging).unwrap();
+    }
+}
+
 /// A member without a wrapping key builds its guests with a crypto host
 /// all the same, over a locked catalog: it refuses a module whose key
 /// declarations conflict, as a member with the key does (so no member
