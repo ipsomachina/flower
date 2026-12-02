@@ -209,10 +209,18 @@ impl HubMessage {
             .and_then(|failure| failure.details)
             .and_then(|details| render(&details).ok())
             .map(|json| String::from_utf8_lossy(&json).into_owned());
+        // A read on a moving or retired partition reports a placement refusal
+        // from query evaluation, just as when the watch first opens.
+        let status = crate::groups::placement_status(&code)
+            .map(|status| status.as_u16())
+            .unwrap_or_else(|| crate::api::status_of(&code));
         HubMessage::Error {
-            status: match crate::api::status_of(&code) {
-                500 if matches!(error, NodeError::Call { .. }) => 422,
-                status => status,
+            status: match (error, status) {
+                // A fence can lose its leader mid-stream. The native variant
+                // distinguishes this from an application failure named "forward".
+                (NodeError::Forward { .. }, _) => 503,
+                (NodeError::Call { .. }, 500) => 422,
+                (_, status) => status,
             },
             code,
             message,
@@ -749,7 +757,7 @@ impl Round {
                 };
                 let (value, certificate) = view
                     .query_certified(db, &authorized, args, &options)
-                    .map_err(failed)?;
+                    .map_err(NodeError::application)?;
                 let value = render(&value).map_err(engine_error)?;
                 Some(Evaluation {
                     delta: self
@@ -1684,6 +1692,47 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_forward_uses_503_only_for_leader_routing() {
+        let cases = [
+            (NodeError::Forward { leader: None }, 503),
+            (
+                NodeError::application(flower_sdk::fail("forward", "application decision")),
+                422,
+            ),
+            (
+                NodeError::Failure {
+                    code: "forward".into(),
+                    message: "host failure".into(),
+                },
+                500,
+            ),
+        ];
+        for (error, expected) in cases {
+            let HubMessage::Error { status, code, .. } = HubMessage::from_error(&error) else {
+                panic!("refresh failure must end the stream");
+            };
+            assert_eq!(code, "forward");
+            assert_eq!(status, expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_reserved_host_statuses_from_evaluation() {
+        for (code, expected) in [
+            ("partition_moving", 503),
+            ("partition_moved", 503),
+            ("partition_retired", 410),
+            ("quorum", 503),
+        ] {
+            let error = NodeError::application(flower_sdk::fail(code, "read refused"));
+            let HubMessage::Error { status, .. } = HubMessage::from_error(&error) else {
+                panic!("a refused refresh must end the stream");
+            };
+            assert_eq!(status, expected, "{code}");
+        }
+    }
 
     fn event(revision: u64, value: &str) -> Arc<HubEvent> {
         event_with(revision, value, revision)
