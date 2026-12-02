@@ -42,11 +42,11 @@ export function validate(root, tag, read = manifest) {
   return selected;
 }
 export function stage(root, destination) {
-  for (const directory of ["crates", "vendor", "examples"]) cpSync(join(root, directory), join(destination, directory), {
+  const workspace = manifest(join(root, "Cargo.toml"));
+  for (const directory of [...workspace.workspace.members, ...FORKS]) cpSync(join(root, directory), join(destination, directory), {
     recursive: true, filter: path => !["target", ".git", "__pycache__"].includes(path.split(/[\\/]/).at(-1)),
   });
   for (const file of ["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"]) cpSync(join(root, file), join(destination, file));
-  const workspace = manifest(join(root, "Cargo.toml"));
   const path = join(destination, "Cargo.toml");
   let text = readFileSync(path, "utf8");
   if (!/^members = \[/m.test(text)) throw new Error("cannot locate workspace members");

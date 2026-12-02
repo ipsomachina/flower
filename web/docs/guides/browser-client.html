@@ -1,0 +1,33 @@
+<h1>Personal views in the browser</h1>
+<p class="lede">A shopkeeper can close a page, reopen it without a connection and see the tips Flower last confirmed. Use <code>watchOffline</code> for a query whose complete result belongs on that device. The page can show when the result was last confirmed and replace it when Flower responds again.</p>
+
+<h2 id="connect">Connect a typed client</h2>
+<p>In the Flower checkout, run <code>npm ci</code> and <code>npm pack</code> in <code>sdk/typescript/</code>. In your frontend project, install the archive with <code>npm install /path/to/archive.tgz</code>. Generate the types from the same manifest you deployed. For the authenticated Goblin Pizza example, run the following command next to the client source.</p>
+
+<pre><code class="language-bash">cargo flower contract typescript --manifest /path/to/goblin-pizza.manifest.json --out goblin-pizza.ts</code></pre>
+
+<pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#browser_client"></code></pre>
+
+<p>Pass <code>location.origin</code> as the endpoint if Flower is served at the root of your application origin. For a reverse proxy, pass its full base URL, such as <code>https://example.test/a</code>. The network and cache use the same normalized base. In one browser profile, <code>/a/</code> reopens views from <code>/a</code>, while <code>/b</code> keeps its own views.</p>
+
+<h2 id="sql-contracts">Watch joined rows and submit a bulk change</h2>
+<p>In a checkout that includes the joined-query and bounded-write examples, generate each TypeScript contract from the Rust manifest you deployed. Watch <code>all_project_tasks</code> to receive updates when a parent project or its visibility changes. A hidden project name is omitted from a result row. A LEFT JOIN returns <code>null</code> for an unmatched project. To reassign or delete a project's tasks, call <code>reassign_tasks</code> or <code>remove_tasks</code> and read the affected-row count in the receipt. A prepared mutation keeps its idempotency key across retries. See <a href="sql.html#contracts">Parameters and result contracts</a>.</p>
+<p>To run both examples from the repository root, install the <a href="../quickstart.html#prerequisites">Rust prerequisites</a> and run the commands below. Set <code>CHROME_BIN</code> to an installed Chrome executable or install Chromium as shown. The test compiles a consumer against both manifests, runs it in a browser and checks that a watch resets and an old read token is refused when the server changes history.</p>
+<pre><code class="language-bash">cd sdk/typescript
+npm ci
+npx --no-install playwright-core install chromium
+bash integration/run.sh --sql</code></pre>
+
+<h2 id="open-a-view">Display a saved query</h2>
+<p>Give the signed-in account a stable local ID and include an organization ID when it changes which data the account can see. For example, pass <code>{ account: session.localAccountId, organization: session.localOrganizationId }</code> as the scope. Omit <code>organization</code> for an account-wide view. Keep the bearer token in the credentials provider. Choose query arguments and returned fields that the device may retain. The SDK also keys the view by database, module, query alias, arguments and the version you supply. Change the version when the meaning or shape of the result changes.</p>
+
+<pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#offline_shop"></code></pre>
+
+<p><code>empty</code> means this view has no usable local result. <code>cached</code> carries the last known snapshot and the device time when it arrived. Permissions or records may have changed since then. <code>confirmed</code> carries a full server response. Replace the whole display even when the response is an empty list or a valid <code>null</code>. On a first offline visit there is nothing to restore. A new query or immediate mutation receipt requires a connection. Applications can also record a mutation in the SDK’s durable action queue while offline.</p>
+
+<h2 id="sign-out">Close a view or sign out</h2>
+<p>When leaving the page, call <code>cancel()</code> on the subscription returned by <code>watchShop</code>. Its saved result remains available for the same scope. When signing out or switching accounts, retire the client identity and await erasure of the old scope before opening views for the next account.</p>
+
+<pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#leave_account"></code></pre>
+
+<p>If erasure rejects, retry it before switching accounts. A confirmed access refusal clears the affected view. A server <code>watch_scope_changed</code> error clears the old scope. If an opening watch reports <code>client_offline_view_changed</code>, reopen it under the currently signed-in identity. When a token rotates for the same account, reuse its stable local scope.</p>

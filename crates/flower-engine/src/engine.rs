@@ -615,6 +615,8 @@ pub struct ApplyOutcome {
     /// nothing ran again. Receipts written before they recorded where they
     /// committed answer as duplicates too, with no position.
     pub duplicate: bool,
+    /// The entry installed a receipt for its returned outcome in this transaction.
+    pub receipt_recorded: bool,
 }
 
 /// A patch checked against local state and ready to commit: the
@@ -1574,14 +1576,8 @@ impl StoredReceipt {
         if receipt.expired(now) {
             return Ok(StoredReceipt::Expired);
         }
-        let result = match receipt.result.as_ref() {
-            None => return Ok(StoredReceipt::Released),
-            Some(Outcome::Value(json)) => Ok(parse_value(json)?),
-            Some(Outcome::Failure(data)) => {
-                let mut failure = fail(data.code.clone(), data.message.clone());
-                failure.details = data.details.as_deref().map(parse_value).transpose()?;
-                Err(failure)
-            }
+        let Some(result) = receipt.decoded_outcome()? else {
+            return Ok(StoredReceipt::Released);
         };
         Ok(StoredReceipt::Replay(
             result,
@@ -3012,6 +3008,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // A prepared participant's read and write footprint must remain
@@ -3022,6 +3019,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Retention decides first, here as at preparation: a retired,
@@ -3036,6 +3034,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Duplicates replay before any other verdict: the key already
@@ -3053,12 +3052,14 @@ impl Engine {
                     revision: committed.map_or(checked.revision, |committed| committed.revision),
                     replayed_position: committed.map(|committed| committed.position),
                     duplicate: true,
+                    receipt_recorded: false,
                 },
                 Recorded::Refused(failure) => ApplyOutcome {
                     result: Err(failure),
                     revision: checked.revision,
                     replayed_position: None,
                     duplicate: false,
+                    receipt_recorded: false,
                 },
             });
         }
@@ -3071,6 +3072,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         let revision = if patch.failed {
@@ -3092,6 +3094,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         let fresh = checked.revision == patch.base_revision;
@@ -3129,6 +3132,7 @@ impl Engine {
             revision,
             replayed_position: None,
             duplicate: false,
+            receipt_recorded: !stamped.is_empty() && !write.is_scratch(),
         })
     }
 
@@ -4531,13 +4535,9 @@ fn begin_mutation_in(
     })
 }
 
-/// Look up an unscoped idempotency result in memory for one database:
-/// the stored outcome envelope, decoded, when `owner` produced it;
-/// another owner's entry answers with a conflict. Expired entries miss;
-/// undecodable entries miss too, since the memory path only mirrors the
-/// durable table, which then answers. Memory answers only while the
-/// receipt it mirrors is kept (retention collects receipts in the log,
-/// out of its sight), and that receipt says where the outcome committed.
+/// A cached binary outcome is valid only for the exact durable receipt
+/// it was decoded from. A remote apply, collection or snapshot install
+/// can replace the row without touching this writer's memory cache.
 fn dedup_hit(
     dedup: &UnscopedDedup,
     read: &ReadTxn,
@@ -4552,13 +4552,7 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let Some((stored_owner, envelope)) = bytes.split_at_checked(HASH_LEN) else {
-        return Ok(None);
-    };
-    if stored_owner != owner {
-        return Ok(Some(Hit::Refuse(foreign_receipt())));
-    }
-    let Ok(value) = Value::decode_binary(envelope) else {
+    let Some((digest, envelope)) = bytes.split_at_checked(HASH_LEN) else {
         return Ok(None);
     };
     let Some(stored) = read
@@ -4567,7 +4561,17 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let committed = Receipt::decode(&stored).map_err(Failure::from)?.committed;
+    if durable_digest(&stored) != digest {
+        return Ok(None);
+    }
+    let durable = Receipt::decode(&stored).map_err(Failure::from)?;
+    if &durable.fingerprint != owner {
+        return Ok(Some(Hit::Refuse(foreign_receipt())));
+    }
+    let Ok(value) = Value::decode_binary(envelope) else {
+        return Ok(None);
+    };
+    let committed = durable.committed;
     Ok(Some(Hit::Replay(decode_envelope(value), committed)))
 }
 
@@ -4618,11 +4622,12 @@ impl Engine {
         let Some(bytes) = read.get_receipt(db, &identity).map_err(Failure::from)? else {
             return Ok(None);
         };
-        let owner = Receipt::decode(&bytes).map_err(Failure::from)?.fingerprint;
-        match StoredReceipt::decode(&bytes, now).map_err(Failure::from)? {
+        let receipt = Receipt::decode(&bytes).map_err(Failure::from)?;
+        match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
             StoredReceipt::Expired | StoredReceipt::Released => Ok(None),
             StoredReceipt::Replay(result, expires_at, committed) => Ok(Some(LiveReceipt {
-                owner,
+                bytes,
+                owner: receipt.fingerprint,
                 result,
                 expires_at,
                 committed,
@@ -4649,30 +4654,21 @@ impl Engine {
             .ok()
             .and_then(|read| Self::durable_receipt(&read, db, key, now).ok().flatten());
         if let Some(found) = found {
-            self.remember(db, key, &found.owner, &found.result, found.expires_at);
+            self.remember(db, key, &found, found.expires_at);
         }
     }
 
-    /// Insert one outcome into the memory fast path with the owner its
-    /// receipt records, skipping outcomes whose envelope cannot encode
-    /// rather than failing the call.
-    fn remember(
-        &mut self,
-        db: &[u8],
-        key: &[u8],
-        owner: &[u8; HASH_LEN],
-        outcome: &HostResult<Value>,
-        expires_at: u64,
-    ) {
-        let envelope = match outcome {
+    /// Tie the binary outcome to the exact durable bytes from which it was decoded.
+    fn remember(&mut self, db: &[u8], key: &[u8], found: &LiveReceipt, expires_at: u64) {
+        let envelope = match &found.result {
             Ok(value) => encode_ok(value.clone()),
             Err(failure) => encode_err(failure),
         };
         if let (Ok(bytes), Ok(key)) = (envelope.encode_binary(), dedup_key(db, key)) {
-            let mut owned = Vec::with_capacity(HASH_LEN + bytes.len());
-            owned.extend_from_slice(owner);
-            owned.extend_from_slice(&bytes);
-            self.dedup_mut().insert(&key, owned, expires_at);
+            let mut cached = Vec::with_capacity(HASH_LEN + bytes.len());
+            cached.extend_from_slice(&durable_digest(&found.bytes));
+            cached.extend_from_slice(&bytes);
+            self.dedup_mut().insert(&key, cached, expires_at);
         }
     }
 
@@ -4694,12 +4690,16 @@ impl Engine {
                 .ok()
                 .flatten()
         });
-        if let Some(found) = found {
+        // A losing proposal can return a refusal without writing a receipt.
+        // Its callback must never replace the winner's result in the cache.
+        if let Some(found) = found
+            && &found.result == outcome
+        {
             let expires_at = match found.expires_at {
                 0 => horizon,
                 expires_at => expires_at.min(horizon),
             };
-            self.remember(db, key, &found.owner, outcome, expires_at);
+            self.remember(db, key, &found, expires_at);
         }
     }
 
@@ -4712,14 +4712,24 @@ impl Engine {
         db: &[u8],
         options: &MutationOptions,
     ) -> crate::error::Result<Option<Option<Committed>>> {
+        let read = self.shared.store.begin_read()?;
+        Ok(Self::read_call_receipt(&read, db, options)?.map(|receipt| receipt.committed))
+    }
+
+    /// The exact receipt on this snapshot, including its intent/owner
+    /// fingerprint. A writer can compare a staged replay with durable evidence.
+    pub fn read_call_receipt(
+        read: &ReadTxn,
+        db: &[u8],
+        options: &MutationOptions,
+    ) -> crate::error::Result<Option<Receipt>> {
         let identity = match (&options.retry, &options.idempotency_key) {
             (Some(retry), _) => retry.identity.encode()?,
             (None, Some(key)) => unscoped_identity_key(key),
             (None, None) => return Ok(None),
         };
-        let read = self.shared.store.begin_read()?;
         read.get_receipt(db, &identity)?
-            .map(|bytes| Receipt::decode(&bytes).map(|receipt| receipt.committed))
+            .map(|bytes| Receipt::decode(&bytes))
             .transpose()
     }
 
@@ -4759,21 +4769,44 @@ impl Engine {
             .map(|bytes| Receipt::decode(&bytes))
             .transpose()
             .map_err(Failure::from)?;
+        // Session rows identify their owner. Standalone f1 receipts bind the subject
+        // and tenant to the content digest so apply can verify the same owner.
+        let fingerprint = if crate::retention::session_of(&retry.identity.intent).is_some() {
+            retry.fingerprint
+        } else {
+            use sha2::{Digest, Sha256};
+            // A content-only fingerprint cannot establish who may read this receipt.
+            if stored
+                .as_ref()
+                .is_some_and(|r| r.fingerprint == retry.fingerprint)
+            {
+                return Ok(AdmitOutcome::Done(Err(fail(
+                    "outcome_unavailable",
+                    "the stored receipt does not identify its original principal",
+                ))));
+            }
+            Sha256::new()
+                .chain_update(b"flower/f1/owner/v1\0")
+                .chain_update(owner)
+                .chain_update(retry.fingerprint)
+                .finalize()
+                .into()
+        };
         match admit(
             &history,
             floor,
             now,
             true,
             &retry.identity,
-            &retry.fingerprint,
+            &fingerprint,
             stored.as_ref(),
         ) {
             Admit::Replay(receipt) => {
                 match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
-                    // A replayed business failure fails the call itself, as
-                    // the original call did; replayed values answer as results.
+                    // Both a value and a business refusal are committed outcomes.
+                    // Keep the receipt location so the caller can identify a replay.
                     StoredReceipt::Replay(result, _, committed) => {
-                        Ok(AdmitOutcome::Replayed(Ok(result?), committed))
+                        Ok(AdmitOutcome::Replayed(result, committed))
                     }
                     StoredReceipt::Released => {
                         Ok(AdmitOutcome::Done(Err(reject(RejectReason::Released))))
@@ -4785,7 +4818,7 @@ impl Engine {
             }
             Admit::Execute => Ok(AdmitOutcome::Execute(ReceiptSpec {
                 identity: identity_bytes,
-                fingerprint: retry.fingerprint,
+                fingerprint,
                 floor,
                 expires_at: 0,
             })),
@@ -4853,6 +4886,8 @@ impl Hit {
 
 /// A live durable unscoped receipt.
 struct LiveReceipt {
+    /// Exact stored row, used to identify its in-memory mirror.
+    bytes: Vec<u8>,
     /// Who produced it.
     owner: [u8; HASH_LEN],
     /// Its recorded outcome.
@@ -4861,6 +4896,11 @@ struct LiveReceipt {
     expires_at: u64,
     /// Where the outcome committed, when the receipt records it.
     committed: Option<Committed>,
+}
+
+fn durable_digest(bytes: &[u8]) -> [u8; HASH_LEN] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
 }
 
 /// The memory dedup key for an idempotency key: scoped by database, so

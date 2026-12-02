@@ -51,6 +51,9 @@ Bundled third-party components retain their own licenses, including the
   sync-down and offline intents. Scoped typed handles, persisted commands,
   typed transactions and lease handles are described in its
   [API and migration guide](crates/flower-client/README.md).
+- `sdk/typescript` — the browser SDK calls typed queries and mutations, watches
+  for changes, saves personal views in IndexedDB and retries queued mutations
+  across reloads. [Browser SDK guide](sdk/typescript/README.md)
 - `crates/flower-worker` — native queue workers with fixed or adaptive
   concurrency and concurrent claimers over a `QueueClient` trait, the
   `reconcile` worker for external values, and an in-memory queue

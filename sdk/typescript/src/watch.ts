@@ -1,0 +1,366 @@
+import {
+  type CallError,
+  counter,
+  decimalCounter,
+  decodeCall,
+  decodeFailure,
+  invalidResponse,
+  parseWireObject,
+  transportError,
+} from "./protocol.js";
+import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
+
+export const credentialsChanged = Symbol("credentialsChanged");
+export const credentialsUnavailable = Symbol("credentialsUnavailable");
+
+export interface WatchSnapshot<T> {
+  readonly value: T;
+  readonly revision: bigint;
+  readonly id?: bigint;
+  readonly history?: { readonly group: string; readonly incarnation: string } | null;
+  /** The first full value on this connection or in a newly established history. */
+  readonly reset: boolean;
+}
+
+export interface WatchOptions<T, E> {
+  onSnapshot: (snapshot: WatchSnapshot<T>) => void;
+  onError?: (error: CallError<E>, reconnecting: boolean) => void;
+  signal?: AbortSignal;
+}
+
+export interface WatchSubscription<T> {
+  readonly latest: WatchSnapshot<T> | undefined;
+  cancel(): void;
+}
+
+// The host emits this 503 when reauthorization changes an existing stream's principal.
+// Application errors and authorization hooks are free to choose their own error codes.
+export function isWatchScopeChanged<E>(error: CallError<E>): boolean {
+  return error.origin === "host" && error.status === 503 && error.code === "watch_scope_changed";
+}
+
+function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
+  const body = parseWireObject(text);
+  if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
+  let history: WatchSnapshot<T>["history"];
+  if (body.history === null) history = null;
+  else if (body.history !== undefined) {
+    const h = body.history;
+    if (
+      typeof h !== "object" ||
+      !("group" in h) ||
+      typeof h.group !== "string" ||
+      !h.group ||
+      !("incarnation" in h)
+    ) {
+      throw new TypeError("Watch history requires a group and an incarnation");
+    }
+    const incarnation = decimalCounter(h.incarnation);
+    if (incarnation === "0") throw new TypeError("Watch history has zero incarnation");
+    history = { group: h.group, incarnation };
+  }
+  return {
+    value: body.value as T,
+    revision: counter(body, "revision"),
+    ...(body.id === undefined ? {} : { id: counter(body, "id") }),
+    ...(history === undefined ? {} : { history }),
+    reset,
+  };
+}
+
+/** Current servers include the originating status in the problem extension.
+ * Legacy streams carry only the code and message. Do not invent application
+ * error certainty when the legacy code does not establish its origin. */
+function eventError<E>(text: string, headers: Headers): CallError<E> {
+  const body = parseWireObject(text);
+  if ("ok" in body && body.ok !== false) throw new TypeError("Invalid watch error discriminator");
+  let status = 500;
+  const problem = body.problem;
+  if (
+    problem &&
+    typeof problem === "object" &&
+    "status" in problem &&
+    typeof problem.status === "number"
+  ) {
+    status = problem.status;
+  } else if (["unauthorized", "forbidden", "ACCESS_DENIED"].includes(String(body.code))) {
+    status = 403;
+  } else if (
+    [
+      "shutdown",
+      "forward",
+      "overloaded",
+      "watch_scope_changed",
+      "quorum",
+      "partition_moving",
+    ].includes(String(body.code))
+  ) {
+    status = 503;
+  }
+  return decodeFailure<E>(body, { status, headers });
+}
+
+async function consume<T, E>(
+  response: Response,
+  signal: AbortSignal,
+  deliver: (update: WatchSnapshot<T>) => void,
+): Promise<CallError<E>> {
+  try {
+    if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
+      return invalidResponse("Watch fetch did not return an HTTP response");
+    }
+    const version = response.headers.get("x-flower-protocol-version");
+    if (version !== null && version !== "1") {
+      void response.body?.cancel().catch(() => {});
+      return invalidResponse(`Unsupported protocol version ${version}`, response);
+    }
+    if (response.status !== 200) {
+      const text = await readErrorText(response.body, signal);
+      const result = decodeCall<never, E>(text, response, false);
+      if (!result.ok) return result.error;
+      return invalidResponse("Watch refused with a success envelope", response);
+    }
+    const contentType = response.headers
+      .get("content-type")
+      ?.split(";", 1)[0]
+      ?.trim()
+      .toLowerCase();
+    if (contentType !== "text/event-stream" || !response.body) {
+      void response.body?.cancel().catch(() => {});
+      return invalidResponse("Watch requires a text/event-stream body", response);
+    }
+    let first = true;
+    let history: WatchSnapshot<T>["history"];
+    for await (const frame of readEvents(response.body, signal)) {
+      let update: WatchSnapshot<T>;
+      try {
+        switch (frame.type) {
+          case "error":
+            return eventError<E>(frame.data, response.headers);
+          case "patch":
+            return invalidResponse("Unexpected patch on a snapshot-only watch", response);
+          case "snapshot":
+          case "reset":
+            update = snapshot<T>(frame.data, first || frame.type === "reset");
+            break;
+          default:
+            continue; // Ignore future SSE event types.
+        }
+      } catch (cause) {
+        return invalidResponse(
+          cause instanceof Error ? cause.message : "Invalid watch event",
+          response,
+        );
+      }
+      if (update.history) {
+        const { group, incarnation } = update.history;
+        if (group !== history?.group || incarnation !== history.incarnation) {
+          update = { ...update, reset: true };
+          history = { group, incarnation };
+        }
+      }
+      first = false;
+      deliver(update);
+    }
+    return transportError(new Error("Watch stream ended"), "unknown", response);
+  } catch (cause) {
+    if (cause instanceof InvalidEventStream) return invalidResponse(cause.message, response);
+    return transportError(cause, "unknown", response);
+  }
+}
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+const INITIAL_DELAY = 250;
+const MAX_DELAY = 10_000;
+
+/** End the attempt at its deadline even when an injected fetch settles late.
+ * A late successful response still owns a body that must be closed. */
+function waitForHeaders(pending: Promise<Response>, request: AbortController) {
+  const { signal } = request;
+  return new Promise<Response>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      request.abort(new Error("No watch response headers within 20 seconds"));
+    }, 20_000);
+    function aborted() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    if (signal.aborted) aborted();
+    else signal.addEventListener("abort", aborted, { once: true });
+
+    async function receive() {
+      try {
+        const reply = await pending;
+        if (signal.aborted) {
+          void reply?.body?.cancel().catch(() => {});
+        } else {
+          resolve(reply);
+        }
+      } catch (cause) {
+        reject(cause);
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", aborted);
+      }
+    }
+    void receive();
+  });
+}
+
+export function unavailableCredentialsError(): CallError<never> {
+  return {
+    kind: "authorization",
+    code: "client_credentials_unavailable",
+    message: "Application credentials are unavailable",
+    execution: "not_started",
+    retryable: false,
+  };
+}
+
+export function startWatch<T, E>(
+  open: (signal: AbortSignal) => Promise<Response>,
+  identity: AbortSignal,
+  options: WatchOptions<T, E>,
+  onAccessRefused?: () => void,
+): WatchSubscription<T> {
+  let latest: WatchSnapshot<T> | undefined;
+  let observer: WatchOptions<T, E> | undefined = options;
+  let connect: typeof open | undefined = open;
+  const external = options.signal;
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  function cancel() {
+    latest = undefined;
+    observer = undefined;
+    connect = undefined;
+    onAccessRefused = undefined;
+    identity.removeEventListener("abort", retire);
+    external?.removeEventListener("abort", cancel);
+    controller.abort();
+  }
+
+  // Surface observer exceptions to the application, outside transport retry.
+  function notify(callback: (listener: WatchOptions<T, E>) => void) {
+    if (!observer) return;
+    try {
+      callback(observer);
+    } catch (cause) {
+      cancel();
+      queueMicrotask(() => {
+        throw cause;
+      });
+    }
+  }
+
+  function retire() {
+    const unavailable = identity.reason === credentialsUnavailable;
+    if (
+      (unavailable || identity.reason === credentialsChanged) &&
+      !signal.aborted &&
+      !external?.aborted
+    ) {
+      latest = undefined;
+      const error: CallError<never> = unavailable
+        ? unavailableCredentialsError()
+        : {
+            kind: "authorization",
+            code: "client_identity_changed",
+            message: "This watch belongs to a previous credential context",
+            execution: "not_started",
+            retryable: false,
+          };
+      notify((listener) => listener.onError?.(error, false));
+    }
+    cancel();
+  }
+
+  async function run() {
+    let delay = INITIAL_DELAY;
+    while (!signal.aborted && connect) {
+      let error: CallError<E>;
+      // Fetch can hang before a response body exists. Flower's native client
+      // bounds this part of each attempt separately from the stream heartbeat.
+      const request = new AbortController();
+      const abort = () => request.abort(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        const response = await waitForHeaders(connect(request.signal), request);
+        if (request.signal.aborted) {
+          void response?.body?.cancel().catch(() => {});
+          throw request.signal.reason;
+        }
+        if (response?.status === 401 || response?.status === 403) {
+          latest = undefined;
+          onAccessRefused?.();
+        }
+        error = await consume<T, E>(response, request.signal, (update) => {
+          if (signal.aborted) return;
+          latest = update;
+          delay = INITIAL_DELAY;
+          notify((listener) => listener.onSnapshot(update));
+        });
+      } catch (cause) {
+        error = transportError(cause);
+      } finally {
+        signal.removeEventListener("abort", abort);
+        request.abort();
+      }
+      if (signal.aborted) return;
+      const revoked =
+        error.kind === "authorization" ||
+        error.status === 401 ||
+        error.status === 403 ||
+        isWatchScopeChanged(error);
+      // An intermediary may send its own 502/503 page before Flower answers.
+      const gatewayFailure =
+        error.kind === "invalid-response" &&
+        !error.headers?.has("x-flower-protocol-version") &&
+        [429, 502, 503, 504].includes(error.status ?? 0);
+      const retry = !revoked && (error.retryable || gatewayFailure);
+      const hint = error.retryAfterMs ?? 0n;
+      if (revoked) latest = undefined;
+      notify((listener) => listener.onError?.(error, retry));
+      if (!retry || signal.aborted) return;
+      let remaining = hint > BigInt(delay) ? hint : BigInt(delay);
+      // setTimeout accepts at most a signed 32-bit delay. Keep a longer server
+      // hint exact; cancellation remains immediate between and during timers.
+      while (remaining > 0n && !signal.aborted) {
+        const step = remaining > 2_147_483_647n ? 2_147_483_647n : remaining;
+        await pause(Number(step), signal);
+        remaining -= step;
+      }
+      delay = Math.min(MAX_DELAY, delay * 2);
+    }
+  }
+
+  identity.addEventListener("abort", retire, { once: true });
+  external?.addEventListener("abort", cancel, { once: true });
+  if (identity.aborted || external?.aborted) cancel();
+  else
+    queueMicrotask(() => {
+      void run().finally(cancel);
+    });
+  return {
+    get latest() {
+      // Another listener on this identity or signal may run first.
+      return identity.aborted || external?.aborted ? undefined : latest;
+    },
+    cancel,
+  };
+}

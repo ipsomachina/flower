@@ -133,7 +133,9 @@ server's unscoped receipt retention and are not history fences.
 `client.protocol(options).await?.require(&["read_tokens"])` checks optional peer
 capabilities. `RequestOptions::at_least(token)` requires a query to include the
 committed database state in the token. The server proves a fresh read and checks
-the token's history and counters; wrong history is an explicit refusal. Tokens
+the token's history and counters. It echoes the validated bound in the response's
+`x-flower-at-least` header. Clients require both that acknowledgment and a read
+token meeting the requested revision and same-group position. Tokens
 encode full-width counters as decimal strings and carry their database, group
 and history. Missing freshness metadata means unknown staleness.
 

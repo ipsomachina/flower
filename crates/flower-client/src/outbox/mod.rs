@@ -344,9 +344,10 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
             }
             Err(error) => {
                 let source = error.source.source().clone();
-                sent.status = if source
-                    .code()
-                    .is_some_and(flower_protocol::unresolved_outcome)
+                sent.status = if error.execution == Execution::Unknown
+                    && source
+                        .code()
+                        .is_some_and(flower_protocol::unresolved_outcome)
                 {
                     CommandStatus::Unresolved
                 } else {

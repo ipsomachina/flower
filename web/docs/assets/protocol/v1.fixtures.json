@@ -148,6 +148,33 @@
     }
   },
   {
+    "name": "recorded-mutation-refusal",
+    "kind": "mutation",
+    "valid": true,
+    "payload": {
+      "ok": false,
+      "code": "partition_moved",
+      "message": "case was already transferred",
+      "revision": 7,
+      "position": 12,
+      "duplicate": false,
+      "receipt_recorded": true
+    }
+  },
+  {
+    "name": "unproven-mutation-refusal",
+    "kind": "mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "epoch_retired",
+      "message": "cannot admit",
+      "revision": 7,
+      "position": 0,
+      "receipt_recorded": true
+    }
+  },
+  {
     "name": "mutation-missing-position",
     "kind": "mutation",
     "valid": false,

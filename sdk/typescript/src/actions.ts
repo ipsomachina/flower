@@ -1,0 +1,1007 @@
+// Optional entry point. The ordinary client never imports the journal or starts a worker.
+import {
+  type ActionDecision,
+  actionBody,
+  classifyReply,
+  decodeRetryIdentity,
+  intentDigest,
+  networkFailure,
+  type RetryIdentity,
+  retryIdentityRegressed,
+  scopedKey,
+  usableIdentity,
+} from "./action-protocol.js";
+import {
+  type ActionGate,
+  type ActionPageOptions,
+  actionLimits,
+  actionStore,
+  type StoredAction,
+} from "./action-store.js";
+import type { Alias, Args, Contract } from "./client.js";
+import { normalizeEndpoint } from "./endpoint.js";
+import { encodeExpectedRevision, freezeArgs, type Json } from "./json.js";
+import { type OfflineScope, scopeKey } from "./offline-key.js";
+import { type CallMetadata, httpInfo } from "./protocol.js";
+
+export interface ActionSession extends OfflineScope {
+  /** Omit while signed in locally but unable to authenticate with Flower. */
+  credentials?: Json;
+}
+
+export interface ActionQueueOptions<M extends Contract<M>> {
+  endpoint: string | URL;
+  db: string;
+  module: string;
+  contract: string;
+  /** Return one coherent account, tenant and credential snapshot synchronously. */
+  session(): ActionSession | undefined;
+  /** Abort synchronously on logout, deployment or account switch. */
+  signal?: AbortSignal;
+  fetch?: typeof globalThis.fetch;
+  onError?(code: "action_storage_unavailable" | "action_observer_failed"): void;
+  decoders?: { [K in keyof M]?: (value: unknown) => M[K]["result"] };
+}
+
+export interface EnqueueOptions {
+  intentId?: string;
+  orderKey?: string;
+  expectedRevision?: bigint;
+}
+
+type DeclaredCode<E> = E extends { code: infer Code extends string } ? Code : string;
+export interface ActionRefusal<E> {
+  code: string;
+  message: string;
+  details?: Json;
+  declared(...codes: DeclaredCode<E>[]): E | undefined;
+}
+
+export type ActionReceipt<T, E> = {
+  reason: string;
+  metadata?: CallMetadata;
+} & ({ state: "confirmed"; value: T } | { state: "rejected"; refusal: ActionRefusal<E> });
+
+export interface ActionSnapshot<K extends string, T, E> {
+  readonly id: string;
+  readonly intentId?: string;
+  readonly alias: K;
+  readonly contract: string;
+  readonly argsJson?: string;
+  readonly requestId?: string;
+  readonly expectedRevision?: bigint;
+  readonly generation: number;
+  readonly sequence: number;
+  readonly status: StoredAction["status"];
+  readonly certainty: StoredAction["certainty"];
+  readonly reason: string;
+  readonly attempts: number;
+  readonly nextAt?: number;
+  readonly proof?: string;
+  readonly receipt?: ActionReceipt<T, E>;
+  readonly metadata?: CallMetadata;
+}
+type Snapshot<M extends Contract<M>, K extends Alias<M>> = ActionSnapshot<
+  K,
+  M[K]["result"],
+  M[K]["errors"]
+>;
+type Listed<M extends Contract<M>> = { [K in Alias<M>]: Snapshot<M, K> }[Alias<M>];
+
+export type { ActionPageOptions } from "./action-store.js";
+
+interface ActionPage<M extends Contract<M>> {
+  items: Listed<M>[];
+  next?: number;
+}
+
+export type ActionEvidence<T, E> = { actionId: string; source: string } & (
+  | { state: "confirmed"; value: T }
+  | { state: "rejected"; refusal: E & { code: string; message: string; details?: Json } }
+);
+
+// Evidence for a dynamic alias must fit every mutation it can name. Keep the
+// unions within one mutation's result or declared refusal intact.
+type CommonEvidenceValue<
+  M extends Contract<M>,
+  K extends Alias<M>,
+  Field extends "result" | "errors",
+> = {
+  [P in K]: (value: M[P][Field]) => void;
+}[K] extends (value: infer V) => void
+  ? V
+  : never;
+
+export interface ActionQueue<M extends Contract<M>> {
+  enqueue<K extends Alias<M>>(
+    alias: K,
+    args: NoInfer<Args<M, K>>,
+    options?: EnqueueOptions,
+  ): Promise<Snapshot<M, K>>;
+  get<K extends Alias<M>>(alias: K, id: string): Promise<Snapshot<M, K> | undefined>;
+  page(options?: ActionPageOptions): Promise<ActionPage<M>>;
+  observe<K extends Alias<M>>(
+    alias: K,
+    id: string,
+    callback: (action: Snapshot<M, K> | undefined) => void,
+  ): () => void;
+  waiting(): Promise<ActionGate | undefined>;
+  observeWaiting(callback: (gate: ActionGate | undefined) => void): () => void;
+  observeHead(orderKey: string, callback: (action: Listed<M> | undefined) => void): () => void;
+  observePage(options: ActionPageOptions, callback: (page: ActionPage<M>) => void): () => void;
+  cancel<K extends Alias<M>>(alias: K, id: string): Promise<void>;
+  reconcile<K extends Alias<M>>(
+    alias: K,
+    id: string,
+    evidence: ActionEvidence<
+      NoInfer<CommonEvidenceValue<M, K, "result">>,
+      NoInfer<CommonEvidenceValue<M, K, "errors">>
+    >,
+  ): Promise<void>;
+  retire<K extends Alias<M>>(alias: K, id: string): Promise<void>;
+  retry<K extends Alias<M>>(alias: K, id: string): Promise<void>;
+  forget<K extends Alias<M>>(alias: K, id: string): Promise<void>;
+  purge(): Promise<void>;
+  pause(): void;
+  resume(): Promise<void>;
+  credentialsChanged(): Promise<void>;
+  lock(): void;
+}
+
+const batch = 16;
+const budget = 5;
+const leaseMs = 8_000;
+const pollMs = 2_000;
+function delay(attempt: number, floor = 0n) {
+  const jitter = (0.75 + Math.random() / 2) * Math.min(60_000, 500 * 2 ** Math.min(attempt - 1, 7));
+  return Math.min(Number.MAX_SAFE_INTEGER, Date.now() + Math.max(Math.ceil(jitter), Number(floor)));
+}
+
+function scopeWait(
+  reason: string,
+  failures: number,
+  nextAt: number,
+  serverDelay: bigint,
+): ActionGate {
+  const now = Date.now();
+  const hard = Math.min(Number.MAX_SAFE_INTEGER, now + Number(serverDelay));
+  const until = Math.max(nextAt, reason === "authorization_wait" ? now + 60_000 : 0, hard);
+  if (serverDelay > 0n && hard === until) return { reason: "retry_after", failures, nextAt: until };
+  return {
+    reason,
+    failures,
+    nextAt: until,
+    ...(serverDelay > 0n && { retryAfterUntil: hard }),
+  };
+}
+
+function frame(row: {
+  id: string;
+  scope: string;
+  alias: string;
+  argsJson: string;
+  contract: string;
+  precondition?: string;
+  orderKey?: string;
+  intentId?: string;
+}) {
+  return JSON.stringify([
+    1,
+    row.scope,
+    row.id,
+    row.contract,
+    row.alias,
+    row.argsJson,
+    row.precondition ?? null,
+    row.orderKey ?? null,
+    row.intentId ?? null,
+  ]);
+}
+
+export function createActionQueue<M extends Contract<M>>(
+  options: ActionQueueOptions<M>,
+): ActionQueue<M> {
+  const { db, module, contract, session, signal, decoders, onError } = options;
+  const endpoint = normalizeEndpoint(options.endpoint);
+  const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  if (![contract, db, module].every((field) => typeof field === "string" && field.length > 0))
+    throw new TypeError("Missing action destination or contract");
+  const first = session();
+  if (!first || signal?.aborted) throw new Error("action_session_locked");
+  const scope = scopeKey(endpoint, db, module, first);
+  if (signal?.aborted) throw new Error("action_session_locked");
+  let locked = false;
+  let paused = false;
+  let credentialGeneration = 0;
+  let purgeGeneration = 0;
+  const admissions = new Map<string, Promise<void>>();
+  let controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running: Promise<void> | undefined;
+  let runningWorker: AbortSignal | undefined;
+  let requested = false;
+  let lastProbe = 0;
+  let nextWake = pollMs;
+  let channel: BroadcastChannel | undefined;
+  const observers = new Set<() => void>();
+  const retryUrl = new URL("v1/retry", endpoint);
+  retryUrl.searchParams.set("db", db);
+  const mutateUrl = new URL("v1/mutate", endpoint);
+
+  function readSession() {
+    if (signal?.aborted) lock();
+    if (locked) throw new Error("action_session_locked");
+    try {
+      const current = session();
+      if (current && scopeKey(endpoint, db, module, current) === scope && !locked) return current;
+    } catch {
+      /* An unreadable identity cannot own work in this scope. */
+    }
+    lock();
+    throw new Error("action_session_locked");
+  }
+  function credentials() {
+    const owner = readSession();
+    try {
+      return owner.credentials;
+    } catch {
+      return undefined;
+    }
+  }
+  function current() {
+    try {
+      readSession();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function changed() {
+    if (!current()) return;
+    for (const refresh of observers) refresh();
+    try {
+      channel?.postMessage(1);
+    } catch {
+      /* Indexed reads also run at the foreground poll. */
+    }
+  }
+  function wake() {
+    if (locked || paused) return;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(tick, 0);
+  }
+  function tick() {
+    timer = undefined;
+    if (!current()) return;
+    for (const refresh of observers) refresh();
+    if (paused) {
+      if (observers.size) timer = setTimeout(tick, pollMs);
+    } else void pump().catch(reportStorage);
+  }
+  function reportStorage() {
+    if (current()) onError?.("action_storage_unavailable");
+  }
+  function foreground() {
+    if (!current()) return;
+    if (paused) for (const refresh of observers) refresh();
+    lastProbe = 0;
+    wake();
+  }
+  function onMessage() {
+    if (!current()) return;
+    for (const refresh of observers) refresh();
+    // An idle peer will discover pending work on its bounded poll. A wake on every
+    // settlement would turn competing tabs into a busy loop.
+  }
+  function pause() {
+    paused = true;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    controller.abort();
+    controller = new AbortController();
+    if (!locked && observers.size) timer = setTimeout(tick, pollMs);
+  }
+  function lock() {
+    if (locked) return;
+    locked = true;
+    pause();
+    observers.clear();
+    admissions.clear();
+    channel?.close();
+    channel = undefined;
+    signal?.removeEventListener("abort", lock);
+    for (const event of ["online", "pageshow", "focus"])
+      globalThis.removeEventListener?.(event, foreground);
+    globalThis.document?.removeEventListener("visibilitychange", foreground);
+  }
+
+  function snapshot<K extends Alias<M>>(row: StoredAction): Snapshot<M, K> {
+    readSession();
+    const base = {
+      id: row.id,
+      contract: row.contract,
+      ...(row.version === 1 && { argsJson: row.argsJson }),
+      ...(row.key !== undefined && { requestId: row.key }),
+      ...(row.precondition !== undefined && { expectedRevision: BigInt(row.precondition) }),
+      alias: row.alias as K,
+      generation: row.generation,
+      sequence: row.sequence,
+      status: row.status,
+      certainty: row.certainty,
+      attempts: row.attempts,
+      reason: row.reason,
+      ...(row.intentId !== undefined && { intentId: row.intentId }),
+      ...(row.nextAt !== undefined && { nextAt: row.nextAt }),
+      ...(row.proof !== undefined && { proof: row.proof }),
+    };
+    if (row.contract !== contract)
+      return {
+        ...base,
+        status:
+          row.certainty === "decided" || row.status === "cancelled" || row.status === "retired"
+            ? row.status
+            : "blocked",
+        ...(row.receipt?.metadata && { metadata: row.receipt.metadata }),
+        reason: row.version === 0 ? row.reason : "contract_changed",
+      };
+    const r = row.receipt;
+    if (!r) return base;
+    const meta = r.metadata ? { metadata: r.metadata } : {};
+    if (r.state === "confirmed" && "value" in r) {
+      try {
+        const decoder =
+          decoders && Object.hasOwn(decoders, base.alias) ? decoders[base.alias] : undefined;
+        readSession(); // A decoder getter or a preceding row may have retired this login.
+        const value = decoder ? decoder(r.value) : (r.value as M[K]["result"]);
+        return {
+          ...base,
+          ...meta,
+          receipt: { state: "confirmed", value, reason: r.reason, ...meta },
+        };
+      } catch {
+        return { ...base, ...meta, reason: "application_decode_failed" };
+      }
+    }
+    if (r.state === "rejected" && r.refusal) {
+      const failure = r.refusal;
+      const refusal: ActionRefusal<M[K]["errors"]> = {
+        ...failure,
+        declared: (...codes) =>
+          codes.some((code) => code === failure.code) ? (failure as M[K]["errors"]) : undefined,
+      };
+      return {
+        ...base,
+        ...meta,
+        receipt: { state: "rejected", reason: r.reason, ...meta, refusal },
+      };
+    }
+    return base;
+  }
+
+  async function load<K extends Alias<M>>(alias: K, id: string) {
+    readSession();
+    const row = await actionStore.get(scope, id);
+    readSession();
+    return row?.alias === alias ? row : undefined;
+  }
+  async function get<K extends Alias<M>>(alias: K, id: string) {
+    const row = await load(alias, id);
+    const value = row && snapshot<K>(row);
+    readSession();
+    return value;
+  }
+  async function page(opts: ActionPageOptions = {}) {
+    readSession();
+    const result = await actionStore.page(scope, opts);
+    readSession();
+    const items = result.items.map((row) => snapshot(row) as Listed<M>);
+    readSession();
+    return { ...result, items };
+  }
+
+  // At most one read per observer is in flight. A notification during a read
+  // requests another pass. Missed broadcasts are covered by indexed polling.
+  function observe<T>(
+    read: () => Promise<T>,
+    stamp: (value: T) => string,
+    callback: (value: T) => void,
+  ) {
+    readSession();
+    let busy = false;
+    let dirty = false;
+    let last: string | undefined;
+    async function refresh() {
+      if (busy) {
+        dirty = true;
+        return;
+      }
+      busy = true;
+      try {
+        do {
+          dirty = false;
+          const value = await read();
+          if (!observers.has(refresh) || !current()) break;
+          const version = stamp(value);
+          if (last !== version) {
+            last = version;
+            try {
+              callback(value);
+            } catch {
+              if (current()) onError?.("action_observer_failed");
+            }
+          }
+        } while (dirty);
+      } catch {
+        reportStorage();
+      } finally {
+        busy = false;
+      }
+    }
+    observers.add(refresh);
+    if (paused && timer === undefined) timer = setTimeout(tick, pollMs);
+    void refresh();
+    return () => {
+      observers.delete(refresh);
+    };
+  }
+
+  // Reserve the lane before argument accessors can record another gesture.
+  // Even a failed reservation must leave its predecessor ahead of its successors.
+  function reserveLane(orderKey: string) {
+    const previous = admissions.get(orderKey);
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finish = () => resolve(previous);
+    });
+    admissions.set(orderKey, done);
+    void done.then(() => {
+      if (admissions.get(orderKey) === done) admissions.delete(orderKey);
+    });
+    return { previous, finish };
+  }
+
+  async function enqueue<K extends Alias<M>>(
+    alias: K,
+    args: NoInfer<Args<M, K>>,
+    opts: EnqueueOptions = {},
+  ) {
+    readSession();
+    const generation = purgeGeneration;
+    const owner = () => generation === purgeGeneration && current();
+    const { orderKey } = opts;
+    const lane = orderKey === undefined ? undefined : reserveLane(orderKey);
+    try {
+      const argsJson = freezeArgs(args);
+      const { intentId, expectedRevision } = opts;
+      const precondition = encodeExpectedRevision(expectedRevision);
+      const input = {
+        scope,
+        id: crypto.randomUUID(),
+        alias,
+        argsJson,
+        contract,
+        ...(intentId !== undefined && { intentId }),
+        ...(orderKey !== undefined && { orderKey }),
+        ...(precondition !== null && { precondition }),
+      };
+      const [probe, digest] = await Promise.all([
+        actionStore.probeScope(scope, owner),
+        intentDigest(frame(input)),
+        lane?.previous,
+      ]);
+      const row = await actionStore.enqueue({ ...input, digest }, owner, probe);
+      readSession();
+      changed();
+      wake();
+      const value = snapshot<K>(row);
+      readSession();
+      return value;
+    } finally {
+      lane?.finish();
+    }
+  }
+
+  async function change(row: StoredAction, patch: Partial<StoredAction>, guard = current) {
+    const updated = await actionStore.update(
+      row,
+      (r) => {
+        const next = { ...r, ...patch };
+        if (!["sending", "auth", "retry", "queued"].includes(next.status)) delete next.nextAt;
+        return next;
+      },
+      guard,
+    );
+    if (updated && current()) changed();
+    return updated;
+  }
+  function awaitCredentials(row: StoredAction, active: () => boolean) {
+    return change(
+      row,
+      { status: "auth", reason: "credentials_unavailable", nextAt: Date.now() + 60_000 },
+      active,
+    );
+  }
+  // An HTTP fetch and its body are both bounded, even with an injected transport
+  // that ignores abort. Only the worker that still owns the generation can settle.
+  async function exchange(url: URL, init: RequestInit, worker: AbortSignal, dispatch?: () => void) {
+    const deadline = AbortSignal.timeout(6_000);
+    const abort = AbortSignal.any([worker, deadline]);
+    abort.throwIfAborted();
+    let end!: () => void;
+    const interrupted = new Promise<never>((_, reject) => {
+      end = () => reject(new Error("action_exchange_interrupted"));
+      abort.addEventListener("abort", end, { once: true });
+    });
+    try {
+      dispatch?.();
+      const response = await Promise.race([
+        request(new URL(url), { ...init, signal: abort, redirect: "error", cache: "no-store" }),
+        interrupted,
+      ]);
+      if (init.method === "GET" && !response.ok) {
+        // Retention errors need only status and Retry-After.
+        void response.body?.cancel().catch(() => {});
+        return { response, raw: "" };
+      }
+      try {
+        const bytes = await Promise.race([response.arrayBuffer(), interrupted]);
+        return { response, raw: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+      } catch {
+        // Keep HTTP advice even if the body disconnects, times out or is invalid UTF-8.
+        // An empty body cannot be interpreted as a mutation receipt.
+        return { response, raw: "" };
+      }
+    } finally {
+      abort.removeEventListener("abort", end);
+    }
+  }
+
+  async function send(row: StoredAction, identity: RetryIdentity, worker: AbortSignal) {
+    const active = () => !worker.aborted && !paused && current();
+    if (!active()) return;
+    if (row.contract !== contract || row.digest !== (await intentDigest(frame(row)))) {
+      await change(
+        row,
+        {
+          status: "blocked",
+          reason: row.contract !== contract ? "contract_changed" : "invalid_envelope",
+        },
+        active,
+      );
+      return;
+    }
+    const prior = row.certainty === "unknown";
+    if (row.attempts >= budget) {
+      await change(row, { status: "blocked", reason: "attempt_budget_exhausted" }, active);
+      return;
+    }
+    const source = row.key
+      ? row.source
+      : row.source && row.source.incarnation !== identity.incarnation
+        ? row.source
+        : identity;
+    if (!source || !usableIdentity(source)) {
+      await change(row, { status: "blocked", reason: "retry_identity_unavailable" }, active);
+      return;
+    }
+    // A move may accept its predecessor's incarnation. Only Flower can decide that.
+    const key = scopedKey(source, row.digest);
+    if (row.key && row.key !== key) {
+      await change(row, { status: "blocked", reason: "invalid_envelope" }, active);
+      return;
+    }
+    if (!active()) return;
+    if (credentials() === undefined) {
+      await awaitCredentials(row, active);
+      return;
+    }
+    const claim = await change(
+      row,
+      {
+        status: "sending",
+        certainty: "unknown",
+        source,
+        key,
+        reason: "dispatch_claimed",
+        attempts: row.attempts + 1,
+        nextAt: Date.now() + leaseMs,
+      },
+      active,
+    );
+    if (!claim) return;
+    let decision: ActionDecision;
+    let started = false;
+    const generation = credentialGeneration;
+    try {
+      worker.throwIfAborted();
+      const creds = credentials();
+      if (creds === undefined) throw new Error("credentials_unavailable");
+      const encode = (value: Json) =>
+        actionBody(db, module, row.alias, row.argsJson, key, row.precondition ?? null, value);
+      const body = encode(creds);
+      worker.throwIfAborted();
+      // Application JSON accessors can synchronously revoke this login while encoding.
+      const latest = credentials();
+      if (
+        latest === undefined ||
+        ((latest !== creds || (latest !== null && typeof latest === "object")) &&
+          encode(latest) !== body) ||
+        generation !== credentialGeneration
+      )
+        throw new Error("credentials_unavailable");
+      readSession();
+      worker.throwIfAborted();
+      const { response, raw } = await exchange(
+        mutateUrl,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body,
+        },
+        worker,
+        () => {
+          started = true;
+        },
+      );
+      decision = classifyReply(raw, response, db, prior);
+    } catch {
+      decision = started
+        ? networkFailure()
+        : { state: "auth", reason: "credentials_unavailable", uncertain: prior };
+    }
+    if (!current()) return;
+    if (!started && worker.aborted) {
+      // Only the current owner can prove it paused before calling fetch.
+      await change(claim, {
+        status: row.certainty === "never-sent" ? "queued" : "retry",
+        certainty: row.certainty,
+        attempts: row.attempts,
+        nextAt: Date.now(),
+        reason: "dispatch_paused",
+      });
+      return;
+    }
+    const denied =
+      decision.state === "auth" ||
+      (decision.state === "verify" && decision.reason === "access_denied");
+    const renewed = denied && generation !== credentialGeneration && credentials() !== undefined;
+    const auth = denied && !renewed;
+    // A denial for the old token preserves the request ID and any prior uncertainty.
+    if (renewed) decision = { ...decision, state: "retry", reason: "credentials_renewed" };
+    const attempts = renewed ? 0 : started ? claim.attempts : row.attempts;
+    const nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
+    const state = decision.state === "retry" && attempts >= budget ? "blocked" : decision.state;
+    const waiting = state === "retry" || state === "auth";
+    const definitive = state === "confirmed" || state === "rejected";
+    const gate =
+      auth || decision.retryAfterMs
+        ? scopeWait(
+            auth ? "authorization_wait" : "retry_after",
+            1,
+            nextAt,
+            decision.retryAfterMs ?? 0n,
+          )
+        : undefined;
+    const settled = await actionStore.update(
+      claim,
+      (r) => {
+        const { nextAt: _lease, ...rest } = r;
+        return {
+          ...rest,
+          status: state,
+          attempts,
+          certainty: !started
+            ? row.certainty
+            : definitive
+              ? "decided"
+              : decision.uncertain
+                ? "unknown"
+                : "not-executed",
+          reason: state !== decision.state ? "attempt_budget_exhausted" : decision.reason,
+          ...(waiting && { nextAt: gate?.nextAt ?? nextAt }),
+          ...(definitive && { receipt: decision }),
+        };
+      },
+      current,
+      gate,
+    );
+    if (!settled || !current()) return;
+    changed();
+    return auth || !!decision.retryAfterMs;
+  }
+
+  async function drain(worker: AbortSignal) {
+    const active = () => !paused && !worker.aborted && current();
+    if (!active()) return;
+    const probe = await actionStore.probeScope(scope, active);
+    const { gate } = probe;
+    if (!active() || (gate && gate.nextAt > Date.now())) return;
+    const rows = await actionStore.due(scope, Date.now(), batch);
+    if (!active()) return;
+    if (credentials() === undefined) {
+      for (const row of rows) await awaitCredentials(row, active);
+      return;
+    }
+    if (!rows.length && Date.now() - lastProbe < 60_000) return;
+    const generation = credentialGeneration;
+    let identity: RetryIdentity;
+    let floor = 0n;
+    let denied = false;
+    let unavailable = "retry_identity_unavailable";
+    try {
+      const { response, raw } = await exchange(
+        retryUrl,
+        { method: "GET", headers: { accept: "application/json" } },
+        worker,
+      );
+      floor = httpInfo(response).retryAfterMs ?? 0n;
+      if (!response.ok) {
+        denied = response.status === 401 || response.status === 403;
+        throw new Error("retry_identity_unavailable");
+      }
+      identity = decodeRetryIdentity(raw);
+      if (!usableIdentity(identity)) {
+        unavailable = "retry_identity_uninitialized";
+        throw new Error(unavailable);
+      }
+      if (retryIdentityRegressed(probe.identity, identity)) {
+        unavailable = "retry_identity_regressed";
+        throw new Error(unavailable);
+      }
+    } catch {
+      if (!active()) return;
+      if (denied && generation !== credentialGeneration && credentials() !== undefined) {
+        if (floor === 0n) return;
+        denied = false; // A late denial can still carry a server-imposed wait.
+      }
+      const failures = Math.min(8, (gate?.failures ?? 0) + 1);
+      await actionStore.setGate(
+        scope,
+        scopeWait(
+          denied ? "authorization_wait" : unavailable,
+          failures,
+          delay(failures, floor),
+          floor,
+        ),
+        active,
+        undefined,
+        probe.generation,
+      );
+      return;
+    }
+    if (!active() || !(await actionStore.remember(scope, identity, active, probe))) return;
+    lastProbe = Date.now();
+    if (gate) await actionStore.setGate(scope, undefined, active, gate, probe.generation);
+    let settledAny = false;
+    for (const row of rows) {
+      if (!active()) return;
+      const hold = await send(row, identity, worker);
+      if (hold) return;
+      if (hold === false) settledAny = true;
+    }
+    if (rows.length) {
+      const firstDue = await actionStore.nextDue(scope);
+      // Another tab can hold every dispatch slot. Avoid a tight claim loop
+      // when ready work exists but this worker made no progress.
+      if (firstDue !== undefined)
+        nextWake = Math.max(settledAny ? 0 : 250, Math.min(pollMs, firstDue - Date.now()));
+    }
+  }
+  function pump(freshBatch = false): Promise<void> {
+    if (paused || locked) return Promise.resolve();
+    if (running) {
+      if (freshBatch || runningWorker?.aborted) {
+        // The running batch may have read its rows before an explicitly
+        // resumed gesture was recorded. Coalesce callers onto the next pass.
+        const owner = controller.signal;
+        return running.then(() => (owner.aborted ? undefined : pump()));
+      }
+      requested = true;
+      return running;
+    }
+    const worker = controller.signal;
+    runningWorker = worker;
+    nextWake = pollMs;
+    running = drain(worker)
+      .catch((error) => {
+        if (!worker.aborted) throw error;
+      })
+      .finally(() => {
+        running = undefined;
+        runningWorker = undefined;
+        if (!paused && !locked) {
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(tick, requested ? 0 : nextWake);
+          requested = false;
+        }
+      });
+    return running;
+  }
+  async function waiting() {
+    readSession();
+    const gate = await actionStore.gate(scope);
+    readSession();
+    return gate;
+  }
+  async function resume() {
+    readSession();
+    paused = false;
+    await pump(true);
+  }
+  async function credentialsChanged() {
+    const generation = ++credentialGeneration;
+    const owner = controller.signal;
+    if (credentials() === undefined) return;
+    const renewed = () => !owner.aborted && generation === credentialGeneration && current();
+    try {
+      const gate = await actionStore.gate(scope);
+      if (!renewed()) return;
+      if (gate?.reason === "authorization_wait")
+        await actionStore.setGate(scope, undefined, renewed, gate);
+      let after = 0;
+      for (let visited = 0; visited < actionLimits.entries; visited += batch) {
+        const page = await actionStore.authPage(scope, batch, after);
+        for (const row of page.items) {
+          if (!renewed()) return;
+          await change(
+            row,
+            {
+              status: "retry",
+              attempts: 0,
+              reason: "credentials_renewed",
+              nextAt: Date.now(),
+            },
+            renewed,
+          );
+        }
+        if (page.next === undefined || !renewed()) break;
+        after = page.next;
+      }
+      if (renewed()) await pump(true);
+    } catch (error) {
+      // A newer pause or renewal can fence an IndexedDB write already in progress.
+      if (renewed()) throw error;
+    }
+  }
+
+  signal?.addEventListener("abort", lock, { once: true });
+  for (const event of ["online", "pageshow", "focus"])
+    globalThis.addEventListener?.(event, foreground);
+  globalThis.document?.addEventListener("visibilitychange", foreground);
+  if (typeof BroadcastChannel !== "undefined") {
+    void intentDigest(scope)
+      .then((hash) => {
+        if (locked) return;
+        channel = new BroadcastChannel(`flower-actions-v1-${hash}`);
+        channel.onmessage = onMessage;
+      })
+      .catch(() => {});
+  }
+  wake();
+  return {
+    enqueue,
+    get,
+    page,
+    pause,
+    resume,
+    credentialsChanged,
+    lock,
+    observe: (alias, id, cb) =>
+      observe(
+        () => get(alias, id),
+        (s) => (s ? String(s.generation) : "absent"),
+        cb,
+      ),
+    waiting,
+    observeWaiting: (cb) => observe(waiting, (g) => JSON.stringify(g) ?? "ready", cb),
+    observeHead: (orderKey, cb) =>
+      observe(
+        async () => {
+          readSession();
+          const head = await actionStore.head(scope, orderKey);
+          readSession();
+          const value = head && (snapshot(head) as Listed<M>);
+          readSession();
+          return value;
+        },
+        (head) => JSON.stringify(head && [head.id, head.generation]) ?? "absent",
+        cb,
+      ),
+    observePage: (opts, cb) =>
+      observe(
+        () => page(opts),
+        (p) => JSON.stringify([p.next, p.items.map((a) => [a.id, a.generation])]),
+        cb,
+      ),
+    async cancel(alias, id) {
+      const row = await load(alias, id);
+      if (
+        !row ||
+        row.certainty !== "never-sent" ||
+        row.status === "cancelled" ||
+        !(await change(row, { status: "cancelled", reason: "cancelled_locally" }))
+      )
+        throw new Error("action_cannot_cancel");
+    },
+    async retire(alias, id) {
+      const row = await load(alias, id);
+      if (
+        !row ||
+        row.status !== "blocked" ||
+        row.certainty !== "not-executed" ||
+        !(await change(row, { status: "retired", reason: "retired_by_user" }))
+      )
+        throw new Error("action_cannot_retire");
+      wake();
+    },
+    async retry(alias, id) {
+      const row = await load(alias, id);
+      if (
+        !row ||
+        row.contract !== contract ||
+        row.reason !== "attempt_budget_exhausted" ||
+        !(await change(row, {
+          status: "retry",
+          attempts: 0,
+          nextAt: Date.now(),
+          reason: "manual_retry",
+        }))
+      )
+        throw new Error("action_cannot_retry");
+      wake();
+    },
+    async reconcile(alias, id, evidence) {
+      const row = await load(alias, id);
+      const { state, source, actionId } = evidence;
+      if (
+        !row ||
+        row.contract !== contract ||
+        row.certainty !== "unknown" ||
+        actionId !== id ||
+        (state !== "confirmed" && state !== "rejected") ||
+        typeof source !== "string" ||
+        !source.trim()
+      )
+        throw new Error("action_evidence_mismatch");
+      const reason = "business_evidence";
+      const receipt: ActionDecision =
+        state === "confirmed"
+          ? {
+              state: "confirmed",
+              uncertain: false,
+              reason,
+              value: JSON.parse(freezeArgs(evidence.value)),
+            }
+          : {
+              state: "rejected",
+              uncertain: false,
+              reason,
+              refusal: JSON.parse(freezeArgs(evidence.refusal)),
+            };
+      if (
+        !(await change(row, {
+          status: receipt.state === "confirmed" ? "confirmed" : "rejected",
+          certainty: "decided",
+          reason,
+          receipt,
+          proof: source,
+        }))
+      )
+        throw new Error("action_changed");
+    },
+    async forget(alias, id) {
+      const row = await load(alias, id);
+      if (!row || !(await actionStore.forget(scope, row.id, current)))
+        throw new Error("action_cannot_forget");
+      changed();
+    },
+    async purge() {
+      readSession();
+      pause();
+      purgeGeneration++;
+      admissions.clear();
+      await actionStore.purge(scope, current);
+      changed();
+    },
+  };
+}

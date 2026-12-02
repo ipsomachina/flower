@@ -313,6 +313,7 @@ pub(crate) fn locked_out(outcome: &Result<crate::types::WriteResponse, NodeError
     use crate::types::ResponseOutcome;
     match outcome {
         Err(NodeError::Failure { code, .. }) => code == TXN_PREPARED,
+        Ok(response) if response.receipt_recorded || response.duplicate => false,
         Ok(response) => match &response.outcome {
             ResponseOutcome::Error(message) => message.starts_with(TXN_PREPARED),
             ResponseOutcome::Failure(bytes) => flower_engine::json::parse_value(bytes)
@@ -322,5 +323,28 @@ pub(crate) fn locked_out(outcome: &Result<crate::types::WriteResponse, NodeError
             ResponseOutcome::Value(_) => false,
         },
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::WriteResponse;
+
+    #[test]
+    fn only_a_real_prepared_lock_delays_the_call() {
+        let bytes = flower_engine::json::render(&flower_sdk::abi::encode_err(&flower_sdk::fail(
+            TXN_PREPARED,
+            "transfer pending",
+        )))
+        .unwrap();
+        let response = WriteResponse::failure(bytes, 2, 4);
+        assert!(locked_out(&Ok(response.clone())));
+        for duplicate in [false, true] {
+            let mut receipt = response.clone();
+            receipt.duplicate = duplicate;
+            receipt.receipt_recorded = !duplicate;
+            assert!(!locked_out(&Ok(receipt)));
+        }
     }
 }
