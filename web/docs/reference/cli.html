@@ -43,7 +43,7 @@ cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
 <p>Inspection and diff also include named SQL plans and scoped endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
 <h3 id="sql-explain">sql-explain</h3>
 <pre><code class="language-bash">cargo flower sql-explain --manifest M --plan PLAN</code></pre>
-<p>Explains a named SQL plan offline, including its access path and budgets. For dynamic SQL, call the module's explain query. See <a href="../guides/sql.html">SQL queries</a>.</p>
+<p>Explains a named SQL plan offline, including its access paths and budgets. For a join, it reports the driving access and the right primary-key lookup. For dynamic SQL, call the module's explain query. See <a href="../guides/sql.html">SQL queries</a>.</p>
 
 <h2 id="deploying">Deploying</h2>
 

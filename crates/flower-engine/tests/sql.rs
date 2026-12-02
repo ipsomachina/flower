@@ -450,6 +450,9 @@ impl Fixture {
         Self::with_manifest(name, NativeRuntime::new(&app::APP).manifest().unwrap())
     }
     fn with_manifest(name: &str, manifest: Value) -> Self {
+        Self::with_app(name, manifest, &app::APP)
+    }
+    fn with_app(name: &str, manifest: Value, app: &'static flower_sdk::App) -> Self {
         let path = std::env::temp_dir().join(format!("flower-sql-{name}-{}", std::process::id()));
         let mut engine = Engine::new(GroupStore::create(&path).unwrap());
         engine
@@ -459,7 +462,7 @@ impl Fixture {
                 [91; 32],
                 b"",
                 &manifest,
-                Box::new(NativeRuntime::new(&app::APP)),
+                Box::new(NativeRuntime::new(app)),
             )
             .unwrap();
         Self { engine, path }
@@ -601,6 +604,17 @@ fn arbitrary_sql_keeps_named_policy_semantics_and_optional_typed_decoding() {
 #[test]
 fn arbitrary_sql_scope_and_limits_come_from_the_deployed_endpoint() {
     let f = Fixture::new("dynamic-capability");
+    for query in ["dynamic", "dynamic_explain", "dynamic_spoof"] {
+        for kind in ["INNER", "LEFT"] {
+            let join = format!(
+                "SELECT a._key AS id FROM items AS i {kind} JOIN audit AS a ON i.owner = a._key LIMIT 1"
+            );
+            let failure = f
+                .query(query, dynamic_args(&join, Value::Null))
+                .unwrap_err();
+            assert_eq!(failure.code, flower_sql::SQL_INVALID);
+        }
+    }
     for query in ["dynamic", "dynamic_spoof"] {
         assert_eq!(
             f.query(
@@ -1455,3 +1469,9 @@ fn manifest_rebinding_rejects_schema_drift_duplicates_and_invalid_source() {
         );
     }
 }
+
+#[path = "fixtures/sql_joins.rs"]
+mod joins;
+
+#[path = "fixtures/sql_signed_zero.rs"]
+mod signed_zero;

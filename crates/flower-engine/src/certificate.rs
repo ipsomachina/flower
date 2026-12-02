@@ -50,7 +50,7 @@ use crate::patch::Patch;
 use crate::session::Staged;
 use crate::storage::ReadTxn;
 use crate::storage::keys::{
-    DepKey, RangeDep, collection_range_matches, decode_dep_key, encode_derived_key,
+    DEP_DERIVED, DepKey, RangeDep, collection_range_matches, decode_dep_key, encode_derived_key,
     encode_record_dep, encode_record_key, index_range_matches,
 };
 
@@ -204,6 +204,17 @@ impl Certificate {
             seen += 1;
             if seen > MAX_DEPENDENCIES {
                 certificate.broad = true;
+                // Clock and key-catalog changes can wake a watch between commits.
+                // An unexpanded derived dependency may contain either kind.
+                for pending in std::iter::once(dep).chain(queue) {
+                    if pending.first() == Some(&DEP_DERIVED) && !expanded.contains(&pending) {
+                        polled = true;
+                        certificate.keys = true;
+                        break;
+                    }
+                    polled |= pending == time;
+                    certificate.keys |= pending == keys;
+                }
                 break;
             }
             if dep == time {
@@ -238,7 +249,7 @@ impl Certificate {
                 }
                 DepKey::Range { index, range } => certificate.ranges.push((index, range)),
                 DepKey::Derived { definition, args } => {
-                    if !expanded.insert((definition, args.clone())) {
+                    if !expanded.insert(dep) {
                         continue;
                     }
                     let key = encode_derived_key(db, definition, &args)?;
@@ -759,6 +770,41 @@ mod tests {
                 .collect(),
         );
         assert!(many.is_broad());
+    }
+
+    #[test]
+    fn overflow_preserves_clock_and_key_wakes_without_polling_ordinary_records() {
+        let records = (0..MAX_DEPENDENCIES as u32)
+            .map(|n| encode_record_dep(1, &n.to_be_bytes()).unwrap())
+            .collect::<Vec<_>>();
+        let derived = crate::storage::keys::encode_derived_dep(7, b"null").unwrap();
+        for (tail, validity, reads_keys) in [
+            (
+                vec![encode_record_dep(1, b"other").unwrap()],
+                Validity::Stable,
+                false,
+            ),
+            (vec![time_dep()], Validity::Polled, false),
+            (vec![keys_dep()], Validity::Stable, true),
+            (vec![keys_dep(), time_dep()], Validity::Polled, true),
+            (vec![derived.clone()], Validity::Polled, true),
+        ] {
+            let mut deps = records.clone();
+            deps.extend(tail);
+            let observed = certificate(deps);
+            assert!(observed.is_broad());
+            assert_eq!(observed.validity(), validity);
+            assert_eq!(observed.reads_keys(), reads_keys);
+        }
+        // This instance was already expanded (its edge set is empty). Its
+        // repeated handle does not hide any unvisited time or key dependency.
+        let mut deps = vec![derived.clone()];
+        deps.extend(records);
+        deps.push(derived);
+        let observed = certificate(deps);
+        assert!(observed.is_broad());
+        assert_eq!(observed.validity(), Validity::Stable);
+        assert!(!observed.reads_keys());
     }
 
     #[test]

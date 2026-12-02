@@ -14,6 +14,7 @@ use flower_sdk::error::codes;
 use flower_sdk::{Failure, Principal, fail};
 
 use crate::error::HostResult;
+use crate::storage::SQL_ENTRY_OVERHEAD;
 use crate::storage::codec::OutcomeTime;
 
 /// A staged target one module's derived values evaluate under, for a
@@ -221,7 +222,7 @@ impl Staged {
             used = used
                 .saturating_add(key.len())
                 .saturating_add(value.as_ref().map_or(0, Vec::len))
-                .saturating_add(128);
+                .saturating_add(SQL_ENTRY_OVERHEAD);
             if rows.len() >= limit || used > bytes {
                 return None;
             }
@@ -283,7 +284,9 @@ impl Staged {
             if *id != index || parts != components {
                 break;
             }
-            used = used.saturating_add(key.len()).saturating_add(128);
+            used = used
+                .saturating_add(key.len())
+                .saturating_add(SQL_ENTRY_OVERHEAD);
             if rows.len() >= limit || used > bytes {
                 return None;
             }

@@ -57,9 +57,10 @@ impl TryFrom<Value> for SqlExplain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqlBudget {
     /// Maximum committed/staged rows (scan) or index entries (equality bucket),
-    /// including hidden rows. A point lookup observes at most one overlay row.
+    /// including hidden rows. Primary-key equality counts matching records
+    /// across all physical encodings of numeric zero.
     pub candidates: u32,
-    /// Maximum input plus projected/sort bytes retained by the evaluator.
+    /// Maximum bytes charged for input, cached parent lookups, projected rows and sort keys.
     pub bytes: u32,
     /// Maximum input-byte, expression and comparison work, sharing host fuel.
     pub work: u32,
@@ -105,7 +106,9 @@ pub struct SqlDef {
 /// Rust types; no macro relies on discovering declarations in another module.
 /// Use `Omittable<T>` for projected fields a policy can redact when returning
 /// rows from a typed callback; `typed::Field<T>` deliberately rejects encoding
-/// a redacted value.
+/// a redacted value. On the right of a LEFT JOIN, use `Option<T>` for an
+/// always-present field or key, and `Omittable<Option<T>>` for a field that
+/// a matched parent can omit. An unmatched row yields an explicit null.
 pub struct SqlQuery<P, R> {
     definition: SqlDef,
     marker: PhantomData<fn(P) -> R>,
@@ -115,7 +118,7 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     pub fn explain_typed(&self, ctx: &mut impl ReadCtx) -> Result<SqlExplain> {
         self.explain(ctx)?.try_into()
     }
-    /// Declare a plan. Its collection must be local to this application.
+    /// Declare a plan. Every source must be local to this application.
     pub const fn new(name: &'static str, statement: &'static str, budget: SqlBudget) -> Self {
         Self {
             definition: SqlDef {
@@ -130,8 +133,9 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
         }
     }
 
-    /// Reject deployment unless a primary-key lookup or a complete index
-    /// equality bucket can be proven. Candidate/byte/work ceilings still apply.
+    /// Require a primary-key lookup or equality on every field of an index
+    /// on the driving collection. Deployment rejects a plan whose only lookup
+    /// is on the joined collection. All execution budgets still apply.
     pub const fn require_index(mut self) -> Self {
         self.definition.allow_scan = false;
         self
@@ -179,7 +183,7 @@ impl<P: FlowerType, R: FlowerType> Component for SqlQuery<P, R> {
 
 /// A request-time SQL capability, declared once in App. A module query chooses
 /// who may call it; the host fixes its source collections and resource ceilings.
-/// Statements use the same read-only dialect as named plans.
+/// Statements read one collection. Foreign-key joins require a named plan.
 #[derive(Clone, Copy, Debug)]
 pub struct SqlEndpoint {
     /// Module-local capability name, not an HTTP alias.
