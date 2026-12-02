@@ -17,6 +17,7 @@ export default function(config) {
   for (const example of ["quickstart", "snippets", "client"]) {
     config.addWatchTarget(`docs/examples/${example}/src/**/*.rs`);
   }
+  config.addWatchTarget("../sdk/typescript/test/example.ts");
   config.addWatchTarget("../LICENSE");
   config.on("buildawesome.after", ({ directories }) => validateSite(directories.output));
 

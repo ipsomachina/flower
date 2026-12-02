@@ -181,7 +181,7 @@ data: {"code":"unauthorized","message":"…"}
 
 <ul>
   <li><code>snapshot</code> carries a whole value; it is always first. <code>patch</code> (with <code>deltas</code>) applies RFC 6902 <code>add</code>/<code>remove</code>/<code>replace</code> operations to the value whose <code>id</code> is <code>base</code>, whenever the patch is smaller than the value.</li>
-  <li><code>error</code> ends the stream: <code>unauthorized</code>, <code>watch_scope_changed</code>, <code>shutdown</code>, <code>forward</code>, <code>overloaded</code>, the query's own failure (with its <code>details</code>, if any), <code>UNKNOWN_METHOD</code> after a redeploy, <code>partition_moving</code>, and others. Reconnect for a fresh snapshot.</li>
+  <li><code>error</code> ends the stream: <code>unauthorized</code>, <code>watch_scope_changed</code>, <code>shutdown</code>, <code>forward</code>, <code>overloaded</code>, the query's own failure (with its <code>details</code>, if any), <code>UNKNOWN_METHOD</code> after a redeploy, <code>partition_moving</code>, and others. Reconnect after a retryable interruption to receive a fresh snapshot. An authorization refusal stops the watch. After a change of principal, open a new subscription under the current identity.</li>
   <li><code>: watching</code> comments keep idle streams open every 15 s. There are no <code>id:</code> fields and no resume.</li>
   <li>Later refreshes run on the member's clock, without the subscribing request's deadline. Subscribers are reauthorized at least every 30 s.</li>
   <li>A subscriber more than 32 events behind is disconnected without an error event. The member holds at most 64 MiB of watches' arguments and credentials; past it a new watch answers <code>503 overloaded</code>.</li>

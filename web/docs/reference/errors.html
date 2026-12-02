@@ -44,7 +44,7 @@
     <tr><td><code>unauthorized</code></td><td>403</td><td>The module's authorization component refused the caller; the message starts with its code: <code>UNAUTHENTICATED</code> (no or bad credentials), <code>FORBIDDEN</code> (an <code>Access::Check</code> said no), or your own.</td></tr>
     <tr><td><code>ACCESS_DENIED</code></td><td>422 (writes), 403 (queries)</td><td>An access policy refused a write, or a caller may not read a derived value.</td></tr>
     <tr><td><code>forbidden</code></td><td>403</td><td>A server endpoint's token is missing or wrong.</td></tr>
-    <tr><td><code>watch_scope_changed</code></td><td>SSE</td><td>A watcher's principal changed; reconnect.</td></tr>
+    <tr><td><code>watch_scope_changed</code></td><td>SSE</td><td>The server detected a change of principal. Reconnect under the current identity. For <code>watchOffline</code>, <a href="../guides/browser-client.html#sign-out">open the new principal’s scope</a>.</td></tr>
   </tbody>
 </table>
 
