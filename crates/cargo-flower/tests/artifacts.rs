@@ -62,8 +62,105 @@ fn build(package: &str, out: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn packages_with_the_same_library_name_build_their_own_wasm() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"alpha\", \"beta\"]\nexclude = [\"old-alpha\"]\n",
+    )
+    .unwrap();
+    // A package can depend on an older version of itself under an alias.
+    // Forwarding just its name to Cargo would now be ambiguous.
+    let old = workspace.join("old-alpha");
+    std::fs::create_dir_all(old.join("src")).unwrap();
+    std::fs::write(
+        old.join("Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.0.1\"\nedition = \"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(old.join("src/lib.rs"), "").unwrap();
+    let sdk = serde_json::to_string(&root().join("crates/flower-sdk")).unwrap();
+    for name in ["alpha", "beta"] {
+        let guest = workspace.join(name);
+        std::fs::create_dir_all(guest.join("src")).unwrap();
+        std::fs::write(
+            guest.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+name = "same_guest"
+crate-type = ["cdylib"]
+[dependencies]
+flower-sdk = {{ path = {sdk} }}
+old_alpha = {{ package = "alpha", path = "../old-alpha" }}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            guest.join("src/lib.rs"),
+            format!(
+                r#"extern crate alloc;
+use flower_sdk::prelude::*;
+#[query]
+pub fn {name}(ctx: &mut QueryCtx<'_, '_>) -> Result<()> {{ let _ = ctx; Ok(()) }}
+static APP: App = App::new(&[&{method}]);
+flower_sdk::export!(APP);
+"#,
+                method = name.to_ascii_uppercase(),
+            ),
+        )
+        .unwrap();
+    }
+    let check = |name: &str| {
+        let out = workspace.join("dist");
+        let output = common::authenticated_command()
+            .args(["build", "--package", name, "--out-dir"])
+            .arg(&out)
+            .current_dir(workspace)
+            .env("CARGO_TARGET_DIR", workspace.join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", workspace.join("intermediate"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join(format!("{name}.manifest.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["definitions"][0]["name"], name);
+    };
+    check("alpha");
+    check("beta");
+    // Both Cargo fingerprints are fresh. A shared cdylib file would
+    // still contain beta's bytes when the parallel alpha build runs.
+    std::thread::scope(|scope| {
+        scope.spawn(|| check("alpha"));
+        scope.spawn(|| check("beta"));
+    });
+}
+
+#[test]
 fn build_writes_inspected_artifacts_and_plan_checks_them() {
     let out = tempfile::tempdir().unwrap();
+    let blocked_manifest = out.path().join("crypto-ticket.manifest.json");
+    let previous_wasm = out.path().join("crypto-ticket.wasm");
+    std::fs::create_dir(&blocked_manifest).unwrap();
+    std::fs::write(&previous_wasm, b"previous").unwrap();
+    let failed = cli(&[
+        "build",
+        "--package",
+        "crypto-ticket",
+        "--out-dir",
+        out.path().to_str().unwrap(),
+    ]);
+    assert!(!failed.status.success());
+    assert_eq!(std::fs::read(previous_wasm).unwrap(), b"previous");
+    std::fs::remove_dir(blocked_manifest).unwrap();
     let (wasm, manifest) = build("crypto-ticket", out.path());
     let declared: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();

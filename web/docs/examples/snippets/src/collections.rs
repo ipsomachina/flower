@@ -12,7 +12,7 @@ pub struct Project {
     pub name: String,
 }
 
-/// A unit enum is a closed string enum: `"low"`, `"normal"` or `"high"`.
+/// The wire values of this string enum are `"Low"`, `"Normal"` and `"High"`.
 #[derive(FlowerType, Clone, Copy, Debug, PartialEq)]
 pub enum Priority {
     Low,
@@ -107,3 +107,76 @@ pub fn project_names(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<String>> {
     }
 }
 // ANCHOR_END: scan
+
+// ANCHOR: reassign-project
+#[derive(FlowerType)]
+pub struct Reassign {
+    pub project: String,
+    pub new_owner: String,
+}
+
+pub static REASSIGN: flower_sdk::SqlWrite<Reassign> = flower_sdk::SqlWrite::new(
+    "tasks.reassign",
+    "UPDATE tasks SET owner = :new_owner WHERE project = :project",
+    flower_sdk::SqlBudget::new(256, 1_048_576, 1_000_000),
+    128,
+);
+
+#[mutation(http)]
+pub fn reassign_tasks(
+    ctx: &mut MutationCtx<'_, '_>,
+    project: String,
+    new_owner: String,
+) -> Result<u32> {
+    REASSIGN.run(ctx, &Reassign { project, new_owner })
+}
+// ANCHOR_END: reassign-project
+
+// ANCHOR: remove-project-tasks
+#[derive(FlowerType)]
+pub struct ProjectFilter {
+    pub project: String,
+}
+
+pub static REMOVE: flower_sdk::SqlWrite<ProjectFilter> = flower_sdk::SqlWrite::new(
+    "tasks.remove",
+    "DELETE FROM tasks WHERE project = :project",
+    flower_sdk::SqlBudget::new(256, 1_048_576, 1_000_000),
+    128,
+);
+
+#[mutation(http)]
+pub fn remove_tasks(ctx: &mut MutationCtx<'_, '_>, project: String) -> Result<u32> {
+    REMOVE.run(ctx, &ProjectFilter { project })
+}
+// ANCHOR_END: remove-project-tasks
+
+#[mutation(http)]
+pub fn put_project(ctx: &mut MutationCtx<'_, '_>, id: String, project: Project) -> Result<()> {
+    Projects::set(ctx, &id, &project)
+}
+
+#[mutation(http)]
+pub fn put_task(ctx: &mut MutationCtx<'_, '_>, id: String, task: Task) -> Result<()> {
+    Tasks::set(ctx, &id, &task)
+}
+
+#[query]
+pub fn explain_reassign(ctx: &mut QueryCtx<'_, '_>) -> Result<flower_sdk::Value> {
+    REASSIGN.explain(ctx)
+}
+
+pub static APP: flower_sdk::App = flower_sdk::App::new(&[
+    &Projects,
+    &Tasks,
+    &RENAME_TASK,
+    &DUE_BETWEEN,
+    &PROJECT_NAMES,
+    &PUT_PROJECT,
+    &PUT_TASK,
+    &REASSIGN,
+    &REASSIGN_TASKS,
+    &EXPLAIN_REASSIGN,
+    &REMOVE,
+    &REMOVE_TASKS,
+]);

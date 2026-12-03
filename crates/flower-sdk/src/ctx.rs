@@ -6,8 +6,8 @@
 //! that enforcement.
 //!
 //! Keys are values: every keyed operation takes the key as a [`Value`]
-//! (typed handles take it typed) and renders the canonical text the host
-//! compares itself; raw `$raw/` namespaces take string keys verbatim.
+//! (typed handles take it typed). Structured and numeric operands cross the
+//! ABI in binary. Raw `$raw/` namespaces take string keys verbatim.
 //! Scan and range responses carry keys back as decoded [`Value`]s.
 //!
 //! Capability traits ([`ReadCtx`], [`MethodCtx`]) expose the same operations
@@ -66,8 +66,7 @@ pub struct RawPage {
     pub cursor: Option<String>,
 }
 
-/// Raw index range: prefix components and bounds are values, rendered to
-/// canonical text at the call, so the host compares bytes opaquely.
+/// Raw index range: the host encodes prefix components and bounds in storage order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeBounds {
     /// Leading prefix components, one per indexed field.
@@ -102,23 +101,32 @@ impl RangeBounds {
             reverse: false,
         }
     }
-}
 
-/// The text a host operation addresses `key` by in `collection`: its
-/// canonical JSON, or a raw `$raw/` namespace's verbatim string.
-fn key_arg(collection: CollectionRef<'_>, key: &Value) -> Result<Value> {
-    if collection.name.starts_with("$raw/") {
-        return match key {
-            Value::String(text) => Ok(Value::String(text.clone())),
-            _ => Err(fail(codes::TYPE_MISMATCH, "raw storage keys are strings")),
-        };
+    fn into_value(self) -> Value {
+        let mut spec = alloc::collections::BTreeMap::new();
+        spec.insert(String::from("prefix"), Value::Array(self.prefix));
+        // A missing member means unbounded. A present null is a value.
+        for (name, bound) in [
+            ("gt", self.gt),
+            ("gte", self.gte),
+            ("lt", self.lt),
+            ("lte", self.lte),
+        ] {
+            if let Some(value) = bound {
+                spec.insert(String::from(name), value);
+            }
+        }
+        spec.insert(String::from("limit"), Value::Number(self.limit as f64));
+        spec.insert(
+            String::from("after"),
+            match self.after {
+                Some(cursor) => Value::String(cursor),
+                None => Value::Null,
+            },
+        );
+        spec.insert(String::from("reverse"), Value::Bool(self.reverse));
+        Value::Object(spec)
     }
-    Ok(Value::String(key.canonical_json()?))
-}
-
-/// One bound or prefix component as the host compares it.
-fn component(value: Value) -> Result<Value> {
-    Ok(Value::String(value.canonical_json()?))
 }
 
 /// One retained row version, newest first as retained.
@@ -162,8 +170,7 @@ mod seal {
 /// Read capability: collections, indexes, derived values and time.
 #[allow(private_bounds)]
 pub trait ReadCtx: seal::Sealed {
-    /// Read one row by key, a value (a `$raw/` namespace takes its key
-    /// text verbatim).
+    /// Read one row from a declared collection using its typed key.
     fn get(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<Option<Value>>;
     /// Read one row from unkeyed raw string storage.
     fn raw_get(&mut self, collection: CollectionRef<'_>, key: &str) -> Result<Option<Value>>;
@@ -241,8 +248,22 @@ impl<'c, 'r> Ctx<'c, 'r> {
     }
 
     pub(crate) fn call(&mut self, op: HostOp, args: Value) -> Result<Value> {
-        let input = args.encode_binary()?;
-        let output = crate::abi::host_call(op, &input)?;
+        Self::call_encoded(op, &args.encode_binary()?)
+    }
+
+    fn call_key(
+        &mut self,
+        op: HostOp,
+        collection: CollectionRef<'_>,
+        key: &Value,
+        extra: &[&Value],
+    ) -> Result<Value> {
+        let input = crate::value::encode_key_call(collection.module, collection.name, key, extra)?;
+        Self::call_encoded(op, &input)
+    }
+
+    fn call_encoded(op: HostOp, input: &[u8]) -> Result<Value> {
+        let output = crate::abi::host_call(op, input)?;
         let response = Value::decode_binary(&output)?;
         crate::abi::decode_envelope(response)
     }
@@ -284,12 +305,7 @@ impl<'c, 'r> Ctx<'c, 'r> {
 
     /// Read one row by key.
     pub fn get(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<Option<Value>> {
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-        ]);
-        match self.call(HostOp::Get, args)? {
+        match self.call_key(HostOp::Get, collection, key, &[])? {
             Value::Null => Ok(None),
             value => Ok(Some(value)),
         }
@@ -366,38 +382,11 @@ impl<'c, 'r> Ctx<'c, 'r> {
         bounds: RangeBounds,
     ) -> Result<RawPage> {
         check_limit(bounds.limit)?;
-        let mut spec = alloc::collections::BTreeMap::new();
-        let mut prefix = Vec::with_capacity(bounds.prefix.len());
-        for value in bounds.prefix {
-            prefix.push(component(value)?);
-        }
-        spec.insert(String::from("prefix"), Value::Array(prefix));
-        for (name, bound) in [
-            ("gt", bounds.gt),
-            ("gte", bounds.gte),
-            ("lt", bounds.lt),
-            ("lte", bounds.lte),
-        ] {
-            let bound = match bound {
-                Some(value) => component(value)?,
-                None => Value::Null,
-            };
-            spec.insert(String::from(name), bound);
-        }
-        spec.insert(String::from("limit"), Value::Number(bounds.limit as f64));
-        spec.insert(
-            String::from("after"),
-            match bounds.after {
-                Some(cursor) => Value::String(cursor),
-                None => Value::Null,
-            },
-        );
-        spec.insert(String::from("reverse"), Value::Bool(bounds.reverse));
         let args = Value::Array(alloc::vec![
             Value::String(String::from(collection.module)),
             Value::String(String::from(collection.name)),
             Value::String(String::from(index)),
-            Value::Object(spec),
+            bounds.into_value(),
         ]);
         decode_page(self.call(HostOp::Range, args)?)
     }
@@ -423,13 +412,7 @@ impl<'c, 'r> Ctx<'c, 'r> {
 
     /// Upsert one row.
     pub fn set(&mut self, collection: CollectionRef<'_>, key: &Value, value: Value) -> Result<()> {
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-            value,
-        ]);
-        self.call(HostOp::Set, args)?;
+        self.call_key(HostOp::Set, collection, key, &[&value])?;
         Ok(())
     }
 
@@ -446,43 +429,21 @@ impl<'c, 'r> Ctx<'c, 'r> {
         value: Value,
         clear: &[&str],
     ) -> Result<()> {
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-            value,
-            Value::Array(
-                clear
-                    .iter()
-                    .map(|field| Value::String(String::from(*field)))
-                    .collect()
-            ),
-        ]);
-        self.call(HostOp::Set, args)?;
+        let fields = Value::Array(clear.iter().map(|field| Value::from(*field)).collect());
+        self.call_key(HostOp::Set, collection, key, &[&value, &fields])?;
         Ok(())
     }
 
     /// Delete one row.
     pub fn delete(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<()> {
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-        ]);
-        self.call(HostOp::Delete, args)?;
+        self.call_key(HostOp::Delete, collection, key, &[])?;
         Ok(())
     }
 
     /// Delete one row permanently: retention hooks skip it, and the
     /// deletes it cascades into.
     pub fn delete_permanently(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<()> {
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-            Value::Bool(true),
-        ]);
-        self.call(HostOp::Delete, args)?;
+        self.call_key(HostOp::Delete, collection, key, &[&Value::Bool(true)])?;
         Ok(())
     }
 
@@ -493,13 +454,7 @@ impl<'c, 'r> Ctx<'c, 'r> {
         key: &Value,
         expected: &Value,
     ) -> Result<bool> {
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-            expected.clone(),
-        ]);
-        match self.call(HostOp::DeleteIfMatch, args)? {
+        match self.call_key(HostOp::DeleteIfMatch, collection, key, &[expected])? {
             Value::Bool(matched) => Ok(matched),
             _ => Err(fail(codes::TYPE_MISMATCH, "delete_if_match not a boolean")),
         }
@@ -542,13 +497,12 @@ impl<'c, 'r> Ctx<'c, 'r> {
         limit: u32,
     ) -> Result<Vec<HistoryEntry>> {
         check_limit(limit)?;
-        let args = Value::Array(alloc::vec![
-            Value::String(String::from(collection.module)),
-            Value::String(String::from(collection.name)),
-            key_arg(collection, key)?,
-            Value::Number(limit as f64),
-        ]);
-        let response = self.call(HostOp::History, args)?;
+        let response = self.call_key(
+            HostOp::History,
+            collection,
+            key,
+            &[&Value::Number(limit as f64)],
+        )?;
         let items = match response {
             Value::Array(items) => items,
             _ => return Err(fail(codes::TYPE_MISMATCH, "history not an array")),
@@ -953,6 +907,52 @@ impl<'c, 'r> MutationCtx<'c, 'r> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_host_keys_retain_the_guest_value() {
+        let wire_key = |collection: &str, key: &Value| {
+            let bytes = crate::value::encode_key_call("", collection, key, &[]).unwrap();
+            let Value::Array(mut args) = Value::decode_binary(&bytes).unwrap() else {
+                panic!("call arguments must be an array")
+            };
+            args.pop().unwrap()
+        };
+        let adjacent = f64::from_bits(2.0_f64.to_bits() - 1);
+        for key in [
+            Value::Null,
+            Value::Number(adjacent),
+            Value::Array(alloc::vec![Value::from("zone"), Value::Number(-0.0)]),
+            Value::from("null"),
+            Value::from("[1,2]"),
+            Value::from("2\n\"é"),
+        ] {
+            let expected = key.encode_binary().unwrap();
+            assert_eq!(wire_key("rows", &key).encode_binary().unwrap(), expected);
+        }
+        let text = Value::from("2\n\"é");
+        assert_eq!(wire_key("$raw/data", &text), text);
+        assert!(crate::value::encode_key_call("", "$raw/data", &Value::Null, &[]).is_err());
+    }
+
+    #[test]
+    fn range_operands_keep_types_and_distinguish_null_from_an_absent_bound() {
+        let bounds = RangeBounds {
+            prefix: alloc::vec![Value::from("null"), Value::Null],
+            gt: Some(Value::Null),
+            lte: Some(Value::from("0")),
+            ..RangeBounds::limited(10)
+        };
+        let value = bounds.into_value();
+        let fields = value.as_object().unwrap();
+        assert_eq!(fields.get("gt"), Some(&Value::Null));
+        assert_eq!(fields.get("lte"), Some(&Value::from("0")));
+        assert!(!fields.contains_key("gte"));
+        assert!(!fields.contains_key("lt"));
+        assert_eq!(
+            fields["prefix"],
+            Value::Array(alloc::vec![Value::from("null"), Value::Null])
+        );
+    }
 
     #[test]
     fn limits_reject_zero_without_host_calls() {

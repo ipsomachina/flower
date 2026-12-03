@@ -3,7 +3,7 @@
 <p class="lede">Flower is a replicated database of source records and reactive derived values. You write the application logic in Rust, compile it to WebAssembly, deploy it into a cluster, and call it by name over HTTP.</p>
 <p>Explore Flower’s source and examples in the <a href="https://github.com/ipsomachina/flower">GitHub repository</a>. These docs cover the current implementation.</p>
 
-<p>These pages are for developers building applications on Flower: writing guest modules with <code>flower-sdk</code>, deploying them with <code>cargo flower</code>, calling them from any HTTP client or from Rust with <code>flower-client</code>, and running the native workers and clusters that serve them. Read them top to bottom the first time — the <a href="quickstart.html">quickstart</a>, then the concepts, then the guides — and come back to the reference.</p>
+<p>These pages are for developers building applications on Flower: writing guest modules with <code>flower-sdk</code>, deploying them with <code>cargo flower</code>, calling them over HTTP from Rust or <a href="guides/browser-client.html">TypeScript in a browser</a>, and running the native workers and clusters that serve them. Read them top to bottom the first time — the <a href="quickstart.html">quickstart</a>, then the concepts, then the guides — and come back to the reference.</p>
 
 <h2 id="the-shape-of-an-application">The shape of an application</h2>
 
@@ -76,6 +76,7 @@
   <li><strong>Atomic mutations.</strong> A mutation's writes, the index entries they imply and the derived values that must change with them are published together, or not at all.</li>
   <li><strong>Linearizable reads by default.</strong> A query declared <code>Linearizable</code> sees every write that completed before it began, whichever member serves it. Queries can opt into cheaper <a href="concepts/consistency.html">replica-local reads</a>, with or without a staleness bound.</li>
   <li><strong>Exactly-once effects for retried writes.</strong> A mutation sent again with the same request ID answers the original outcome instead of running twice — see <a href="concepts/retries.html">retries and receipts</a>.</li>
+  <li><strong>Coordinated recovery.</strong> With multi-group archiving enabled, an operator can restore the root catalog, transactions and partitions together on fresh members. See <a href="guides/backups.html#distributed">named points and intermediate targets</a> and <a href="guides/operations.html#recover-deployment">restarting after source loss</a>.</li>
   <li><strong>Isolation between modules.</strong> A module exports nothing unless it says so; another module can read only what it exports and can never write its collections directly.</li>
   <li><strong>Bounded guests.</strong> Every invocation runs under memory and stack limits and the deadline its method declares; a runaway guest fails its own call, never the process, and whether a call fits its budget does not depend on which member runs it.</li>
 </ul>
@@ -85,7 +86,7 @@
 <ul class="cards">
   <li><a href="quickstart.html"><strong>Quickstart</strong></a> — install <code>cargo flower</code>, write a to-do module, serve it on one node and call it with <code>curl</code>.</li>
   <li><a href="concepts/databases.html"><strong>Concepts</strong></a> — the data model, methods, derived values, consistency, retries, watches, time, queues, modules and transactions.</li>
-  <li><a href="guides/rust-client.html"><strong>Guides</strong></a> — calling Flower from Rust, authentication, cryptography, workers, deployments, backups, operations and testing.</li>
+  <li><a href="guides/rust-client.html"><strong>Guides</strong></a> — calling Flower from Rust or TypeScript, authentication, cryptography, workers, deployments, backups, operations and testing.</li>
   <li><a href="reference/http.html"><strong>Reference</strong></a> — the <a href="reference/http.html">HTTP API</a>, the <a href="reference/cli.html"><code>cargo flower</code> CLI</a>, the <a href="reference/sdk.html">SDK</a>, and <a href="reference/errors.html">error codes and limits</a>.</li>
 </ul>
 

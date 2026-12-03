@@ -6,7 +6,7 @@ extern crate alloc;
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, n, obj, s};
+use fixtures::{arr, hc, n, obj, s};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -102,7 +102,7 @@ fn field(args: &Value, name: &str) -> Value {
 
 fn key_of(args: &Value) -> Result<String, Failure> {
     match field(args, "key") {
-        Value::String(key) => Ok(k(&key)),
+        Value::String(key) => Ok(key),
         _ => Err(fail("TYPE_MISMATCH", "needs a key")),
     }
 }
@@ -176,12 +176,12 @@ fn runtime(evaluated: Arc<AtomicUsize>) -> Box<dyn flower_engine::runtime::Runti
                 (CallKind::Query, "report") => derived(host, "top", args),
                 // The parity of row `x` or of row `y`, as row `branch` says.
                 (CallKind::Derived, "choose") => {
-                    let row = if cell(host, &k("branch"))? == n(1.0) {
+                    let row = if cell(host, "branch")? == n(1.0) {
                         "x"
                     } else {
                         "y"
                     };
-                    match cell(host, &k(row))? {
+                    match cell(host, row)? {
                         Value::Number(v) => Ok(n(v % 2.0)),
                         _ => Ok(Value::Null),
                     }

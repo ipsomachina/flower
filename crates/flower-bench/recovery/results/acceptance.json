@@ -1,0 +1,1262 @@
+{
+  "tested_runtime": "348cc242bc710e19e677590ba3d0b05e37e13f44",
+  "benchmarked_runtime": "e70f046796badfc498dcca7f7ec4f1f138c167cc",
+  "two_independent_bases_local": [
+    {
+      "selector": "--before",
+      "deletion_index": 13,
+      "positions": {
+        "g0": 12,
+        "g1": 8,
+        "root": 12
+      },
+      "present": true,
+      "retry": [
+        83,
+        17
+      ],
+      "next": [
+        81,
+        19
+      ],
+      "document": {
+        "args": "document",
+        "input": {
+          "text": "original"
+        },
+        "key": "[\"document\",{\"text\":\"original\"}]"
+      },
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "balances_before_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_fresh": {
+        "bank0": 81,
+        "bank1": 19
+      },
+      "source_payment": {
+        "ok": true,
+        "value": [
+          83,
+          17
+        ],
+        "revision": 3,
+        "position": 11,
+        "revisions": {
+          "bank0": 3,
+          "bank1": 1
+        },
+        "positions": {
+          "g0": 11,
+          "g1": 7
+        },
+        "duplicate": false
+      },
+      "retry_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "fresh_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 4,
+          "position": 6,
+          "revisions": {
+            "bank0": 4,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      }
+    },
+    {
+      "selector": "--through",
+      "deletion_index": 13,
+      "positions": {
+        "g0": 13,
+        "g1": 8,
+        "root": 12
+      },
+      "present": false,
+      "retry": [
+        83,
+        17
+      ],
+      "next": [
+        81,
+        19
+      ],
+      "document": null,
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "balances_before_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_fresh": {
+        "bank0": 81,
+        "bank1": 19
+      },
+      "source_payment": {
+        "ok": true,
+        "value": [
+          83,
+          17
+        ],
+        "revision": 3,
+        "position": 11,
+        "revisions": {
+          "bank0": 3,
+          "bank1": 1
+        },
+        "positions": {
+          "g0": 11,
+          "g1": 7
+        },
+        "duplicate": false
+      },
+      "retry_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "fresh_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 5,
+          "position": 6,
+          "revisions": {
+            "bank0": 5,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      }
+    }
+  ],
+  "two_independent_bases_local_s3": [
+    {
+      "selector": "--before",
+      "deletion_index": 13,
+      "positions": {
+        "g0": 12,
+        "g1": 8,
+        "root": 12
+      },
+      "present": true,
+      "retry": [
+        83,
+        17
+      ],
+      "next": [
+        81,
+        19
+      ],
+      "document": {
+        "args": "document",
+        "input": {
+          "text": "original"
+        },
+        "key": "[\"document\",{\"text\":\"original\"}]"
+      },
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "balances_before_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_fresh": {
+        "bank0": 81,
+        "bank1": 19
+      },
+      "source_payment": {
+        "ok": true,
+        "value": [
+          83,
+          17
+        ],
+        "revision": 3,
+        "position": 11,
+        "revisions": {
+          "bank0": 3,
+          "bank1": 1
+        },
+        "positions": {
+          "g0": 11,
+          "g1": 7
+        },
+        "duplicate": false
+      },
+      "retry_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "fresh_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 4,
+          "position": 6,
+          "revisions": {
+            "bank0": 4,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      }
+    },
+    {
+      "selector": "--through",
+      "deletion_index": 13,
+      "positions": {
+        "g0": 13,
+        "g1": 8,
+        "root": 12
+      },
+      "present": false,
+      "retry": [
+        83,
+        17
+      ],
+      "next": [
+        81,
+        19
+      ],
+      "document": null,
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "balances_before_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_fresh": {
+        "bank0": 81,
+        "bank1": 19
+      },
+      "source_payment": {
+        "ok": true,
+        "value": [
+          83,
+          17
+        ],
+        "revision": 3,
+        "position": 11,
+        "revisions": {
+          "bank0": 3,
+          "bank1": 1
+        },
+        "positions": {
+          "g0": 11,
+          "g1": 7
+        },
+        "duplicate": false
+      },
+      "retry_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "fresh_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 5,
+          "position": 6,
+          "revisions": {
+            "bank0": 5,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      }
+    }
+  ],
+  "local_s3_with_periodic_collection": [
+    {
+      "selector": "--before",
+      "deletion_index": 13,
+      "positions": {
+        "g0": 12,
+        "g1": 9,
+        "root": 13
+      },
+      "collection_after_deletion": [
+        14
+      ],
+      "present": true,
+      "retry": [
+        83,
+        17
+      ],
+      "next": [
+        81,
+        19
+      ],
+      "document": {
+        "args": "document",
+        "input": {
+          "text": "original"
+        },
+        "key": "[\"document\",{\"text\":\"original\"}]"
+      },
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "balances_before_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_fresh": {
+        "bank0": 81,
+        "bank1": 19
+      },
+      "source_payment": {
+        "ok": true,
+        "value": [
+          83,
+          17
+        ],
+        "revision": 3,
+        "position": 11,
+        "revisions": {
+          "bank0": 3,
+          "bank1": 1
+        },
+        "positions": {
+          "g0": 11,
+          "g1": 7
+        },
+        "duplicate": false
+      },
+      "retry_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "fresh_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 4,
+          "position": 6,
+          "revisions": {
+            "bank0": 4,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      }
+    },
+    {
+      "selector": "--through",
+      "deletion_index": 13,
+      "positions": {
+        "g0": 13,
+        "g1": 9,
+        "root": 13
+      },
+      "collection_after_deletion": [
+        14
+      ],
+      "present": false,
+      "retry": [
+        83,
+        17
+      ],
+      "next": [
+        81,
+        19
+      ],
+      "document": null,
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "balances_before_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_retry": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "balances_after_fresh": {
+        "bank0": 81,
+        "bank1": 19
+      },
+      "source_payment": {
+        "ok": true,
+        "value": [
+          83,
+          17
+        ],
+        "revision": 3,
+        "position": 11,
+        "revisions": {
+          "bank0": 3,
+          "bank1": 1
+        },
+        "positions": {
+          "g0": 11,
+          "g1": 7
+        },
+        "duplicate": false
+      },
+      "retry_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "fresh_response": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 5,
+          "position": 6,
+          "revisions": {
+            "bank0": 5,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      }
+    }
+  ],
+  "point_and_replay_drill": {
+    "civil_time": {
+      "utc_ms": 1796184521679,
+      "resolved_positions": {
+        "g0": 13,
+        "g1": 8,
+        "root": 15
+      }
+    },
+    "named": {
+      "plan_seconds": 1.1347258749883622,
+      "verify_seconds": 0.9769358751364052,
+      "install_seconds": 13.22402545902878,
+      "bootstrap_seconds": 1.078182457946241,
+      "restore_to_first_transfer_seconds": 16.481072291964665,
+      "source_loss_to_first_transfer_seconds": 18.840521625010297,
+      "restored_balance": [
+        100,
+        0
+      ],
+      "sync_incarnations": {
+        "root": 16942191488480555289,
+        "g0": 3119133662542985281,
+        "g1": 8473465467602545161
+      },
+      "retained_bytes": 1590058
+    },
+    "before-delete": {
+      "plan_seconds": 1.5124461660161614,
+      "verify_seconds": 0.8536526248790324,
+      "install_seconds": 2.898189333966002,
+      "bootstrap_seconds": 1.2693402911536396,
+      "restore_to_first_transfer_seconds": 6.646084999898449,
+      "source_loss_to_first_transfer_seconds": 27.730278792092577,
+      "restored_balance": [
+        83,
+        17
+      ],
+      "sync_incarnations": {
+        "root": 591496038628720950,
+        "g0": 16814332032586145946,
+        "g1": 4718095322718284134
+      },
+      "retained_bytes": 1591091
+    },
+    "after-delete": {
+      "plan_seconds": 1.920010375091806,
+      "verify_seconds": 0.786971417022869,
+      "install_seconds": 2.894802541937679,
+      "bootstrap_seconds": 1.1849176660180092,
+      "restore_to_first_transfer_seconds": 6.894790375139564,
+      "source_loss_to_first_transfer_seconds": 37.14150658319704,
+      "restored_balance": [
+        83,
+        17
+      ],
+      "sync_incarnations": {
+        "root": 9147373656352957045,
+        "g0": 4094328819815285905,
+        "g1": 7953308143950552242
+      },
+      "retained_bytes": 1592124
+    },
+    "after-move": {
+      "plan_seconds": 1.3923245000187308,
+      "verify_seconds": 0.7291857078671455,
+      "install_seconds": 2.7820196251850575,
+      "bootstrap_seconds": 1.0515479168388993,
+      "restore_to_first_transfer_seconds": 6.006755332928151,
+      "source_loss_to_first_transfer_seconds": 45.30539662507363,
+      "restored_balance": [
+        83,
+        17
+      ],
+      "sync_incarnations": {
+        "root": 10633077743537631973,
+        "g0": 15993025312294669915,
+        "g1": 1054483911144623676
+      },
+      "retained_bytes": 1593131
+    }
+  },
+  "old_plan_compatibility": {
+    "read_old_plan": true,
+    "old_token": "9c1503394ca9658ef1b333374ff94742.00000000000000000001",
+    "positions": {
+      "root": 6
+    }
+  },
+  "cross_worktree_sql_join": {
+    "named_positions": {
+      "g0": 6,
+      "g1": 6,
+      "root": 12
+    },
+    "pitr_positions": {
+      "g0": 11,
+      "g1": 8,
+      "root": 12
+    },
+    "restored_join": [
+      [
+        {
+          "child": "a",
+          "name": "renamed",
+          "parent": "p1"
+        },
+        {
+          "child": "b",
+          "name": "renamed",
+          "parent": "p1"
+        },
+        {
+          "child": "c",
+          "name": "renamed",
+          "parent": "p2"
+        },
+        {
+          "child": "d",
+          "name": "p3",
+          "parent": "p3"
+        }
+      ],
+      [
+        {
+          "child": "a",
+          "name": null,
+          "parent": null
+        },
+        {
+          "child": "b",
+          "name": null,
+          "parent": null
+        },
+        {
+          "child": "c",
+          "name": null,
+          "parent": null
+        },
+        {
+          "child": "d",
+          "name": "p3",
+          "parent": "p3"
+        }
+      ]
+    ],
+    "source_batch": [
+      2,
+      2
+    ],
+    "retry_batch": [
+      2,
+      2
+    ],
+    "duplicate_after_restore": true,
+    "new_deletes": 2,
+    "reconnected_watches": 2,
+    "commits": {
+      "C4": "8b2f28a3edefb8798cfcd61a525cfdef96540f99",
+      "C5": "e3b3b7a8265631e9c3d36792937d1046930b863b",
+      "C6": "348cc242bc710e19e677590ba3d0b05e37e13f44",
+      "combined": "06444f478483b039b17eaddd0526ed95d2c8c85f"
+    }
+  },
+  "active_decision_and_move": {
+    "before-decision": {
+      "positions": {
+        "g0": 8,
+        "g1": 6,
+        "root": 12
+      },
+      "balances": [
+        100,
+        0
+      ],
+      "owner": [
+        "g1",
+        1
+      ]
+    },
+    "after-decision": {
+      "positions": {
+        "g0": 9,
+        "g1": 6,
+        "root": 12
+      },
+      "balances": [
+        83,
+        17
+      ],
+      "owner": [
+        "g1",
+        1
+      ]
+    },
+    "before-cutover": {
+      "positions": {
+        "g0": 17,
+        "g1": 8,
+        "root": 15
+      },
+      "balances": [
+        83,
+        17
+      ],
+      "owner": [
+        "g1",
+        1
+      ]
+    },
+    "after-cutover": {
+      "positions": {
+        "g0": 17,
+        "g1": 8,
+        "root": 16
+      },
+      "balances": [
+        83,
+        17
+      ],
+      "owner": [
+        "g0",
+        2
+      ]
+    }
+  },
+  "periodic_collection": [
+    {
+      "timelines": {
+        "root": [
+          {
+            "index": 13,
+            "kind": "collect",
+            "operation_hash": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+          }
+        ],
+        "g0": [
+          {
+            "index": 8,
+            "kind": "begin",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 9,
+            "kind": "prepare",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 10,
+            "kind": "decide",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 11,
+            "kind": "finish",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 12,
+            "kind": "finished",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 14,
+            "kind": "collect",
+            "operation_hash": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+          }
+        ],
+        "g1": [
+          {
+            "index": 6,
+            "kind": "prepare",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 7,
+            "kind": "finish",
+            "operation_hash": "5c9fec75250e9ba5111eb2d418b9f2db8a07c1bafd52c0cab0ffd68d2e465c78"
+          },
+          {
+            "index": 9,
+            "kind": "collect",
+            "operation_hash": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+          }
+        ]
+      }
+    },
+    {
+      "case": "before-delete",
+      "positions": {
+        "g0": 12,
+        "g1": 9,
+        "root": 13
+      },
+      "before": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "document": {
+        "args": "document",
+        "input": {
+          "text": "original"
+        },
+        "key": "[\"document\",{\"text\":\"original\"}]"
+      },
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "duplicate": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "new": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 4,
+          "position": 6,
+          "revisions": {
+            "bank0": 4,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      },
+      "after": {
+        "bank0": 81,
+        "bank1": 19
+      }
+    },
+    {
+      "case": "through-delete",
+      "positions": {
+        "g0": 13,
+        "g1": 9,
+        "root": 13
+      },
+      "before": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "document": null,
+      "audit": {
+        "args": "audit",
+        "input": {
+          "text": "legitimate"
+        },
+        "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+      },
+      "duplicate": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": true
+        }
+      },
+      "new": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 5,
+          "position": 6,
+          "revisions": {
+            "bank0": 5,
+            "bank1": 3
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      },
+      "after": {
+        "bank0": 81,
+        "bank1": 19
+      }
+    },
+    {
+      "case": "before-decision",
+      "positions": {
+        "g0": 9,
+        "g1": 6,
+        "root": 12
+      },
+      "before": {
+        "bank0": 100,
+        "bank1": 0
+      },
+      "document": {
+        "args": "document",
+        "input": {
+          "text": "original"
+        },
+        "key": "[\"document\",{\"text\":\"original\"}]"
+      },
+      "audit": null,
+      "duplicate": null,
+      "new": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            98,
+            2
+          ],
+          "revision": 3,
+          "position": 6,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      },
+      "after": {
+        "bank0": 98,
+        "bank1": 2
+      }
+    },
+    {
+      "case": "through-decision",
+      "positions": {
+        "g0": 10,
+        "g1": 6,
+        "root": 12
+      },
+      "before": {
+        "bank0": 83,
+        "bank1": 17
+      },
+      "document": {
+        "args": "document",
+        "input": {
+          "text": "original"
+        },
+        "key": "[\"document\",{\"text\":\"original\"}]"
+      },
+      "audit": null,
+      "duplicate": null,
+      "new": {
+        "http_status": 200,
+        "body": {
+          "ok": true,
+          "value": [
+            81,
+            19
+          ],
+          "revision": 4,
+          "position": 6,
+          "revisions": {
+            "bank0": 4,
+            "bank1": 2
+          },
+          "positions": {
+            "g0": 6,
+            "g1": 4
+          },
+          "duplicate": false
+        }
+      },
+      "after": {
+        "bank0": 81,
+        "bank1": 19
+      }
+    }
+  ],
+  "warm_collector_and_mixed_rollout": {
+    "changed_old_view_blocks_tick": true,
+    "missing_old_view_blocks_tick": true,
+    "truncated_view": "detected",
+    "latest_fallback": 2,
+    "missing_publication": 2,
+    "independent_points_available": [
+      1,
+      3
+    ],
+    "warm_collector": {
+      "blocked": true,
+      "resumed_same_process": true
+    },
+    "mixed_rollout": {
+      "old_voter": 3,
+      "refused_generation": true,
+      "legacy_backup": true,
+      "upgraded_generation": true
+    }
+  },
+  "key_rotation_and_rpo_alarm": {
+    "selected_utc": "2026-12-02T04:12:47.395+00:00",
+    "positions": {
+      "root": 6
+    },
+    "rotation": {
+      "current": 2,
+      "group": "root",
+      "previous": 1
+    },
+    "reseal_passes": 2,
+    "resumed_member": 1,
+    "rpo_alarm": true
+  },
+  "disk_full_and_resume": {
+    "failure": "ENOSPC",
+    "published_on_failure": false,
+    "same_plan_resumed": true,
+    "confirmed_value": 21
+  },
+  "external_effects": {
+    "old_claim_refusal": "INVALID_VALUE",
+    "external_deliveries": {
+      "first@example.test": 1,
+      "later@example.test": 1
+    },
+    "restored_item_reused_external_key": true,
+    "timer_fired_once": true
+  },
+  "group_lifetimes": {
+    "before": [
+      "root"
+    ],
+    "active": [
+      "root",
+      "temporary"
+    ],
+    "removed": [
+      "root"
+    ],
+    "restored_active_value": 9,
+    "retired_catalog_identity_preserved": true
+  },
+  "ambiguous_native_receipts": {
+    "source_replies": [
+      [
+        97,
+        3
+      ],
+      [
+        94,
+        6
+      ]
+    ],
+    "publication_refused": true,
+    "certified_slots": 1
+  },
+  "fault_tests": [
+    "a_data_group_keeps_serving_during_a_catalog_quorum_outage",
+    "a_frozen_leader_is_replaced_and_never_answers_from_before",
+    "a_move_to_a_frozen_group_waits_until_its_operator_gives_up",
+    "a_move_waits_for_its_destination_to_mount_the_wrapping_key",
+    "a_transaction_across_groups_stays_whole_through_a_frozen_participant_and_a_killed_coordinator",
+    "acknowledged_writes_survive_killing_every_member_then_the_new_leader",
+    "every_member_killed_mid_copy_resumes_the_move_from_disk",
+    "graceful_process_stop_hands_off_and_preserves_acknowledged_writes",
+    "members_speak_tls_on_both_ports_through_forwarding_and_a_leader_kill"
+  ],
+  "installer_regressions_and_rejoin": [
+    "deployment::tests::install_child",
+    "deployment::tests::retries_do_not_publish_a_damaged_staging_image_or_confirm_a_missing_root",
+    "deployment::tests::install_resumes_only_its_own_staging_and_keeps_voter_subsets",
+    "deployment::tests::killed_install_resumes_at_every_publication_boundary",
+    "replacement_deployment_quorums_exclude_other_restores_then_serve_after_a_member_returns"
+  ],
+  "unit_and_integration_suites": {
+    "backup_s3": {
+      "passed": 56,
+      "ignored": 0
+    },
+    "cluster": {
+      "passed": 320,
+      "ignored": 3
+    },
+    "operator": {
+      "passed": 34,
+      "ignored": 0
+    },
+    "historical_cli": {
+      "passed": 14,
+      "ignored": 0
+    },
+    "artifacts": {
+      "passed": 3,
+      "ignored": 0
+    },
+    "keys": {
+      "passed": 1,
+      "ignored": 0
+    }
+  }
+}

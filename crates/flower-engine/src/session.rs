@@ -14,6 +14,7 @@ use flower_sdk::error::codes;
 use flower_sdk::{Failure, Principal, fail};
 
 use crate::error::HostResult;
+use crate::storage::SQL_ENTRY_OVERHEAD;
 use crate::storage::codec::OutcomeTime;
 
 /// A staged target one module's derived values evaluate under, for a
@@ -71,6 +72,51 @@ pub enum StagedOp {
 /// A staged index entry's identity: index ID, components, primary key.
 pub type IndexKey = (u32, Vec<Vec<u8>>, Vec<u8>);
 
+/// Displaced values indexed by position among the statement's operations of
+/// one kind. A fresh key needs removal on rollback but no saved value.
+#[derive(Default)]
+struct Displaced<T> {
+    count: usize,
+    entries: Vec<(usize, T)>,
+}
+
+impl<T> Displaced<T> {
+    fn remember(&mut self, previous: Option<T>) {
+        if let Some(value) = previous {
+            self.entries.push((self.count, value));
+        }
+        self.count += 1;
+    }
+
+    fn restore(&mut self) -> Option<T> {
+        self.count -= 1;
+        self.entries
+            .pop_if(|(position, _)| *position == self.count)
+            .map(|(_, value)| value)
+    }
+}
+
+/// Initially empty overlays need no saved values. Rollback removes every
+/// key touched by the statement, including keys written more than once.
+pub(crate) struct WriteUndo {
+    records: Option<Displaced<Option<Vec<u8>>>>,
+    indexes: Option<Displaced<bool>>,
+}
+
+impl WriteUndo {
+    pub(crate) fn record(&mut self, previous: Option<Option<Vec<u8>>>) {
+        if let Some(records) = &mut self.records {
+            records.remember(previous);
+        }
+    }
+
+    pub(crate) fn index(&mut self, previous: Option<bool>) {
+        if let Some(indexes) = &mut self.indexes {
+            indexes.remember(previous);
+        }
+    }
+}
+
 /// A drained staged derived outcome: full `derived` key, encoded
 /// outcome and observed edges (`None` keeps the committed edges).
 pub type StagedOutcome = (Vec<u8>, Vec<u8>, Option<Vec<Vec<u8>>>);
@@ -88,6 +134,18 @@ pub struct Deletion {
     /// A permanent delete: no retention, and its cascades none either.
     pub permanent: bool,
 }
+
+/// Deletion event with SQL origin flags packed into the event's padding.
+#[derive(Clone, Debug)]
+struct StagedDeletion {
+    collection: u32,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    permanent: bool,
+    bounded: bool,
+    has_bounded_prefix: bool,
+}
+const _: () = assert!(size_of::<StagedDeletion>() == size_of::<Deletion>());
 
 /// One fired trigger change: collection, key and the after-image that fired.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -116,27 +174,26 @@ struct StagedDerived {
     basis: usize,
 }
 
-/// The state one derived key had before a change inside a savepoint:
-/// rollback restores it exactly, whatever order later changes ran in.
+/// State that cannot be restored by truncating the staged journals.
 #[derive(Clone, Debug)]
-struct DerivedUndo {
-    /// Full `derived` key bytes.
-    key: Vec<u8>,
-    /// The staged outcome, if any.
-    staged: Option<StagedDerived>,
-    /// Whether an eviction was staged.
-    dropped: bool,
+enum MetadataUndo {
+    Derived {
+        key: Vec<u8>,
+        staged: Option<StagedDerived>,
+        dropped: bool,
+    },
+    /// A nested settle may process writes staged before its savepoint.
+    Settlement { settled: usize, retained: usize },
 }
 
-/// A savepoint: journal lengths to truncate back to plus the derived
-/// undo position. Dependency scopes are deliberately not part of
-/// savepoints: reads from failed branches remain dependencies.
+/// A savepoint records journal lengths and the metadata undo position.
+/// Reads from failed branches remain dependencies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Savepoint {
     /// Journal length.
     journal: usize,
-    /// Derived undo-log length.
-    derived_undo: usize,
+    /// Metadata undo-log length.
+    metadata_undo: usize,
     /// Staged receipt count.
     receipts: usize,
     /// Fired-change count.
@@ -156,12 +213,12 @@ pub struct Staged {
     index: BTreeMap<IndexKey, bool>,
     derived: BTreeMap<Vec<u8>, StagedDerived>,
     drops: BTreeSet<Vec<u8>>,
-    derived_undo: Vec<DerivedUndo>,
+    metadata_undo: Vec<MetadataUndo>,
     open_savepoints: usize,
     receipts: Vec<(Vec<u8>, Vec<u8>)>,
     fired: Vec<FiredChange>,
     settled: usize,
-    deletions: Vec<Deletion>,
+    deletions: Vec<StagedDeletion>,
     retained: usize,
 }
 
@@ -174,12 +231,22 @@ impl Staged {
 
     /// Stage a record write; `None` deletes.
     pub fn stage_record(&mut self, collection: u32, key: Vec<u8>, value: Option<Vec<u8>>) {
+        self.replace_record(collection, key, value);
+    }
+
+    /// Return the displaced staged entry by move for statement-local rollback.
+    pub(crate) fn replace_record(
+        &mut self,
+        collection: u32,
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    ) -> Option<Option<Vec<u8>>> {
         self.journal.push(StagedOp::Record {
             collection,
             key: key.clone(),
             value: value.clone(),
         });
-        self.records.insert((collection, key), value);
+        self.records.insert((collection, key), value)
     }
 
     /// Look up a staged record write.
@@ -221,7 +288,7 @@ impl Staged {
             used = used
                 .saturating_add(key.len())
                 .saturating_add(value.as_ref().map_or(0, Vec::len))
-                .saturating_add(128);
+                .saturating_add(SQL_ENTRY_OVERHEAD);
             if rows.len() >= limit || used > bytes {
                 return None;
             }
@@ -238,13 +305,23 @@ impl Staged {
         primary: Vec<u8>,
         present: bool,
     ) {
+        self.replace_index(index, components, primary, present);
+    }
+
+    pub(crate) fn replace_index(
+        &mut self,
+        index: u32,
+        components: Vec<Vec<u8>>,
+        primary: Vec<u8>,
+        present: bool,
+    ) -> Option<bool> {
         self.journal.push(StagedOp::Index {
             index,
             components: components.clone(),
             primary: primary.clone(),
             present,
         });
-        self.index.insert((index, components, primary), present);
+        self.index.insert((index, components, primary), present)
     }
 
     /// Iterate staged index entries of one index below a component prefix.
@@ -267,6 +344,28 @@ impl Staged {
             .collect()
     }
 
+    pub(crate) fn index_entries_with_prefix<'a>(
+        &'a self,
+        index: u32,
+        prefix: &'a [Vec<u8>],
+    ) -> impl Iterator<Item = (&'a Vec<Vec<u8>>, &'a Vec<u8>, bool)> + 'a {
+        self.index
+            .range((index, prefix.to_vec(), Vec::new())..)
+            .take_while(move |((id, parts, _), _)| *id == index && parts.starts_with(prefix))
+            .map(|((_, parts, key), present)| (parts, key, *present))
+    }
+
+    pub(crate) fn record_keys_with_prefix<'a>(
+        &'a self,
+        collection: u32,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = (&'a Vec<u8>, bool)> + 'a {
+        self.records
+            .range((collection, prefix.to_vec())..)
+            .take_while(move |((id, key), _)| *id == collection && key.starts_with(prefix))
+            .map(|((_, key), value)| (key, value.is_some()))
+    }
+
     /// Complete index equality bucket, bounded before cloning primary keys.
     pub(crate) fn bounded_index_keys(
         &self,
@@ -283,7 +382,9 @@ impl Staged {
             if *id != index || parts != components {
                 break;
             }
-            used = used.saturating_add(key.len()).saturating_add(128);
+            used = used
+                .saturating_add(key.len())
+                .saturating_add(SQL_ENTRY_OVERHEAD);
             if rows.len() >= limit || used > bytes {
                 return None;
             }
@@ -340,7 +441,25 @@ impl Staged {
 
     /// Record one successful deletion for its retention hooks.
     pub fn record_deletion(&mut self, deletion: Deletion) {
-        self.deletions.push(deletion);
+        self.record_deletion_origin(deletion, false);
+    }
+
+    pub(crate) fn record_deletion_origin(&mut self, deletion: Deletion, bounded: bool) {
+        let Deletion {
+            collection,
+            key,
+            value,
+            permanent,
+        } = deletion;
+        let has_bounded_prefix = bounded || self.has_bounded_deletion();
+        self.deletions.push(StagedDeletion {
+            collection,
+            key,
+            value,
+            permanent,
+            bounded,
+            has_bounded_prefix,
+        });
     }
 
     /// Whether a staged deletion of this row was permanent.
@@ -348,14 +467,36 @@ impl Staged {
         self.deletions
             .iter()
             .rev()
-            .find(|deletion| deletion.collection == collection && deletion.key == key)
-            .is_some_and(|deletion| deletion.permanent)
+            .find(|row| row.collection == collection && row.key == key)
+            .is_some_and(|row| row.permanent)
+    }
+
+    pub(crate) fn has_bounded_deletion(&self) -> bool {
+        self.deletions
+            .last()
+            .is_some_and(|row| row.has_bounded_prefix)
+    }
+
+    /// Events after a round-local cursor. Savepoint truncation precedes the
+    /// commit rounds: the replicated outcome sees only surviving removals.
+    pub(crate) fn deletion_flags(&self, from: usize) -> impl Iterator<Item = (u32, &[u8], bool)> {
+        self.deletions[from..]
+            .iter()
+            .map(|row| (row.collection, row.key.as_slice(), row.bounded))
     }
 
     /// Deletions not yet handed to their retention hooks, marking them
     /// handed.
     pub fn take_deletions(&mut self) -> Vec<Deletion> {
-        let fresh = self.deletions[self.retained..].to_vec();
+        let fresh = self.deletions[self.retained..]
+            .iter()
+            .map(|row| Deletion {
+                collection: row.collection,
+                key: row.key.clone(),
+                value: row.value.clone(),
+                permanent: row.permanent,
+            })
+            .collect();
         self.retained = self.deletions.len();
         fresh
     }
@@ -366,7 +507,7 @@ impl Staged {
         if self.open_savepoints == 0 {
             return;
         }
-        self.derived_undo.push(DerivedUndo {
+        self.metadata_undo.push(MetadataUndo::Derived {
             key: key.to_vec(),
             staged: self.derived.get(key).cloned(),
             dropped: self.drops.contains(key),
@@ -510,7 +651,7 @@ impl Staged {
         self.open_savepoints += 1;
         Savepoint {
             journal: self.journal.len(),
-            derived_undo: self.derived_undo.len(),
+            metadata_undo: self.metadata_undo.len(),
             receipts: self.receipts.len(),
             fired: self.fired.len(),
             deletions: self.deletions.len(),
@@ -522,13 +663,18 @@ impl Staged {
     fn release(&mut self) {
         self.open_savepoints = self.open_savepoints.saturating_sub(1);
         if self.open_savepoints == 0 {
-            self.derived_undo.clear();
+            self.metadata_undo.clear();
         }
     }
 
     fn truncate(&mut self, point: &Savepoint) {
+        // A callback can reject pending work without writing a record or
+        // index. Its metadata still rolls back, while the overlay is intact.
+        if self.journal.len() == point.journal {
+            self.truncate_metadata(point);
+            return;
+        }
         self.journal.truncate(point.journal);
-        self.settled = self.settled.min(point.journal);
         self.records.clear();
         self.index.clear();
         for op in &self.journal {
@@ -552,24 +698,87 @@ impl Staged {
                 }
             }
         }
-        // Undo newest first, so every derived key ends in the state it
-        // had when the savepoint opened.
-        while self.derived_undo.len() > point.derived_undo {
-            let Some(undo) = self.derived_undo.pop() else {
-                break;
-            };
-            match undo.staged {
-                Some(staged) => {
-                    self.derived.insert(undo.key.clone(), staged);
+        self.truncate_metadata(point);
+    }
+
+    pub(crate) fn write_undo(&self) -> WriteUndo {
+        WriteUndo {
+            records: (!self.records.is_empty()).then(Displaced::default),
+            indexes: (!self.index.is_empty()).then(Displaced::default),
+        }
+    }
+
+    // Restore only the statement's entries. The enclosing mutation may
+    // already contain an arbitrarily large journal.
+    fn truncate_statement(&mut self, point: &Savepoint, mut undo: WriteUndo) {
+        for op in self.journal.drain(point.journal..).rev() {
+            match op {
+                StagedOp::Record {
+                    collection, key, ..
+                } => {
+                    let slot = (collection, key);
+                    if let Some(previous) = undo.records.as_mut().and_then(Displaced::restore) {
+                        self.records.insert(slot, previous);
+                    } else {
+                        self.records.remove(&slot);
+                    }
                 }
-                None => {
-                    self.derived.remove(&undo.key);
+                StagedOp::Index {
+                    index,
+                    components,
+                    primary,
+                    ..
+                } => {
+                    let slot = (index, components, primary);
+                    if let Some(previous) = undo.indexes.as_mut().and_then(Displaced::restore) {
+                        self.index.insert(slot, previous);
+                    } else {
+                        self.index.remove(&slot);
+                    }
                 }
             }
-            if undo.dropped {
-                self.drops.insert(undo.key);
-            } else {
-                self.drops.remove(&undo.key);
+        }
+        debug_assert!(
+            undo.records
+                .is_none_or(|log| log.count == 0 && log.entries.is_empty())
+                && undo
+                    .indexes
+                    .is_none_or(|log| log.count == 0 && log.entries.is_empty())
+        );
+        self.truncate_metadata(point);
+    }
+
+    fn truncate_metadata(&mut self, point: &Savepoint) {
+        self.settled = self.settled.min(point.journal);
+        // Undo newest first, including settlement inside a nested call.
+        while self.metadata_undo.len() > point.metadata_undo {
+            let Some(undo) = self.metadata_undo.pop() else {
+                break;
+            };
+            match undo {
+                MetadataUndo::Derived {
+                    key,
+                    staged,
+                    dropped,
+                } => {
+                    match staged {
+                        Some(staged) => {
+                            self.derived.insert(key.clone(), staged);
+                        }
+                        None => {
+                            self.derived.remove(&key);
+                        }
+                    }
+                    if dropped {
+                        self.drops.insert(key);
+                    } else {
+                        self.drops.remove(&key);
+                    }
+                }
+                MetadataUndo::Settlement { settled, retained } => {
+                    self.settled = settled;
+                    self.retained = retained;
+                }
             }
         }
         self.receipts.truncate(point.receipts);
@@ -639,8 +848,20 @@ impl Timing {
     }
 }
 
+/// Runtime proof required by the SQL page surface. Ordinary queries and
+/// watches continue to use explicitly declared clock transitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageProof {
+    Ordinary,
+    Live,
+    Export,
+}
+
 /// One guest invocation's session.
 pub struct Invocation {
+    pub(crate) page_proof: PageProof,
+    pub(crate) page_request: Option<crate::pagination::SqlPageRequest>,
+    pub(crate) page_result: Option<crate::error::HostResult<crate::pagination::SqlPage>>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -667,6 +888,8 @@ pub struct Invocation {
     pub budget: crate::runtime::wasm::Budget,
     poisoned: Option<Failure>,
     time_polled: bool,
+    /// Retained even for a failed page whose projected result has no certificate.
+    pub(crate) read_managed_keys: bool,
     /// Whether anything it read named no dependency
     /// ([`Invocation::record_volatile`]).
     volatile: bool,
@@ -696,6 +919,9 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
+            page_proof: PageProof::Ordinary,
+            page_request: None,
+            page_result: None,
             module,
             db,
             kind,
@@ -712,6 +938,7 @@ impl Invocation {
             budget: crate::runtime::wasm::Budget::default(),
             poisoned: None,
             time_polled: false,
+            read_managed_keys: false,
             volatile: false,
             writable: true,
             ephemeral: false,
@@ -832,6 +1059,16 @@ impl Invocation {
         self.savepoints.push(point);
     }
 
+    /// Keep a settlement's cursor changes with its callback effects. A
+    /// successful nested settle may still be rolled back by an outer call.
+    pub(crate) fn push_settlement_savepoint(&mut self) {
+        self.push_savepoint();
+        self.staged.metadata_undo.push(MetadataUndo::Settlement {
+            settled: self.staged.settled,
+            retained: self.staged.retained,
+        });
+    }
+
     /// Pop a savepoint, rolling staged writes and derived changes back
     /// exactly when `rollback` is set. Dependencies always stay: reads
     /// from failed branches remain.
@@ -842,6 +1079,17 @@ impl Invocation {
             } else {
                 self.staged.release();
             }
+        }
+    }
+
+    /// Close a bounded statement's savepoint without replaying the enclosing
+    /// mutation's entire journal. Fuel and read dependencies remain consumed.
+    pub(crate) fn finish_write_statement(&mut self, rollback: bool, undo: WriteUndo) {
+        let point = self.savepoints.pop().expect("SQL statement savepoint");
+        if rollback {
+            self.staged.truncate_statement(&point, undo);
+        } else {
+            self.staged.release();
         }
     }
 
@@ -982,6 +1230,7 @@ impl Invocation {
     /// Record resolving a managed key: a certificate of this scope, and
     /// a derived outcome it computes, depend on the key catalog.
     pub fn record_keys(&mut self) {
+        self.read_managed_keys = true;
         self.record_dep(crate::certificate::keys_dep());
     }
 
@@ -1045,6 +1294,67 @@ mod tests {
         let (mut deps, _) = session.pop_scope();
         deps.sort();
         assert_eq!(deps, vec![b"dep-a".to_vec(), b"dep-b".to_vec()]);
+    }
+
+    #[test]
+    fn statement_rollback_restores_overwritten_entries_in_place() {
+        let mut session = invocation();
+        for n in 0u8..32 {
+            session.staged.stage_record(8, vec![n], Some(vec![n; 8192]));
+        }
+        let locations = |staged: &Staged| {
+            (0u8..32)
+                .map(|n| staged.records[&(8, vec![n])].as_ref().unwrap().as_ptr())
+                .collect::<Vec<_>>()
+        };
+        let before = locations(&session.staged);
+        session.staged.stage_record(1, vec![1], None);
+        let parts = vec![vec![2]];
+        session.staged.stage_index(2, parts.clone(), vec![1], false);
+        let original_len = session.staged.journal.len();
+        session.push_settlement_savepoint();
+        session.staged.set_settled(original_len);
+        session.pop_savepoint(true);
+        assert_eq!(session.staged.settled(), 0);
+        assert_eq!(locations(&session.staged), before);
+
+        session.push_savepoint();
+        let mut undo = session.staged.write_undo();
+        // Fresh keys in nonempty maps must leave both undo buffers unallocated.
+        for key in [2, 3] {
+            undo.record(session.staged.replace_record(1, vec![key], None));
+            undo.index(
+                session
+                    .staged
+                    .replace_index(2, parts.clone(), vec![key], false),
+            );
+        }
+        assert_eq!(undo.records.as_ref().unwrap().entries.capacity(), 0);
+        assert_eq!(undo.indexes.as_ref().unwrap().entries.capacity(), 0);
+        // Interleave sparse positions, original tombstones and repeated keys.
+        // Leave a fresh operation at the end of one stream only.
+        for key in [1, 4, 2, 1, 5] {
+            undo.record(session.staged.replace_record(1, vec![key], Some(vec![9])));
+            undo.index(
+                session
+                    .staged
+                    .replace_index(2, parts.clone(), vec![key], true),
+            );
+        }
+        undo.record(session.staged.replace_record(1, vec![6], None));
+        assert_eq!(undo.records.as_ref().unwrap().entries.len(), 3);
+        assert_eq!(undo.indexes.as_ref().unwrap().entries.len(), 3);
+        session.finish_write_statement(true, undo);
+        assert_eq!(locations(&session.staged), before);
+        assert_eq!(session.staged.journal.len(), original_len);
+        assert_eq!(session.staged.staged_record(1, &[1]), Some(None));
+        for key in 2..=6 {
+            assert_eq!(session.staged.staged_record(1, &[key]), None);
+        }
+        assert_eq!(
+            session.staged.staged_index_prefix(2, &parts),
+            [(parts, vec![1], false)]
+        );
     }
 
     #[test]

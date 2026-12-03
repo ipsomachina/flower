@@ -1,12 +1,18 @@
 //! Runtime-independent wire contracts shared by clients and servers.
 //! Additive fields are allowed; versions and required fields are validated.
 pub mod json;
+pub mod pagination;
 pub mod request;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
+/// Stored value contract carried by sync batches and engine snapshots.
+/// Version 8 adds counted pages to the index_entries table.
+pub const VALUE_FORMAT: u8 = 8;
+/// Framing of the group's sync snapshot, which contains per-database snapshots.
+pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -15,6 +21,7 @@ pub const CAPABILITIES: &[&str] = &[
     "scoped_commands",
     "watch_history",
     "sync_since",
+    "sql_pagination",
 ];
 pub const ACK_LIMIT: u64 = 256;
 
@@ -25,6 +32,7 @@ pub enum Capability {
     ScopedCommands,
     WatchHistory,
     SyncSince,
+    SqlPagination,
 }
 impl Capability {
     pub const fn as_str(self) -> &'static str {
@@ -33,6 +41,7 @@ impl Capability {
             Self::ScopedCommands => "scoped_commands",
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
+            Self::SqlPagination => "sql_pagination",
         }
     }
     pub const ALL: &'static [Self] = &[
@@ -40,6 +49,7 @@ impl Capability {
         Self::ScopedCommands,
         Self::WatchHistory,
         Self::SyncSince,
+        Self::SqlPagination,
     ];
 }
 
@@ -94,6 +104,9 @@ pub struct CallEnvelope {
     pub positions: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default)]
     pub duplicate: bool,
+    /// A failed mutation's own outcome was durably recorded. Absent on older peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt_recorded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_token: Option<ReadToken>,
 }
@@ -110,6 +123,11 @@ impl CallEnvelope {
         }
         if write && (self.revision.is_none() || self.position.is_none()) {
             return Err("write outcome has no ordering metadata".into());
+        }
+        if self.receipt_recorded
+            && (!write || self.ok || (self.position == Some(0) && !self.duplicate))
+        {
+            return Err("invalid recorded refusal".into());
         }
         if let Some(token) = &self.read_token {
             token.validate()?;
@@ -260,6 +278,16 @@ impl Problem {
             details: json.get("details").cloned(),
             retry_after_ms: retry_after_ms.or_else(|| json["retry_after_ms"].as_u64()),
         };
+        let recorded_refusal = decided
+            && json["receipt_recorded"] == true
+            && json["revision"].as_u64().is_some()
+            && json["position"]
+                .as_u64()
+                .is_some_and(|p| p > 0 || json["duplicate"] == true);
+        if problem.code == "overloaded" && !recorded_refusal {
+            problem.origin = Origin::Admission;
+            problem.execution = Execution::NotStarted;
+        }
         if let Some(value) = json.get("problem")
             && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
             && explicit.validate().is_ok()
@@ -267,10 +295,6 @@ impl Problem {
         {
             problem = explicit;
             problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
-        }
-        if problem.code == "overloaded" {
-            problem.origin = Origin::Admission;
-            problem.execution = Execution::NotStarted;
         }
         problem
     }
@@ -298,8 +322,11 @@ pub struct SyncSnapshot {
 }
 impl<W> SyncBatch<W> {
     pub fn validate(&self, position: u64) -> Result<(), String> {
-        if self.version != VERSION {
-            return Err(format!("unsupported sync version {}", self.version));
+        if self.version != u32::from(VALUE_FORMAT) {
+            return Err(format!(
+                "unsupported sync value format {}, expected {VALUE_FORMAT}",
+                self.version
+            ));
         }
         if self.since != position || self.current < self.since {
             return Err("sync coverage does not continue local position".into());

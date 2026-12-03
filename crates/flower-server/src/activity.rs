@@ -18,7 +18,7 @@
 //! evicted. Never sum members' counts into cluster writes: each member
 //! applies each write. **Watches** are this member's live `/v1/watch`
 //! streams after their first snapshot: database, module, alias, when
-//! each started and last updated, its updates (snapshots sent, the
+//! each started and last updated, its updates (values sent, the
 //! first included) and revision. At most [`MAX_WATCHES`] are detailed;
 //! the rest count as omitted. Labels are cut to [`MAX_LABEL_BYTES`].
 //!
@@ -228,7 +228,7 @@ impl Activity {
     }
 
     /// Register a live watch at `revision`, its first snapshot sent.
-    /// The guard counts later snapshots and ends it on drop.
+    /// The guard counts later values and ends it on drop.
     pub(crate) fn watch(
         self: &Arc<Self>,
         db: &str,
@@ -374,7 +374,7 @@ pub(crate) struct WatchGuard {
 }
 
 impl WatchGuard {
-    /// The watch sent a snapshot at `revision`.
+    /// The watch sent a value at `revision`.
     pub(crate) fn update(&self, revision: u64) {
         self.activity.updates.fetch_add(1, Ordering::Relaxed);
         self.watched.updates.fetch_add(1, Ordering::Relaxed);

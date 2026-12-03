@@ -1,12 +1,23 @@
 <h1>Quickstart</h1>
-<p class="lede">Build a to-do module in Rust, serve it on a one-node cluster, and call it over HTTP. Every command and output on this page was run against the current Flower code.</p>
+<p class="lede">Try the shared task list in two browser tabs, confirm a delivery offline, or build the task module in Rust and call it over HTTP.</p>
+
+<h2 id="compose-demo">Try the tasks demo with Docker Compose</h2>
+<p>With Docker, Compose v2 or newer and a modern browser, download <code>flower-tasks-demo.tar.gz</code> from a <a href="https://github.com/ipsomachina/flower/releases">release with the demo asset</a>. The archive includes the compiled task and delivery modules, a shared task list and an offline delivery screen built with the browser SDK. Docker selects the matching Linux image for Intel/AMD x86-64 or ARM64, including Apple Silicon.</p>
+<pre><code class="language-bash">tar -xzf flower-tasks-demo.tar.gz
+cd flower-tasks-demo
+docker compose up</code></pre>
+<p>Open <code>http://127.0.0.1:8080</code> in two tabs. When both say <strong>Live</strong>, add a task in one tab and check it off in the other. Press Ctrl-C to stop. Tasks persist when you restart. Edit the page in <code>public/</code>; the bundle’s README explains how to rebuild <code>module/src/lib.rs</code>.</p>
+<p>To try offline delivery, follow <strong>Tournées et livraisons hors ligne</strong> and select Alice. Wait for her confirmed route and the offline-ready message. Set that tab offline in the browser developer tools, mark the parcel delivered and reload. The page shows the saved route and the pending action. Open <code>/dispatch.html</code> in a second, online window, assign the parcel to Karim, then reconnect Alice. Her screen shows Flower’s refusal. Select Karim to complete the delivery with the current assignment.</p>
+<p>In a source checkout that includes the joined-query and bounded-write examples, follow the <a href="guides/browser-client.html#sql-contracts">browser SQL exercise</a> to watch joined tasks and submit a bulk change. For operators, the <a href="guides/backups.html">backup and restore guide</a> covers recovery. If your checkout includes multi-group recovery, its exercise runs on a separate cluster.</p>
+
+<h2 id="build-it-yourself">Build it yourself in Rust</h2>
 
 <h2 id="prerequisites">Prerequisites</h2>
 
 <ul>
   <li><strong>Rust 1.96 or newer</strong> with the WebAssembly target: <code>rustup target add wasm32-unknown-unknown</code>.</li>
   <li><strong>A C compiler</strong>, for the zstd codec the server links. On Windows on ARM64, also install LLVM (<code>winget install LLVM.LLVM</code>) and put its <code>bin</code> directory on <code>PATH</code> before building: the TLS library's assembly needs <code>clang</code>.</li>
-  <li><strong>A checkout of the Flower repository.</strong> The crates are not published to crates.io; your guest depends on <code>flower-sdk</code> by path.</li>
+  <li><strong>A checkout of the Flower repository.</strong> The walkthrough below builds the CLI from source and uses its matching <code>flower-sdk</code> by path.</li>
 </ul>
 
 <h2 id="install">1. Install <code>cargo flower</code></h2>
@@ -150,18 +161,18 @@ revision=3 position=7 duplicate=false</code></pre>
 <p>Leave it running and, in another terminal, add a task and complete one. Each change that alters the query's result produces a new snapshot:</p>
 
 <pre><code class="language-sse">event: snapshot
-data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
+data: {"revision":3,"id":1,"history":{"group":"root","incarnation":"1"},"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":4,"id":3,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
+data: {"revision":4,"id":3,"history":{"group":"root","incarnation":"1"},"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
+data: {"revision":5,"id":4,"history":{"group":"root","incarnation":"1"},"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
 
 <p>Add <code>"deltas":true</code> to the body to receive JSON Patch events instead, whenever a patch is smaller than the value:</p>
 
 <pre><code class="language-sse">event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>
+data: {"revision":4,"id":3,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>
 
 <p>The engine knows which index range <code>open_tasks</code> read, so writes that cannot change its result never wake the watch. See <a href="concepts/watches.html">Watches</a>.</p>
 

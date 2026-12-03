@@ -91,6 +91,12 @@ impl Host<'_> {
                 format!("unknown derived `{name}`"),
             )));
         }
+        if self.session.page_proof == crate::session::PageProof::Export {
+            // The durable outcome format has no provenance for unreported
+            // clocks. Re-evaluate to distinguish current denial from an
+            // unprovable grant; even a guest that catches an error is marked.
+            self.session.record_volatile();
+        }
         self.check_derived_args(module, name, args)?;
         let definition = self.definition_id(module, name)?;
         let args_json = render(args).map_err(|_| {
@@ -102,6 +108,10 @@ impl Host<'_> {
             None
         } else if let Some(staged) = self.session.staged.staged_derived(&key) {
             Some(decode_outcome(staged)?)
+        } else if self.session.page_proof != crate::session::PageProof::Ordinary {
+            // A persisted outcome can predate host-observed clock reads.
+            // Re-evaluate on this page's snapshot; the overlay is ephemeral.
+            None
         } else {
             self.read
                 .get_derived(&self.session.db, definition, &args_json)?

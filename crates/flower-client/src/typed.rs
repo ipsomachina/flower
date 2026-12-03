@@ -71,6 +71,13 @@ pub fn value_json(value: &flower_sdk::Value) -> Result<serde_json::Value, Flower
     flower_protocol::json::to_json(value).map_err(FlowerError::Decode)
 }
 
+pub(crate) fn argument_json<A: FlowerType>(
+    args: &A,
+) -> Result<Box<serde_json::value::RawValue>, FlowerError> {
+    flower_protocol::json::argument_json(&args.encode().map_err(codec)?, Some(A::SCHEMA))
+        .map_err(FlowerError::Decode)
+}
+
 /// Decode JSON as an engine value through canonicalization.
 pub fn json_value(json: &serde_json::Value) -> Result<flower_sdk::Value, FlowerError> {
     flower_protocol::json::from_json(json).map_err(FlowerError::Decode)
@@ -91,8 +98,11 @@ impl FlowerClient {
         args: &A,
         options: &RequestOptions,
     ) -> Result<QueryResult<T>, FlowerError> {
-        let json = value_json(&args.encode().map_err(codec)?)?;
-        let result = self.query_value(db, module, name, &json, options).await?;
+        let value = args.encode().map_err(codec)?;
+        let json = flower_protocol::json::argument(&value, Some(A::SCHEMA));
+        let result = self
+            .query_with_args(db, module, name, &json, options)
+            .await?;
         let value = json_value(&result.value)?;
         Ok(QueryResult {
             value: T::decode(value).map_err(codec)?,
@@ -110,8 +120,11 @@ impl FlowerClient {
         args: &A,
         options: &MutationOptions,
     ) -> Result<MutationResult<T>, FlowerError> {
-        let json = value_json(&args.encode().map_err(codec)?)?;
-        let result = self.mutate_value(db, module, name, &json, options).await?;
+        let value = args.encode().map_err(codec)?;
+        let json = flower_protocol::json::argument(&value, Some(A::SCHEMA));
+        let result = self
+            .mutate_with_args(db, module, name, &json, options)
+            .await?;
         let value = json_value(&result.value)?;
         Ok(MutationResult {
             value: T::decode(value).map_err(codec)?,
@@ -268,7 +281,7 @@ impl<T: FlowerType> TypedWatch<T> {
     }
     /// Poll the next decoded value: `None` is a clean end.
     pub async fn next(&mut self) -> Option<Result<QueryResult<T>, FlowerError>> {
-        let item = self.inner.as_mut()?.next().await;
+        let item = self.inner.as_mut()?.next_with(Ok).await;
         let result = match item {
             None => {
                 self.inner = None;
@@ -343,7 +356,7 @@ impl<T: FlowerType> TypedSubscription<T> {
     }
     /// Poll the next decoded update: `None` ends the subscription.
     pub async fn next(&mut self) -> Option<Result<Update<T>, FlowerError>> {
-        let item = self.inner.as_mut()?.next().await;
+        let item = self.inner.as_mut()?.next_with(Ok).await;
         let update = match item {
             None => {
                 self.inner = None;
@@ -491,9 +504,12 @@ impl FlowerClient {
         args: &A,
         options: &WatchOptions,
     ) -> Result<TypedWatch<T>, FlowerError> {
-        let json = value_json(&args.encode().map_err(codec)?)?;
+        let json = argument_json(args)?;
         Ok(TypedWatch {
-            inner: Some(self.watch(db, module, name, &json, options).await?),
+            inner: Some(
+                self.watch_args(db, module, name, json.into(), options)
+                    .await?,
+            ),
             marker: PhantomData,
         })
     }
@@ -537,9 +553,9 @@ impl FlowerClient {
         args: &A,
         options: &SubscribeOptions,
     ) -> Result<TypedSubscription<T>, FlowerError> {
-        let json = value_json(&args.encode().map_err(codec)?)?;
+        let json = argument_json(args)?;
         Ok(TypedSubscription {
-            inner: Some(self.subscribe(db, module, name, &json, options)),
+            inner: Some(self.subscribe_args(db, module, name, json.into(), options)),
             marker: PhantomData,
         })
     }

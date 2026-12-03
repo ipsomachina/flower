@@ -295,6 +295,7 @@ async fn a_move_waits_for_a_prepared_transaction_and_fences_it_afterwards() {
             steps: vec![0],
         }],
         steps: vec![StepWire {
+            check_integer_input: false,
             index: 0,
             db: "acme".into(),
             module: "app".into(),
@@ -1474,4 +1475,100 @@ async fn keys_changed_after_the_copy_hold_the_cutover() {
     keys_moved(&hosts, &signature, &listed).await;
     assert_eq!(incr_routed(&hosts).await, 2.0);
     hosts.stop().await;
+}
+
+mod archived;
+
+/// The provisional destination has copied the data at the first cut; the
+/// second includes the catalog commit but no destination activation or source
+/// cleanup. Recovery must settle both copies to the authority at the cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archived_cutover_recovers_the_authority_on_both_sides_without_the_source() {
+    use archived::Archived;
+    let hosts = layout(stepped).await;
+    assert_eq!(incr_routed(&hosts).await, 1.0);
+    let r = hosts.leader_of("root").await;
+    let e = hosts.leader_of("east").await;
+    let w = hosts.leader_of("west").await;
+    let escrow = tempfile::tempdir().unwrap();
+    let mut root = Archived::take(escrow.path(), &r).await;
+    let mut east = Archived::take(escrow.path(), &e).await;
+    let mut west = Archived::take(escrow.path(), &w).await;
+    hosts
+        .any()
+        .move_partition("acme", "west", "restore-cutover")
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..200 {
+        if phase(&hosts).await == Some(MovePhase::Importing) {
+            break;
+        }
+        hosts.drive().await;
+    }
+    assert_eq!(phase(&hosts).await, Some(MovePhase::Importing));
+    let before_root = root.archive(&r).await;
+    let before_east = east.archive(&e).await;
+    let before_west = west.archive(&w).await;
+    for _ in 0..200 {
+        if phase(&hosts).await == Some(MovePhase::Activating) {
+            break;
+        }
+        hosts.drive().await;
+    }
+    assert_eq!(phase(&hosts).await, Some(MovePhase::Activating));
+    let after_root = root.archive(&r).await;
+    let after_east = east.archive(&e).await;
+    let after_west = west.archive(&w).await;
+    assert!(after_root > before_root);
+    drop((r, e, w));
+    hosts.stop().await;
+
+    for (name, target_root, target_east, target_west, owner, epoch) in [
+        (
+            "importing",
+            before_root,
+            before_east,
+            before_west,
+            "east",
+            1,
+        ),
+        ("activating", after_root, after_east, after_west, "west", 2),
+    ] {
+        let dir = escrow.path().join(name);
+        Archived::restore_all(
+            &dir,
+            &[
+                (&root, target_root),
+                (&east, target_east),
+                (&west, target_west),
+            ],
+        )
+        .await;
+        let catalog =
+            flower_engine::catalog::Catalog::read(&root.stored(&dir).begin_read().unwrap())
+                .unwrap();
+        let p = &catalog.partitions["acme"];
+        assert_eq!((&*p.owner, p.epoch), (owner, epoch));
+        assert!(p.movement.is_none());
+        let (yes, no) = if owner == "east" {
+            (&east, &west)
+        } else {
+            (&west, &east)
+        };
+        let db = yes.engine(&dir, b"acme");
+        assert_eq!(
+            Archived::count(&db, b"acme"),
+            flower_sdk::Value::Number(1.0)
+        );
+        assert_eq!(
+            flower_engine::placement::read(&db.store().begin_read().unwrap(), b"acme").unwrap(),
+            Some(Placement::Active { epoch })
+        );
+        assert!(!matches!(
+            flower_engine::placement::read(&no.stored(&dir).begin_read().unwrap(), b"acme")
+                .unwrap(),
+            Some(Placement::Active { .. })
+        ));
+    }
 }

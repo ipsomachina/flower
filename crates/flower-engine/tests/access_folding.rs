@@ -334,11 +334,10 @@ impl Fixture {
     }
 
     fn put(&mut self, who: &CallOptions, coll: &str, key: Value, value: Value) {
-        let key = String::from_utf8(flower_engine::json::render(&key).unwrap()).unwrap();
         self.mutate(
             who,
             "put",
-            obj(vec![("coll", s(coll)), ("key", s(&key)), ("value", value)]),
+            obj(vec![("coll", s(coll)), ("key", key), ("value", value)]),
         )
         .unwrap();
     }
@@ -359,17 +358,16 @@ fn callers() -> Vec<CallOptions> {
     ]
 }
 
-fn random_key(rng: &mut rand::rngs::StdRng) -> String {
+fn random_key(rng: &mut rand::rngs::StdRng) -> Value {
     // Keys of several lengths: records order by length first.
-    let key = match rng.random_range(0..3) {
+    match rng.random_range(0..3) {
         0 => s(&format!("k{}", rng.random_range(0..40))),
         1 => arr(vec![
             s(["a", "b"][rng.random_range(0..2)]),
             n(rng.random_range(0..9) as f64),
         ]),
         _ => n(rng.random_range(0..200) as f64),
-    };
-    String::from_utf8(flower_engine::json::render(&key).unwrap()).unwrap()
+    }
 }
 
 fn random_row(rng: &mut rand::rngs::StdRng, with_secret: bool) -> Value {
@@ -419,7 +417,7 @@ fn bucket_scans_answer_exactly_what_full_scans_answer() {
         ]);
         // Seed both alike, hidden fields included.
         let seed: Vec<Value> = (0..60)
-            .map(|_| arr(vec![s(&random_key(&mut rng)), random_row(&mut rng, true)]))
+            .map(|_| arr(vec![random_key(&mut rng), random_row(&mut rng, true)]))
             .collect();
         fixture
             .mutate(
@@ -462,7 +460,7 @@ fn bucket_scans_answer_exactly_what_full_scans_answer() {
                     } else {
                         random_row(&mut rng, false)
                     };
-                    arr(vec![s(&random_key(&mut rng)), value])
+                    arr(vec![random_key(&mut rng), value])
                 })
                 .collect();
             let limit = [1.0, 2.0, 5.0][rng.random_range(0..3)];
@@ -577,7 +575,10 @@ fn rules_about_the_caller_alone_cost_no_lookups() {
             obj(vec![
                 (
                     "writes",
-                    arr(vec![arr(vec![s(r#"["core","carol"]"#), Value::Null])]),
+                    arr(vec![arr(vec![
+                        arr(vec![s("core"), s("carol")]),
+                        Value::Null,
+                    ])]),
                 ),
                 ("colls", arr(vec![s("members")])),
                 ("limit", n(10.0)),
@@ -597,7 +598,7 @@ fn rules_about_the_caller_alone_cost_no_lookups() {
 fn put_args(key: &str, value: Value, clear: &[&str]) -> Value {
     obj(vec![
         ("coll", s("vault")),
-        ("key", s(&format!("\"{key}\""))),
+        ("key", s(key)),
         ("value", value),
         ("clear", arr(clear.iter().map(|name| s(name)).collect())),
     ])
@@ -614,14 +615,7 @@ fn clear_takes_the_right_to_change_and_leaks_nothing() {
     let bob = as_("bob", "user");
     let admin = as_("root", "admin");
     let get = |fixture: &Fixture, who: &CallOptions, key: &str| {
-        fixture.read(
-            who,
-            "get",
-            obj(vec![
-                ("coll", s("vault")),
-                ("key", s(&format!("\"{key}\""))),
-            ]),
-        )
+        fixture.read(who, "get", obj(vec![("coll", s("vault")), ("key", s(key))]))
     };
     // Ada's rows: one holding a token, one without; an admin adds audits.
     for (key, token) in [("full", true), ("empty", false)] {

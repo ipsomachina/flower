@@ -73,28 +73,16 @@ fn call(host: &mut dyn HostCall, op: HostOp, args: Vec<Value>) -> Result<Value, 
 }
 
 fn read(host: &mut dyn HostCall, key: &str) -> Result<Value, Failure> {
-    call(
-        host,
-        HostOp::Get,
-        vec![s(""), s("state"), s(&format!("\"{key}\""))],
-    )
+    call(host, HostOp::Get, vec![s(""), s("state"), s(key)])
 }
 
 fn write(host: &mut dyn HostCall, key: &str, value: Value) -> Result<(), Failure> {
-    call(
-        host,
-        HostOp::Set,
-        vec![s(""), s("state"), s(&format!("\"{key}\"")), value],
-    )?;
+    call(host, HostOp::Set, vec![s(""), s("state"), s(key), value])?;
     Ok(())
 }
 
 fn erase(host: &mut dyn HostCall, key: &str) -> Result<(), Failure> {
-    call(
-        host,
-        HostOp::Delete,
-        vec![s(""), s("state"), s(&format!("\"{key}\""))],
-    )?;
+    call(host, HostOp::Delete, vec![s(""), s("state"), s(key)])?;
     Ok(())
 }
 

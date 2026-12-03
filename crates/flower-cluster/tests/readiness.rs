@@ -156,7 +156,7 @@ async fn write_until(leader: Arc<Node>, stop: Arc<AtomicBool>, writer: u32) -> u
     let mut written = 0u64;
     while !stop.load(Ordering::Relaxed) {
         let args = obj(vec![
-            ("key", s(&format!("\"w{writer}-{}\"", written % 50))),
+            ("key", s(&format!("w{writer}-{}", written % 50))),
             ("title", s(&format!("update {written}"))),
         ]);
         leader
@@ -236,10 +236,7 @@ async fn a_member_that_cannot_apply_what_it_knows_committed_is_not_ready() {
     // commit index (the other follower makes the quorum).
     let stalled = follower.engine().clone().lock_owned().await;
     for index in 0..5 {
-        let args = obj(vec![
-            ("key", s(&format!("\"k{index}\""))),
-            ("title", s("t")),
-        ]);
+        let args = obj(vec![("key", s(&format!("k{index}"))), ("title", s("t"))]);
         leader
             .mutate(b"db", "app", "put", &args, &MutationOptions::default())
             .await

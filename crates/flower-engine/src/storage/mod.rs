@@ -18,8 +18,10 @@ pub mod codec;
 pub mod compact;
 pub mod keys;
 pub mod overlay;
+pub(crate) mod rank;
 
 use std::cell::Cell;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -40,6 +42,9 @@ use keys::{
 };
 use overlay::{Layered, Recorded, Rows};
 pub use overlay::{Overlay, ReadSet, Write};
+
+/// Per-entry byte allowance for SQL buffers and point lookups, including misses.
+pub(crate) const SQL_ENTRY_OVERHEAD: usize = 128;
 
 const META: TableDefinition<&'static [u8], &'static [u8]> = TableDefinition::new("meta");
 const INTERN_ID: TableDefinition<&'static [u8], &'static [u8]> = TableDefinition::new("intern_id");
@@ -279,6 +284,36 @@ impl SnapshotTable {
     }
 }
 
+/// The value decoder required by data in group files and standalone replicas.
+pub use flower_protocol::VALUE_FORMAT;
+
+/// Replicated execution semantics shared by cluster members and standalone replicas.
+pub const STATE_MACHINE_VERSION: u32 = 0x5717;
+
+/// These stores use the same record and patch codecs. The current state
+/// machine also replays their inclusive-cursor staging commands.
+pub fn upgradeable_contract(stored: &str, requested: &str) -> bool {
+    requested == current_storage_contract()
+        && (stored == storage_contract(0x5716, 1, 8) || stored == storage_contract(0x5715, 1, 7))
+}
+
+/// File marker recognized by every reader of group data, including recovery tools.
+pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
+    format!("state{state_machine}-snapshot{snapshot}-value{value}")
+}
+
+/// This build's marker for standalone, restored and replicated files.
+pub fn current_storage_contract() -> &'static str {
+    static CONTRACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        storage_contract(
+            STATE_MACHINE_VERSION,
+            flower_protocol::SYNC_SNAPSHOT_VERSION,
+            u32::from(VALUE_FORMAT),
+        )
+    })
+}
+
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
     db: Arc<redb::Database>,
@@ -305,6 +340,20 @@ impl GroupStore {
     /// backend, creating any missing tables. `path` names its file, for
     /// online compaction; without one the store never compacts.
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
+        Self::from_database_checked(db, path)?.map_err(|other| {
+            Error::Storage(format!(
+                "incompatible store: found {}, expected {}",
+                other.as_deref().unwrap_or("an unmarked populated store"),
+                current_storage_contract()
+            ))
+        })
+    }
+
+    /// Open under this build's contract, returning the original marker on mismatch.
+    pub fn from_database_checked(
+        db: redb::Database,
+        path: Option<&Path>,
+    ) -> Result<std::result::Result<Self, Option<String>>> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
         let store = GroupStore {
@@ -312,8 +361,8 @@ impl GroupStore {
             db,
             hook,
         };
-        store.ensure_tables()?;
-        Ok(store)
+        let claimed = store.claim_contract(current_storage_contract())?;
+        Ok(claimed.map(|()| store))
     }
 
     /// Run `hook` before every later durable commit of this file, the
@@ -363,42 +412,43 @@ impl GroupStore {
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
                 Some(stored) if stored == contract => Ok(()),
+                Some(stored) if upgradeable_contract(&stored, contract) => {
+                    // The preceding builds use the same ten tables and record
+                    // codecs. Upgrade the marker atomically before accepting
+                    // new manifests. Older binaries then refuse this store.
+                    table
+                        .insert(STORE_CONTRACT, contract.as_bytes())
+                        .map_err(storage)?;
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
-                    let meta = txn.open_table(META).map_err(storage)?;
-                    if ReadableTable::first(&meta).map_err(storage)?.is_some() {
-                        Err(None)
-                    } else {
+                    let mut empty = true;
+                    for name in SnapshotTable::ALL {
+                        let data = txn.open_table(name.def()).map_err(storage)?;
+                        if ReadableTable::first(&data).map_err(storage)?.is_some() {
+                            empty = false;
+                            break;
+                        }
+                    }
+                    if empty {
                         table
                             .insert(STORE_CONTRACT, contract.as_bytes())
                             .map_err(storage)?;
                         Ok(())
+                    } else {
+                        Err(None)
                     }
                 }
             }
         };
-        txn.commit().map_err(storage)?;
-        Ok(claimed)
-    }
-
-    fn ensure_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write().map_err(storage)?;
-        for table in [
-            META,
-            INTERN_ID,
-            INTERN_NAME,
-            RECORDS,
-            INDEX_ENTRIES,
-            DERIVED,
-            DEP_EDGES,
-            DEPENDENT_EDGES,
-            RECEIPTS,
-            CODE,
-        ] {
-            txn.open_table(table).map_err(storage)?;
+        if claimed.is_ok() {
+            for table in SnapshotTable::ALL {
+                txn.open_table(table.def()).map_err(storage)?;
+            }
+            txn.commit().map_err(storage)?;
         }
-        txn.commit().map_err(storage)?;
-        Ok(())
+        Ok(claimed)
     }
 
     /// Begin a read transaction: a pinned snapshot.
@@ -734,6 +784,12 @@ impl ReadTxn {
         self.reads.as_deref().map(|set| (set, table))
     }
 
+    pub(super) fn rank_node(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        with_table!(self, SnapshotTable::IndexEntries, |table| get_bytes(
+            &table, key
+        ))
+    }
+
     /// Whether this is a plain pinned snapshot of committed state that
     /// records nothing: neither a staged transaction's view nor an
     /// overlay, whose state no change journal follows, nor a recording
@@ -842,7 +898,7 @@ impl ReadTxn {
                 used = used
                     .saturating_add(key.len())
                     .saturating_add(size)
-                    .saturating_add(128);
+                    .saturating_add(SQL_ENTRY_OVERHEAD);
                 if used > bytes {
                     exhausted = true;
                     return Ok(false);
@@ -885,6 +941,108 @@ impl ReadTxn {
         })
     }
 
+    /// Tombstones cost work even though the merged visitor skips them. An
+    /// oversized speculative range must be retried on materialized state,
+    /// even if the caller catches the budget error.
+    fn admit_overlay_range(
+        &self,
+        which: SnapshotTable,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        limit: usize,
+    ) -> bool {
+        if let Source::Overlay(_, overlay) = &self.source
+            && self.reads.is_some()
+        {
+            let entries = overlay.table(which);
+            let upper = upper.map_or(Bound::Unbounded, Bound::Excluded);
+            if entries.len() > limit
+                && entries
+                    .range::<[u8], _>((Bound::Included(lower), upper))
+                    .nth(limit)
+                    .is_some()
+            {
+                self.record_untracked();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Visit foreign-key entries by key. Each visitor charges a key before
+    /// decoding or retaining it.
+    pub(crate) fn visit_fk_keys(
+        &self,
+        which: SnapshotTable,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        overlay_limit: usize,
+        mut visit: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if !self.admit_overlay_range(which, lower, upper, overlay_limit) {
+            return Err(Error::Budget);
+        }
+        with_table!(self, which, |table| table.walk(
+            lower,
+            upper,
+            false,
+            &mut |key, _| visit(key)
+        ))
+    }
+
+    /// Find the next occupied physical length class for a bounded FK walk.
+    /// Only the length prefix matters, including for conflict detection. An
+    /// unrelated primary key in that class can be much larger than the fuel.
+    pub(crate) fn next_fk_record_length(
+        &self,
+        scope_len: usize,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        overlay_limit: usize,
+    ) -> Result<Option<usize>> {
+        let which = SnapshotTable::Records;
+        if let Source::Overlay(_, overlay) = &self.source
+            && self.reads.is_some()
+        {
+            // Count tombstones only up to the first live overlay key. Each
+            // occupied length triggers a new probe.
+            let end = upper.map_or(Bound::Unbounded, Bound::Excluded);
+            let mut hidden = overlay
+                .table(which)
+                .range::<[u8], _>((Bound::Included(lower), end))
+                .take_while(|(_, value)| value.is_none());
+            if hidden.nth(overlay_limit.min(16)).is_some() {
+                self.record_untracked();
+                return Err(Error::Budget);
+            }
+        }
+        let mut length = None;
+        let mut class_end = None;
+        let walked = with_table!(unrecorded self, which, |table| table.walk(
+            lower, upper, false, &mut |key, _| {
+                let mut reader = Reader::new(key);
+                reader.skip(scope_len)?;
+                length = Some(reader.u32()? as usize);
+                class_end = prefix_end(&key[..scope_len + 4]);
+                Ok(false)
+            }
+        ));
+        if let Some((set, table)) = self.recording(which) {
+            let end = if walked.is_ok() {
+                class_end.as_deref().or(upper)
+            } else {
+                upper
+            };
+            set.lock().unwrap_or_else(PoisonError::into_inner).range(
+                table,
+                lower.to_vec(),
+                end.map(<[u8]>::to_vec),
+            );
+        }
+        walked?;
+        Ok(length)
+    }
+
     /// Read primary keys in a complete index equality bucket, bounding candidate
     /// entries and bytes before cloning. No policy or output limit is applied.
     pub(crate) fn index_keys_bounded(
@@ -897,23 +1055,32 @@ impl ReadTxn {
     ) -> Result<Option<Vec<Vec<u8>>>> {
         let scope = index_prefix(db, index, components)?;
         let end = prefix_end(&scope);
+        if !self.admit_overlay_range(SnapshotTable::IndexEntries, &scope, end.as_deref(), limit) {
+            return Ok(None);
+        }
         with_table!(self, SnapshotTable::IndexEntries, |table| {
             let mut keys = Vec::new();
             let mut used = 0usize;
-            let mut exhausted = false;
-            table.walk(&scope, end.as_deref(), false, &mut |full, _| {
+            let walk = table.walk(&scope, end.as_deref(), false, &mut |full, _| {
                 if !full.starts_with(&scope) {
                     return Ok(false);
                 }
-                used = used.saturating_add(full.len()).saturating_add(128);
+                used = used
+                    .saturating_add(full.len())
+                    .saturating_add(SQL_ENTRY_OVERHEAD);
                 if keys.len() >= limit || used > bytes {
-                    exhausted = true;
-                    return Ok(false);
+                    // The error path records the bucket range. A normal stop
+                    // would copy the oversized key into the read certificate.
+                    return Err(Error::Budget);
                 }
                 keys.push(decode_record_suffix(full, scope.len())?);
                 Ok(true)
-            })?;
-            Ok(if exhausted { None } else { Some(keys) })
+            });
+            match walk {
+                Ok(()) => Ok(Some(keys)),
+                Err(Error::Budget) => Ok(None),
+                Err(error) => Err(error),
+            }
         })
     }
 
@@ -1809,7 +1976,6 @@ impl WriteTxn {
         after: Option<&[u8]>,
         budget: usize,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        use std::ops::Bound;
         let after = after.filter(|cursor| !cursor.is_empty());
         if budget == 0 {
             return Ok((0, Some(after.map(<[u8]>::to_vec).unwrap_or_default())));
@@ -2130,6 +2296,150 @@ mod tests {
         let mut dir = std::env::temp_dir();
         dir.push(format!("flower-engine-test-{name}-{}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn standalone_store_refuses_unmarked_rows_and_old_member_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.redb");
+        // Even data without a meta row must keep its original interpretation.
+        let db = redb::Database::create(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(RECORDS)
+            .unwrap()
+            .insert(b"key".as_slice(), b"row".as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        for result in [GroupStore::open(&path), GroupStore::create(&path)] {
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("unmarked populated store"), "{error}");
+        }
+
+        for old in [
+            "value6",
+            "state22292-snapshot1-value6",
+            "state1-snapshot1-value7",
+            "state22293-snapshot2-value7",
+        ] {
+            let path = dir.path().join(old);
+            let db = redb::Database::create(&path).unwrap();
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(STORE)
+                .unwrap()
+                .insert(STORE_CONTRACT, old.as_bytes())
+                .unwrap();
+            write.commit().unwrap();
+            drop(db);
+            let error = GroupStore::open(&path).err().unwrap().to_string();
+            assert!(
+                error.contains(old)
+                    && error.contains(&format!("expected {}", current_storage_contract())),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_index_read_reprepares_if_overlay_tombstones_exceed_candidate_budget() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = GroupStore::from_database(db, None).unwrap();
+        let mut overlay = Overlay::default();
+        for group in [b"wanted", b"others"] {
+            for i in 0..5 {
+                let key = encode_index_key(b"db", 1, &[group], &[i]).unwrap();
+                overlay.set(SnapshotTable::IndexEntries, key, None);
+            }
+        }
+        let reads = Arc::new(Mutex::new(ReadSet::default()));
+        let read = store
+            .begin_overlay(Arc::new(overlay), Some(reads.clone()))
+            .unwrap();
+        assert_eq!(
+            read.index_keys_bounded(b"db", 1, &[b"wanted"], 5, 4096)
+                .unwrap(),
+            Some(vec![])
+        );
+        assert!(!reads.lock().unwrap().overflowed());
+        assert_eq!(
+            read.index_keys_bounded(b"db", 1, &[b"wanted"], 4, 4096)
+                .unwrap(),
+            None
+        );
+        assert!(reads.lock().unwrap().overflowed());
+    }
+
+    #[test]
+    fn rejected_index_key_does_not_expand_the_read_certificate() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = GroupStore::from_database(db, None).unwrap();
+        let write = store.begin_write().unwrap();
+        let huge = vec![b'k'; 256 * 1024];
+        write.put_index_entry(b"db", 1, &[b"group"], &huge).unwrap();
+        write.commit().unwrap();
+        let reads = Arc::new(Mutex::new(ReadSet::default()));
+        let read = store
+            .begin_read()
+            .unwrap()
+            .recording_into(Some(reads.clone()));
+        assert!(
+            read.index_keys_bounded(b"db", 1, &[b"group"], 10, 1024)
+                .unwrap()
+                .is_none()
+        );
+        let set = reads.lock().unwrap();
+        assert!(serde_json::to_vec(&*set).unwrap().len() < 1024);
+        for primary in [b"new".as_slice(), huge.as_slice()] {
+            let full = encode_index_key(b"db", 1, &[b"group"], primary).unwrap();
+            assert!(set.touched_by(SnapshotTable::IndexEntries, &full));
+        }
+        let other = encode_index_key(b"db", 1, &[b"other"], b"new").unwrap();
+        assert!(!set.touched_by(SnapshotTable::IndexEntries, &other));
+    }
+
+    #[test]
+    fn fk_length_probe_tracks_the_class_without_cloning_the_key_or_scanning_later_rows() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = GroupStore::from_database(db, None).unwrap();
+        let huge = vec![b'x'; 256 * 1024];
+        let full = encode_record_key(b"db", 1, &huge).unwrap();
+        let scope = record_prefix(b"db", 1).unwrap();
+        let end = prefix_end(&scope);
+        let mut overlay = Overlay::default();
+        for n in 0..32 {
+            overlay.set(
+                SnapshotTable::Records,
+                encode_record_key(b"db", 1, &[n]).unwrap(),
+                Some(vec![]),
+            );
+        }
+        overlay.set(SnapshotTable::Records, full.clone(), Some(vec![]));
+        let reads = Arc::new(Mutex::new(ReadSet::default()));
+        let read = store
+            .begin_overlay(Arc::new(overlay), Some(reads.clone()))
+            .unwrap();
+        for (start, expected) in [(0, 1), (2, huge.len())] {
+            let lower = record_key_class(b"db", 1, start, b"").unwrap();
+            assert_eq!(
+                read.next_fk_record_length(scope.len(), &lower, end.as_deref(), 0)
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        let set = reads.lock().unwrap();
+        assert!(!set.overflowed());
+        assert!(serde_json::to_vec(&*set).unwrap().len() < 1024);
+        assert!(set.touched_by(SnapshotTable::Records, &full));
+        let later = record_key_class(b"db", 1, huge.len() + 1, b"x").unwrap();
+        assert!(!set.touched_by(SnapshotTable::Records, &later));
     }
 
     /// An in-memory file counting its syncs.

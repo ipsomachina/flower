@@ -38,7 +38,7 @@ impl Runtime for App {
                 .unwrap_or(Value::Null)
         };
         let key = match field("key") {
-            Value::String(key) => format!("\"{key}\""),
+            Value::String(key) => key,
             _ => {
                 return Err(CallFailure {
                     failure: fail("TYPE_MISMATCH", "args need a key"),

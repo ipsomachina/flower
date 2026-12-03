@@ -63,7 +63,7 @@ impl RuntimeFactory for App {
                     }
                     // Maintenance task `tick`: due until it ran once.
                     (CallKind::Query, "tick") => {
-                        let ran = hc(host, HostOp::Get, vec![s(""), s("tasks"), s("\"ticked\"")])?;
+                        let ran = hc(host, HostOp::Get, vec![s(""), s("tasks"), s("ticked")])?;
                         Ok(match ran {
                             Value::Null => Value::Number(0.0),
                             _ => Value::Null,
@@ -75,7 +75,7 @@ impl RuntimeFactory for App {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("tasks"), s("\"ticked\""), Value::Object(row)],
+                            vec![s(""), s("tasks"), s("ticked"), Value::Object(row)],
                         )?;
                         Ok(Value::Null)
                     }
@@ -414,8 +414,7 @@ async fn members_export_spans_and_metric_families_and_no_secret() {
 
     // A watch in a sampled trace, then a write it sees.
     let watch_trace = "0af7651916cd43dd8448eb211c80319c";
-    let args: serde_json::Value =
-        serde_json::from_slice(b"{\"key\":\"\\\"classified-key\\\"\"}").unwrap();
+    let args: serde_json::Value = serde_json::from_slice(b"{\"key\":\"classified-key\"}").unwrap();
     let mut watch = http
         .post(format!("{base}/v1/watch"))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -439,7 +438,7 @@ async fn members_export_spans_and_metric_families_and_no_secret() {
         .header("authorization", "Bearer end-user-secret")
         .json(&serde_json::json!({
             "db": "db", "module": "app", "name": "put",
-            "args": {"key": "\"classified-key\"", "title": "classified-title"},
+            "args": {"key": "classified-key", "title": "classified-title"},
         }))
         .send()
         .await
@@ -453,7 +452,7 @@ async fn members_export_spans_and_metric_families_and_no_secret() {
             .post(format!("{base}/v1/query"))
             .json(&serde_json::json!({
                 "db": "db", "module": "app", "name": "get",
-                "args": {"key": "\"classified-key\""},
+                "args": {"key": "classified-key"},
             }))
             .send()
             .await

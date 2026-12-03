@@ -24,6 +24,7 @@
 //! element-wise). Missing and null fields skip the check; cascade and
 //! set_null stage follow-up writes that re-enter the commit loop.
 
+mod bounded_fk;
 use std::collections::{BTreeMap, HashSet};
 
 use flower_sdk::error::codes;
@@ -38,7 +39,7 @@ use crate::json::{parse_value, render};
 use crate::patch::{apply_index, apply_record, install_derived};
 use crate::retry::{FailureData, HASH_LEN, Outcome, Receipt};
 use crate::runtime::CallKind;
-use crate::session::{CallerKind, Invocation, StagedOp};
+use crate::session::{CallerKind, Invocation, Staged, StagedOp};
 use crate::storage::codec::decode_outcome;
 use crate::storage::keys::decode_derived_key;
 use crate::storage::{GroupStore, IndexEntry, ReadTxn, ScanRange, WriteTxn, meta};
@@ -217,7 +218,9 @@ fn run_query_with(
             } else {
                 None
             };
-            commit_query_caches(store, &mut host, current);
+            if !host.session.ephemeral() {
+                commit_query_caches(store, &mut host, current);
+            }
             Ok((value, observation))
         }
         // Failed top levels commit nothing, caches included.
@@ -664,6 +667,9 @@ fn drive_planned(host: &mut Host, module: &str, calls: &[PlannedCall]) -> Result
             }
             Ok(Err(failure)) => {
                 host.session.pop_savepoint(true);
+                if let Some(poison) = host.session.take_poison() {
+                    return Err(poison);
+                }
                 if failure.recovered && call.savepoint {
                     results.push(failure_value(&failure.failure));
                     continue;
@@ -1060,27 +1066,19 @@ fn stage_success_receipt(host: &mut Host, spec: &ReceiptSpec, value: &Value) -> 
 /// write transaction the rounds only stage, for patch extraction.
 fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
     let mut applied = 0;
-    let mut processed: HashSet<RecordChange> = HashSet::new();
-    let mut processed_index: HashSet<IndexChange> = HashSet::new();
     let mut round: u32 = 0;
     loop {
         let len = host.session.staged.journal().len();
-        if let Some(write) = write.filter(|_| len > applied) {
-            apply_slice(host, write, applied, len)?;
-        }
-        let (touches, index_touches) = gather_slice(host, applied, len)?;
-        applied = len;
-        let fresh: Vec<RecordChange> = touches
-            .into_iter()
-            .filter(|change| processed.insert(change.clone()))
-            .collect();
-        let fresh_index: Vec<IndexChange> = index_touches
-            .into_iter()
-            .filter(|change| processed_index.insert(change.clone()))
-            .collect();
-        if fresh.is_empty() && fresh_index.is_empty() {
+        if applied == len {
             break;
         }
+        if let Some(write) = write {
+            apply_slice(host, write, applied, len)?;
+        }
+        // A hook can restore an earlier image or delete the same row again.
+        // Each new journal slice needs its own reference checks.
+        let (fresh, fresh_index) = gather_slice(&host.session.staged, applied, len)?;
+        applied = len;
         round += 1;
         if round > MAX_COMMIT_ROUNDS {
             return Err(OpError::from(fail(
@@ -1149,20 +1147,29 @@ fn drain_caches(host: &mut Host, write: &WriteTxn) -> OpResult<()> {
 /// Collect one journal slice's touched records (deduplicated, with final
 /// after-images from the overlay) and index deltas.
 fn gather_slice(
-    host: &Host,
+    staged: &Staged,
     from: usize,
     to: usize,
 ) -> OpResult<(Vec<RecordChange>, Vec<IndexChange>)> {
-    let mut keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
-    let mut index: HashSet<IndexChange> = HashSet::new();
-    for op in &host.session.staged.journal()[from..to] {
+    // Triggers can observe earlier triggers' writes. Preserve first-touch
+    // journal order when deduplicating changes.
+    let mut keys = HashSet::new();
+    let mut entries = HashSet::new();
+    let mut records = Vec::new();
+    let mut indexes = Vec::new();
+    for op in &staged.journal()[from..to] {
         match op {
             StagedOp::Record {
                 collection,
                 key,
                 value: _,
             } => {
-                keys.insert((*collection, key.clone()));
+                if keys.insert((*collection, key)) {
+                    let after = staged
+                        .staged_record(*collection, key)
+                        .ok_or_else(|| Error::corrupt("staged journal diverged from overlay"))?;
+                    records.push((*collection, key.clone(), after));
+                }
             }
             StagedOp::Index {
                 index: id,
@@ -1170,20 +1177,13 @@ fn gather_slice(
                 primary,
                 present: _,
             } => {
-                index.insert((*id, components.clone(), primary.clone()));
+                if entries.insert((*id, components, primary)) {
+                    indexes.push((*id, components.clone(), primary.clone()));
+                }
             }
         }
     }
-    let mut records = Vec::with_capacity(keys.len());
-    for (collection, key) in keys {
-        let after = host
-            .session
-            .staged
-            .staged_record(collection, &key)
-            .ok_or_else(|| Error::corrupt("staged journal diverged from overlay"))?;
-        records.push((collection, key, after));
-    }
-    Ok((records, index.into_iter().collect()))
+    Ok((records, indexes))
 }
 
 /// Mid-execution fixpoint: invalidate derived values touched by staged
@@ -1191,13 +1191,23 @@ fn gather_slice(
 /// until the journal stabilizes. Fuel bounds the loop: every iteration
 /// stages through trigger invocations that spend fuel.
 pub(crate) fn settle(host: &mut Host) -> OpResult<()> {
+    if host.session.staged.settled() >= host.session.staged.journal().len() {
+        return Ok(());
+    }
+    host.session.push_settlement_savepoint();
+    let result = settle_pending(host);
+    host.session.pop_savepoint(result.is_err());
+    result
+}
+
+fn settle_pending(host: &mut Host) -> OpResult<()> {
     loop {
         let from = host.session.staged.settled();
         let len = host.session.staged.journal().len();
         if from >= len {
             break;
         }
-        let (records, indexes) = gather_slice(host, from, len)?;
+        let (records, indexes) = gather_slice(&host.session.staged, from, len)?;
         host.session.staged.set_settled(len);
         host.invalidate(&records, &indexes)?;
         host.retain_each(&records)?;
@@ -1205,6 +1215,23 @@ pub(crate) fn settle(host: &mut Host) -> OpResult<()> {
         run_deletion_hooks(host)?;
     }
     Ok(())
+}
+
+/// A callback can return success after catching a host error. Check for
+/// poison before running another callback or committing.
+fn finish_commit_callback(
+    host: &mut Host,
+    outcome: OpResult<Result<Value, CallFailure>>,
+) -> OpResult<()> {
+    let outcome = match (host.session.take_poison(), outcome) {
+        (Some(poison), _) => Err(OpError::fatal(poison)),
+        (None, Ok(Ok(_))) => Ok(()),
+        (None, Ok(Err(failure))) if failure.recovered => Err(failure.failure.into()),
+        (None, Ok(Err(failure))) => Err(OpError::fatal(failure.failure)),
+        (None, Err(error)) => Err(error),
+    };
+    host.session.pop_savepoint(outcome.is_err());
+    outcome
 }
 
 /// Fire each trigger registered on a changed collection exactly once per
@@ -1277,20 +1304,7 @@ fn fire_triggers(host: &mut Host, records: &[RecordChange]) -> OpResult<()> {
             host.session.enter_definer();
             let outcome = host.invoke_nested(CallKind::Mutation, &target_module, &trigger, &args);
             host.session.exit_definer();
-            match outcome {
-                Ok(Ok(_)) => host.session.pop_savepoint(false),
-                Ok(Err(failure)) => {
-                    host.session.pop_savepoint(true);
-                    if failure.recovered {
-                        return Err(OpError::from(failure.failure));
-                    }
-                    return Err(OpError::fatal(failure.failure));
-                }
-                Err(error) => {
-                    host.session.pop_savepoint(true);
-                    return Err(error);
-                }
-            }
+            finish_commit_callback(host, outcome)?;
         }
     }
     Ok(())
@@ -1341,20 +1355,7 @@ fn run_deletion_hooks(host: &mut Host) -> OpResult<()> {
             host.session.enter_definer();
             let outcome = host.invoke_nested(CallKind::Mutation, &module, &hook, &args);
             host.session.exit_definer();
-            match outcome {
-                Ok(Ok(_)) => host.session.pop_savepoint(false),
-                Ok(Err(failure)) => {
-                    host.session.pop_savepoint(true);
-                    if failure.recovered {
-                        return Err(OpError::from(failure.failure));
-                    }
-                    return Err(OpError::fatal(failure.failure));
-                }
-                Err(error) => {
-                    host.session.pop_savepoint(true);
-                    return Err(error);
-                }
-            }
+            finish_commit_callback(host, outcome)?;
         }
     }
     Ok(())
@@ -1378,13 +1379,23 @@ fn change_args(collection: &str, key: Value, before: Value, after: Value) -> Val
 /// rows must reference existing targets; deleted rows must release,
 /// cascade or null their referencing rows.
 fn enforce_fk(host: &mut Host, fresh: &[RecordChange]) -> OpResult<()> {
+    let mut origins = bounded_fk::Origins::default();
     for (collection, key, _) in fresh {
         let Some((target_module, def)) = fk_collection(host, *collection)? else {
             continue;
         };
-        match host.read_record(*collection, key)? {
-            Some(json) => check_outgoing(host, &target_module, &def, key, &json)?,
-            None => check_incoming(host, &target_module, &def, key)?,
+        // An earlier cascade in this round may have replaced the gathered image.
+        let current = host
+            .session
+            .staged
+            .staged_record_view(*collection, key)
+            .ok_or_else(|| Error::corrupt("staged journal diverged from overlay"))?;
+        match current {
+            Some(json) if !def.references.is_empty() => {
+                check_outgoing(host, &target_module, def, key, json)?;
+            }
+            Some(_) => {}
+            None => check_incoming(host, &target_module, def, *collection, key, &mut origins)?,
         }
     }
     Ok(())
@@ -1392,7 +1403,10 @@ fn enforce_fk(host: &mut Host, fresh: &[RecordChange]) -> OpResult<()> {
 
 /// Resolve a touched collection to its owning module plus descriptor,
 /// skipping raw storage and unknown collections (which carry no keys).
-fn fk_collection(host: &Host, collection: u32) -> OpResult<Option<(String, CollectionDef)>> {
+fn fk_collection<'a>(
+    host: &Host<'a>,
+    collection: u32,
+) -> OpResult<Option<(String, &'a CollectionDef)>> {
     let name_bytes = host
         .read
         .intern_name(&host.session.db, collection)?
@@ -1408,14 +1422,13 @@ fn fk_collection(host: &Host, collection: u32) -> OpResult<Option<(String, Colle
     let def = host
         .descriptors
         .get(&module)
-        .and_then(|defs| defs.collection(&name))
-        .cloned();
+        .and_then(|defs| defs.collection(&name));
     Ok(def.map(|def| (module, def)))
 }
 
 /// Check one inserted or updated row's outgoing references.
 fn check_outgoing(
-    host: &mut Host,
+    host: &Host,
     module: &str,
     def: &CollectionDef,
     key: &[u8],
@@ -1427,17 +1440,14 @@ fn check_outgoing(
             None => reference
                 .targets
                 .first()
-                .ok_or_else(|| Error::corrupt("reference without targets"))?
-                .clone(),
+                .ok_or_else(|| Error::corrupt("reference without targets"))?,
             Some(discriminator) => {
                 let map = match &row {
                     Value::Object(map) => map,
                     _ => continue,
                 };
                 match map.get(discriminator) {
-                    Some(Value::String(target)) if reference.targets.contains(target) => {
-                        target.clone()
-                    }
+                    Some(Value::String(target)) if reference.targets.contains(target) => target,
                     None | Some(Value::Null) => continue,
                     _ => {
                         return Err(OpError::from(fail(
@@ -1465,14 +1475,14 @@ fn check_outgoing(
                             skip = true;
                             break;
                         }
-                        Some(value) => parts.push(value.clone()),
+                        Some(value) => parts.push(value),
                     }
                 }
                 if skip {
                     continue;
                 }
                 let needle = fk_needle(&parts)?;
-                if !target_has(host, module, &target, &needle)? {
+                if !target_has(host, module, target, &needle)? {
                     return Err(OpError::from(fail(
                         "foreign_key_violation",
                         format!("row in `{}` references missing `{target}`", def.name),
@@ -1480,7 +1490,7 @@ fn check_outgoing(
                 }
             }
             PlaceDescriptor::Key => {
-                if !target_has(host, module, &target, key)? {
+                if !target_has(host, module, target, key)? {
                     return Err(OpError::from(fail(
                         "foreign_key_violation",
                         format!("row in `{}` references missing `{target}`", def.name),
@@ -1488,7 +1498,7 @@ fn check_outgoing(
                 }
             }
             PlaceDescriptor::KeyPrefix => {
-                if !target_has_prefix(host, module, &target, key)? {
+                if !target_has_prefix(host, module, target, key)? {
                     return Err(OpError::from(fail(
                         "foreign_key_violation",
                         format!("row in `{}` references missing `{target}`", def.name),
@@ -1502,13 +1512,35 @@ fn check_outgoing(
 
 /// Encode a field tuple as its match key: one field renders directly,
 /// several render as their canonical array.
-fn fk_needle(parts: &[Value]) -> OpResult<Vec<u8>> {
-    if parts.len() == 1 {
-        render(&parts[0]).map_err(|_| Error::corrupt("foreign key part does not render").into())
-    } else {
-        render(&Value::Array(parts.to_vec()))
-            .map_err(|_| Error::corrupt("foreign key parts do not render").into())
+fn fk_needle(parts: &[&Value]) -> OpResult<Vec<u8>> {
+    if let [part] = parts {
+        return Ok(render(part)?);
     }
+    let mut key = Vec::from(b"[".as_slice());
+    for (i, part) in parts.iter().enumerate() {
+        if i != 0 {
+            key.push(b',');
+        }
+        part.write_key_json(None, &mut |text| {
+            key.extend_from_slice(text.as_bytes());
+            Ok(())
+        })
+        .map_err(|_| Error::corrupt("foreign key parts do not render"))?;
+    }
+    key.push(b']');
+    Ok(key)
+}
+
+/// A staged row only needs its presence bit. A committed read keeps the
+/// store's validation of the compressed record and its point dependency.
+fn record_present(host: &Host, collection: u32, key: &[u8]) -> OpResult<bool> {
+    if let Some(row) = host.session.staged.staged_record_view(collection, key) {
+        return Ok(row.is_some());
+    }
+    Ok(host
+        .read
+        .get_record(&host.session.db, collection, key)?
+        .is_some())
 }
 
 /// Whether a target collection holds one key, staged-or-committed.
@@ -1519,7 +1551,7 @@ fn target_has(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<b
         .intern_id(&host.session.db, qualified.as_bytes())?;
     match id {
         None => Ok(false),
-        Some(id) => Ok(host.read_record(id, key)?.is_some()),
+        Some(id) => record_present(host, id, key),
     }
 }
 
@@ -1529,108 +1561,154 @@ fn target_has(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<b
 /// element — so the check is a handful of point reads, never a scan of
 /// the target collection.
 fn target_has_prefix(host: &Host, module: &str, target: &str, key: &[u8]) -> OpResult<bool> {
-    let row_key = parse_value(key)?;
-    for candidate in prefix_candidates(&row_key) {
-        let candidate =
-            render(&candidate).map_err(|_| Error::corrupt("key prefix does not render"))?;
-        if target_has(host, module, target, &candidate)? {
+    any_key_prefix(key, |candidate| target_has(host, module, target, candidate))
+}
+
+fn any_key_prefix(key: &[u8], mut exists: impl FnMut(&[u8]) -> OpResult<bool>) -> OpResult<bool> {
+    if !key.starts_with(b"[") {
+        return exists(key);
+    }
+    let items: Vec<&serde_json::value::RawValue> = serde_json::from_slice(key)
+        .map_err(|_| Error::corrupt("stored key is not a JSON array"))?;
+    any_array_prefix(items.into_iter().map(|item| item.get().as_bytes()), exists)
+}
+
+/// Probe canonical array prefixes in order, then the scalar first element.
+/// Keep one growing key and stop rendering elements as soon as a parent exists.
+fn any_array_prefix<'a>(
+    items: impl IntoIterator<Item = &'a [u8]>,
+    mut exists: impl FnMut(&[u8]) -> OpResult<bool>,
+) -> OpResult<bool> {
+    let mut prefix = b"[]".to_vec();
+    if exists(&prefix)? {
+        return Ok(true);
+    }
+    let mut first_scalar = None;
+    for (i, item) in items.into_iter().enumerate() {
+        prefix.pop();
+        if i > 0 {
+            prefix.push(b',');
+        }
+        prefix.extend_from_slice(item);
+        if i == 0 && !item.starts_with(b"[") {
+            first_scalar = Some(prefix.len());
+        }
+        prefix.push(b']');
+        if exists(&prefix)? {
             return Ok(true);
         }
     }
-    Ok(false)
-}
-
-/// Every key that [`match_prefix`] accepts as a prefix of `key`.
-fn prefix_candidates(key: &Value) -> Vec<Value> {
-    match key {
-        Value::Array(items) => {
-            let mut candidates: Vec<Value> = (0..=items.len())
-                .map(|len| Value::Array(items[..len].to_vec()))
-                .collect();
-            if let Some(first) = items
-                .first()
-                .filter(|first| !matches!(first, Value::Array(_)))
-            {
-                candidates.push(first.clone());
-            }
-            candidates
-        }
-        other => vec![other.clone()],
+    match first_scalar {
+        Some(end) => exists(&prefix[1..end]),
+        None => Ok(false),
     }
 }
 
 /// Live source keys a deleted target key structurally prefixes, read
 /// through a bounded key-prefix scan: canonical array text starts with
 /// the rendered leading elements, so only candidate rows are visited.
-fn prefixed_keys(host: &Host, source: u32, deleted: &[u8]) -> OpResult<Vec<Vec<u8>>> {
-    let target = parse_value(deleted)?;
-    let element = |value: &Value| {
-        render(value).map_err(|_| OpError::from(Error::corrupt("key prefix does not render")))
+fn prefixed_keys(
+    host: &Host,
+    source: u32,
+    deleted: &[u8],
+    work: Option<&mut bounded_fk::Work>,
+) -> OpResult<Vec<Vec<u8>>> {
+    let live = if let Some(work) = work {
+        bounded_fk::key_prefix(host, work, source, deleted)?
+    } else {
+        let children = ChildKeys::new(deleted);
+        let db = host.session.db.as_slice();
+        let mut live = BTreeMap::new();
+        for (key, _) in host.read.scan_records_with_key_prefix(
+            db,
+            source,
+            &children.prefix,
+            None,
+            usize::MAX,
+        )? {
+            live.insert(key, true);
+        }
+        for (key, present) in host
+            .session
+            .staged
+            .record_keys_with_prefix(source, &children.prefix)
+        {
+            live.insert(key.clone(), present);
+        }
+        for key in children.exact() {
+            if record_present(host, source, key)? {
+                live.insert(key.to_vec(), true);
+            }
+        }
+        live
     };
-    let mut text = b"[".to_vec();
-    match &target {
-        Value::Array(items) => {
-            for item in items {
-                text.extend_from_slice(&element(item)?);
-                text.push(b',');
-            }
-            // An empty prefix matches every array; a full one matches
-            // longer arrays here and the key itself below.
-            if items.is_empty() {
-                text.truncate(1);
-            }
-        }
-        scalar => text.extend_from_slice(&element(scalar)?),
-    }
-    let db = host.session.db.as_slice();
-    let mut live: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-    for (key, _) in host
-        .read
-        .scan_records_with_key_prefix(db, source, &text, None, usize::MAX)?
-    {
-        live.insert(key, true);
-    }
-    if host.read.get_record(db, source, deleted)?.is_some() {
-        live.insert(deleted.to_vec(), true);
-    }
-    for (key, value) in host.session.staged.staged_records_for(source) {
-        live.insert(key, value.is_some());
-    }
-    let mut found = Vec::new();
-    for (key, present) in live {
-        if present && match_prefix(&target, &parse_value(&key)?) {
-            found.push(key);
-        }
-    }
-    Ok(found)
+    Ok(live
+        .into_iter()
+        .filter_map(|(key, present)| present.then_some(key))
+        .collect())
 }
 
-/// Structural prefix match: array prefixes match element-wise, a scalar
-/// prefixes an array by first element, anything else matches exactly.
-fn match_prefix(candidate: &Value, key: &Value) -> bool {
-    match (candidate, key) {
-        (Value::Array(prefix), Value::Array(full)) => {
-            full.len() >= prefix.len() && full[..prefix.len()] == prefix[..]
+/// Addresses whose forward key-prefix check would visit this parent.
+/// A scalar also matches a singleton tuple. Longer tuples start at a comma
+/// boundary, so unrelated numeric neighbours never enter the candidate budget.
+struct ChildKeys<'a> {
+    parent: &'a [u8],
+    singleton: Option<Vec<u8>>,
+    prefix: Vec<u8>,
+}
+
+impl<'a> ChildKeys<'a> {
+    fn new(parent: &'a [u8]) -> Self {
+        let singleton =
+            (!parent.starts_with(b"[")).then(|| [b"[".as_slice(), parent, b"]"].concat());
+        let tuple = singleton.as_deref().unwrap_or(parent);
+        let mut prefix = tuple.to_vec();
+        prefix.pop();
+        if tuple != b"[]" {
+            prefix.push(b',');
         }
-        (scalar, Value::Array(full)) => full.first() == Some(scalar),
-        _ => candidate == key,
+        Self {
+            parent,
+            singleton,
+            prefix,
+        }
+    }
+
+    fn exact(&self) -> impl Iterator<Item = &[u8]> {
+        // The empty tuple's prefix already includes the parent itself.
+        Some(self.parent)
+            .filter(|key| *key != b"[]")
+            .into_iter()
+            .chain(self.singleton.as_deref())
     }
 }
 
 /// Check one deleted row's incoming references: every referencing row
 /// restricts, cascades or nulls.
-fn check_incoming(host: &mut Host, module: &str, def: &CollectionDef, key: &[u8]) -> OpResult<()> {
-    let collections: Vec<CollectionDef> = host
-        .descriptors
-        .get(module)
-        .map(|defs| defs.collections.clone())
-        .unwrap_or_default();
-    for source in &collections {
+fn check_incoming(
+    host: &mut Host,
+    module: &str,
+    def: &CollectionDef,
+    target_id: u32,
+    key: &[u8],
+    origins: &mut bounded_fk::Origins,
+) -> OpResult<()> {
+    let Some(definitions) = host.descriptors.get(module) else {
+        return Ok(());
+    };
+    for source in &definitions.collections {
         for reference in &source.references {
             if !reference.targets.contains(&def.name) {
                 continue;
             }
-            let referencing = find_referencing(host, module, source, reference, &def.name, key)?;
+            let bounded = origins.contains(host, target_id, key)?;
+            let referencing = if bounded {
+                bounded_fk::metered(host, |host, work| {
+                    find_referencing(host, module, source, reference, &def.name, key, Some(work))
+                })
+            } else {
+                find_referencing(host, module, source, reference, &def.name, key, None)
+            }?;
             for (source_id, source_key) in referencing {
                 match reference.on_delete {
                     OnDelete::Restrict => {
@@ -1643,14 +1721,35 @@ fn check_incoming(host: &mut Host, module: &str, def: &CollectionDef, key: &[u8]
                         )));
                     }
                     OnDelete::Cascade => {
-                        host.maintain_indexes(module, source, source_id, &source_key, None)?;
-                        // A permanent delete cascades permanently.
-                        let target = host.collection_id(module, &def.name)?;
-                        let permanent = host.session.staged.deleted_permanently(target, key);
-                        host.stage_deletion(source_id, source_key, permanent)?;
+                        if bounded {
+                            let old = bounded_fk::metered(host, |host, work| {
+                                bounded_fk::row(host, work, source_id, &source_key)
+                            })?;
+                            bounded_fk::stage_indexes(
+                                host,
+                                module,
+                                source,
+                                &source_key,
+                                old.as_deref(),
+                                None,
+                            )?;
+                            host.stage_deletion_from(source_id, source_key, old, false, true);
+                        } else {
+                            host.maintain_indexes(module, source, source_id, &source_key, None)?;
+                            let permanent = host.session.staged.deleted_permanently(target_id, key);
+                            host.stage_deletion(source_id, source_key, permanent)?;
+                        }
                     }
                     OnDelete::SetNull => {
-                        set_null(host, module, source, reference, source_id, &source_key)?;
+                        set_null(
+                            host,
+                            module,
+                            source,
+                            reference,
+                            source_id,
+                            &source_key,
+                            bounded,
+                        )?;
                     }
                 }
             }
@@ -1668,6 +1767,7 @@ fn find_referencing(
     reference: &crate::descriptors::ReferenceDescriptor,
     target: &str,
     key: &[u8],
+    mut work: Option<&mut bounded_fk::Work>,
 ) -> OpResult<Vec<(u32, Vec<u8>)>> {
     let source_id = host.collection_id(module, &source.name)?;
     match &reference.place {
@@ -1690,23 +1790,37 @@ fn find_referencing(
                 return Ok(Vec::new());
             };
             let mut found = Vec::new();
-            for (components, primary) in
-                merged_index_entries(host, index_id, index.fields.len(), &prefix)?
-            {
+            let entries = match work.as_deref_mut() {
+                Some(work) => {
+                    bounded_fk::index_entries(host, work, index_id, index.fields.len(), &prefix)?
+                }
+                None => merged_index_entries(host, index_id, index.fields.len(), &prefix)?,
+            };
+            for (components, primary) in entries {
                 if components.len() < prefix.len() || components[..prefix.len()] != prefix[..] {
                     continue;
                 }
-                if poly_matches(host, source_id, &primary, reference, target)? {
+                if poly_matches(
+                    host,
+                    source_id,
+                    &primary,
+                    reference,
+                    target,
+                    work.as_deref_mut(),
+                )? {
                     found.push((source_id, primary));
                 }
             }
             Ok(found)
         }
-        PlaceDescriptor::Key => match host.read_record(source_id, key)? {
+        PlaceDescriptor::Key => match match work {
+            Some(work) => bounded_fk::row(host, work, source_id, key)?,
+            None => host.read_record(source_id, key)?,
+        } {
             Some(_) => Ok(vec![(source_id, key.to_vec())]),
             None => Ok(Vec::new()),
         },
-        PlaceDescriptor::KeyPrefix => Ok(prefixed_keys(host, source_id, key)?
+        PlaceDescriptor::KeyPrefix => Ok(prefixed_keys(host, source_id, key, work)?
             .into_iter()
             .map(|candidate| (source_id, candidate))
             .collect()),
@@ -1778,20 +1892,19 @@ fn fk_prefix(key: &[u8], fields: usize) -> OpResult<Option<Vec<Vec<u8>>>> {
     if fields == 1 {
         return Ok(Some(vec![key.to_vec()]));
     }
-    let parsed = parse_value(key)?;
-    match parsed {
-        Value::Array(items) if items.len() == fields => {
-            let mut prefix = Vec::with_capacity(fields);
-            for item in &items {
-                prefix.push(
-                    render(item)
-                        .map_err(|_| Error::corrupt("foreign key component does not render"))?,
-                );
-            }
-            Ok(Some(prefix))
-        }
-        _ => Ok(None),
+    if !key.trim_ascii_start().starts_with(b"[") {
+        parse_value(key)?;
+        return Ok(None);
     }
+    // Split the canonical tuple directly into the bytes used by each field index.
+    let items: Vec<&serde_json::value::RawValue> = serde_json::from_slice(key)
+        .map_err(|_| Error::corrupt("stored foreign key tuple is not a JSON array"))?;
+    Ok((items.len() == fields).then(|| {
+        items
+            .into_iter()
+            .map(|item| item.get().as_bytes().to_vec())
+            .collect()
+    }))
 }
 
 /// Whether a candidate referencing row's discriminator selects the
@@ -1802,11 +1915,15 @@ fn poly_matches(
     key: &[u8],
     reference: &crate::descriptors::ReferenceDescriptor,
     target: &str,
+    work: Option<&mut bounded_fk::Work>,
 ) -> OpResult<bool> {
     let Some(discriminator) = reference.discriminator.as_ref() else {
         return Ok(true);
     };
-    let row = host.read_record(source, key)?;
+    let row = match work {
+        Some(work) => bounded_fk::row(host, work, source, key)?,
+        None => host.read_record(source, key)?,
+    };
     let Some(json) = row else {
         return Ok(false);
     };
@@ -1854,6 +1971,7 @@ fn set_null(
     reference: &crate::descriptors::ReferenceDescriptor,
     source_id: u32,
     source_key: &[u8],
+    bounded: bool,
 ) -> OpResult<()> {
     let fields = match &reference.place {
         PlaceDescriptor::Fields(fields) => fields,
@@ -1864,18 +1982,21 @@ fn set_null(
             )));
         }
     };
-    let old = host
-        .read_record(source_id, source_key)?
-        .ok_or_else(|| Error::corrupt("referencing row vanished"))?;
+    let old = (if bounded {
+        bounded_fk::metered(host, |host, work| {
+            bounded_fk::row(host, work, source_id, source_key)
+        })
+    } else {
+        host.read_record(source_id, source_key)
+    })?
+    .ok_or_else(|| Error::corrupt("referencing row vanished"))?;
     let mut map = match parse_value(&old)? {
         Value::Object(map) => map,
         _ => return Err(Error::corrupt("referencing row is not an object").into()),
     };
-    for field in fields {
-        map.insert(field.clone(), Value::Null);
-    }
-    if let Some(discriminator) = reference.discriminator.as_ref() {
-        map.insert(discriminator.clone(), Value::Null);
+    let names = fields.iter().chain(&reference.discriminator);
+    for name in names.clone() {
+        map.insert(name.clone(), Value::Null);
     }
     let nulled = Value::Object(map);
     if let Err(error) = source.value_schema.parse(&nulled) {
@@ -1888,7 +2009,11 @@ fn set_null(
         )));
     }
     let json = render(&nulled).map_err(|_| Error::corrupt("nulled row does not render"))?;
-    host.maintain_indexes(module, source, source_id, source_key, Some(&json))?;
+    if bounded {
+        bounded_fk::stage_indexes(host, module, source, source_key, Some(&old), Some(&json))?;
+    } else {
+        host.maintain_indexes(module, source, source_id, source_key, Some(&json))?;
+    }
     host.session
         .staged
         .stage_record(source_id, source_key.to_vec(), Some(json));
@@ -1910,42 +2035,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settlement_keeps_first_touch_order_and_reads_the_final_images() {
+        let mut staged = Staged::default();
+        let keys = [8, 1, 7, 2, 6, 3, 5, 4];
+        for key in keys {
+            staged.stage_record(1, vec![key], None);
+            staged.stage_index(2, vec![vec![3]], vec![key], false);
+        }
+        for key in keys.into_iter().rev() {
+            staged.stage_record(1, vec![key], Some(vec![key]));
+            staged.stage_index(2, vec![vec![3]], vec![key], true);
+        }
+        let (rows, indexes) = gather_slice(&staged, 0, staged.journal().len()).unwrap();
+        assert_eq!(rows, keys.map(|k| (1, vec![k], Some(vec![k]))));
+        assert_eq!(indexes, keys.map(|k| (2, vec![vec![3]], vec![k])));
+    }
+
+    #[test]
     fn prefixes_match_structurally() {
-        let array = |items: Vec<Value>| Value::Array(items);
-        // Array prefixes match element-wise.
-        assert!(match_prefix(
-            &array(vec![Value::String("t".to_string())]),
-            &array(vec![Value::String("t".to_string()), Value::Number(1.0)]),
-        ));
-        assert!(!match_prefix(
-            &array(vec![Value::String("t".to_string()), Value::Number(2.0)]),
-            &array(vec![Value::String("t".to_string())]),
-        ));
-        // Scalars prefix arrays by first element.
-        assert!(match_prefix(
-            &Value::String("t".to_string()),
-            &array(vec![Value::String("t".to_string()), Value::Number(1.0)]),
-        ));
-        assert!(!match_prefix(
-            &Value::String("x".to_string()),
-            &array(vec![Value::String("t".to_string())]),
-        ));
-        // Anything else matches exactly.
-        assert!(match_prefix(
-            &Value::String("t".to_string()),
-            &Value::String("t".to_string())
-        ));
-        assert!(!match_prefix(
-            &Value::String("t".to_string()),
-            &Value::String("x".to_string())
-        ));
+        let matches = |parent: &[u8], child: &[u8]| {
+            let children = ChildKeys::new(parent);
+            child.starts_with(&children.prefix) || children.exact().any(|key| key == child)
+        };
+        assert!(matches(br#"["t"]"#, br#"["t",1]"#));
+        assert!(!matches(br#"["t",2]"#, br#"["t"]"#));
+        assert!(matches(br#""t""#, br#"["t",1]"#));
+        assert!(!matches(br#""x""#, br#"["t"]"#));
+        assert!(matches(br#""t""#, br#""t""#));
+        assert!(!matches(br#""t""#, br#""x""#));
+        assert!(matches(b"[]", b"[1]"));
+        assert!(matches(b"1", b"[1]"));
+        assert!(matches(b"1", b"[1,10]"));
+        assert!(!matches(b"1", b"[10]"));
+        assert!(!b"[10,2]".starts_with(&ChildKeys::new(b"1").prefix));
+        assert!(!b"[10,2]".starts_with(&ChildKeys::new(b"[1]").prefix));
+        assert!(!matches(b"0", b"[-0,1]"));
+        assert!(!matches(b"[-0]", b"[0,1]"));
     }
 
     #[test]
     fn fk_needles_encode_field_tuples() {
-        let single = fk_needle(&[Value::String("p1".to_string())]).unwrap();
+        let single = fk_needle(&[&Value::from("p1")]).unwrap();
         assert_eq!(single, b"\"p1\"".to_vec());
-        let pair = fk_needle(&[Value::String("a".to_string()), Value::Number(1.0)]).unwrap();
+        let pair = fk_needle(&[&Value::from("a"), &Value::Number(1.0)]).unwrap();
         assert_eq!(pair, b"[\"a\",1]".to_vec());
     }
 
@@ -1960,20 +2092,43 @@ mod tests {
     }
 
     #[test]
-    fn prefix_candidates_are_exactly_the_matching_keys() {
-        let t = || Value::String("t".to_string());
-        let key = Value::Array(vec![t(), Value::Number(1.0), Value::Number(2.0)]);
-        let candidates = prefix_candidates(&key);
-        assert_eq!(candidates.len(), 5);
-        for candidate in &candidates {
-            assert!(match_prefix(candidate, &key), "{candidate:?}");
-        }
-        assert!(candidates.contains(&t()));
-        assert!(candidates.contains(&Value::Array(Vec::new())));
-        // Scalar keys are only prefixed by themselves.
-        assert_eq!(prefix_candidates(&t()), vec![t()]);
-        // Nested arrays never act as scalar first elements.
-        let nested = Value::Array(vec![Value::Array(vec![t()])]);
-        assert_eq!(prefix_candidates(&nested).len(), 2);
+    fn array_prefix_probes_preserve_canonical_order_and_stop_at_the_first_parent() {
+        let items = [
+            Value::from("a,]\""),
+            Value::Array(vec![Value::Number(-0.0)]),
+        ];
+        let wire = items.each_ref().map(|item| render(item).unwrap());
+        let mut probes = Vec::new();
+        assert!(
+            !any_array_prefix(wire.iter().map(Vec::as_slice), |bytes| {
+                probes.push(bytes.to_vec());
+                Ok(false)
+            })
+            .unwrap()
+        );
+        let mut expected = (0..=items.len())
+            .map(|len| render(&Value::Array(items[..len].to_vec())).unwrap())
+            .collect::<Vec<_>>();
+        expected.push(render(&items[0]).unwrap());
+        assert_eq!(probes, expected);
+        let mut visited = 0;
+        assert!(
+            any_array_prefix(
+                wire.iter().map(Vec::as_slice).inspect(|_| visited += 1),
+                |bytes| { Ok(bytes == expected[1]) }
+            )
+            .unwrap()
+        );
+        assert_eq!(visited, 1);
+        let nested = [br#"["x"]"#.as_slice()];
+        let mut visited = 0;
+        assert!(
+            !any_array_prefix(nested, |_| {
+                visited += 1;
+                Ok(false)
+            })
+            .unwrap()
+        );
+        assert_eq!(visited, 2);
     }
 }

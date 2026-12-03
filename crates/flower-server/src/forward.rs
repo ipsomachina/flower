@@ -51,9 +51,20 @@ pub const STALENESS: &str = "x-flower-staleness-ms";
 pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The request headers a forwarded request carries.
-const REQUEST_HEADERS: [&str; 4] = ["authorization", "content-type", "accept", MAX_STALENESS];
+const REQUEST_HEADERS: [&str; 6] = [
+    "x-flower-page-explain",
+    "authorization",
+    "content-type",
+    "accept",
+    MAX_STALENESS,
+    flower_protocol::AT_LEAST_HEADER,
+];
 /// The response headers relayed from the leader.
-const RESPONSE_HEADERS: [&str; 7] = [
+const RESPONSE_HEADERS: [&str; 11] = [
+    "cache-control",
+    flower_protocol::AT_LEAST_HEADER,
+    flower_protocol::TOKEN_HEADER,
+    flower_protocol::CONSISTENCY_HEADER,
     "content-type",
     "retry-after",
     STALENESS,
@@ -137,6 +148,8 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         }
     };
     // Kept for a forward: the body is shared, not copied.
+    let page = parts.uri.path() == "/v1/page";
+    let page_stream = parts.uri.path() == "/v1/watch-page";
     let method = parts.method.to_string();
     let path = parts
         .uri
@@ -153,7 +166,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes.clone())))
         .await;
-    let forwardable = response.extensions().get::<NotLeader>().is_some();
+    let forwardable = !page_stream && response.extensions().get::<NotLeader>().is_some();
     let response = match std::str::from_utf8(&bytes) {
         Ok(body) if forwardable => {
             let mut headers = headers;
@@ -173,7 +186,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             let started = std::time::Instant::now();
             match state.node.forward(request).await {
                 Ok(forwarded) => {
-                    let mut response = relay(forwarded);
+                    let mut response = relay(forwarded, page.then_some(&state.node));
                     response.extensions_mut().insert(Forwarded {
                         elapsed: started.elapsed(),
                     });
@@ -262,9 +275,27 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 }
 
 /// The leader's answer, as the client gets it.
-pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
+pub(crate) fn relay(forwarded: ForwardedResponse, page_node: Option<&Node>) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = (status, forwarded.body).into_response();
+    let mut response = if let Some(node) = page_node {
+        match crate::api::pagination::page_output(
+            node.admission(),
+            status,
+            forwarded.body.into_bytes(),
+        ) {
+            Ok(bytes) => (status, bytes).into_response(),
+            Err(error) => return ApiError::node(error).into_response(),
+        }
+    } else {
+        (status, forwarded.body).into_response()
+    };
+    if page_node.is_some() && (status.is_client_error() || status.is_server_error()) {
+        // The peer router has already decorated the error. A second decode
+        // would replace the response body and release its output reservation.
+        response
+            .extensions_mut()
+            .insert(crate::watch::error::EncodedProblem);
+    }
     for (name, value) in forwarded.headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::try_from(name.as_str()),

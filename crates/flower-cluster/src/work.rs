@@ -79,7 +79,7 @@ pub enum QueueOp {
         id: String,
         /// Claim token.
         token: String,
-        /// The result, as canonical JSON.
+        /// The worker's result as source JSON, checked against the executing contracts.
         result: Vec<u8>,
     },
     /// Requeue after a delay, or die past the attempt budget.
@@ -141,10 +141,10 @@ pub enum QueueOp {
 /// How a chained report settles its claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settle {
-    /// Complete it: kept with the result (canonical JSON) when given,
+    /// Complete it: kept with the result (source JSON) when given,
     /// deleted otherwise.
     Complete {
-        /// The result, as canonical JSON.
+        /// The worker's result as source JSON, checked against the executing contracts.
         result: Option<Vec<u8>>,
     },
     /// Requeue after a delay, or die past the attempt budget.
@@ -337,7 +337,7 @@ pub(crate) fn prepare_queue(
             Prepared::from_plan(db, planned, false, done)
         }
         QueueOp::CompleteWith { id, token, result } => {
-            let result = flower_engine::json::parse_value(result).map_err(Failure::from)?;
+            let result = engine.decode_queue_result(db, queue, result)?;
             let planned =
                 engine.plan_complete_queue_with(db, queue, id, token, Some(&result), now_ms)?;
             Prepared::from_plan(db, planned, false, done)
@@ -383,7 +383,7 @@ pub(crate) fn prepare_queue(
             let result = match report {
                 Settle::Complete {
                     result: Some(result),
-                } => Some(flower_engine::json::parse_value(result).map_err(Failure::from)?),
+                } => Some(engine.decode_queue_result(db, queue, result)?),
                 _ => None,
             };
             let report = match report {

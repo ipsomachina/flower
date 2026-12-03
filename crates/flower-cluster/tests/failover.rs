@@ -48,7 +48,7 @@ async fn put(node: &Node, key: &str, value: &str) -> u64 {
 }
 
 async fn try_put(node: &Node, key: &str, value: &str) -> Result<u64, NodeError> {
-    let args = obj(vec![("key", s(&format!("\"{key}\""))), ("value", s(value))]);
+    let args = obj(vec![("key", s(key)), ("value", s(value))]);
     node.mutate(b"db", "app", "put", &args, &MutationOptions::default())
         .await
         .map(|written| written.position)

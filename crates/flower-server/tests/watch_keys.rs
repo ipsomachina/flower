@@ -135,10 +135,66 @@ mod keys_app {
         Ok(signature)
     }
 
+    #[derive(flower_sdk::FlowerType)]
+    pub struct Parcel {
+        pub priority: u32,
+    }
+
+    #[flower_sdk::collection(name = "parcels", key = String, value = Parcel,
+        index(name = "by_priority", fields(priority), ranked))]
+    pub struct Parcels;
+
+    static ORDER: flower_sdk::SqlQuery<(), Parcel> = flower_sdk::SqlQuery::new(
+        "ordered_parcels",
+        "SELECT priority FROM parcels ORDER BY priority, _key LIMIT 100",
+        flower_sdk::SqlBudget::new(100, 1_000_000, 1_000_000),
+    );
+
+    pub struct PageGate {
+        pub reached: tokio::sync::oneshot::Sender<()>,
+        pub release: std::sync::mpsc::Receiver<()>,
+    }
+
+    pub static PAGE_GATE: std::sync::Mutex<Option<PageGate>> = std::sync::Mutex::new(None);
+
+    #[query(http)]
+    fn parcels_page(
+        ctx: &mut QueryCtx<'_, '_>,
+        keyed: bool,
+        refuse: bool,
+    ) -> flower_sdk::Result<Vec<Parcel>> {
+        let page = ORDER.page(ctx, &())?;
+        if keyed {
+            Crypto::new(ctx.ctx()).managed_version(&SESSION_KEYS[0].key()?)?;
+        }
+        let gate = PAGE_GATE.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.reached.send(());
+            gate.release
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .expect("test released page read");
+        }
+        if refuse {
+            return Err(flower_sdk::Failure::with_details(
+                "BUSINESS_REFUSAL",
+                "business rule",
+                Value::String("application detail".into()),
+            ));
+        }
+        Ok(page)
+    }
+
     static DEFS: [&dyn flower_sdk::Component; 5] =
         [&SIGN, &SIGNED, &READ_SIGNED, &HELLO, &SLOW_SIGN];
 
-    pub static APP: App = App::new(&[&KEYS, &AUTHORIZATION, &DEFS]);
+    pub static APP: App = App::new(&[
+        &KEYS,
+        &AUTHORIZATION,
+        &DEFS,
+        &Parcels,
+        &ORDER,
+        &PARCELS_PAGE,
+    ]);
 }
 
 /// Runs the app with crypto over the member's catalog runtime.
@@ -362,4 +418,142 @@ async fn a_first_evaluation_straddling_a_key_change_catches_up() {
         ),
         other => panic!("expected a catch-up refresh, got {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pages_require_a_settled_key_publication_across_access_and_the_entire_result() {
+    use axum::{body::Body, http::Request};
+    use futures_util::StreamExt as _;
+    use serde_json::{Value as Json, json};
+    use tower::ServiceExt as _;
+
+    let (_dir, served) = serve_node().await;
+    assert_ne!(served.node.establish_incarnation().await.unwrap(), 0);
+    let mut state = flower_server::api::AppState::new(served.node.clone());
+    state.hub = served.hub.clone();
+    let router = flower_server::api::router(state);
+    let signed = json!({"name":"reader","signature":served.sign("reader").await});
+    let request = |watch: bool, mode: &str, credentials: &Json, keyed: bool, refuse: bool| {
+        let mut call = json!({"db":"db","module":"app","name":"parcels_page",
+            "args":{"keyed":keyed,"refuse":refuse},"credentials":credentials,
+            "mode":mode,"page_size":25});
+        if mode == "numbered" {
+            call["page"] = json!(1);
+        }
+        let path = if watch { "/v1/watch-page" } else { "/v1/page" };
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(call.to_string()))
+            .unwrap()
+    };
+    let gate = || {
+        let (reached, reads) = tokio::sync::oneshot::channel();
+        let (release, waits) = std::sync::mpsc::channel();
+        *keys_app::PAGE_GATE.lock().unwrap() = Some(keys_app::PageGate {
+            reached,
+            release: waits,
+        });
+        (reads, release)
+    };
+    let report = |response: axum::response::Response| async {
+        let bytes = axum::body::to_bytes(response.into_body(), 262_144)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Json>(&bytes).unwrap()
+    };
+    // A view whose catalog is already publishing cannot certify a managed-key
+    // grant. Independent reads retain the same short-transaction semantics.
+    let publishing = served.node.engine().lock().await.begin_key_change();
+    for (mode, credentials, keyed, status) in [
+        ("numbered", &signed, false, 503),
+        ("moving", &Json::Null, true, 503),
+        ("export", &signed, false, 422),
+        ("export", &Json::Null, true, 422),
+        ("numbered", &Json::Null, false, 200),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(request(false, mode, credentials, keyed, false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body = report(response).await;
+        if status != 200 {
+            assert_eq!(body["problem"]["origin"], "host");
+            assert!(body.get("rows").is_none());
+        }
+    }
+    drop(publishing);
+
+    // A real rotation can finish after the grant or the guest's key read and
+    // before either a model or a business error is handed to HTTP.
+    for (n, (credentials, keyed, refuse)) in [
+        (&signed, false, false),
+        (&signed, false, true),
+        (&Json::Null, true, false),
+        (&Json::Null, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (reads, release) = gate();
+        let pending = tokio::spawn(router.clone().oneshot(request(
+            false,
+            "moving",
+            credentials,
+            keyed,
+            refuse,
+        )));
+        tokio::time::timeout(Duration::from_secs(6), reads)
+            .await
+            .unwrap()
+            .unwrap();
+        served
+            .keys(json!({"operation":"rotate","requestId":format!("page-{n}"),"name":"signing"}))
+            .await;
+        release.send(()).unwrap();
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response.status(), 503);
+        let refusal = report(response).await;
+        assert_eq!(refusal["code"], "page_resync");
+        assert!(refusal.get("details").is_none());
+    }
+    // A steady presentation still works. While its refresh is evaluating on
+    // the old key, a second rotation invalidates this subscriber's grant.
+    let opened = router
+        .clone()
+        .oneshot(request(true, "numbered", &signed, false, false))
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), 200);
+    let mut body = opened.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("event: snapshot")
+    );
+    let (reads, release) = gate();
+    served
+        .keys(json!({"operation":"rotate","requestId":"wake","name":"signing"}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(6), reads)
+        .await
+        .unwrap()
+        .unwrap();
+    served
+        .keys(json!({"operation":"rotate","requestId":"during-refresh","name":"signing"}))
+        .await;
+    release.send(()).unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(6), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = std::str::from_utf8(&terminal).unwrap();
+    assert!(
+        text.contains("event: error") && text.contains(r#""code":"page_resync""#),
+        "{text}"
+    );
+    assert!(body.next().await.is_none());
 }

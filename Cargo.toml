@@ -25,6 +25,8 @@ members = [
     "examples/typed-modules-provider",
     "examples/typed-modules-consumer",
     "examples/sql-queries",
+    "examples/sql-pagination/guest",
+    "sdk/typescript/integration/routes",
 ]
 # Vendored dependency forks are patches, not members: the workspace lint
 # gate and test run cover Flower's own crates only.

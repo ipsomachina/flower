@@ -1,0 +1,20 @@
+[package]
+name = "pagination-parcels"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["ranked"]
+ranked = []
+
+[dependencies]
+flower-sdk = { path = "../../../crates/flower-sdk" }
+
+[lints]
+workspace = true

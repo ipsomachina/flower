@@ -1,0 +1,918 @@
+{
+  "trials": [
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 16.748,
+            "p95": 48.13,
+            "p99": 80.702
+          },
+          "writesPerSecond": 44,
+          "serverCpuMs": 60,
+          "serverRssKiB": 131456,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 15.455,
+            "p95": 51.142,
+            "p99": 149.721
+          },
+          "writesPerSecond": 46,
+          "serverCpuMs": 50,
+          "serverRssKiB": 131696,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 24.563,
+            "p95": 54.321,
+            "p99": 87.295
+          },
+          "writesPerSecond": 124,
+          "serverCpuMs": 160,
+          "serverRssKiB": 132848,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.702,
+            "p95": 2.601,
+            "p99": 2.852
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 3.303,
+            "p95": 21.894,
+            "p99": 31.164
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 15.171,
+            "p95": 49.024,
+            "p99": 54.536
+          },
+          "writesPerSecond": 50,
+          "serverCpuMs": 50,
+          "serverRssKiB": 134416,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 12.604,
+            "p95": 43.345,
+            "p99": 101.311
+          },
+          "writesPerSecond": 55,
+          "serverCpuMs": 60,
+          "serverRssKiB": 134544,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 25.175,
+            "p95": 46.289,
+            "p99": 53.564
+          },
+          "writesPerSecond": 138,
+          "serverCpuMs": 160,
+          "serverRssKiB": 135504,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 3.503,
+            "p95": 12.058,
+            "p99": 71.687
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 15.168,
+            "p95": 24.229,
+            "p99": 26.846
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.051,
+            "p95": 24.081,
+            "p99": 36.898
+          },
+          "writesPerSecond": 113,
+          "serverCpuMs": 60,
+          "serverRssKiB": 132672,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.924,
+            "p95": 33.416,
+            "p99": 38.714
+          },
+          "writesPerSecond": 101,
+          "serverCpuMs": 50,
+          "serverRssKiB": 132672,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 10.609,
+            "p95": 14.368,
+            "p99": 29.938
+          },
+          "writesPerSecond": 338,
+          "serverCpuMs": 100,
+          "serverRssKiB": 133744,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.633,
+            "p95": 1.707,
+            "p99": 1.738
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 2.499,
+            "p95": 2.76,
+            "p99": 2.922
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.057,
+            "p95": 9.304,
+            "p99": 10.767
+          },
+          "writesPerSecond": 149,
+          "serverCpuMs": 20,
+          "serverRssKiB": 132768,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.03,
+            "p95": 6.964,
+            "p99": 7.359
+          },
+          "writesPerSecond": 164,
+          "serverCpuMs": 30,
+          "serverRssKiB": 132896,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 10.641,
+            "p95": 11.039,
+            "p99": 11.105
+          },
+          "writesPerSecond": 371,
+          "serverCpuMs": 100,
+          "serverRssKiB": 133904,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.968,
+            "p95": 2.717,
+            "p99": 2.782
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 13.778,
+            "p95": 17.172,
+            "p99": 19.282
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.039,
+            "p95": 7.996,
+            "p99": 9.013
+          },
+          "writesPerSecond": 142,
+          "serverCpuMs": 50,
+          "serverRssKiB": 129888,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.736,
+            "p95": 24.478,
+            "p99": 25.381
+          },
+          "writesPerSecond": 99,
+          "serverCpuMs": 40,
+          "serverRssKiB": 129888,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 11.886,
+            "p95": 15.64,
+            "p99": 16.511
+          },
+          "writesPerSecond": 300,
+          "serverCpuMs": 130,
+          "serverRssKiB": 130896,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.089,
+            "p95": 2.329,
+            "p99": 2.351
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 2.522,
+            "p95": 4.055,
+            "p99": 4.101
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 9.831,
+            "p95": 41.177,
+            "p99": 42.365
+          },
+          "writesPerSecond": 76,
+          "serverCpuMs": 50,
+          "serverRssKiB": 132256,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.04,
+            "p95": 7.087,
+            "p99": 7.366
+          },
+          "writesPerSecond": 166,
+          "serverCpuMs": 20,
+          "serverRssKiB": 132384,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 10.145,
+            "p95": 23.6,
+            "p99": 66.433
+          },
+          "writesPerSecond": 264,
+          "serverCpuMs": 80,
+          "serverRssKiB": 133456,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.854,
+            "p95": 2.157,
+            "p99": 2.42
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 8.261,
+            "p95": 8.684,
+            "p99": 8.9
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    }
+  ],
+  "concurrentBuildTrials": [
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.488,
+            "p95": 9.493,
+            "p99": 9.651
+          },
+          "writesPerSecond": 131,
+          "serverCpuMs": 40,
+          "serverRssKiB": 130496,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.783,
+            "p95": 8.831,
+            "p99": 13.214
+          },
+          "writesPerSecond": 128,
+          "serverCpuMs": 50,
+          "serverRssKiB": 130624,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 23.46,
+            "p95": 48.417,
+            "p99": 61.425
+          },
+          "writesPerSecond": 128,
+          "serverCpuMs": 150,
+          "serverRssKiB": 131616,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 3.022,
+            "p95": 4.675,
+            "p99": 4.677
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 4.712,
+            "p95": 6.119,
+            "p99": 6.422
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 10.858,
+            "p95": 12.632,
+            "p99": 14.036
+          },
+          "writesPerSecond": 90,
+          "serverCpuMs": 40,
+          "serverRssKiB": 133536,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 12.066,
+            "p95": 14.275,
+            "p99": 33.081
+          },
+          "writesPerSecond": 79,
+          "serverCpuMs": 50,
+          "serverRssKiB": 133680,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 24.017,
+            "p95": 33.187,
+            "p99": 37.762
+          },
+          "writesPerSecond": 148,
+          "serverCpuMs": 160,
+          "serverRssKiB": 134640,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 3.194,
+            "p95": 4.389,
+            "p99": 4.585
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 15.765,
+            "p95": 18.447,
+            "p99": 19.562
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 23.301,
+            "p95": 45.224,
+            "p99": 48.343
+          },
+          "writesPerSecond": 39,
+          "serverCpuMs": 40,
+          "serverRssKiB": 132000,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 13.286,
+            "p95": 23.346,
+            "p99": 24.062
+          },
+          "writesPerSecond": 70,
+          "serverCpuMs": 50,
+          "serverRssKiB": 132112,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 45.106,
+            "p95": 77.121,
+            "p99": 118.922
+          },
+          "writesPerSecond": 73,
+          "serverCpuMs": 100,
+          "serverRssKiB": 133328,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.668,
+            "p95": 2.118,
+            "p99": 2.962
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 2.573,
+            "p95": 3.233,
+            "p99": 3.454
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 8.973,
+            "p95": 10.135,
+            "p99": 10.17
+          },
+          "writesPerSecond": 114,
+          "serverCpuMs": 10,
+          "serverRssKiB": 132432,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 8.074,
+            "p95": 10.462,
+            "p99": 36.265
+          },
+          "writesPerSecond": 107,
+          "serverCpuMs": 20,
+          "serverRssKiB": 132592,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 15.852,
+            "p95": 19.943,
+            "p99": 23.556
+          },
+          "writesPerSecond": 234,
+          "serverCpuMs": 70,
+          "serverRssKiB": 133632,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.82,
+            "p95": 1.977,
+            "p99": 2.706
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 7.849,
+            "p95": 8.156,
+            "p99": 8.178
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.999,
+            "p95": 7.247,
+            "p99": 7.897
+          },
+          "writesPerSecond": 144,
+          "serverCpuMs": 30,
+          "serverRssKiB": 133232,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.111,
+            "p95": 8.083,
+            "p99": 8.587
+          },
+          "writesPerSecond": 139,
+          "serverCpuMs": 50,
+          "serverRssKiB": 133296,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 11.466,
+            "p95": 13.993,
+            "p99": 24.188
+          },
+          "writesPerSecond": 316,
+          "serverCpuMs": 120,
+          "serverRssKiB": 134208,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.123,
+            "p95": 2.488,
+            "p99": 2.502
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "base",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 3.526,
+            "p95": 3.985,
+            "p99": 4.06
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 5.146,
+            "p95": 6.235,
+            "p99": 6.445
+          },
+          "writesPerSecond": 181,
+          "serverCpuMs": 10,
+          "serverRssKiB": 134400,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 5.048,
+            "p95": 6.231,
+            "p99": 7.902
+          },
+          "writesPerSecond": 199,
+          "serverCpuMs": 20,
+          "serverRssKiB": 134528,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 6.302,
+            "p95": 8.555,
+            "p99": 14.998
+          },
+          "writesPerSecond": 578,
+          "serverCpuMs": 60,
+          "serverRssKiB": 135680,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.779,
+            "p95": 1.989,
+            "p99": 2.002
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "base",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 7.589,
+            "p95": 7.693,
+            "p99": 8.339
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    }
+  ]
+}

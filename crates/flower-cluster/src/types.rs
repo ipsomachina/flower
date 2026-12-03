@@ -254,6 +254,9 @@ pub struct WriteResponse {
     /// the receipt records them) without running anything again.
     #[serde(default)]
     pub duplicate: bool,
+    /// This entry installed a receipt for the outcome. Older responses omit this proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt_recorded: bool,
 }
 
 impl WriteResponse {
@@ -267,6 +270,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 
@@ -280,6 +284,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 
@@ -293,6 +298,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 }

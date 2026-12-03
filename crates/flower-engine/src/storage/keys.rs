@@ -90,8 +90,21 @@ pub fn encode_intern_name_key(db: &[u8], name: &[u8]) -> Result<Vec<u8>> {
 
 /// `records`: database, collection ID, key bytes.
 pub fn encode_record_key(db: &[u8], collection: u32, key: &[u8]) -> Result<Vec<u8>> {
-    let mut full = record_prefix(db, collection)?;
-    push_sized(&mut full, key)?;
+    let checked_len = |n| u32::try_from(n).map_err(|_| Error::corrupt("component too long"));
+    let db_len = checked_len(db.len())?;
+    let key_len = checked_len(key.len())?;
+    let capacity = db
+        .len()
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(12))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| Error::corrupt("record key too long"))?;
+    let mut full = Vec::with_capacity(capacity);
+    full.extend_from_slice(&db_len.to_be_bytes());
+    full.extend_from_slice(db);
+    full.extend_from_slice(&collection.to_be_bytes());
+    full.extend_from_slice(&key_len.to_be_bytes());
+    full.extend_from_slice(key);
     Ok(full)
 }
 

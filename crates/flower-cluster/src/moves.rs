@@ -588,6 +588,7 @@ impl Host {
         op: &str,
     ) -> Result<Result<Value, Failure>, NodeError> {
         self.change_catalog(CatalogChange::BeginMove {
+            bind_group_uids: false,
             partition: partition.to_string(),
             destination: destination.to_string(),
             op: op.to_string(),

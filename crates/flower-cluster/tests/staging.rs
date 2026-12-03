@@ -5,7 +5,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, index, json_schema, k, obj, s, str_schema};
+use fixtures::{arr, hc, index, json_schema, obj, s, str_schema};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,7 +126,7 @@ impl RuntimeFactory for Factory {
                             vec![
                                 s(""),
                                 s("tasks"),
-                                s(&k(&key)),
+                                s(&key),
                                 obj(vec![("title", field(args, "title"))]),
                             ],
                         )?;
@@ -134,7 +134,7 @@ impl RuntimeFactory for Factory {
                     }
                     (CallKind::Derived, "scaled") => {
                         evaluations.fetch_add(1, Ordering::SeqCst);
-                        let row = hc(host, HostOp::Get, vec![s(""), s("tasks"), s(&k(&key))])?;
+                        let row = hc(host, HostOp::Get, vec![s(""), s("tasks"), s(&key)])?;
                         let Value::String(title) = field(&row, "title") else {
                             return Err(fail("NOT_FOUND", "no such task"));
                         };

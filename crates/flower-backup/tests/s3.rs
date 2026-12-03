@@ -30,10 +30,31 @@ const SECRET_KEY: &str = "testadmin-secret";
 const BUCKET: &str = "flowertest";
 const REGION: &str = "us-east-1";
 
+/// A storage response lost at a selected conditional-PUT boundary. The
+/// after case executes the real signed S3 request before closing its socket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PutFault {
+    Before,
+    After,
+}
+
+#[derive(Default)]
+struct Faults(std::sync::Mutex<Option<(&'static str, PutFault)>>);
+
+impl Faults {
+    fn arm(&self, path: &'static str, fault: PutFault) {
+        assert!(self.0.lock().unwrap().replace((path, fault)).is_none());
+    }
+}
+
 /// Serve s3s over a filesystem root with the bucket pre-created and
 /// return the endpoint URL. The server task lives until the test's
 /// runtime drops.
 async fn serve_s3(root: &std::path::Path) -> String {
+    serve_with_faults(root, Arc::default()).await
+}
+
+async fn serve_with_faults(root: &std::path::Path, faults: Arc<Faults>) -> String {
     std::fs::create_dir_all(root.join(BUCKET)).unwrap();
     let fs = FileSystem::new(root).unwrap();
     let mut builder = S3ServiceBuilder::new(fs);
@@ -47,8 +68,42 @@ async fn serve_s3(root: &std::path::Path) -> String {
             let Ok((socket, _)) = listener.accept().await else {
                 break;
             };
+            let (service, faults) = (service.clone(), faults.clone());
+            let intercept = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let fault = if request.method() == hyper::Method::PUT {
+                        faults
+                            .0
+                            .lock()
+                            .unwrap()
+                            .take_if(|(pattern, _)| request.uri().path().contains(*pattern))
+                            .map(|(_, fault)| fault)
+                    } else {
+                        None
+                    };
+                    let service = service.clone();
+                    async move {
+                        if fault == Some(PutFault::Before) {
+                            return Ok(hyper::Response::builder()
+                                .status(403)
+                                .body(Default::default())
+                                .unwrap());
+                        }
+                        let response = hyper::service::Service::call(&service, request)
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        if fault == Some(PutFault::After) && response.status().is_success() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionAborted,
+                                "injected lost storage acknowledgement",
+                            ));
+                        }
+                        Ok(response)
+                    }
+                },
+            );
             let conn = http
-                .serve_connection(TokioIo::new(socket), service.clone())
+                .serve_connection(TokioIo::new(socket), intercept)
                 .into_owned();
             tokio::spawn(async move {
                 let _ = conn.await;
@@ -199,7 +254,7 @@ async fn s3_large_objects_go_up_in_parts() {
                 "app",
                 "put",
                 &obj(vec![
-                    ("key", s(&k(&format!("big{index}")))),
+                    ("key", s(&format!("big{index}"))),
                     ("title", s(&noise(1 << 20, index))),
                 ]),
                 &MutationOptions::default(),
@@ -272,6 +327,35 @@ async fn s3_large_objects_go_up_in_parts() {
 /// credentials from the environment it is given, and keeps every object below
 /// its prefix; what it cannot use, it refuses.
 #[tokio::test(flavor = "multi_thread")]
+async fn s3_conditional_segment_copy_keeps_the_published_payload() {
+    use object_store::{ObjectStoreExt, path::Path as ObjPath};
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = serve_s3(&dir.path().join("s3root")).await;
+    let store =
+        Driver::s3_with_endpoint(BUCKET, REGION, ACCESS_KEY, SECRET_KEY, &endpoint, true).unwrap();
+    let stage = ObjPath::from("staging");
+    let target = ObjPath::from("content");
+    store.put(&stage, "first".into()).await.unwrap();
+    store.copy_if_not_exists(&stage, &target).await.unwrap();
+    store.put(&stage, "second".into()).await.unwrap();
+    assert!(matches!(
+        store.copy_if_not_exists(&stage, &target).await,
+        Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. })
+    ));
+    assert_eq!(
+        store
+            .get(&target)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn s3_urls_configure_from_the_environment() {
     let dir = tempfile::tempdir().unwrap();
     let endpoint = serve_s3(&dir.path().join("s3root")).await;
@@ -337,4 +421,166 @@ async fn s3_urls_configure_from_the_environment() {
             "{url} {set:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_distributed_point_survives_source_loss_and_wrong_key() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_backup::recovery_store::RecoveryStore;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::network::Registry;
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(Faults::default());
+    let endpoint = serve_with_faults(&dir.path().join("bucket-root"), faults.clone()).await;
+    let objects =
+        Driver::s3_with_endpoint(BUCKET, REGION, ACCESS_KEY, SECRET_KEY, &endpoint, true).unwrap();
+    let root = GroupId::root();
+    let registry = Registry::new();
+    let source = single_node(dir.path(), &registry).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while source.establish_incarnation().await.unwrap() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let keystore = dir.path().join("escrow.keystore");
+    let online = Driver::new(
+        objects.clone(),
+        &keystore,
+        kek(),
+        source.engine().clone(),
+        source.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    source
+        .deploy(b"db", "app", [9; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    for kind in ["/flower-recovery/v1/view/", "/flower-recovery/v1/base/"] {
+        faults.arm(kind, PutFault::Before);
+        assert!(online.capture_recovery_base(&root).await.is_err());
+    }
+    let base = online.capture_recovery_base(&root).await.unwrap();
+    source
+        .mutate(
+            b"db",
+            "app",
+            "put",
+            &obj(vec![("key", s("after-base")), ("title", s("keep"))]),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let target = online.recovery_probe(&root).await.unwrap();
+    let refs = online
+        .capture_recovery_range(
+            &root,
+            &RecoveryRange {
+                group: root.clone(),
+                incarnation: target.incarnation,
+                after: base.probe.index,
+                through: target.index,
+            },
+        )
+        .await
+        .unwrap();
+    let identities = online.recovery_fingerprints(&base, &refs).await.unwrap();
+    assert!(identities.contains_key(&base.manifest) && identities.contains_key(&refs[0].object));
+    let saved = (base.clone(), refs.clone());
+    let slot = 1;
+    let store = RecoveryStore::new(
+        objects.clone(),
+        BackupKey::open(&keystore, kek()).unwrap(),
+        &"e".repeat(32),
+    )
+    .unwrap();
+    for (path, operation) in [
+        ("/flower-recovery/v1/global/", None),
+        ("/flower-recovery/v1/plan/", Some("1".repeat(32))),
+    ] {
+        faults.arm(path, PutFault::Before);
+        if let Some(op) = operation.as_ref() {
+            assert!(store.write_plan(op, &saved).await.is_err());
+            assert!(store.read_plan::<serde_json::Value>(op).await.is_err());
+        } else {
+            assert!(store.append(slot, &saved).await.is_err());
+            assert!(store.slots().await.unwrap().is_empty());
+        }
+        assert!(
+            faults.0.lock().unwrap().is_none(),
+            "pre-PUT fault never triggered for {path}"
+        );
+        // A dropped PUT reply may be retried by the SDK. No caller assumes
+        // success: an independent storage reader checks the durable identity.
+        faults.arm(path, PutFault::After);
+        let reopened = RecoveryStore::new(
+            objects.clone(),
+            BackupKey::open(&keystore, kek()).unwrap(),
+            &"e".repeat(32),
+        )
+        .unwrap();
+        if let Some(op) = operation.as_ref() {
+            let _ = store.write_plan(op, &saved).await;
+            assert_eq!(
+                reopened.read_plan::<serde_json::Value>(op).await.unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert!(reopened.write_plan(op, &0).await.is_err());
+        } else {
+            let _ = store.append(slot, &saved).await;
+            assert_eq!(
+                reopened.read::<serde_json::Value>(slot).await.unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert!(!reopened.append(slot, &0).await.unwrap());
+            assert_eq!(reopened.slots().await.unwrap(), vec![slot]);
+        }
+        assert!(
+            faults.0.lock().unwrap().is_none(),
+            "post-PUT fault never triggered for {path}"
+        );
+    }
+    drop(online);
+    source.shutdown().await.unwrap();
+    drop(registry);
+    std::fs::remove_dir_all(dir.path().join("n1")).unwrap();
+
+    let (base, refs) = store
+        .read::<(
+            flower_backup::driver::capture::RecoveryBase,
+            Vec<flower_backup::driver::capture::RecoverySegment>,
+        )>(slot)
+        .await
+        .unwrap();
+    assert_eq!((base.clone(), refs.clone()), saved);
+    let absent = Driver::offline(
+        objects.clone(),
+        &dir.path().join("other.keystore"),
+        [8; 32],
+        builder(),
+    )
+    .unwrap();
+    assert!(absent.verify_recovery_base(&base).await.is_err());
+    let offline = Driver::offline(objects, &keystore, kek(), builder()).unwrap();
+    assert_eq!(
+        identities,
+        offline.recovery_fingerprints(&base, &refs).await.unwrap()
+    );
+    offline.verify_recovery_base(&base).await.unwrap();
+    let path = dir.path().join("restored.redb");
+    offline
+        .restore_recovery_group(&path, &base, &refs, target.index)
+        .await
+        .unwrap();
+    let group = GroupStore::open(&path).unwrap();
+    assert_eq!(
+        group
+            .begin_read()
+            .unwrap()
+            .meta_u64(b"db", meta::REVISION)
+            .unwrap(),
+        1
+    );
 }

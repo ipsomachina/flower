@@ -4,7 +4,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, obj, s};
+use fixtures::{arr, hc, obj, s};
 
 use flower_engine::engine::{
     CallOptions, Engine, MultiStep, MutationOptions, PrepareOutcome, RetryIdentity,
@@ -66,7 +66,7 @@ fn runtime() -> Box<dyn Runtime> {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("log"), s(&k(&key)), arg("value")],
+                        vec![s(""), s("log"), s(&key), arg("value")],
                     )?;
                     Ok(arg("value"))
                 }
@@ -74,7 +74,7 @@ fn runtime() -> Box<dyn Runtime> {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("log"), s(&k("staged")), s("nope")],
+                        vec![s(""), s("log"), s("staged"), s("nope")],
                     )?;
                     Err(fail("BOOM", "step failure"))
                 }
@@ -82,7 +82,7 @@ fn runtime() -> Box<dyn Runtime> {
                     let Value::String(key) = arg("key") else {
                         return Err(fail("BAD_KEY", "key must be a string"));
                     };
-                    hc(host, HostOp::Get, vec![s(""), s("log"), s(&k(&key))])
+                    hc(host, HostOp::Get, vec![s(""), s("log"), s(&key)])
                 }
                 _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
             }

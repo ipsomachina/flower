@@ -157,7 +157,7 @@ async fn cancelled_settlement_returns_ownership_before_sending() {
 fn terminal_event(status: u16, origin: &str, details: serde_json::Value) -> String {
     let problem = json!({"status":status,"origin":origin,"execution":"decided","retryable":false,"code":"TASK_LOCKED","message":"locked","details":details});
     format!(
-        "event: snapshot\ndata: {{\"revision\":1,\"value\":\"before\"}}\n\nevent: error\ndata: {}\n\n",
+        "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"history\":null,\"value\":\"before\"}}\n\nevent: error\ndata: {}\n\n",
         json!({"ok":false,"code":"TASK_LOCKED","message":"locked","details":details,"problem":problem})
     )
 }

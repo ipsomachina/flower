@@ -1,11 +1,14 @@
 //! Atomic compare-and-swap storage. Backends must make a successful mutation durable before returning.
+mod legacy;
+pub use legacy::LegacyJournalRecord;
+
 use super::CommandRecord;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -65,7 +68,7 @@ fn insert(
     record.validate()?;
     let id = record.request_id()?.to_owned();
     if let Some(previous) = records.get(&id) {
-        if previous.command != record.command {
+        if !super::same_command(&previous.command, &record.command)? {
             return Err(StoreError::message(
                 "command identity reused for different work",
             ));
@@ -91,7 +94,9 @@ fn compare_exchange(
     if previous.generation != expected {
         return Ok(false);
     }
-    if expected.checked_add(1) != Some(record.generation) || previous.command != record.command {
+    if expected.checked_add(1) != Some(record.generation)
+        || !super::same_command(&previous.command, &record.command)?
+    {
         return Err(StoreError::message(
             "CAS must increment generation and preserve the original command",
         ));
@@ -149,16 +154,19 @@ pub struct FileCommandStore {
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+struct Entry<'a> {
+    #[serde(default, deserialize_with = "present_version")]
+    version: Option<u8>,
     checksum: String,
-    record: CommandRecord,
+    #[serde(borrow)]
+    record: &'a serde_json::value::RawValue,
 }
-fn checksum(record: &CommandRecord) -> Result<String, StoreError> {
-    let mut value = serde_json::to_value(record)?;
-    value.sort_all_objects();
-    Ok(flower_protocol::hex(&Sha256::digest(serde_json::to_vec(
-        &value,
-    )?)))
+// Only an absent version denotes the legacy envelope. Reject explicit nulls.
+fn present_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    serde::Deserialize::deserialize(d).map(Some)
+}
+fn checksum(record: &serde_json::value::RawValue) -> String {
+    flower_protocol::hex(&Sha256::digest(record.get().as_bytes()))
 }
 impl FileCommandStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -187,41 +195,33 @@ impl FileCommandStore {
             .open(self.path())?;
         file.lock()?;
         let mut records: BTreeMap<String, CommandRecord> = BTreeMap::new();
-        let mut offset = 0u64;
-        let mut partial = false;
-        {
-            let mut reader = BufReader::new(&mut file);
-            loop {
-                let mut bytes = Vec::new();
-                let count = reader.read_until(b'\n', &mut bytes)?;
-                if count == 0 {
-                    break;
-                }
-                if bytes.len() > MAX_ENTRY_BYTES {
-                    return Err(StoreError::message("journal entry exceeds 16 MiB"));
-                }
-                if bytes.last() != Some(&b'\n') {
-                    partial = true;
-                    break;
-                }
-                let entry: Entry = serde_json::from_slice(&bytes)?;
-                if checksum(&entry.record)? != entry.checksum {
+        let torn = read_entries(&mut file, |entry| {
+            match entry.version {
+                None => {
                     return Err(StoreError::message(
-                        "journal checksum mismatch; refusing to discard a complete entry",
+                        "legacy command journal; use FileCommandStore::export_legacy for explicit reconciliation",
                     ));
                 }
-                let id = entry.record.request_id()?.to_owned();
-                if let Some(generation) = records.get(&id).map(|record| record.generation) {
-                    if !compare_exchange(&mut records, generation, entry.record)? {
-                        return Err(StoreError::message("invalid journal generation"));
-                    }
-                } else {
-                    insert(&mut records, entry.record)?;
-                }
-                offset += count as u64;
+                Some(2) => {}
+                Some(_) => return Err(StoreError::message("unsupported command journal format")),
             }
-        }
-        if partial {
+            if checksum(entry.record) != entry.checksum {
+                return Err(StoreError::message(
+                    "journal checksum mismatch; refusing to discard a complete entry",
+                ));
+            }
+            let record: CommandRecord = serde_json::from_str(entry.record.get())?;
+            let id = record.request_id()?.to_owned();
+            if let Some(generation) = records.get(&id).map(|record| record.generation) {
+                if !compare_exchange(&mut records, generation, record)? {
+                    return Err(StoreError::message("invalid journal generation"));
+                }
+            } else {
+                insert(&mut records, record)?;
+            }
+            Ok(())
+        })?;
+        if let Some(offset) = torn {
             file.set_len(offset)?;
         }
         file.seek(SeekFrom::End(0))?;
@@ -244,10 +244,39 @@ impl FileCommandStore {
             .map_err(StoreError::new)?
     }
 }
+// Return the start of an incomplete final line. Only the writable store repairs it.
+fn read_entries(
+    file: &mut File,
+    mut visit: impl FnMut(Entry<'_>) -> Result<(), StoreError>,
+) -> Result<Option<u64>, StoreError> {
+    let mut reader = BufReader::new(file);
+    let mut offset = 0;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let count = reader
+            .by_ref()
+            .take(MAX_ENTRY_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if count > MAX_ENTRY_BYTES {
+            return Err(StoreError::message("journal entry exceeds 16 MiB"));
+        }
+        if bytes.last() != Some(&b'\n') {
+            return Ok(Some(offset));
+        }
+        visit(serde_json::from_slice(&bytes)?)?;
+        offset += count as u64;
+    }
+}
 fn append(file: &mut File, record: CommandRecord) -> Result<(), StoreError> {
+    let record = serde_json::value::to_raw_value(&record)?;
     let entry = Entry {
-        checksum: checksum(&record)?,
-        record,
+        version: Some(2),
+        checksum: checksum(&record),
+        record: &record,
     };
     let mut bytes = serde_json::to_vec(&entry)?;
     bytes.push(b'\n');

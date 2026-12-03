@@ -3,7 +3,7 @@ use crate::FlowerError;
 use flower_sdk::{BusinessError, FlowerType, schema::Schema};
 use sha2::{Digest, Sha256};
 
-pub const COMMAND_VERSION: u32 = 2;
+pub const COMMAND_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

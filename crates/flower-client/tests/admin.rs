@@ -161,7 +161,7 @@ async fn operators_list_modules_and_drive_a_staged_deployment() {
                 "db",
                 "app",
                 "put",
-                &serde_json::json!({"key": format!("\"{key}\""), "title": key}),
+                &serde_json::json!({"key": key, "title": key}),
                 &MutationOptions::default(),
             )
             .await
@@ -380,7 +380,7 @@ async fn operators_remove_modules_and_purge_their_data() {
                 "db",
                 "app",
                 "put",
-                &serde_json::json!({"key": format!("\"{key}\""), "title": key}),
+                &serde_json::json!({"key": key, "title": key}),
                 &MutationOptions::default(),
             )
             .await
@@ -465,7 +465,7 @@ async fn operators_remove_modules_and_purge_their_data() {
             "db",
             "app",
             "put",
-            &serde_json::json!({"key": "\"a\"", "title": "again"}),
+            &serde_json::json!({"key": "a", "title": "again"}),
             &MutationOptions::default(),
         )
         .await

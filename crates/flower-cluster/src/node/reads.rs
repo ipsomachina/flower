@@ -278,12 +278,19 @@ impl Node {
         let (encoded, revision, served) = self
             .query_read_encoded(db, module, name, args, options, read)
             .await?;
-        let token = self.read_token(db, revision, 0).await?;
+        let mut token = self.read_token(db, revision, 0).await?;
         if before.as_ref().map(|t| t.incarnation) != token.as_ref().map(|t| t.incarnation) {
             return Err(NodeError::coded(
                 STALE_REPLICA,
                 "database history changed during query; retry on current state",
             ));
+        }
+        // The query proved this position before evaluating. Positions from a
+        // previous group have no ordering in this group's log.
+        if let (Some(observed), Some(bound)) = (&mut token, &read.at_least)
+            && observed.group == bound.group
+        {
+            observed.position = bound.position;
         }
         Ok((encoded, token, served))
     }
@@ -586,7 +593,7 @@ impl Node {
         declared: ReadConsistency,
         form: Form,
     ) -> Result<Option<(Reply, u64, Option<Lookup>)>, NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .observer
             .query_stage(

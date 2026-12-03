@@ -2,7 +2,10 @@
 //! queries the way they declare and forwards what only the leader can
 //! serve; replies name the leader's API and replica-local staleness.
 
+extern crate alloc;
 mod fixtures;
+#[path = "fixtures/page_follower.rs"]
+mod page_follower;
 
 use fixtures::{hc, read_dispatch, s};
 
@@ -97,17 +100,33 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
+        Self::start_with(Arc::new(App)).await
+    }
+
+    async fn start_with(factory: Arc<dyn RuntimeFactory>) -> Self {
+        Self::start_with_voters(factory, 3).await
+    }
+
+    async fn start_with_voters(factory: Arc<dyn RuntimeFactory>, voters: u64) -> Self {
+        Self::start_with_reauthorization(factory, voters, None).await
+    }
+
+    async fn start_with_reauthorization(
+        factory: Arc<dyn RuntimeFactory>,
+        voters: u64,
+        interval: Option<Duration>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new();
         let mut nodes = Vec::new();
         let mut bases = Vec::new();
-        for id in 1..=3u64 {
+        for id in 1..=voters {
             let node = Node::open(
                 id,
                 &dir.path().join(format!("n{id}")),
                 Arc::new(openraft::Config::default()),
                 InProcessFactory::new(registry.clone()).with_source(id),
-                Arc::new(App),
+                factory.clone(),
             )
             .await
             .unwrap();
@@ -115,17 +134,21 @@ impl Cluster {
             let node = Arc::new(node);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let state = AppState::new(node.clone())
+            let mut state = AppState::new(node.clone())
+                .with_sql_cursor_key([43; 32])
                 .with_admin_token("secret".to_string())
                 .with_api_url(base.clone());
+            if let Some(interval) = interval {
+                state.hub = Arc::new(
+                    flower_server::watch::Hub::new(node.clone())
+                        .with_reauthorize_interval(interval),
+                );
+            }
             tokio::spawn(serve(listener, state));
             nodes.push(node);
             bases.push(base);
         }
-        nodes[0]
-            .initialize(BTreeSet::from([1, 2, 3]))
-            .await
-            .unwrap();
+        nodes[0].initialize((1..=voters).collect()).await.unwrap();
         let cluster = Cluster {
             _dir: dir,
             registry,
@@ -168,10 +191,6 @@ impl Cluster {
     }
 }
 
-fn key(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 async fn post(
     http: &reqwest::Client,
     url: String,
@@ -212,7 +231,7 @@ async fn put(http: &reqwest::Client, base: &str, name: &str, title: &str) -> ser
         format!("{base}/v1/mutate"),
         serde_json::json!({
             "db": "db", "module": "app", "name": "put",
-            "args": {"key": key(name), "title": title},
+            "args": {"key": name, "title": title},
             "idempotency_key": format!("{name}-{title}"),
         }),
         &[],
@@ -232,7 +251,7 @@ async fn query(
     post(
         http,
         format!("{base}/v1/query"),
-        serde_json::json!({"db": "db", "module": "app", "name": name, "args": {"key": key(row)}}),
+        serde_json::json!({"db": "db", "module": "app", "name": name, "args": {"key": row}}),
         headers,
     )
     .await
@@ -355,7 +374,7 @@ async fn forwarded_requests_keep_the_callers_credential() {
         format!("{follower}/v1/mutate"),
         serde_json::json!({
             "db": "db", "module": "app", "name": "put",
-            "args": {"key": key("a"), "title": "first"},
+            "args": {"key": "a", "title": "first"},
         }),
         &[("x-flower-forwarded-by", "9")],
     )
@@ -429,7 +448,7 @@ async fn watches_on_followers_stream_fresh_snapshots() {
     let follower = &cluster.bases[cluster.follower().await];
     deploy(&http, leader, Some("secret")).await;
     put(&http, leader, "a", "first").await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let mut response = http
         .post(format!("{follower}/v1/watch"))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -455,7 +474,7 @@ async fn bounded_watches_end_on_a_follower_cut_off_past_their_bound() {
     deploy(&http, &cluster.bases[leader], Some("secret")).await;
     put(&http, &cluster.bases[leader], "a", "first").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let watch = |name: &str| {
         http.post(format!("{}/v1/watch", cluster.bases[follower]))
             .json(&serde_json::json!({"db": "db", "module": "app", "name": name, "args": args}))

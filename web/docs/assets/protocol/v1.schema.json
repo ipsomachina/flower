@@ -201,6 +201,10 @@
         "duplicate": {
           "type": "boolean"
         },
+        "receipt_recorded": {
+          "type": "boolean",
+          "description": "True when Flower recorded or replayed this mutation refusal."
+        },
         "revisions": {
           "anyOf": [
             {
@@ -248,6 +252,54 @@
       "allOf": [
         {
           "if": {
+            "required": [
+              "receipt_recorded"
+            ],
+            "properties": {
+              "receipt_recorded": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "revision",
+              "position"
+            ],
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "position": {
+                "type": "integer"
+              }
+            },
+            "anyOf": [
+              {
+                "properties": {
+                  "position": {
+                    "minimum": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "duplicate"
+                ],
+                "properties": {
+                  "duplicate": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
             "properties": {
               "ok": {
                 "const": true
@@ -280,7 +332,7 @@
       "type": "object",
       "properties": {
         "version": {
-          "const": 1
+          "const": 8
         },
         "since": {
           "type": "integer",
@@ -349,6 +401,7 @@
       ]
     },
     "WatchSnapshot": {
+      "description": "Complete snapshot for a negotiated version 2 envelope or a delta stream. An older snapshot-only v1 peer may omit id and history.",
       "type": "object",
       "properties": {
         "revision": {
@@ -375,6 +428,8 @@
       },
       "required": [
         "revision",
+        "id",
+        "history",
         "value"
       ]
     },
@@ -399,8 +454,55 @@
         "patch": {
           "type": "array",
           "items": {
-            "type": "object"
-          }
+            "type": "object",
+            "required": [
+              "op",
+              "path"
+            ],
+            "properties": {
+              "op": {
+                "enum": [
+                  "add",
+                  "remove",
+                  "replace"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "anyOf": [
+                  {
+                    "const": ""
+                  },
+                  {
+                    "pattern": "^/"
+                  }
+                ],
+                "not": {
+                  "pattern": "~(?![01])"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "remove"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "path": {
+                  "minLength": 1
+                }
+              }
+            },
+            "else": {
+              "required": [
+                "value"
+              ]
+            }
+          },
+          "maxItems": 256
         }
       },
       "required": [
@@ -411,6 +513,7 @@
       ]
     },
     "WatchError": {
+      "description": "Terminal failure for a negotiated version 2 envelope or a delta stream. An older snapshot-only v1 peer may omit ok and problem.",
       "type": "object",
       "properties": {
         "ok": {
@@ -428,8 +531,10 @@
         }
       },
       "required": [
+        "ok",
         "code",
-        "message"
+        "message",
+        "problem"
       ]
     },
     "CommandContract": {
@@ -621,10 +726,81 @@
           "type": "object",
           "properties": {
             "deltas": {
-              "type": "boolean"
+              "type": "boolean",
+              "default": false,
+              "description": "Allow a patch against the last delivered frame on this connection."
+            },
+            "watch_envelope": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 255,
+              "description": "Request an SSE envelope version independently of deltas. Version 2 is acknowledged with Content-Type: text/event-stream; flower-envelope=2."
             }
-          },
-          "required": []
+          }
+        }
+      ]
+    },
+    "SqlPageRequest": {
+      "allOf": [
+        {"$ref": "#/$defs/QueryRequest"},
+        {
+          "required": ["mode", "page_size"],
+          "properties": {"page_size": {"type": "integer", "minimum": 1, "maximum": 256}},
+          "oneOf": [
+            {
+              "required": ["page"],
+              "properties": {
+                "mode": {"const": "numbered"},
+                "page": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "cursor": {"type": "null"}
+              }
+            },
+            {
+              "properties": {
+                "mode": {"enum": ["moving", "export"]},
+                "page": {"type": "null"},
+                "cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 16384}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "SqlPageWatchRequest": {
+      "allOf": [
+        {"$ref": "#/$defs/SqlPageRequest"},
+        {"$ref": "#/$defs/WatchRequest"},
+        {"properties": {"mode": {"const": "numbered"}}}
+      ]
+    },
+    "SqlWindow": {
+      "type": "object",
+      "required": ["rows", "total", "page_count", "page", "page_size", "has_previous", "has_next"],
+      "properties": {
+        "rows": {"type": "array", "maxItems": 256},
+        "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "page_count": {"type": "integer", "minimum": 0},
+        "page": {"type": "integer", "minimum": 1},
+        "page_size": {"type": "integer", "minimum": 1, "maximum": 256},
+        "has_previous": {"type": "boolean"},
+        "has_next": {"type": "boolean"}
+      }
+    },
+    "SqlPageReply": {
+      "type": "object", "required": ["history", "revision"],
+      "properties": {
+        "history": {"$ref": "#/$defs/WatchHistory"},
+        "revision": {"type": "integer", "minimum": 0}
+      },
+      "oneOf": [
+        {"$ref": "#/$defs/SqlWindow"},
+        {
+          "required": ["rows", "done", "cursor"],
+          "properties": {"rows": {"type": "array", "maxItems": 256}},
+          "oneOf": [
+            {"properties": {"done": {"const": true}, "cursor": {"type": "null"}}},
+            {"properties": {"done": {"const": false}, "cursor": {"type": "string", "minLength": 1, "maxLength": 16384}}}
+          ]
         }
       ]
     },

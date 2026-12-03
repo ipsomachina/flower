@@ -11,7 +11,7 @@
 //! allocate IDs. Raw string storage lives under the reserved `$raw`
 //! collection with namespace-folded keys, verbatim values and no schemas.
 //! Keys on descriptor collections normalize to canonical bytes; non-JSON
-//! keys reject, as do integer keys beyond the safe range. Host iteration
+//! keys reject. Host iteration
 //! order is length-prefixed byte order (length first, then bytes, per
 //! component), and range bounds compare in that same order, so a bounded
 //! range is one contiguous key range the storage scan reads directly.
@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod sql;
+pub(crate) use sql::bounded_index_part;
 
 use flower_sdk::abi::{HostOp, encode_err, encode_ok, encode_recovered};
 use flower_sdk::error::codes;
@@ -28,7 +29,7 @@ use flower_sdk::{CallFailure, Failure, FlowerType, Principal, Value, fail};
 use crate::descriptors::{CollectionDef, DefKind, ModuleDef};
 use crate::error::{Error, HostResult};
 use crate::history::{HistoryProvider, encode_versions};
-use crate::json::{canonicalize_key, parse_value, render};
+use crate::json::{parse_value, render};
 use crate::runtime::{CallKind, HostCall, Runtime};
 use crate::session::{CallerKind, Invocation};
 use crate::storage::keys::{
@@ -195,6 +196,61 @@ impl From<Error> for OpError {
 
 pub(crate) type OpResult<T> = Result<T, OpError>;
 
+// Keep the allocation within the same ceiling as the encoded bytes.
+fn append_json_fragment(out: &mut Vec<u8>, part: &str, limit: usize) {
+    let end = out.len() + part.len();
+    debug_assert!(end <= limit);
+    if end > out.capacity() {
+        let capacity = out.capacity().saturating_mul(2).max(8).max(end).min(limit);
+        out.reserve_exact(capacity - out.len());
+    }
+    out.extend_from_slice(part.as_bytes());
+}
+
+/// Stream canonical key JSON, including any SQL zero-sign choices. Keep
+/// both the output length and its allocation within the caller's ceiling.
+fn render_key_with_limit(
+    value: &Value,
+    bits: Option<&mut usize>,
+    limit: usize,
+    exhausted: impl Fn() -> Failure,
+) -> flower_sdk::Result<Vec<u8>> {
+    if matches!(value, Value::Number(_)) && bits.is_none() {
+        // A scalar number's renderer already owns its bounded decimal spelling.
+        let bytes = value.canonical_json()?.into_bytes();
+        return if bytes.len() <= limit {
+            Ok(bytes)
+        } else {
+            Err(exhausted())
+        };
+    }
+    let mut out = Vec::new();
+    value.write_key_json(bits, &mut |part| {
+        if part.len() > limit - out.len() {
+            return Err(exhausted());
+        }
+        append_json_fragment(&mut out, part, limit);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// A compact guest operand can expand when encoded as a storage key. Range
+/// prefixes and all present bounds share the same allowance, including each
+/// component's four-byte length. This is separate from the ABI message itself.
+fn guest_key_part(value: &Value, remaining: &mut usize) -> OpResult<Vec<u8>> {
+    let exhausted = || {
+        fail(
+            codes::INVALID_VALUE,
+            "canonical key exceeds host message limit",
+        )
+    };
+    let limit = remaining.checked_sub(4).ok_or_else(exhausted)?;
+    let bytes = render_key_with_limit(value, None, limit, exhausted)?;
+    *remaining = limit - bytes.len();
+    Ok(bytes)
+}
+
 /// Envelope payload: a plain value wraps in `ok`, a prebuilt envelope
 /// (savepoint calls) passes through.
 enum Payload {
@@ -323,7 +379,14 @@ impl<'a> Host<'a> {
         }
         let saved_module = std::mem::replace(&mut self.session.module, module.to_string());
         let saved_caller = self.session.caller.replace(saved_module.clone());
+        // A query invoked inside a mutation or a planned transaction has its
+        // own read-only host context, including calls made through the raw ABI.
+        let saved_kind = self.session.kind;
+        if kind == CallKind::Query {
+            self.session.kind = CallerKind::Query;
+        }
         let outcome = self.invoke_runtime(kind, module, name, args);
+        self.session.kind = saved_kind;
         self.session.caller = saved_caller;
         self.session.module = saved_module;
         self.session.exit_call();
@@ -354,7 +417,13 @@ impl<'a> Host<'a> {
     }
 
     fn route(&mut self, op: u8, input: &[u8]) -> OpResult<Payload> {
-        self.session.spend(FUEL_OP)?;
+        // Charge write arguments before decoding, including malformed calls.
+        let fuel = if op == HostOp::SqlWrite as u8 {
+            FUEL_OP.saturating_add(input.len() as u64)
+        } else {
+            FUEL_OP
+        };
+        self.session.spend(fuel)?;
         let args = Value::decode_binary(input)
             .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "bad host-call input")))?;
         let op = HostOp::from_u32(op as u32)
@@ -367,6 +436,7 @@ impl<'a> Host<'a> {
             HostOp::RawScan => Payload::Value(self.op_scan(args, true)?),
             HostOp::Range => Payload::Value(self.op_range(args)?),
             HostOp::Sql => Payload::Value(self.op_sql(args)?),
+            HostOp::SqlWrite => Payload::Value(self.op_sql_write(args)?),
             HostOp::SqlDynamic => Payload::Value(self.op_sql_dynamic(args)?),
             HostOp::Call => Payload::Envelope(self.op_call(args)?),
             HostOp::Set => {
@@ -578,6 +648,9 @@ impl<'a> Host<'a> {
 
     /// Resolve an index to its ID plus arity.
     fn index_id(&self, module: &str, collection: &str, index: &str) -> OpResult<(u32, usize)> {
+        if index.starts_with(crate::pagination::INTERNAL) {
+            return Err(fail(codes::INVALID_VALUE, "private SQL index").into());
+        }
         let qualified = qualify_index(module, collection, index);
         let id = self
             .read
@@ -604,7 +677,7 @@ impl<'a> Host<'a> {
     }
 
     /// Look up a collection descriptor.
-    pub(crate) fn collection_def(&self, module: &str, name: &str) -> OpResult<&CollectionDef> {
+    pub(crate) fn collection_def(&self, module: &str, name: &str) -> OpResult<&'a CollectionDef> {
         self.descriptors
             .get(module)
             .and_then(|defs| defs.collection(name))
@@ -624,63 +697,45 @@ impl<'a> Host<'a> {
         Ok(self.read.get_record(&self.session.db, collection, key)?)
     }
 
-    /// Normalize key text to canonical bytes, rejecting non-JSON and
-    /// integers beyond the safe range, which would collapse onto their
-    /// neighbours' keys.
-    fn canon_key(&self, key: &str) -> OpResult<Vec<u8>> {
-        match canonicalize_key(key.as_bytes()) {
-            Ok(Some(canonical)) => Ok(canonical),
-            Ok(None) => Err(OpError::from(fail(
-                codes::INVALID_VALUE,
-                "record key holds an integer beyond the safe range",
-            ))),
-            Err(_) => Err(OpError::from(fail(
-                codes::INVALID_VALUE,
-                "record key is not canonical JSON",
-            ))),
-        }
+    fn key_bytes(key: &Value) -> OpResult<Vec<u8>> {
+        let mut remaining = crate::runtime::wasm::MAX_HOST_MESSAGE;
+        guest_key_part(key, &mut remaining)
     }
 
     fn op_get(&mut self, args: Value, raw: bool) -> OpResult<Value> {
         let args = expect_array(args, 3, "get takes [module, name, key]")?;
         let module = self.normalize(expect_str(&args[0], "get module")?)?;
-        let name = expect_str(&args[1], "get collection")?.to_string();
-        self.check_read(&module, &name, raw)?;
-        let key_text = expect_str(&args[2], "get key")?.to_string();
-        let (collection, key) = self.row_key(&module, &name, &key_text, raw)?;
-        let dep = encode_record_dep(collection, &key)?;
-        self.session.record_dep(dep);
-        self.session.spend(FUEL_ROW)?;
-        let row = match self.read_record(collection, &key)? {
-            None => return Ok(Value::Null),
-            Some(bytes) => self.decode_row(&bytes, raw)?,
+        let name = expect_str(&args[1], "get collection")?;
+        self.check_read(&module, name, raw)?;
+        let key = &args[2];
+        let (collection, bytes) = if raw {
+            self.raw_address(&module, name, key)?
+        } else {
+            self.collection_def(&module, name)?;
+            (self.collection_id(&module, name)?, Self::key_bytes(key)?)
         };
-        // Raw namespaces carry no policies; a hidden row reads as absent.
-        match (raw, self.guard(&module, &name)) {
-            (false, Some(policy)) => {
-                let key = parse_value(&key)?;
-                Ok(self
-                    .shown(&module, &policy, &key, row, &[])?
-                    .unwrap_or(Value::Null))
-            }
-            _ => Ok(row),
+        self.session
+            .record_dep(encode_record_dep(collection, &bytes)?);
+        self.session.spend(FUEL_ROW)?;
+        let Some(row) = self.read_record(collection, &bytes)? else {
+            return Ok(Value::Null);
+        };
+        let row = self.decode_row(&row, raw)?;
+        if !raw && let Some(policy) = self.guard(&module, name) {
+            return Ok(self
+                .shown(&module, &policy, key, row, &[])?
+                .unwrap_or(Value::Null));
         }
+        Ok(row)
     }
 
-    /// Resolve a row address: collection ID plus stored key bytes. Raw
-    /// namespaces fold into the shared `$raw` collection; descriptor keys
-    /// normalize to canonical bytes.
-    fn row_key(&self, module: &str, name: &str, key: &str, raw: bool) -> OpResult<(u32, Vec<u8>)> {
-        if raw {
-            let collection = self.raw_collection()?;
-            let namespace = qualify_raw(module, name);
-            let key = raw_key(namespace.as_bytes(), key.as_bytes())?;
-            Ok((collection, key))
-        } else {
-            let collection = self.collection_id(module, name)?;
-            let key = self.canon_key(key)?;
-            Ok((collection, key))
-        }
+    fn raw_address(&self, module: &str, name: &str, key: &Value) -> OpResult<(u32, Vec<u8>)> {
+        let key = expect_str(key, "raw key")?;
+        let namespace = qualify_raw(module, name);
+        Ok((
+            self.raw_collection()?,
+            raw_key(namespace.as_bytes(), key.as_bytes())?,
+        ))
     }
 
     /// Decode stored row bytes: verbatim strings for raw rows, parsed
@@ -885,21 +940,16 @@ impl<'a> Host<'a> {
                     break;
                 }
                 let key = decode_record_suffix(&full, db_prefix)?;
-                let (key_text, value) = if raw {
-                    let (_, original) = decode_raw_key(&key)?;
-                    (original, self.decode_row(&json, true)?)
-                } else {
-                    (key.clone(), self.decode_row(&json, false)?)
-                };
                 let key_value = if raw {
+                    let (_, original) = decode_raw_key(&key)?;
                     Value::String(
-                        std::str::from_utf8(&key_text)
-                            .map_err(|_| Error::corrupt("raw key is not UTF-8"))?
-                            .to_string(),
+                        String::from_utf8(original)
+                            .map_err(|_| Error::corrupt("raw key is not UTF-8"))?,
                     )
                 } else {
-                    parse_value(&key_text)?
+                    parse_value(&key)?
                 };
+                let value = self.decode_row(&json, raw)?;
                 let value = match guard.as_deref() {
                     None => value,
                     Some(policy) => {
@@ -1066,26 +1116,13 @@ impl<'a> Host<'a> {
         let index_name = expect_str(&args[2], "range index")?.to_string();
         let (index, arity) = self.index_id(&module, &name, &index_name)?;
         let bounds = as_object(&args[3], "range bounds")?;
-        let prefix = as_array(get_member(bounds, "prefix")?, "range prefix")?
-            .iter()
-            .map(|item| as_str(item, "range prefix component"))
-            .collect::<OpResult<Vec<_>>>()?;
-        let mut canon_prefix = Vec::with_capacity(prefix.len());
-        for component in prefix {
-            canon_prefix.push(self.canon_key(component)?);
-        }
-        let bound = |key: &str| -> OpResult<Option<Vec<u8>>> {
-            match get_member(bounds, key)? {
-                Value::Null => Ok(None),
-                Value::String(text) => Ok(Some(self.canon_key(text)?)),
-                _ => Err(OpError::from(fail(
-                    codes::TYPE_MISMATCH,
-                    "range bound is not text",
-                ))),
-            }
-        };
+        let prefix = as_array(get_member(bounds, "prefix")?, "range prefix")?;
+        let mut remaining = crate::runtime::wasm::MAX_HOST_MESSAGE;
+        let mut part = |value: &Value| guest_key_part(value, &mut remaining);
+        let canon_prefix = prefix.iter().map(&mut part).collect::<OpResult<Vec<_>>>()?;
+        let mut bound = |key: &str| bounds.get(key).map(&mut part).transpose();
         let range = RangeDep {
-            prefix: canon_prefix.clone(),
+            prefix: canon_prefix,
             gt: bound("gt")?,
             gte: bound("gte")?,
             lt: bound("lt")?,
@@ -1111,7 +1148,7 @@ impl<'a> Host<'a> {
                 )));
             }
         };
-        let prefix_refs: Vec<&[u8]> = canon_prefix.iter().map(Vec::as_slice).collect();
+        let prefix_refs: Vec<&[u8]> = range.prefix.iter().map(Vec::as_slice).collect();
         let index_scope =
             crate::storage::keys::index_prefix(&self.session.db, index, &prefix_refs)?;
         if let Some(after) = after.as_ref()
@@ -1125,7 +1162,7 @@ impl<'a> Host<'a> {
         let staged: Vec<(Vec<Vec<u8>>, Vec<u8>, bool)> = self
             .session
             .staged
-            .staged_index_prefix(index, &canon_prefix)
+            .staged_index_prefix(index, &range.prefix)
             .into_iter()
             .filter(|(components, primary, _)| range_within(&range, components, primary))
             .collect();
@@ -1389,19 +1426,18 @@ impl<'a> Host<'a> {
     /// hidden fields a caller leaves out otherwise keep their stored
     /// values (see [`crate::access`]).
     fn op_set(&mut self, args: Value) -> OpResult<()> {
-        let args = match args {
+        let mut args = match args {
             Value::Array(items) if items.len() == 5 => items,
             other => expect_array(other, 4, "set takes [module, name, key, value, clear?]")?,
         };
         let module = self.normalize(expect_str(&args[0], "set module")?)?;
-        let name = expect_str(&args[1], "set collection")?.to_string();
-        self.check_write_target(&module, &name)?;
-        let key_text = expect_str(&args[2], "set key")?.to_string();
-        let value = args[3].clone();
+        let value = std::mem::take(&mut args[3]);
+        let name = expect_str(&args[1], "set collection")?;
+        self.check_write_target(&module, name)?;
         let clear = crate::access::cleared_fields(args.get(4))?;
         self.session.check_write()?;
         self.policy
-            .allow_write(self.session.principal.as_ref(), &module, &name)
+            .allow_write(self.session.principal.as_ref(), &module, name)
             .map_err(OpError::from)?;
         if name.starts_with("$raw/") {
             let Value::String(text) = value else {
@@ -1410,58 +1446,75 @@ impl<'a> Host<'a> {
                     "raw values must be strings",
                 )));
             };
-            let (collection, framed) = self.row_key(&module, &name, &key_text, true)?;
+            let (collection, framed) = self.raw_address(&module, name, &args[2])?;
             self.session
                 .staged
                 .stage_record(collection, framed, Some(text.into_bytes()));
             return Ok(());
         }
-        let def = self.collection_def(&module, &name)?.clone();
-        let key = self.canon_key(&key_text)?;
-        let parsed_key = parse_value(&key)?;
-        if !def.key_schema.is(&parsed_key) {
-            return Err(OpError::from(schema_failure("key", &name)));
-        }
+        let def = self.collection_def(&module, name)?;
+        let typed_key = &args[2];
+        Self::validate_record_key(def, typed_key)?;
+        let key = Self::key_bytes(typed_key)?;
+        let collection = self.collection_id(&module, name)?;
+        let policy = self.guard(&module, name);
+        let previous = if policy.is_some() || !def.indexes.is_empty() {
+            self.read_record(collection, &key)?
+                .as_deref()
+                .map(parse_value)
+                .transpose()?
+        } else {
+            None
+        };
         // Policy admission first: it may carry hidden fields over from the
         // stored row, and the schema then checks the value as stored.
-        let value = match self.guard(&module, &name) {
+        let value = match policy {
             None => value,
-            Some(policy) => {
-                let collection = self.collection_id(&module, &name)?;
-                let previous = self
-                    .read_record(collection, &key)?
-                    .map(|json| parse_value(&json))
-                    .transpose()?;
-                self.admit_put(
-                    &module,
-                    &name,
-                    &policy,
-                    &parsed_key,
-                    previous.as_ref(),
-                    value,
-                    &clear,
-                )?
-            }
+            Some(policy) => self.admit_put(
+                &module,
+                name,
+                &policy,
+                typed_key,
+                previous.as_ref(),
+                value,
+                &clear,
+            )?,
         };
-        if let Err(error) = def.value_schema.parse(&value) {
-            return Err(OpError::from(fail(
-                codes::SCHEMA_MISMATCH,
-                format!(
-                    "value for `{name}` invalid at {}: {}",
-                    error.path, error.message
-                ),
-            )));
-        }
-        // Guest values that cannot render (non-finite numbers) are guest
-        // errors, not store corruption.
-        let json = render(&value)
-            .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "value is not storable")))?;
-        let collection = self.collection_id(&module, &name)?;
-        self.maintain_indexes(&module, &def, collection, &key, Some(&json))?;
+        let json = Self::validated_record(def, &value)?;
+        self.maintain_value_indexes(&module, def, &key, previous.as_ref(), Some(&value))?;
         self.session
             .staged
             .stage_record(collection, key, Some(json));
         Ok(())
+    }
+
+    fn validate_record_key(def: &CollectionDef, key: &Value) -> OpResult<()> {
+        if def.key_schema.is(key) {
+            Ok(())
+        } else {
+            Err(schema_failure("key", &def.name).into())
+        }
+    }
+
+    fn validate_record(def: &CollectionDef, value: &Value) -> OpResult<()> {
+        if let Err(error) = def.value_schema.parse(value) {
+            return Err(OpError::from(fail(
+                codes::SCHEMA_MISMATCH,
+                format!(
+                    "value for `{}` invalid at {}: {}",
+                    def.name, error.path, error.message
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    fn validated_record(def: &CollectionDef, value: &Value) -> OpResult<Vec<u8>> {
+        Self::validate_record(def, value)?;
+        // Guest values that cannot render (non-finite numbers) are guest
+        // errors, not store corruption.
+        render(value)
+            .map_err(|_| OpError::from(fail(codes::INVALID_VALUE, "value is not storable")))
     }
 
     /// Stage the delete of a descriptor row, recording the removed row
@@ -1474,18 +1527,31 @@ impl<'a> Host<'a> {
         key: Vec<u8>,
         permanent: bool,
     ) -> OpResult<()> {
-        if let Some(value) = self.read_record(collection, &key)? {
-            self.session
-                .staged
-                .record_deletion(crate::session::Deletion {
+        let previous = self.read_record(collection, &key)?;
+        self.stage_deletion_from(collection, key, previous, permanent, false);
+        Ok(())
+    }
+
+    pub(crate) fn stage_deletion_from(
+        &mut self,
+        collection: u32,
+        key: Vec<u8>,
+        previous: Option<Vec<u8>>,
+        permanent: bool,
+        bounded: bool,
+    ) -> Option<Option<Vec<u8>>> {
+        if let Some(value) = previous {
+            self.session.staged.record_deletion_origin(
+                crate::session::Deletion {
                     collection,
                     key: key.clone(),
                     value,
                     permanent,
-                });
+                },
+                bounded,
+            );
         }
-        self.session.staged.stage_record(collection, key, None);
-        Ok(())
+        self.session.staged.replace_record(collection, key, None)
     }
 
     /// Stage index maintenance for a record write: drop entries derived
@@ -1499,7 +1565,52 @@ impl<'a> Host<'a> {
         key: &[u8],
         new: Option<&[u8]>,
     ) -> OpResult<()> {
+        if def.indexes.is_empty() {
+            return Ok(());
+        }
         let old = self.read_record(collection, key)?;
+        // Decode one image at a time to bound peak memory for ordinary writes.
+        self.maintain_indexes_from(
+            module,
+            def,
+            key,
+            old.as_deref(),
+            new,
+            |json, fields| Ok(index_components(json, fields)?),
+            |_| {},
+        )
+    }
+
+    fn maintain_value_indexes(
+        &mut self,
+        module: &str,
+        def: &CollectionDef,
+        key: &[u8],
+        old: Option<&Value>,
+        new: Option<&Value>,
+    ) -> OpResult<()> {
+        self.maintain_indexes_from(
+            module,
+            def,
+            key,
+            old,
+            new,
+            |row, fields| Ok(index_parts(row, fields, fields.len(), render)?),
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maintain_indexes_from<T: Copy>(
+        &mut self,
+        module: &str,
+        def: &CollectionDef,
+        key: &[u8],
+        old: Option<T>,
+        new: Option<T>,
+        mut components: impl FnMut(T, &[String]) -> OpResult<Option<Vec<Vec<u8>>>>,
+        mut displaced: impl FnMut(Option<bool>),
+    ) -> OpResult<()> {
         for index in &def.indexes {
             let qualified = qualify_index(module, &def.name, &index.name);
             let Some(id) = self
@@ -1508,19 +1619,49 @@ impl<'a> Host<'a> {
             else {
                 continue;
             };
-            if let Some(old) = old.as_ref()
-                && let Some(components) = index_components(old, &index.fields)?
-            {
-                self.session
-                    .staged
-                    .stage_index(id, components, key.to_vec(), false);
+            if index.name.starts_with(crate::pagination::INTERNAL) {
+                let previous = old
+                    .map(|image| components(image, &index.fields))
+                    .transpose()?
+                    .flatten();
+                let next = new
+                    .map(|image| components(image, &index.fields))
+                    .transpose()?
+                    .flatten();
+                if let Some(fields) = &next {
+                    // Reject oversized or incompatible keys before the patch
+                    // reaches replication. Every applier can reproduce its edit.
+                    crate::pagination::total_key(
+                        fields
+                            .last()
+                            .ok_or_else(|| Error::corrupt("missing ranked sort field"))?,
+                        key,
+                    )?;
+                }
+                if previous != next {
+                    for (parts, present) in [(previous, false), (next, true)] {
+                        if let Some(parts) = parts {
+                            displaced(self.session.staged.replace_index(
+                                id,
+                                parts,
+                                key.to_vec(),
+                                present,
+                            ));
+                        }
+                    }
+                }
+                continue;
             }
-            if let Some(new) = new
-                && let Some(components) = index_components(new, &index.fields)?
-            {
-                self.session
-                    .staged
-                    .stage_index(id, components, key.to_vec(), true);
+            for (image, present) in [(old, false), (new, true)] {
+                if let Some(image) = image
+                    && let Some(parts) = components(image, &index.fields)?
+                {
+                    displaced(
+                        self.session
+                            .staged
+                            .replace_index(id, parts, key.to_vec(), present),
+                    );
+                }
             }
         }
         Ok(())
@@ -1544,33 +1685,35 @@ impl<'a> Host<'a> {
             }
         };
         let module = self.normalize(expect_str(&args[0], "delete module")?)?;
-        let name = expect_str(&args[1], "delete collection")?.to_string();
-        self.check_write_target(&module, &name)?;
-        let key_text = expect_str(&args[2], "delete key")?.to_string();
+        let name = expect_str(&args[1], "delete collection")?;
+        self.check_write_target(&module, name)?;
         self.session.check_write()?;
         self.policy
-            .allow_write(self.session.principal.as_ref(), &module, &name)
+            .allow_write(self.session.principal.as_ref(), &module, name)
             .map_err(OpError::from)?;
         if name.starts_with("$raw/") {
-            let (collection, framed) = self.row_key(&module, &name, &key_text, true)?;
+            let (collection, framed) = self.raw_address(&module, name, &args[2])?;
             self.session.staged.stage_record(collection, framed, None);
             return Ok(());
         }
-        let def = self.collection_def(&module, &name)?.clone();
-        let key = self.canon_key(&key_text)?;
-        let collection = self.collection_id(&module, &name)?;
-        if let Some(policy) = self.guard(&module, &name) {
-            let previous = self
-                .read_record(collection, &key)?
-                .map(|json| parse_value(&json))
-                .transpose()?;
-            let parsed_key = parse_value(&key)?;
-            if !self.admit_delete(&module, &name, &policy, &parsed_key, previous.as_ref())? {
-                return Ok(());
-            }
+        let def = self.collection_def(&module, name)?;
+        let typed_key = &args[2];
+        let key = Self::key_bytes(typed_key)?;
+        let collection = self.collection_id(&module, name)?;
+        let stored = self.read_record(collection, &key)?;
+        let policy = self.guard(&module, name);
+        let previous = if policy.is_some() || !def.indexes.is_empty() {
+            stored.as_deref().map(parse_value).transpose()?
+        } else {
+            None
+        };
+        if let Some(policy) = policy
+            && !self.admit_delete(&module, name, &policy, typed_key, previous.as_ref())?
+        {
+            return Ok(());
         }
-        self.maintain_indexes(&module, &def, collection, &key, None)?;
-        self.stage_deletion(collection, key, permanent)?;
+        self.maintain_value_indexes(&module, def, &key, previous.as_ref(), None)?;
+        self.stage_deletion_from(collection, key, stored, permanent, false);
         Ok(())
     }
 
@@ -1581,13 +1724,12 @@ impl<'a> Host<'a> {
             "delete_if_match takes [module, name, key, expected]",
         )?;
         let module = self.normalize(expect_str(&args[0], "delete_if_match module")?)?;
-        let name = expect_str(&args[1], "delete_if_match collection")?.to_string();
-        self.check_write_target(&module, &name)?;
-        let key_text = expect_str(&args[2], "delete_if_match key")?.to_string();
-        let expected = args[3].clone();
+        let name = expect_str(&args[1], "delete_if_match collection")?;
+        self.check_write_target(&module, name)?;
+        let expected = &args[3];
         self.session.check_write()?;
         self.policy
-            .allow_write(self.session.principal.as_ref(), &module, &name)
+            .allow_write(self.session.principal.as_ref(), &module, name)
             .map_err(OpError::from)?;
         if name.starts_with("$raw/") {
             let Value::String(text) = expected else {
@@ -1596,47 +1738,44 @@ impl<'a> Host<'a> {
                     "raw expected values must be strings",
                 )));
             };
-            let (collection, framed) = self.row_key(&module, &name, &key_text, true)?;
-            let matched = self.read_record(collection, &framed)? == Some(text.into_bytes());
+            let (collection, framed) = self.raw_address(&module, name, &args[2])?;
+            let matched =
+                self.read_record(collection, &framed)?.as_deref() == Some(text.as_bytes());
             if matched {
                 self.session.staged.stage_record(collection, framed, None);
             }
             return Ok(Value::Bool(matched));
         }
-        let def = self.collection_def(&module, &name)?.clone();
-        let key = self.canon_key(&key_text)?;
-        let expected = render(&expected).map_err(|_| {
+        let def = self.collection_def(&module, name)?;
+        let typed_key = &args[2];
+        let key = Self::key_bytes(typed_key)?;
+        let expected = render(expected).map_err(|_| {
             OpError::from(fail(codes::INVALID_VALUE, "expected value is not storable"))
         })?;
-        let collection = self.collection_id(&module, &name)?;
+        let collection = self.collection_id(&module, name)?;
         let stored = self.read_record(collection, &key)?;
-        let matched = match self.guard(&module, &name) {
-            None => stored == Some(expected),
-            // A caller matches against the row as it may see it: a
-            // hidden row is a missing one, and hidden fields aren't there.
-            Some(policy) => match stored.map(|json| parse_value(&json)).transpose()? {
+        let policy = self.guard(&module, name);
+        let previous = if policy.is_some() || !def.indexes.is_empty() {
+            stored.as_deref().map(parse_value).transpose()?
+        } else {
+            None
+        };
+        let matched = match policy {
+            None => stored.as_deref() == Some(expected.as_slice()),
+            Some(policy) => match &previous {
                 None => false,
-                Some(previous) => {
-                    let parsed_key = parse_value(&key)?;
-                    match self.shown(&module, &policy, &parsed_key, previous.clone(), &[])? {
-                        None => false,
-                        Some(seen) => {
-                            render(&seen)? == expected
-                                && self.admit_delete(
-                                    &module,
-                                    &name,
-                                    &policy,
-                                    &parsed_key,
-                                    Some(&previous),
-                                )?
-                        }
+                Some(row) => match self.shown(&module, &policy, typed_key, row.clone(), &[])? {
+                    None => false,
+                    Some(seen) => {
+                        render(&seen)? == expected
+                            && self.admit_delete(&module, name, &policy, typed_key, Some(row))?
                     }
-                }
+                },
             },
         };
         if matched {
-            self.maintain_indexes(&module, &def, collection, &key, None)?;
-            self.stage_deletion(collection, key, false)?;
+            self.maintain_value_indexes(&module, def, &key, previous.as_ref(), None)?;
+            self.stage_deletion_from(collection, key, stored, false, false);
         }
         Ok(Value::Bool(matched))
     }
@@ -2308,11 +2447,13 @@ impl<'a> Host<'a> {
     fn op_history(&mut self, args: Value) -> OpResult<Value> {
         let args = expect_array(args, 4, "history takes [module, name, key, limit]")?;
         let module = self.normalize(expect_str(&args[0], "history module")?)?;
-        let name = expect_str(&args[1], "history collection")?.to_string();
-        self.check_read(&module, &name, false)?;
-        let key = self.canon_key(expect_str(&args[2], "history key")?)?;
+        let name = expect_str(&args[1], "history collection")?;
+        self.check_read(&module, name, false)?;
+        self.collection_def(&module, name)?;
+        let typed_key = &args[2];
+        let key = Self::key_bytes(typed_key)?;
         let limit = scan_limit(&args[3])?;
-        let collection = self.collection_id(&module, &name)?;
+        let collection = self.collection_id(&module, name)?;
         // Retained versions also age out of the log tail without any
         // commit to the row.
         self.session.record_volatile();
@@ -2320,19 +2461,18 @@ impl<'a> Host<'a> {
         let versions = self
             .history
             .history(&self.session.db, collection, &key, limit)?;
-        let Some(policy) = self.guard(&module, &name) else {
+        let Some(policy) = self.guard(&module, name) else {
             return Ok(encode_versions(&versions)?);
         };
         // Callers see the versions their read rule shows, redacted, and
         // a deletion only of a version they saw (versions run newest
         // first, so a deletion removed the next one).
-        let key = parse_value(&key)?;
         let mut shown: Vec<Option<Option<Vec<u8>>>> = Vec::with_capacity(versions.len());
         for version in &versions {
             shown.push(match &version.value {
                 None => Some(None),
                 Some(bytes) => {
-                    match self.shown(&module, &policy, &key, parse_value(bytes)?, &[])? {
+                    match self.shown(&module, &policy, typed_key, parse_value(bytes)?, &[])? {
                         None => None,
                         Some(row) => Some(Some(render(&row)?)),
                     }
@@ -2366,7 +2506,12 @@ impl<'a> Host<'a> {
 
     /// The invocation timestamp without polling: the guest declares
     /// with `changes_at` when its result next depends on it.
-    fn op_clock(&self) -> Value {
+    fn op_clock(&mut self) -> Value {
+        // A guest-provided transition is a scheduling hint. For pagination
+        // the host observes the actual clock read, even without that hint.
+        if self.session.page_proof != crate::session::PageProof::Ordinary {
+            self.session.poll_time();
+        }
         Value::Number(self.session.timestamp_ms as f64)
     }
 
@@ -2456,16 +2601,31 @@ pub(crate) fn index_components(
     json: &[u8],
     fields: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
-    let value = parse_value(json)?;
+    index_parts(&parse_value(json)?, fields, fields.len(), render)
+}
+
+pub(crate) fn index_parts<E: From<Error>>(
+    value: &Value,
+    fields: &[String],
+    capacity: usize,
+    mut encode: impl FnMut(&Value) -> Result<Vec<u8>, E>,
+) -> Result<Option<Vec<Vec<u8>>>, E> {
+    if let Some(marker) = fields
+        .first()
+        .and_then(|f| f.strip_prefix(crate::pagination::INTERNAL))
+    {
+        return crate::pagination::index_parts(value, marker, &fields[1..], encode);
+    }
     let map = match value {
         Value::Object(map) => map,
-        _ => return Err(Error::corrupt("indexed row is not an object")),
+        Value::Null => return Ok(None),
+        _ => return Err(Error::corrupt("indexed row is not an object").into()),
     };
-    let mut components = Vec::with_capacity(fields.len());
+    let mut components = Vec::with_capacity(capacity);
     for field in fields {
         match map.get(field) {
             None | Some(Value::Null) => return Ok(None),
-            Some(value) => components.push(render(value)?),
+            Some(value) => components.push(encode(value)?),
         }
     }
     Ok(Some(components))
@@ -2599,10 +2759,6 @@ fn as_array<'a>(value: &'a Value, what: &str) -> OpResult<&'a Vec<Value>> {
     }
 }
 
-fn as_str<'a>(value: &'a Value, what: &str) -> OpResult<&'a str> {
-    expect_str(value, what)
-}
-
 fn get_member<'a>(map: &'a BTreeMap<String, Value>, key: &str) -> OpResult<&'a Value> {
     map.get(key)
         .ok_or_else(|| OpError::from(fail(codes::TYPE_MISMATCH, "range bounds are incomplete")))
@@ -2637,6 +2793,33 @@ mod tests {
         );
         assert!(split_qualified(b"tasks").is_err());
         assert!(split_qualified(b"\xff\xfe").is_err());
+    }
+
+    #[test]
+    fn guest_key_parts_share_a_bounded_canonical_byte_allowance() {
+        let compact = Value::Array(vec![Value::Number(f64::from_bits(1)), Value::from("\\\"")]);
+        let canonical = render(&compact).unwrap();
+        assert!(canonical.len() > compact.encode_binary().unwrap().len());
+        let exact = 4 + canonical.len();
+        let mut remaining = exact + 5;
+        assert_eq!(
+            guest_key_part(&Value::Number(1.0), &mut remaining).unwrap(),
+            b"1"
+        );
+        assert_eq!(remaining, exact);
+        assert_eq!(guest_key_part(&compact, &mut remaining).unwrap(), canonical);
+        assert_eq!(remaining, 0);
+        for mut short in [0, 3, 4, exact - 1] {
+            let before = short;
+            assert_eq!(
+                guest_key_part(&compact, &mut short)
+                    .unwrap_err()
+                    .failure
+                    .code,
+                codes::INVALID_VALUE
+            );
+            assert_eq!(short, before);
+        }
     }
 
     #[test]

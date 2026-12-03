@@ -97,6 +97,41 @@ fn typed_parameters_logical_sort_and_total_limit() {
     );
 }
 
+#[test]
+fn json_equality_and_inequality_compare_nested_values() {
+    #[derive(FlowerType)]
+    struct Payload {
+        data: Value,
+    }
+    #[derive(FlowerType)]
+    struct Id {
+        id: String,
+    }
+    let payload = |n| {
+        let data = Value::Object([("values".into(), Value::Array(vec![Value::Number(n)]))].into());
+        Payload { data }.encode().unwrap()
+    };
+    let args = payload(0.0);
+    for (op, expected) in [("=", "same"), ("!=", "different")] {
+        let plan = Plan::bind(
+            &format!("SELECT _key AS id FROM items WHERE data {op} :data LIMIT 2"),
+            String::SCHEMA,
+            Payload::SCHEMA,
+            Payload::SCHEMA,
+            Id::SCHEMA,
+            budget(),
+            false,
+        )
+        .unwrap();
+        let mut eval = plan.evaluator(&args, 0).unwrap();
+        eval.push(Value::from("same"), payload(-0.0)).unwrap();
+        eval.push(Value::from("different"), payload(1.0)).unwrap();
+        let result = eval.finish().unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].as_object().unwrap()["id"], Value::from(expected));
+    }
+}
+
 #[derive(FlowerType)]
 struct Maybe {
     note: Omittable<Option<String>>,
@@ -165,6 +200,35 @@ fn decimal_and_tuple_order_never_rounds_through_f64() {
         compare(&Value::from("10"), &Value::from("9"), String::SCHEMA).unwrap(),
         Ordering::Less
     );
+}
+
+#[test]
+fn a_redeployed_tuple_comparison_does_not_ignore_undeclared_components() {
+    // Before narrowing, both columns had an additional tuple component. The
+    // current decimal comparator cannot establish equality by ignoring it.
+    const TUPLE: flower_sdk::schema::Schema = flower_sdk::schema::v::tuple(&[DecimalI64::SCHEMA]);
+    const VALUE: flower_sdk::schema::Schema = flower_sdk::schema::v::object(&[
+        flower_sdk::schema::v::field("lhs", TUPLE),
+        flower_sdk::schema::v::field("rhs", TUPLE),
+    ]);
+    let p = Plan::bind_dynamic(
+        "SELECT _key AS id FROM items WHERE lhs = rhs LIMIT 1",
+        String::SCHEMA,
+        VALUE,
+        &Value::Null,
+        budget(),
+        false,
+    )
+    .unwrap();
+    let mut evaluator = p.evaluator(&Value::Null, 0).unwrap();
+    let tuple = |tail| Value::Array(vec![Value::from("12"), Value::Number(tail)]);
+    evaluator
+        .push(
+            Value::from("old"),
+            Value::Object([("lhs".into(), tuple(1.0)), ("rhs".into(), tuple(2.0))].into()),
+        )
+        .unwrap();
+    assert!(evaluator.finish().unwrap().is_empty());
 }
 
 #[test]
@@ -370,6 +434,21 @@ fn nested_nullable_parents_and_literal_projection_contracts() {
         name: Option<String>,
         answer: u32,
     }
+    for literal in ["1.9999999999999999999", "4294967296", "-1"] {
+        let sql = format!("SELECT nested.name AS name, {literal} AS answer FROM items LIMIT 1");
+        assert!(
+            Plan::bind(
+                &sql,
+                String::SCHEMA,
+                Source::SCHEMA,
+                <()>::SCHEMA,
+                ResultRow::SCHEMA,
+                budget(),
+                false
+            )
+            .is_err()
+        );
+    }
     let p = Plan::bind(
         "SELECT nested.name AS name, 42 AS answer FROM items LIMIT 1",
         String::SCHEMA,
@@ -430,5 +509,50 @@ fn repeated_large_projection_is_charged_before_values_are_cloned() {
             .unwrap_err()
             .code,
         SQL_BUDGET
+    );
+}
+
+#[test]
+fn integer_literal_keeps_its_decimal_precision_until_binding() {
+    let bind = |sql: &str| {
+        Plan::bind_dynamic(
+            sql,
+            String::SCHEMA,
+            Record::SCHEMA,
+            &Value::Null,
+            budget(),
+            false,
+        )
+    };
+    for literal in [
+        "1.9999999999999996170",
+        "1.9999999999999999999",
+        "2.0000000000000000001",
+        "9007199254740993",
+        "1e-9999",
+    ] {
+        for predicate in [format!("score = {literal}"), format!("{literal} = score")] {
+            let sql = format!("SELECT _key AS id FROM items WHERE {predicate} LIMIT 1");
+            assert!(bind(&sql).is_err(), "{sql}");
+        }
+    }
+    for literal in ["2.0000", "20e-1", "-0", "9007199254740991"] {
+        let sql = format!("SELECT _key AS id FROM items WHERE score = {literal} LIMIT 1");
+        assert!(bind(&sql).is_ok(), "{sql}");
+    }
+    assert!(bind("SELECT _key AS id FROM items LIMIT 1.00000000000000000001").is_err());
+
+    // Equality literals keep access to older rows after a column is narrowed.
+    let p = bind("SELECT _key AS id FROM items WHERE score = 2147483648 LIMIT 1").unwrap();
+    let mut historical = record("old", 0, 0);
+    let Value::Object(ref mut fields) = historical else {
+        unreachable!()
+    };
+    fields.insert("score".into(), Value::Number(2147483648.0));
+    let mut eval = p.evaluator(&Value::Null, 0).unwrap();
+    eval.push(Value::from("old"), historical).unwrap();
+    assert_eq!(
+        eval.finish().unwrap(),
+        vec![Value::Object([("id".into(), Value::from("old"))].into())]
     );
 }

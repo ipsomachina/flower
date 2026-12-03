@@ -2692,6 +2692,26 @@ impl crate::engine::Engine {
         .map(drop)
     }
 
+    /// Decode a worker's JSON result before planning a completion. If a number
+    /// rounded to an integer, the original token must satisfy every executing
+    /// queue declaration that constrains it as an integer.
+    pub fn decode_queue_result(
+        &self,
+        db: &[u8],
+        queue: &str,
+        text: &[u8],
+    ) -> Result<Value, Failure> {
+        let (value, ambiguous) = flower_protocol::json::parse_args(text)
+            .map_err(|why| fail(codes::INVALID_VALUE, why))?;
+        if ambiguous {
+            for schema in self.queue_config(db, queue).result {
+                flower_protocol::json::check_integer_args(text, schema, "queue result")
+                    .map_err(|why| fail(codes::SCHEMA_MISMATCH, why.message))?;
+            }
+        }
+        Ok(value)
+    }
+
     /// Plan a completion that deletes the item at `now_ms`, without
     /// committing.
     pub fn plan_complete_queue(

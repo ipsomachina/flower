@@ -106,6 +106,8 @@ pub struct Intent {
     pub alias: String,
     /// Canonical argument value.
     pub args: Value,
+    /// Original call JSON when an integer-shaped conversion could change admission.
+    pub numeric_source: Option<String>,
     /// Stable request identity bytes.
     pub identity: Vec<u8>,
     /// Fingerprint over business intent plus explicit preconditions.
@@ -132,6 +134,9 @@ pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     );
     map.insert("alias".to_string(), Value::String(intent.alias.clone()));
     map.insert("args".to_string(), intent.args.clone());
+    if let Some(raw) = &intent.numeric_source {
+        map.insert("numeric_source".into(), Value::String(raw.clone()));
+    }
     map.insert(
         "identity".to_string(),
         Value::String(crate::hex::encode(&intent.identity)),
@@ -185,6 +190,11 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
         _ => return Err(Error::corrupt("intent alias is not text".to_string())),
     };
     let args = get("args")?;
+    let numeric_source = match map.get("numeric_source") {
+        None => None,
+        Some(Value::String(raw)) => Some(raw.clone()),
+        _ => return Err(Error::corrupt("intent numeric source is not text")),
+    };
     let identity = match get("identity")? {
         Value::String(identity) => hex_decode(&identity)?,
         _ => return Err(Error::corrupt("intent identity is not text".to_string())),
@@ -221,6 +231,7 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
         db,
         alias,
         args,
+        numeric_source,
         identity,
         fingerprint,
         expected_revision,
@@ -357,6 +368,7 @@ mod tests {
             db: b"db".to_vec(),
             alias: "app/put".to_string(),
             args: Value::Null,
+            numeric_source: None,
             identity: vec![1, 2, 3],
             fingerprint: [9u8; HASH_LEN],
             expected_revision: Some(12),

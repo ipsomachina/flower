@@ -37,6 +37,7 @@ pub mod lease;
 pub mod membership;
 pub mod options;
 pub mod outbox;
+pub mod pagination;
 pub mod partitions;
 pub mod protocol;
 #[cfg(feature = "replica")]
@@ -67,7 +68,7 @@ pub use lease::{ClaimDecodeError, ClaimOutcome, QueueLease, SettlementError, Typ
 pub use options::{CommandOptions, QueryOptions};
 pub use outbox::{
     CommandHandle, CommandOutbox, CommandRecord, CommandStatus, CommandStore, FileCommandStore,
-    OutboxError, Resolution, StoreError,
+    LegacyJournalRecord, OutboxError, Resolution, StoreError,
 };
 #[cfg(feature = "replica")]
 pub use queue::{IntentHandle, IntentQueue, SubmitSummary};

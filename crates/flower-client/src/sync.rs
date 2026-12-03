@@ -91,8 +91,7 @@ const CLUSTER_DB: &[u8] = b"$cluster";
 /// The expiry clock meta row inside [`CLUSTER_DB`]. Mirrors
 /// `GROUP_EXPIRY_CLOCK` in the same file.
 const GROUP_EXPIRY_CLOCK: &[u8] = b"group_expiry_clock";
-/// Snapshot file wire version the client installs.
-const SNAPSHOT_VERSION: u32 = 1;
+use flower_protocol::SYNC_SNAPSHOT_VERSION as SNAPSHOT_VERSION;
 /// Default timeout for one sync pull, snapshots included.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -335,10 +334,11 @@ impl SyncClient {
             current: position,
             snapshot: false,
         };
-        if batch.version != flower_protocol::VERSION {
+        if batch.version != u32::from(flower_protocol::VALUE_FORMAT) {
             return Err(FlowerError::Unsupported(format!(
-                "sync version {}",
-                batch.version
+                "sync value format {}, expected {}",
+                batch.version,
+                flower_protocol::VALUE_FORMAT
             )));
         }
         if let Some(snapshot) = &batch.snapshot {
@@ -899,6 +899,10 @@ fn decode_snapshot_file(bytes: &[u8]) -> Result<WireSnapshotFile, FlowerError> {
             "snapshot version {} is not {SNAPSHOT_VERSION}",
             file.version
         )));
+    }
+    for db in &file.dbs {
+        flower_engine::snapshot::check_snapshot_format(db.payload.first().copied())
+            .map_err(engine_err)?;
     }
     Ok(file)
 }

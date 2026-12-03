@@ -109,7 +109,7 @@ fn authorize(request: &Value, host: &mut dyn HostCall) -> Result<Value, Failure>
         Value::Null => Value::Null,
         Value::Object(map) => match map.get("token") {
             Some(Value::String(token)) => {
-                if count(host, &format!("\"grant:{token}\""))? <= 0.0 {
+                if count(host, &format!("grant:{token}"))? <= 0.0 {
                     return Err(fail(
                         "UNAUTHENTICATED",
                         format!("{token} has no grant here"),
@@ -168,22 +168,22 @@ impl RuntimeFactory for Counters {
                 }
                 let key = match args {
                     Value::Object(map) => match map.get("key") {
-                        Some(Value::String(key)) => format!("\"{key}\""),
+                        Some(Value::String(key)) => key,
                         _ => return Err(fail("TYPE_MISMATCH", "args need a key")),
                     },
                     _ => return Err(fail("TYPE_MISMATCH", "args take an object")),
                 };
                 match (kind, name) {
                     (CallKind::Mutation, "incr") => {
-                        let next = count(host, &key)? + 1.0;
+                        let next = count(host, key)? + 1.0;
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("counters"), s(&key), Value::Number(next)],
+                            vec![s(""), s("counters"), s(key), Value::Number(next)],
                         )?;
                         Ok(Value::Number(next))
                     }
-                    (CallKind::Query, "read") => Ok(Value::Number(count(host, &key)?)),
+                    (CallKind::Query, "read") => Ok(Value::Number(count(host, key)?)),
                     (CallKind::Derived, "stamp") => {
                         host.read_keys();
                         let stamps = STAMPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -198,7 +198,7 @@ impl RuntimeFactory for Counters {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("counters"), s(&key), s(&"x".repeat(bytes(args)))],
+                            vec![s(""), s("counters"), s(key), s(&"x".repeat(bytes(args)))],
                         )?;
                         Ok(Value::Null)
                     }

@@ -33,7 +33,7 @@ use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
 use crate::storage::{GroupStore, ReadTxn, Row, SnapshotTable, meta};
 
 /// Snapshot payload tag.
-const SNAPSHOT_TAG: u8 = 0x01;
+const SNAPSHOT_TAG: u8 = crate::storage::VALUE_FORMAT;
 /// Snapshot file framing tag.
 const FILE_TAG: u8 = 0x01;
 /// Default chunk payload length.
@@ -201,6 +201,23 @@ pub fn apply_snapshot(store: &GroupStore, meta: &SnapshotMeta, payload: &[u8]) -
     Ok(())
 }
 
+/// Read a metadata row from a validated snapshot payload for one database.
+pub fn snapshot_meta_row(payload: &[u8], db: &[u8], name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let decoded = decode_snapshot_payload(payload)?;
+    if decoded.db != db {
+        return Err(Error::corrupt(
+            "snapshot database does not match".to_string(),
+        ));
+    }
+    let key = crate::storage::keys::encode_meta_key(db, name)?;
+    Ok(decoded
+        .tables
+        .into_iter()
+        .filter(|(table, _)| *table == SnapshotTable::Meta)
+        .flat_map(|(_, rows)| rows)
+        .find_map(|(k, v)| (k == key).then_some(v)))
+}
+
 /// A decoded snapshot payload: header values plus table rows.
 struct DecodedSnapshot {
     db: Vec<u8>,
@@ -210,14 +227,22 @@ struct DecodedSnapshot {
     tables: Vec<(SnapshotTable, Vec<Row>)>,
 }
 
+/// Check a database view's first byte before journaling a multi-view install.
+pub fn check_snapshot_format(tag: Option<u8>) -> Result<()> {
+    let found = tag.ok_or_else(|| Error::corrupt("missing snapshot value format"))?;
+    if found != SNAPSHOT_TAG && found != 7 {
+        return Err(Error::corrupt(format!(
+            "unsupported snapshot value format {found}, expected {SNAPSHOT_TAG}"
+        )));
+    }
+    Ok(())
+}
+
 /// Decode a payload, verifying its header values against its `meta`
 /// rows so a truncated payload cannot install under a valid header.
 fn decode_snapshot_payload(payload: &[u8]) -> Result<DecodedSnapshot> {
     let mut reader = Reader::new(payload);
-    match reader.byte()? {
-        SNAPSHOT_TAG => {}
-        _ => return Err(Error::corrupt("unknown snapshot tag".to_string())),
-    }
+    check_snapshot_format(Some(reader.byte()?))?;
     let db = reader.sized()?;
     let revision = reader.u64()?;
     let applied_log = reader.u64()?;
@@ -333,6 +358,32 @@ mod tests {
         path.push(format!("flower-snapshot-{test}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn old_snapshot_value_format_cannot_replace_current_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("db")).unwrap();
+        let (meta, mut old) = encode_snapshot(&store, b"db").unwrap();
+        assert_eq!(old[0], crate::storage::VALUE_FORMAT);
+        old[0] = 6;
+        let local = store.begin_write().unwrap();
+        local.set_meta_u64(b"db", b"sentinel", 42).unwrap();
+        local.commit().unwrap();
+        let error = apply_snapshot(&store, &meta, &old).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported snapshot value format 6, expected 8")
+        );
+        assert_eq!(
+            store
+                .begin_read()
+                .unwrap()
+                .meta_u64(b"db", b"sentinel")
+                .unwrap(),
+            42
+        );
     }
 
     #[test]

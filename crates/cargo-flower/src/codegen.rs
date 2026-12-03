@@ -83,7 +83,7 @@ pub fn validate_call(
     module: &ModuleDef,
     alias: &str,
     mutation: bool,
-    args: &serde_json::Value,
+    args: &str,
 ) -> Result<(), String> {
     let name = module
         .http
@@ -101,8 +101,7 @@ pub fn validate_call(
         .args
         .get(name)
         .ok_or_else(|| format!("{alias} has no argument contract"))?;
-    let bytes = serde_json::to_vec(args).map_err(|e| e.to_string())?;
-    let value = flower_engine::json::parse_value(&bytes).map_err(|e| e.to_string())?;
+    let value = flower_protocol::json::parse_typed(args.as_bytes(), *schema)?;
     schema
         .parse(&value)
         .map_err(|e| format!("{alias}: {}: {}", e.path, e.message))
@@ -135,17 +134,9 @@ mod tests {
         let generated = typescript(&module);
         assert!(generated.contains("\"public-name\": { args: string"));
         assert!(!generated.contains("internal"));
-        assert!(
-            validate_call(
-                &module,
-                "public-name",
-                false,
-                &serde_json::json!("9223372036854775807")
-            )
-            .is_ok()
-        );
-        assert!(validate_call(&module, "public-name", false, &serde_json::json!(42)).is_err());
-        assert!(validate_call(&module, "public-name", true, &serde_json::json!("1")).is_err());
-        assert!(validate_call(&module, "internal", false, &serde_json::json!("1")).is_err());
+        assert!(validate_call(&module, "public-name", false, r#""9223372036854775807""#).is_ok());
+        assert!(validate_call(&module, "public-name", false, "42").is_err());
+        assert!(validate_call(&module, "public-name", true, r#""1""#).is_err());
+        assert!(validate_call(&module, "internal", false, r#""1""#).is_err());
     }
 }

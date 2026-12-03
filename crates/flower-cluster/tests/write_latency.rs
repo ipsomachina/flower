@@ -107,7 +107,7 @@ fn ms(duration: Duration) -> f64 {
 }
 
 async fn put(node: &Node, key: String) {
-    let args = obj(vec![("key", s(&format!("\"{key}\""))), ("value", s("v"))]);
+    let args = obj(vec![("key", s(&key)), ("value", s("v"))]);
     loop {
         match node
             .mutate(b"db", "app", "put", &args, &MutationOptions::default())

@@ -42,7 +42,7 @@
 //! [`REAUTHORIZE_INTERVAL`], which bounds how long such a stream outlives
 //! its credentials.
 //!
-//! When a re-evaluation renders different bytes at a newer revision, the
+//! When a re-evaluation renders different bytes (even at the same revision), the
 //! hub sends it to each subscriber authorized at that revision; one that
 //! joined during the refresh, and so was authorized earlier, is held back
 //! and caught up by another round. Publications never go backwards in
@@ -72,11 +72,15 @@
 //! leader hears no commits, and those watches end there instead.
 //! Stopping the hub ends every stream the same way.
 
+pub(crate) mod error;
+
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::api::pagination::{Window, bounded_options, window_bytes};
+use axum::body::Bytes;
 use flower_cluster::admission::{Class, input_bytes};
 use flower_cluster::exec::now_ms;
 use flower_cluster::node::{Node, NodeError};
@@ -88,13 +92,14 @@ use flower_engine::descriptors::ReadConsistency;
 use flower_engine::engine::{CallOptions, EngineReader, ReadView};
 use flower_engine::json::render;
 use flower_engine::query_cache::CodeVersion;
+use flower_protocol::Origin;
 use flower_sdk::{Failure, Principal, Value};
 use opentelemetry::trace::SpanContext;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::Instrument;
 
-/// Subscriber queue depth: past this, the hub drops the lagged
-/// subscriber instead of buffering.
+/// Subscriber queue depth, including one reserved terminal slot. A slow
+/// subscriber that cannot accept the next data frame reconnects.
 const SUBSCRIBER_BUFFER: usize = 32;
 /// Idle sweep for entries whose subscribers all disconnected.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -109,6 +114,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Failure code ending a watch whose subscriber now runs as another
 /// principal.
 pub const SCOPE_CHANGED: &str = "watch_scope_changed";
+/// A fresh read may grant the same principal a deliverable page again.
+pub(crate) const PAGE_RESYNC: &str = "page_resync";
 
 /// Default bound on the arguments and credentials every subscriber
 /// holds together, in bytes: 64 MiB.
@@ -135,24 +142,19 @@ fn failed(failure: Failure) -> NodeError {
 /// A hub publication: the rendered value at a revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubEvent {
+    /// A page contraction ends this stream after the transport takes the model.
+    clamped: bool,
     /// Database revision at evaluation.
     pub revision: u64,
+    /// Database history on the authorized view. Zero denotes an uninitialized history.
+    pub(crate) incarnation: u64,
     /// Rendered JSON value bytes.
-    pub value: Vec<u8>,
+    pub value: Bytes,
     /// The value's identity on the stream that carries it: a later
     /// delta names the identity it applies to.
     pub id: u64,
-    /// The clock the evaluation read: at one revision, a later clock is
-    /// the newer value.
+    /// The clock shared by the evaluation and its access decisions.
     evaluated_ms: u64,
-}
-
-impl HubEvent {
-    /// Whether it reflects a later state than `other`: a newer revision,
-    /// or the same one at a later clock.
-    fn newer_than(&self, other: &HubEvent) -> bool {
-        (self.revision, self.evaluated_ms) > (other.revision, other.evaluated_ms)
-    }
 }
 
 /// A change from the value a stream holds to a newer one.
@@ -180,6 +182,9 @@ pub enum HubMessage {
     Error {
         /// Origin status, preserved even for payload-free application failures.
         status: u16,
+        /// A paged call can distinguish host refusals from application failures
+        /// even when both use the same HTTP status and code.
+        origin: Option<Origin>,
         /// Failure code (`forward`, `quorum`, `unauthorized`, an engine
         /// code, ...).
         code: String,
@@ -193,39 +198,111 @@ pub enum HubMessage {
 impl HubMessage {
     /// The terminal message for a failed refresh.
     fn from_error(error: &NodeError) -> Self {
-        let (code, message) = match error {
-            NodeError::Forward { leader } => (
-                "forward".to_string(),
-                format!("leadership moved; leader is {leader:?}"),
-            ),
-            NodeError::Failure { code, message } | NodeError::Call { code, message, .. } => {
-                (code.clone(), message.clone())
+        Self::from_error_bounded(error, error::SSE_LIMIT)
+    }
+
+    pub(crate) fn from_error_bounded(error: &NodeError, limit: usize) -> Self {
+        Self::problem(error, limit, false)
+    }
+
+    pub(crate) fn problem(error: &NodeError, limit: usize, page: bool) -> Self {
+        let leader_message;
+        let (code, message): (&str, &str) = match error {
+            NodeError::Forward { leader } => {
+                leader_message = format!("leadership moved; leader is {leader:?}");
+                ("forward", &leader_message)
             }
-            NodeError::Fatal(message) => ("fatal".to_string(), message.clone()),
-            NodeError::Overloaded { message, .. } => ("overloaded".to_string(), message.clone()),
+            NodeError::Failure { code, message } | NodeError::Call { code, message, .. } => {
+                (code, message)
+            }
+            NodeError::Fatal(message) => ("fatal", message),
+            NodeError::Overloaded { message, .. } => ("overloaded", message),
         };
-        let details = error
-            .call_failure()
-            .and_then(|failure| failure.details)
-            .and_then(|details| render(&details).ok())
-            .map(|json| String::from_utf8_lossy(&json).into_owned());
+        let details = match error {
+            NodeError::Call { details, .. } => Value::decode_binary(details)
+                .ok()
+                .and_then(|value| error::details(&value, limit)),
+            _ => None,
+        };
+        // A read on a moving or retired partition reports a placement refusal
+        // from query evaluation, just as when the watch first opens.
+        let status = crate::groups::placement_status(code)
+            .map(|status| status.as_u16())
+            .unwrap_or_else(|| crate::api::status_of(code));
+        let page_origin = if page {
+            match error {
+                // Both the host authorization hook and the SDK's explicit access
+                // denial clear an existing screen.
+                NodeError::Call { code, .. }
+                    if code == flower_engine::auth::UNAUTHORIZED
+                        || code == flower_sdk::error::codes::ACCESS_DENIED =>
+                {
+                    Some(Origin::Authorization)
+                }
+                NodeError::Call { .. } => Some(Origin::Application),
+                NodeError::Failure { .. } if status == 422 => Some(Origin::Host),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (code, message) = error::metadata(code, message, limit);
         HubMessage::Error {
-            status: match crate::api::status_of(&code) {
-                500 if matches!(error, NodeError::Call { .. }) => 422,
-                status => status,
+            origin: page_origin,
+            status: match (error, status) {
+                _ if page_origin == Some(Origin::Application) => 422,
+                // A fence can lose its leader mid-stream. The native variant
+                // distinguishes this from an application failure named "forward".
+                (NodeError::Forward { .. } | NodeError::Overloaded { .. }, _) => 503,
+                (NodeError::Call { code, .. }, _)
+                    if matches!(
+                        code.as_str(),
+                        "cursor_restart"
+                            | "cursor_expired"
+                            | "cursor_scope"
+                            | "page_group_unavailable"
+                            | "page_history_unavailable"
+                            | SCOPE_CHANGED
+                            | PAGE_RESYNC
+                    ) =>
+                {
+                    422
+                }
+                (NodeError::Call { .. }, 500) => 422,
+                (_, status) => status,
             },
-            code,
-            message,
+            code: code.to_owned(),
+            message: message.to_owned(),
             details,
         }
     }
 
-    /// The terminal message for a subscriber access now refuses.
-    fn denied(failure: &Failure) -> Self {
+    /// Rechecking access can fail because the hook could not run. Only
+    /// revocation (including a removed alias) should clear the caller's cache.
+    fn authorization_error(failure: &Failure, limit: usize, page: bool) -> Self {
+        let (code, message) = error::metadata(&failure.code, &failure.message, limit);
+        let status = if failure.code == flower_sdk::error::codes::UNKNOWN_METHOD {
+            403
+        } else {
+            crate::api::status_of(&failure.code)
+        };
         HubMessage::Error {
-            status: 403,
-            code: failure.code.clone(),
-            message: failure.message.clone(),
+            // Evaluation limits from the hook are host failures. A denied
+            // decision is already normalized to an authorization status.
+            origin: (page && status == 422).then_some(Origin::Host),
+            status,
+            code: code.to_owned(),
+            message: message.to_owned(),
+            details: None,
+        }
+    }
+
+    fn shutdown() -> Self {
+        HubMessage::Error {
+            origin: None,
+            status: 503,
+            code: "shutdown".to_string(),
+            message: "server shutting down".to_string(),
             details: None,
         }
     }
@@ -233,6 +310,7 @@ impl HubMessage {
     /// The terminal message for a subscriber now running as someone else.
     fn scope_changed() -> Self {
         HubMessage::Error {
+            origin: None,
             status: 503,
             code: SCOPE_CHANGED.to_string(),
             message: "the watch's principal changed; reconnect for a fresh snapshot".to_string(),
@@ -242,7 +320,7 @@ impl HubMessage {
 }
 
 /// Canonical bytes of a principal, empty when anonymous.
-fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> {
+pub(crate) fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> {
     let Some(principal) = principal else {
         return Ok(Vec::new());
     };
@@ -265,17 +343,21 @@ fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> 
 /// principal the call runs as (subject, tenant and claims) included.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct QueryKey {
+    window: Option<Window>,
+    page_numeric_source: Option<Arc<str>>,
+    page_binding: Option<[u8; 32]>,
     /// Database name.
     db: Vec<u8>,
     /// Module name.
     module: String,
-    /// Method name, as callers reach it over HTTP.
+    /// Method name and whether it is an external alias.
     name: String,
+    external: bool,
     /// Canonical argument bytes.
-    args: Vec<u8>,
+    args: Bytes,
     /// Canonical bytes of the principal the call runs as, empty when
     /// anonymous.
-    principal: Vec<u8>,
+    principal: Bytes,
 }
 
 impl QueryKey {
@@ -285,14 +367,19 @@ impl QueryKey {
         module: &str,
         name: &str,
         args: &Value,
+        external: bool,
         principal: Option<&Principal>,
     ) -> Result<Self, NodeError> {
         Ok(QueryKey {
+            window: None,
+            page_numeric_source: None,
+            page_binding: None,
             db: db.to_vec(),
             module: module.to_string(),
             name: name.to_string(),
-            args: render(args).map_err(engine_error)?,
-            principal: principal_bytes(principal)?,
+            external,
+            args: render(args).map_err(engine_error)?.into(),
+            principal: principal_bytes(principal)?.into(),
         })
     }
 }
@@ -306,14 +393,15 @@ struct Spec {
     /// Shared by every round, never copied.
     args: Arc<Value>,
     /// The evaluation's options: standing (no request deadline, the
-    /// member's clock) and without credentials, which each subscriber
-    /// presents itself.
+    /// member's clock). Each subscriber owns its authorization inputs.
     options: CallOptions,
 }
 
 /// What an evaluation or an access decision observed, and where.
 #[derive(Clone, Debug)]
 struct Observed {
+    /// An explicit grant deadline can coexist with a clock-polled certificate.
+    grant_until_ms: Option<u64>,
     certificate: Arc<Certificate>,
     /// Its place in the engine's change journal; `None` when the
     /// journal could not follow it, which wakes it on every commit.
@@ -333,8 +421,10 @@ impl Observed {
         db: &[u8],
         certificate: Arc<Certificate>,
         timestamp_ms: u64,
+        grant_until_ms: Option<u64>,
     ) -> Result<Self, NodeError> {
         Ok(Observed {
+            grant_until_ms,
             certificate,
             anchor: view.anchor(db).map_err(failed)?,
             code: view.code_version(db),
@@ -376,13 +466,14 @@ impl Observed {
     /// without commits: a declared instant, or the next poll when
     /// `poll` is given and it polled.
     fn due_ms(&self, poll: Option<Duration>) -> Option<u64> {
-        match self.certificate.validity() {
+        let due = match self.certificate.validity() {
             Validity::Stable => None,
             Validity::Until(at) => Some(at),
             Validity::Polled => {
                 poll.map(|poll| self.evaluated_ms.saturating_add(poll.as_millis() as u64))
             }
-        }
+        };
+        due.into_iter().chain(self.grant_until_ms).min()
     }
 }
 
@@ -391,11 +482,15 @@ struct Subscriber {
     /// Stable within the hub, so a refresh finds it again.
     id: u64,
     tx: mpsc::Sender<HubMessage>,
+    terminal: Option<oneshot::Sender<HubMessage>>,
+    /// Latest validity of this subscriber's grant, also checked at transport handoff.
+    grant_until: Option<Arc<AtomicU64>>,
     /// Credentials and asserted principal, presented on every
     /// reauthorization: standing options, shared by every round.
     options: Arc<CallOptions>,
     /// Revision its access was last decided at.
     authorized_at: u64,
+    authorized_incarnation: u64,
     /// What its latest access decision read.
     access: Observed,
     /// The value it holds, under the hub's identity for it.
@@ -408,7 +503,133 @@ struct Subscriber {
     /// write-woken deliveries of a sampled one are its children.
     trace: Option<SpanContext>,
     /// Its share of the hub's bound, given back when it goes.
-    _charge: Charge,
+    _charge: Arc<Charge>,
+}
+
+impl Subscriber {
+    fn end(&mut self, message: HubMessage) {
+        if let Some(terminal) = self.terminal.take() {
+            let _ = terminal.send(message);
+        } else {
+            let _ = self.tx.try_send(message);
+        }
+    }
+}
+
+/// Retire the page's registration when the transport releases its stream.
+struct PageRegistration {
+    entries: Weak<Mutex<HashMap<QueryKey, Entry>>>,
+    key: QueryKey,
+    subscriber: u64,
+}
+
+impl Drop for PageRegistration {
+    fn drop(&mut self) {
+        // If a round holds this lock it can observe the closed receiver itself.
+        // The idle sweep also reclaims disconnected entries.
+        if let Some(entries) = self.entries.upgrade()
+            && let Ok(mut entries) = entries.try_lock()
+            && let Some(entry) = entries.get_mut(&self.key)
+        {
+            if let Ok(i) = entry
+                .subscribers
+                .binary_search_by_key(&self.subscriber, |s| s.id)
+            {
+                entry.subscribers.remove(i);
+            }
+            if entry.subscribers.is_empty() {
+                entries.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Keep the output budget charged until the HTTP body releases its queued pages.
+/// The hub can drop a slow sender or send a terminal error before that happens.
+pub(crate) struct DeliveryStream {
+    registration: Option<PageRegistration>,
+    receiver: mpsc::Receiver<HubMessage>,
+    terminal: Option<oneshot::Receiver<HubMessage>>,
+    grant_until: Option<Arc<AtomicU64>>,
+    first: Option<HubMessage>,
+    _charge: Option<Arc<Charge>>,
+}
+
+impl DeliveryStream {
+    fn end(&mut self) {
+        self.first = None;
+        self.terminal = None;
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+        self.registration.take();
+    }
+
+    fn grant_expired(&self) -> bool {
+        self.grant_until.as_ref().is_some_and(|until| {
+            let at = until.load(Ordering::Acquire);
+            at != u64::MAX && now_ms() >= at
+        })
+    }
+
+    fn renew_grant() -> HubMessage {
+        HubMessage::Error {
+            origin: None,
+            status: 503,
+            code: PAGE_RESYNC.into(),
+            message: "page authorization is due for renewal; reopen the page".into(),
+            details: None,
+        }
+    }
+
+    pub(crate) fn with_initial(mut self, event: HubEvent) -> Self {
+        self.first = Some(HubMessage::Snapshot(event));
+        self
+    }
+}
+
+impl futures_util::Stream for DeliveryStream {
+    type Item = HubMessage;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(terminal) = self.terminal.as_mut()
+            && let std::task::Poll::Ready(signal) = std::pin::Pin::new(terminal).poll(cx)
+        {
+            self.terminal = None;
+            if let Ok(error) = signal {
+                // A page whose revocation or loss of authority is already known
+                // must not flush older frames still waiting in this process.
+                let error = if self.grant_expired()
+                    && matches!(error, HubMessage::Error { status: 422, .. })
+                {
+                    Self::renew_grant()
+                } else {
+                    error
+                };
+                self.end();
+                return std::task::Poll::Ready(Some(error));
+            }
+        }
+        let next = match self.first.take() {
+            Some(first) => std::task::Poll::Ready(Some(first)),
+            None => self.receiver.poll_recv(cx),
+        };
+        if matches!(next, std::task::Poll::Ready(Some(_))) && self.grant_expired() {
+            self.end();
+            return std::task::Poll::Ready(Some(Self::renew_grant()));
+        }
+        if let std::task::Poll::Ready(Some(HubMessage::Snapshot(event))) = &next
+            && event.clamped
+        {
+            // The SDK now opens the effective page as a new intention. Until
+            // this handoff, the hub may still supersede the model with a denial.
+            self.receiver.close();
+            self.terminal.take();
+            self.registration.take();
+        }
+        next
+    }
 }
 
 /// Bytes a subscriber holds against [`Hub::with_max_retained_bytes`],
@@ -426,11 +647,18 @@ impl Drop for Charge {
 
 /// The options a subscription keeps for its later rounds: the member's
 /// clock and no request deadline.
-fn standing(options: &CallOptions) -> CallOptions {
+fn standing(options: &CallOptions, db: &[u8]) -> CallOptions {
     CallOptions {
-        deadline: None,
-        timestamp_ms: None,
-        ..options.clone()
+        external: options.external,
+        credentials: options.credentials.clone(),
+        principal: options.principal.clone(),
+        numeric_inputs: options
+            .numeric_inputs
+            .get_key_value(db)
+            .map(|(key, raw)| (key.clone(), raw.clone()))
+            .into_iter()
+            .collect(),
+        ..CallOptions::default()
     }
 }
 
@@ -446,8 +674,6 @@ struct Delta {
 struct Entry {
     /// What to evaluate.
     spec: Spec,
-    /// The principal every subscriber here runs as.
-    principal: Option<Principal>,
     /// Newest evaluation, if any.
     last: Option<Arc<HubEvent>>,
     /// What the newest evaluation observed.
@@ -470,7 +696,7 @@ impl Entry {
         }) || self.last.as_ref().is_none_or(|last| {
             self.subscribers
                 .iter()
-                .any(|subscriber| last.newer_than(&subscriber.last))
+                .any(|subscriber| last.id != subscriber.last.id)
         }) {
             return Some(Mode::Evaluate);
         }
@@ -483,51 +709,96 @@ impl Entry {
             .then_some(Mode::Reauthorize)
     }
 
-    /// Offer an evaluation to every subscriber: each gets it when it is
-    /// newer than what it holds, renders differently, and its access was
-    /// decided at or after the evaluation's revision; as `delta` when it
-    /// takes deltas and holds the value the delta applies to. A full or
-    /// closed queue drops that subscriber. The evaluation becomes the
-    /// entry's newest, with what it `observed`, unless one is newer.
-    /// Returns whether some subscriber was held back for want of a fresh
-    /// decision.
+    /// Publish for a test round that captured every subscriber.
+    #[cfg(test)]
     fn publish(
         &mut self,
         event: Arc<HubEvent>,
         delta: Option<&Delta>,
         observed: Option<Observed>,
     ) -> bool {
-        self.publish_reporting(event, delta, observed, &mut |_, _, _| {})
+        self.publish_reporting(event, delta, observed, u64::MAX, &mut |_, _, _| {})
     }
 
-    /// [`Entry::publish`], reporting how each subscriber's delivery
-    /// ended (`delivered` with the bytes sent, `unchanged`, or `ended`
-    /// when its queue was full or closed); a subscriber held back for a
-    /// fresh decision is not reported.
+    /// Publish to the subscribers captured by this round, with their own
+    /// decisions. Report each delivery or closed/full queue, and return true
+    /// when a later subscriber needs a fresh round.
     fn publish_reporting(
         &mut self,
         event: Arc<HubEvent>,
         delta: Option<&Delta>,
         observed: Option<Observed>,
+        next_subscriber: u64,
         report: &mut dyn FnMut(u64, Delivery, usize),
     ) -> bool {
         let mut held = false;
+        // Streams holding the same hub value share the (possibly large) byte
+        // comparison as well as the patch. A candidate already proved change.
+        let latest = self.last.as_ref().map(|last| {
+            let unchanged = event.incarnation == last.incarnation
+                && !delta.is_some_and(|patch| patch.from == last.id)
+                && event.value == last.value;
+            (last.id, unchanged)
+        });
         self.subscribers.retain_mut(|subscriber| {
-            if !event.newer_than(&subscriber.last) {
-                report(subscriber.id, Delivery::Unchanged, 0);
-                return true;
+            if subscriber.tx.is_closed() {
+                report(subscriber.id, Delivery::Ended, 0);
+                return false;
             }
-            if subscriber.authorized_at < event.revision {
+            // The serial pump decides every captured subscriber on its read view.
+            // A later registration can have the same revision and millisecond on
+            // another key catalog. Its initial decision cannot authorize this frame.
+            if subscriber.id >= next_subscriber {
                 held = true;
                 return true;
             }
-            if event.value == subscriber.last.value {
+            let history_changed = event.incarnation != subscriber.last.incarnation;
+            if !history_changed && event.revision < subscriber.last.revision {
+                report(subscriber.id, Delivery::Unchanged, 0);
+                return true;
+            }
+            if subscriber.authorized_incarnation != event.incarnation
+                || (subscriber.authorized_at, subscriber.access.evaluated_ms)
+                    < (event.revision, event.evaluated_ms)
+            {
+                held = true;
+                return true;
+            }
+            let unchanged = match latest {
+                Some((id, unchanged)) if id == subscriber.last.id => unchanged,
+                _ => event.value == subscriber.last.value,
+            };
+            if !history_changed && unchanged {
                 subscriber.last = event.clone();
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
+            if subscriber.last.clamped || (history_changed && subscriber.terminal.is_some()) {
+                // The old baseline may still be in the first frame or a queued
+                // patch. Retire that queue before a page from a new history is
+                // delivered, or if a pending contraction became obsolete.
+                subscriber.end(HubMessage::Error {
+                    origin: None,
+                    status: 503,
+                    code: PAGE_RESYNC.into(),
+                    message: "the page baseline changed; reopen the page".into(),
+                    details: None,
+                });
+                report(subscriber.id, Delivery::Ended, 0);
+                return false;
+            }
             let message = match delta {
-                Some(delta) if subscriber.deltas && delta.from == subscriber.last.id => {
+                Some(delta)
+                    if !event.clamped
+                        && !history_changed
+                        && subscriber.deltas
+                        && delta.from == subscriber.last.id
+                        && patch_fits(
+                            delta.patch.len(),
+                            event.value.len(),
+                            subscriber.delivered,
+                        ) =>
+                {
                     HubMessage::Delta(HubDelta {
                         revision: event.revision,
                         id: event.id,
@@ -541,21 +812,29 @@ impl Entry {
                 HubMessage::Delta(delta) => delta.patch.len(),
                 _ => event.value.len(),
             };
-            let sent = subscriber.tx.try_send(message).is_ok();
+            // The final slot always remains available for a terminal refusal.
+            let sent = subscriber.tx.capacity() > 1 && subscriber.tx.try_send(message).is_ok();
             if sent {
                 subscriber.last = event.clone();
                 subscriber.delivered = event.id;
                 report(subscriber.id, Delivery::Delivered, bytes);
             } else {
+                if subscriber.terminal.is_some() {
+                    subscriber.end(HubMessage::Error {
+                        origin: None,
+                        status: 503,
+                        code: "overloaded".into(),
+                        message: "page delivery fell behind; reopen the page".into(),
+                        details: None,
+                    });
+                }
                 report(subscriber.id, Delivery::Ended, 0);
             }
             sent
         });
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|last| !last.newer_than(&event))
-        {
+        if self.last.as_ref().is_none_or(|last| {
+            last.incarnation != event.incarnation || event.revision >= last.revision
+        }) {
             self.last = Some(event);
             if observed.is_some() {
                 self.observed = observed;
@@ -566,9 +845,27 @@ impl Entry {
 
     /// End every subscriber's stream with an error event.
     fn fail(self, message: &HubMessage) {
-        for subscriber in self.subscribers {
-            let _ = subscriber.tx.try_send(message.clone());
+        for mut subscriber in self.subscribers {
+            subscriber.end(message.clone());
         }
+    }
+
+    /// End only streams captured before this round's barrier or reader failed.
+    /// Later registrations already succeeded on their own views.
+    fn fail_round(
+        &mut self,
+        next_subscriber: u64,
+        message: &HubMessage,
+        mut ended: impl FnMut(u64),
+    ) -> bool {
+        let captured = self
+            .subscribers
+            .partition_point(|subscriber| subscriber.id < next_subscriber);
+        for mut subscriber in self.subscribers.drain(..captured) {
+            subscriber.end(message.clone());
+            ended(subscriber.id);
+        }
+        !self.subscribers.is_empty()
     }
 
     /// The earliest wall-clock instant the clock may change the
@@ -635,14 +932,14 @@ struct Round {
     mode: Mode,
     key: QueryKey,
     spec: Spec,
-    principal: Option<Principal>,
-    presented: Vec<(u64, Arc<CallOptions>)>,
+    presented: Vec<(u64, Arc<CallOptions>, bool)>,
     /// The entry's newest value, for the delta; `None` when no
     /// subscriber takes deltas.
     previous: Option<Arc<HubEvent>>,
 }
 
 /// A subscriber's fresh access decision.
+#[derive(Clone)]
 enum Verdict {
     /// Still authorized, as the entry's principal, by a decision that
     /// observed this.
@@ -653,6 +950,7 @@ enum Verdict {
 
 /// A round's new evaluation.
 struct Evaluation {
+    clamped: bool,
     value: Vec<u8>,
     /// The clock it read.
     evaluated_ms: u64,
@@ -665,29 +963,68 @@ struct Evaluation {
 /// One entry's refreshed state, all decided on one view.
 struct Refreshed {
     revision: u64,
-    verdicts: Vec<(u64, Verdict)>,
+    incarnation: u64,
+    verdicts: HashMap<u64, Verdict>,
     /// The new evaluation, unless the round only reauthorized or no
     /// subscriber kept access.
     evaluation: Option<Evaluation>,
 }
 
-/// The patch turning `previous` into `next`, both rendered JSON, when
-/// it is smaller than `next` itself.
+/// Compare complete SSE frame lengths for the wire ID this subscriber holds.
+/// The revision, new ID and final delimiters cancel. Null is the shortest
+/// possible history, so a patch that wins this comparison always saves bytes.
+fn patch_fits(patch_len: usize, snapshot_len: usize, base: u64) -> bool {
+    let digits = base.checked_ilog10().unwrap_or(0) as usize + 1;
+    b"patch".len() + br#","base":,"patch":"#.len() + digits + patch_len
+        < b"snapshot".len() + br#","history":null,"value":"#.len() + snapshot_len
+}
+
+/// The patch computed once for the subscribers that can use this base.
 fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
-    if previous.value == next {
-        return None;
-    }
-    let before: serde_json::Value = serde_json::from_slice(&previous.value).ok()?;
-    let after: serde_json::Value = serde_json::from_slice(next).ok()?;
-    let operations = crate::json_patch::diff(&before, &after)?;
-    let patch = serde_json::to_string(&operations).ok()?;
-    (patch.len() < next.len()).then(|| Delta {
+    let patch = crate::json_patch::diff_rendered(&previous.value, next)?;
+    Some(Delta {
         from: previous.id,
         patch: patch.into(),
     })
 }
 
 impl Round {
+    fn needs_fence(&self) -> bool {
+        self.mode == Mode::Evaluate || self.key.window.is_some()
+    }
+
+    /// Capture one round under the entry lock. Snapshot-only and access-only
+    /// rounds release the prior value as soon as the hub advances.
+    fn new(mode: Mode, key: &QueryKey, entry: &Entry) -> Self {
+        let mut wants_delta = false;
+        let presented = entry
+            .subscribers
+            .iter()
+            .filter(|subscriber| !subscriber.tx.is_closed())
+            .map(|subscriber| {
+                let eligible = mode == Mode::Evaluate
+                    && subscriber.deltas
+                    && entry
+                        .last
+                        .as_ref()
+                        .is_some_and(|last| last.id == subscriber.last.id);
+                wants_delta |= eligible;
+                (subscriber.id, subscriber.options.clone(), eligible)
+            })
+            .collect();
+        Round {
+            mode,
+            key: key.clone(),
+            spec: entry.spec.clone(),
+            presented,
+            previous: if wants_delta {
+                entry.last.clone()
+            } else {
+                None
+            },
+        }
+    }
+
     /// Reauthorize every subscriber on one view and evaluate the query
     /// there as the entry's principal. Subscribers presenting the same
     /// credentials and asserted principal share one decision.
@@ -701,69 +1038,130 @@ impl Round {
         } = &self.spec;
         // One clock for every decision and the evaluation, so each
         // validity is relative to what they read.
+        let page_options = self.key.window.map(|_| bounded_options(options));
+        let options = page_options.as_ref().unwrap_or(options);
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         let view = reader.view().map_err(failed)?;
+        if self.key.window.is_some() {
+            view.serving(db).map_err(failed)?;
+        }
         let revision = view.revision(db).map_err(failed)?;
-        let mut decided: HashMap<Vec<u8>, Result<(Authorized, Observed), Failure>> = HashMap::new();
+        let incarnation = view.incarnation(db).map_err(failed)?;
+        let error_limit = if self.key.window.is_some() {
+            flower_protocol::pagination::MAX_PAGE_BYTES / 2
+        } else {
+            error::SSE_LIMIT
+        };
+        let authorize = if self.key.window.is_some() {
+            ReadView::authorize_page_certified
+        } else {
+            ReadView::authorize_certified
+        };
+        let mut decided = HashMap::new();
         let mut authorized = None;
-        let mut verdicts = Vec::with_capacity(self.presented.len());
-        for (id, presented) in &self.presented {
-            let memo = presentation_key(presented)?;
-            let decision = match decided.get(&memo) {
-                Some(decision) => decision.clone(),
-                None => {
+        let mut verdicts = HashMap::with_capacity(self.presented.len());
+        let mut wants_delta = false;
+        for (id, presented, eligible) in &self.presented {
+            let memo = (
+                presentation_key(presented)?,
+                presented.numeric_inputs.get(db).map(AsRef::as_ref),
+            );
+            let verdict = match decided.entry(memo) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
                     let presented = CallOptions {
                         timestamp_ms: Some(timestamp),
+                        deadline: options.deadline,
                         ..(**presented).clone()
                     };
-                    let decision =
-                        match view.authorize_certified(db, module, name, args, &presented) {
-                            Ok((decision, certificate)) => Ok((
-                                decision,
-                                Observed::on(&view, db, Arc::new(certificate), timestamp)?,
-                            )),
-                            Err(failure) => Err(failure),
-                        };
-                    decided.insert(memo, decision.clone());
-                    decision
+                    let verdict = match authorize(&view, db, module, name, args, &presented) {
+                        Err(failure) => Verdict::End(HubMessage::authorization_error(
+                            &failure,
+                            error_limit,
+                            self.key.window.is_some(),
+                        )),
+                        Ok((decision, _))
+                            if principal_bytes(decision.principal())? != self.key.principal =>
+                        {
+                            Verdict::End(HubMessage::scope_changed())
+                        }
+                        Ok((decision, certificate)) => {
+                            let until = self.key.window.and(decision.grant_until_ms());
+                            authorized.get_or_insert(decision);
+                            Verdict::Keep(Observed::on(
+                                &view,
+                                db,
+                                Arc::new(certificate),
+                                timestamp,
+                                until,
+                            )?)
+                        }
+                    };
+                    entry.insert(verdict)
                 }
             };
-            let verdict = match decision {
-                Err(failure) => Verdict::End(HubMessage::denied(&failure)),
-                Ok((decision, _)) if decision.principal() != self.principal.as_ref() => {
-                    Verdict::End(HubMessage::scope_changed())
-                }
-                Ok((decision, observed)) => {
-                    authorized.get_or_insert(decision);
-                    Verdict::Keep(observed)
-                }
-            };
-            verdicts.push((*id, verdict));
+            wants_delta |= *eligible && matches!(verdict, Verdict::Keep(_));
+            verdicts.insert(*id, verdict.clone());
         }
-        let evaluation = match authorized.filter(|_| self.mode == Mode::Evaluate) {
-            None => None,
-            Some(authorized) => {
+        let result = authorized
+            .filter(|_| self.mode == Mode::Evaluate)
+            .map(|authorized| {
                 let options = CallOptions {
                     timestamp_ms: Some(timestamp),
                     ..options.clone()
                 };
-                let (value, certificate) = view
-                    .query_certified(db, &authorized, args, &options)
-                    .map_err(failed)?;
-                let value = render(&value).map_err(engine_error)?;
-                Some(Evaluation {
+                let Rendered {
+                    value,
+                    certificate,
+                    clamped,
+                    binding,
+                } = evaluate(&view, db, &authorized, args, &options, self.key.window)?;
+                if binding != self.key.page_binding {
+                    return Err(NodeError::Failure {
+                        code: SCOPE_CHANGED.into(),
+                        message: "the declared page plan changed; reopen the page".into(),
+                    });
+                }
+                Ok(Evaluation {
+                    clamped,
                     delta: self
                         .previous
                         .as_deref()
+                        .filter(|previous| wants_delta && previous.incarnation == incarnation)
                         .and_then(|previous| delta(previous, &value)),
                     value,
                     evaluated_ms: timestamp,
-                    observed: Observed::on(&view, db, certificate, timestamp)?,
+                    observed: Observed::on(&view, db, certificate, timestamp, None)?,
                 })
+            })
+            .transpose();
+        if self.key.window.is_some() {
+            for verdict in verdicts.values_mut() {
+                if let Verdict::Keep(access) = verdict
+                    && let Err(failure) = view.check_page_keys(access.certificate.reads_keys())
+                {
+                    *verdict =
+                        Verdict::End(HubMessage::problem(&failed(failure), error_limit, true));
+                }
+            }
+        }
+        let evaluation = match result {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                // A failed authorized evaluation can contain application details.
+                // Subscribers denied on this view retain their own terminal error.
+                let message = HubMessage::problem(&error, error_limit, self.key.window.is_some());
+                for verdict in verdicts.values_mut() {
+                    if matches!(verdict, Verdict::Keep(_)) {
+                        *verdict = Verdict::End(message.clone());
+                    }
+                }
+                None
             }
         };
         Ok(Refreshed {
             revision,
+            incarnation,
             verdicts,
             evaluation,
         })
@@ -895,7 +1293,51 @@ fn presentation_key(options: &CallOptions) -> Result<Vec<u8>, NodeError> {
 }
 
 /// A first subscription's decision and evaluation, on one view.
+pub(crate) struct Rendered {
+    pub value: Vec<u8>,
+    pub certificate: Arc<Certificate>,
+    pub clamped: bool,
+    pub binding: Option<[u8; 32]>,
+}
+
+/// Evaluate only under the access decision made on this snapshot.
+fn evaluate(
+    view: &ReadView,
+    db: &[u8],
+    authorized: &Authorized,
+    args: &Value,
+    options: &CallOptions,
+    window: Option<Window>,
+) -> Result<Rendered, NodeError> {
+    if let Some(window) = window {
+        if view.incarnation(db).map_err(failed)? == 0 {
+            return Err(NodeError::Failure {
+                code: "page_history_unavailable".into(),
+                message: "database history is initializing".into(),
+            });
+        }
+        let bounded = CallOptions {
+            timestamp_ms: options.timestamp_ms,
+            ..bounded_options(options)
+        };
+        return window_bytes(view, db, authorized, args, &bounded, window);
+    }
+    let (value, certificate) = view
+        .query_certified(db, authorized, args, options)
+        .map_err(NodeError::application)?;
+    Ok(Rendered {
+        value: render(&value).map_err(engine_error)?,
+        certificate,
+        clamped: false,
+        binding: None,
+    })
+}
+
 struct First {
+    binding: Option<[u8; 32]>,
+    clamped: bool,
+    args: Arc<Value>,
+    incarnation: u64,
     authorized: Authorized,
     access: Observed,
     revision: u64,
@@ -915,7 +1357,16 @@ async fn sleep_until_ms(at: Option<u64>) {
 /// The watch hub over a node.
 pub struct Hub {
     node: Arc<Node>,
-    entries: Mutex<HashMap<QueryKey, Entry>>,
+    /// Start observing commits before any first snapshot can pin its view.
+    notices: std::sync::Mutex<
+        Option<tokio::sync::broadcast::Receiver<flower_cluster::types::CommitNotice>>,
+    >,
+    /// Advanced before rescanning after an overrun. A concurrent first
+    /// evaluation may predate a lost notice even for a newly registered key.
+    notice_gaps: AtomicU64,
+    /// Set under the entry lock before the final drain.
+    stopped: AtomicBool,
+    entries: Arc<Mutex<HashMap<QueryKey, Entry>>>,
     next_id: AtomicU64,
     /// The last identity given a published value.
     next_event: AtomicU64,
@@ -931,6 +1382,7 @@ pub struct Hub {
     /// Query evaluations refresh rounds ran.
     evaluations: AtomicU64,
     wake: Notify,
+    page_started: Notify,
     reauthorize: Duration,
     poll: Duration,
     /// Bytes every subscriber's arguments and credentials hold.
@@ -942,8 +1394,11 @@ impl Hub {
     /// Open a hub; [`Hub::run`] pumps it until stopped.
     pub fn new(node: Arc<Node>) -> Self {
         Hub {
+            notices: std::sync::Mutex::new(Some(node.subscribe_commits())),
+            notice_gaps: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
             node,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(0),
             next_event: AtomicU64::new(0),
             behind: std::sync::Mutex::new(HashSet::new()),
@@ -951,6 +1406,7 @@ impl Hub {
             due: std::sync::Mutex::new(None),
             evaluations: AtomicU64::new(0),
             wake: Notify::new(),
+            page_started: Notify::new(),
             reauthorize: REAUTHORIZE_INTERVAL,
             poll: POLL_INTERVAL,
             retained: Arc::new(AtomicUsize::new(0)),
@@ -975,10 +1431,7 @@ impl Hub {
                 .filter(|next| *next <= self.max_retained)
             else {
                 return Err(NodeError::Overloaded {
-                    message: format!(
-                        "watches hold {held} of the hub's {} bytes of arguments and credentials",
-                        self.max_retained
-                    ),
+                    message: "watch capacity is exhausted; retry later".into(),
                     retry_after_ms: 1_000,
                 });
             };
@@ -1015,6 +1468,12 @@ impl Hub {
     /// snapshots not included), for tests and metrics.
     pub fn evaluations(&self) -> u64 {
         self.evaluations.load(Ordering::Relaxed)
+    }
+
+    /// Admission bytes reserved by connected subscribers, including their page
+    /// queue allowances. Actual allocations depend on the serialized windows.
+    pub fn reserved_bytes(&self) -> usize {
+        self.retained.load(Ordering::Relaxed)
     }
 
     /// A fresh identity for a published value.
@@ -1085,6 +1544,7 @@ impl Hub {
     /// under a query admission permit. With `declared` (a replica-local
     /// read, unproved), `None` when the view's catalog no longer
     /// declares it so, for the caller to prove a fresh read instead.
+    #[allow(clippy::too_many_arguments)]
     async fn first(
         &self,
         db: &[u8],
@@ -1093,45 +1553,72 @@ impl Hub {
         args: &Value,
         options: &CallOptions,
         declared: Option<ReadConsistency>,
+        window: Option<Window>,
     ) -> Result<Option<First>, NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .node
             .admission()
             .acquire(Class::Query, db, bytes)
             .await?;
-        let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         let (db, module, name, args, options) = (
             db.to_vec(),
             module.to_string(),
             name.to_string(),
             args.clone(),
-            CallOptions {
-                timestamp_ms: Some(timestamp),
-                ..options.clone()
-            },
+            options.clone(),
         );
         self.node
             .with_reader(move |reader| {
                 let _permit = permit;
+                let mut options = if window.is_some() {
+                    bounded_options(&options)
+                } else {
+                    options
+                };
+                let timestamp = *options.timestamp_ms.get_or_insert_with(now_ms);
                 let view = reader.view().map_err(failed)?;
                 if declared.is_some()
                     && view.call_consistency(&db, &module, &name, &options) != declared
                 {
                     return Ok(None);
                 }
-                let (authorized, access) = view
-                    .authorize_certified(&db, &module, &name, &args, &options)
-                    .map_err(failed)?;
-                let (value, certificate) = view
-                    .query_certified(&db, &authorized, &args, &options)
-                    .map_err(NodeError::application)?;
+                if window.is_some() {
+                    view.serving(&db).map_err(failed)?;
+                }
+                let authorize = if window.is_some() {
+                    ReadView::authorize_page_certified
+                } else {
+                    ReadView::authorize_certified
+                };
+                let (authorized, access) =
+                    authorize(&view, &db, &module, &name, &args, &options).map_err(failed)?;
+                let result = evaluate(&view, &db, &authorized, &args, &options, window);
+                if window.is_some() {
+                    view.check_page_keys(access.reads_keys()).map_err(failed)?;
+                }
+                let Rendered {
+                    value,
+                    certificate,
+                    clamped,
+                    binding,
+                } = result?;
                 Ok(Some(First {
-                    access: Observed::on(&view, &db, Arc::new(access), timestamp)?,
-                    observed: Observed::on(&view, &db, certificate, timestamp)?,
+                    binding,
+                    clamped,
+                    args: Arc::new(args),
+                    incarnation: view.incarnation(&db).map_err(failed)?,
+                    access: Observed::on(
+                        &view,
+                        &db,
+                        Arc::new(access),
+                        timestamp,
+                        window.and(authorized.grant_until_ms()),
+                    )?,
+                    observed: Observed::on(&view, &db, certificate, timestamp, None)?,
                     authorized,
                     revision: view.revision(&db).map_err(failed)?,
-                    value: render(&value).map_err(engine_error)?,
+                    value,
                     evaluated_ms: timestamp,
                 }))
             })
@@ -1169,39 +1656,70 @@ impl Hub {
         options: &CallOptions,
         deltas: bool,
     ) -> Result<(HubEvent, mpsc::Receiver<HubMessage>), NodeError> {
+        self.subscribe_view(db, module, name, args, options, deltas, None)
+            .await
+            .map(|(initial, stream)| (initial, stream.receiver))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn subscribe_view(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+        deltas: bool,
+        window: Option<Window>,
+    ) -> Result<(HubEvent, DeliveryStream), NodeError> {
         // Later rounds run on the member's clock without the request's
         // deadline; the first snapshot keeps the deadline, never a
         // pinned clock.
-        let standing = Arc::new(standing(options));
+        let standing = Arc::new(standing(options, db));
         let options = &CallOptions {
-            timestamp_ms: None,
-            ..options.clone()
+            deadline: options.deadline,
+            ..(*standing).clone()
         };
-        let charge = self.charge(
-            render(args).map_err(engine_error)?.len() + presentation_key(&standing)?.len(),
-        )?;
-        let plan = self
-            .node
-            .plan_read(db, module, name, options, &ReadOptions::default())
-            .await?;
-        let declared = match plan {
-            ReadPlan::Local { declared, .. } => Some(declared),
-            ReadPlan::Proved(_) => None,
+        // Each live page reserves space for the retained model, frame queue and patch.
+        let page_bytes = window.map_or(0, |_| 5 * flower_protocol::pagination::MAX_PAGE_BYTES);
+        let charge = Arc::new(self.charge(
+            page_bytes
+                + render(args).map_err(engine_error)?.len()
+                + presentation_key(&standing)?.len()
+                + standing.numeric_input_bytes(db),
+        )?);
+        let declared = if window.is_some() {
+            self.node.read_barrier().await?;
+            None
+        } else {
+            match self
+                .node
+                .plan_read(db, module, name, options, &ReadOptions::default())
+                .await?
+            {
+                ReadPlan::Local { declared, .. } => Some(declared),
+                ReadPlan::Proved(_) => None,
+            }
         };
+        let gaps = self.notice_gaps.load(Ordering::Acquire);
         let first = match self
-            .first(db, module, name, args, options, declared)
+            .first(db, module, name, args, options, declared, window)
             .await?
         {
             Some(first) => first,
             // A deployment changed how it reads meanwhile: read fresh.
             None => {
                 self.node.read_barrier().await?;
-                self.first(db, module, name, args, options, None)
+                self.first(db, module, name, args, options, None, window)
                     .await?
                     .ok_or_else(|| NodeError::Fatal("a fresh read declined".to_string()))?
             }
         };
         let First {
+            binding,
+            clamped,
+            args: shared_args,
+            incarnation,
             authorized,
             mut access,
             revision,
@@ -1209,65 +1727,133 @@ impl Hub {
             mut observed,
             evaluated_ms,
         } = first;
-        let key = QueryKey::new(db, module, name, args, authorized.principal())?;
+        let mut key = QueryKey::new(
+            db,
+            module,
+            name,
+            args,
+            options.external,
+            authorized.principal(),
+        )?;
+        key.window = window;
+        key.page_binding = binding;
+        key.page_numeric_source = window.and_then(|_| options.numeric_inputs.get(db).cloned());
         let event = Arc::new(HubEvent {
+            clamped,
+            incarnation,
             revision,
-            value,
+            value: value.into(),
             id: self.event_id(),
             evaluated_ms,
         });
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
+        let (tx, rx) = mpsc::channel(if window.is_some() {
+            3
+        } else {
+            SUBSCRIBER_BUFFER
+        });
+        let (terminal, signal) = window.map(|_| oneshot::channel()).unzip();
+        let grant_until = window.map(|_| {
+            Arc::new(AtomicU64::new(
+                access.due_ms(Some(self.reauthorize)).unwrap_or(u64::MAX),
+            ))
+        });
+        let mut rx = DeliveryStream {
+            registration: None,
+            receiver: rx,
+            terminal: signal,
+            grant_until: grant_until.clone(),
+            first: None,
+            _charge: window.map(|_| charge.clone()),
+        };
         let behind = {
             let mut entries = self.entries.lock().await;
+            if self.stopped.load(Ordering::Relaxed) {
+                // A first read that finished during shutdown gets the same
+                // terminal frame as a registration just before the drain.
+                if let Some(terminal) = terminal {
+                    let _ = terminal.send(HubMessage::shutdown());
+                } else {
+                    let _ = tx.try_send(HubMessage::shutdown());
+                }
+                return Ok(((*event).clone(), rx));
+            }
             // Commits the pump handled before this registration were
             // checked against what the entry held, not against this
             // evaluation or decision.
-            let missed = self.missed(db, &mut observed) | self.missed(db, &mut access);
+            let access_missed = self.missed(db, &mut access);
+            let gap = self.notice_gaps.load(Ordering::Acquire) != gaps;
+            if window.is_some()
+                && (access_missed
+                    || gap
+                    || access
+                        .due_ms(Some(self.reauthorize))
+                        .is_some_and(|at| at <= now_ms()))
+            {
+                // A revocation or history transition may already have passed
+                // the pump while this read was in flight. Do not enqueue its
+                // historical first frame ahead of the fresh access decision.
+                return Err(NodeError::Failure {
+                    code: PAGE_RESYNC.into(),
+                    message: "page authorization changed while opening; reopen the page".into(),
+                });
+            }
+            let missed = self.missed(db, &mut observed) || access_missed;
             let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
                 spec: Spec {
                     db: db.to_vec(),
                     module: module.to_string(),
                     name: name.to_string(),
-                    args: Arc::new(args.clone()),
+                    args: shared_args,
                     options: CallOptions {
-                        credentials: None,
-                        ..(*standing).clone()
+                        numeric_inputs: key
+                            .page_numeric_source
+                            .as_ref()
+                            .map(|v| (db.to_vec(), v.clone()))
+                            .into_iter()
+                            .collect(),
+                        external: standing.external,
+                        ..CallOptions::default()
                     },
                 },
-                principal: authorized.principal().cloned(),
                 last: None,
                 observed: None,
                 subscribers: Vec::new(),
             });
-            // A refresh may have evaluated something newer while this
-            // evaluation ran, without deciding this subscriber's access:
-            // another round catches it up.
-            let behind = entry
-                .last
-                .as_ref()
-                .is_some_and(|last| last.newer_than(&event));
-            // A value the entry already holds keeps the entry's identity
-            // for it, so the entry's next delta applies to this stream
-            // too; the stream itself names the value by the `id` it got.
-            let held = match &entry.last {
-                Some(last) if last.value == event.value && behind => last.clone(),
-                Some(last) if last.value == event.value => Arc::new(HubEvent {
-                    id: last.id,
-                    ..(*event).clone()
-                }),
-                _ => event.clone(),
+            // The pump owns an active entry's certificate and due time. Installing
+            // this new subscriber's observation could hide a pending wake from all
+            // older subscribers. Equal bytes can share the hub's base identity.
+            let (held, different) = match &entry.last {
+                None => {
+                    self.schedule(observed.due_ms(Some(self.poll)));
+                    entry.last = Some(event.clone());
+                    entry.observed = Some(observed);
+                    (event.clone(), false)
+                }
+                Some(last) if last.incarnation == incarnation && last.value == event.value => {
+                    (last.clone(), false)
+                }
+                Some(_) => (event.clone(), true),
             };
-            if !behind {
-                self.schedule(observed.due_ms(Some(self.poll)));
-                entry.last = Some(held.clone());
-                entry.observed = Some(observed);
+            if gap {
+                entry.observed = None;
             }
             self.schedule(access.due_ms(None));
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if window.is_some() {
+                rx.registration = Some(PageRegistration {
+                    entries: Arc::downgrade(&self.entries),
+                    key: key.clone(),
+                    subscriber: id,
+                });
+            }
             entry.subscribers.push(Subscriber {
-                id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                id,
                 tx,
+                terminal,
+                grant_until,
                 options: standing,
                 authorized_at: event.revision,
+                authorized_incarnation: incarnation,
                 access,
                 last: held,
                 delivered: event.id,
@@ -1275,10 +1861,13 @@ impl Hub {
                 trace: telemetry::current_context(),
                 _charge: charge,
             });
-            behind || missed
+            different || missed || gap
         };
         if behind {
             self.catch_up(key);
+        }
+        if window.is_some() {
+            self.page_started.notify_one();
         }
         Ok(((*event).clone(), rx))
     }
@@ -1287,8 +1876,22 @@ impl Hub {
     /// node's notices close. Lag overruns refresh every entry; the
     /// reauthorization tick reauthorizes every subscriber. Stopping ends
     /// every subscriber's stream.
-    pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut notices = self.node.subscribe_commits();
+    pub async fn run(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        tokio::select! {
+            () = self.run_rounds(stop) => {}
+            () = self.monitor_page_authority() => unreachable!("monitor ends with the pump"),
+        }
+    }
+
+    async fn run_rounds(&self, mut stop: watch::Receiver<bool>) {
+        let Some(mut notices) = self
+            .notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
         let mut reauthorize = tokio::time::interval_at(
             tokio::time::Instant::now() + self.reauthorize,
@@ -1303,9 +1906,15 @@ impl Hub {
                     match notice {
                         Ok(notice) if notice.keys => self.keys_changed(&notice.db).await,
                         Ok(notice) => {
+                            if notice.db == flower_engine::catalog::CATALOG_DB {
+                                // An unplaced database on root can acquire another owner.
+                                self.notice_gaps.fetch_add(1, Ordering::Release);
+                                self.refresh_where(|key, _| key.window.map(|_| Mode::Evaluate)).await;
+                            }
                             self.commit(&notice.db, notice.revision, notice.batch).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            self.notice_gaps.fetch_add(1, Ordering::Release);
                             self.refresh_where(|_, _| Some(Mode::Evaluate)).await
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1336,13 +1945,10 @@ impl Hub {
                 }
             }
         }
-        let stopped = HubMessage::Error {
-            status: 503,
-            code: "shutdown".to_string(),
-            message: "server shutting down".to_string(),
-            details: None,
-        };
-        for (_, entry) in self.entries.lock().await.drain() {
+        let stopped = HubMessage::shutdown();
+        let mut entries = self.entries.lock().await;
+        self.stopped.store(true, Ordering::Relaxed);
+        for (_, entry) in entries.drain() {
             entry.fail(&stopped);
         }
     }
@@ -1392,8 +1998,13 @@ impl Hub {
     /// its stream). No revision moved, and other databases resolve keys in
     /// catalogs of their own, so nothing else changed.
     async fn keys_changed(&self, db: &[u8]) {
+        // This notice may also be a partition transition or snapshot install,
+        // neither of which has to advance the business revision.
+        self.notice_gaps.fetch_add(1, Ordering::Release);
         self.refresh_where(|key, entry| {
-            if db.is_empty() || key.db == db {
+            if key.window.is_some() && (db.is_empty() || key.db == db) {
+                Some(Mode::Evaluate)
+            } else if db.is_empty() || key.db == db {
                 entry.keyed()
             } else {
                 None
@@ -1434,6 +2045,31 @@ impl Hub {
         }
     }
 
+    /// Recent appends can come from an old leader that lost quorum. One idle
+    /// fence covers all page streams. It runs independently of the delivery
+    /// pump, so a busy refresh pool cannot delay a known loss of authority.
+    async fn monitor_page_authority(&self) {
+        loop {
+            self.page_started.notified().await;
+            loop {
+                tokio::time::sleep(BOUND_CHECK_INTERVAL).await;
+                let cutoff = {
+                    let entries = self.entries.lock().await;
+                    if !entries.keys().any(|key| key.window.is_some()) {
+                        break;
+                    }
+                    self.next_id.load(Ordering::Relaxed)
+                };
+                if let Err(error) = self.node.read_barrier().await {
+                    let refusal = HubMessage::from_error(&error);
+                    self.entries.lock().await.retain(|key, entry| {
+                        key.window.is_none() || entry.fail_round(cutoff, &refusal, |_| {})
+                    });
+                }
+            }
+        }
+    }
+
     /// Refresh the entries whose query declares a staleness bound this
     /// member is past now. A member cut off from its leader receives no
     /// commits, so its bounded watches would otherwise keep a snapshot
@@ -1447,6 +2083,9 @@ impl Hub {
             entries
                 .iter()
                 .filter(|(key, entry)| {
+                    if key.window.is_some() {
+                        return false;
+                    }
                     match reader.call_consistency(
                         &key.db,
                         &key.module,
@@ -1471,13 +2110,11 @@ impl Hub {
     }
 
     /// Refresh the entries `select` picks, each in the mode it picks. One
-    /// fresh-read barrier covers the batch when any round evaluates; an
-    /// evaluating round reauthorizes its subscribers and evaluates on one
-    /// view. Reauthorizing rounds read this member's own state with no
-    /// fresh-read proof: a revocation that committed is applied here once it
-    /// arrives, and a member cut off from its leader keeps the watches of
-    /// unbounded queries rather than ending them for want of a proof. Rounds
-    /// run in parallel on the reader, outside the entry table's lock.
+    /// fresh-read barrier covers all evaluations and numbered reauthorizations.
+    /// An evaluation reauthorizes its subscribers and reads the query on one
+    /// view. Ordinary access-only rounds install this member's own decisions
+    /// before the barrier, including revocations already applied here. Rounds
+    /// in each batch run in parallel outside the entry table's lock.
     async fn refresh_where(&self, select: impl Fn(&QueryKey, &Entry) -> Option<Mode>) {
         self.refresh_woken(select, None).await;
     }
@@ -1493,9 +2130,9 @@ impl Hub {
         let mut deliveries = wake
             .filter(|_| telemetry::enabled())
             .map(|wake| Deliveries::new(self.node.observer().clone(), wake));
-        let rounds: Vec<Round> = {
+        let (fenced, local, next_subscriber) = {
             let entries = self.entries.lock().await;
-            entries
+            let (fenced, local): (Vec<_>, Vec<_>) = entries
                 .iter()
                 .filter_map(|(key, entry)| {
                     let mode = select(key, entry)?;
@@ -1504,102 +2141,122 @@ impl Hub {
                     {
                         deliveries.watch(key, entry);
                     }
-                    Some(Round {
-                        mode,
-                        key: key.clone(),
-                        spec: entry.spec.clone(),
-                        principal: entry.principal.clone(),
-                        presented: entry
-                            .subscribers
-                            .iter()
-                            .map(|subscriber| (subscriber.id, subscriber.options.clone()))
-                            .collect(),
-                        // Diff only for subscribers that take deltas.
-                        previous: entry
-                            .subscribers
-                            .iter()
-                            .any(|subscriber| subscriber.deltas)
-                            .then(|| entry.last.clone())
-                            .flatten(),
-                    })
+                    Some(Round::new(mode, key, entry))
                 })
-                .collect()
+                .partition(Round::needs_fence);
+            (fenced, local, self.next_id.load(Ordering::Relaxed))
         };
-        if rounds.is_empty() {
-            return;
+        if !local.is_empty() {
+            // Install locally decided revocations before waiting for a neighbor's
+            // quorum or follower read fence. Both batches keep the same cutoff.
+            self.refresh_batch(local, next_subscriber, &mut deliveries, Ok(()))
+                .await;
         }
-        let barrier = if rounds.iter().any(|round| round.mode == Mode::Evaluate) {
-            self.node.read_barrier().await
-        } else {
-            Ok(())
-        };
-        let results: Vec<(QueryKey, Result<Refreshed, NodeError>)> = match barrier {
-            Err(error) => rounds
-                .into_iter()
-                .map(|round| (round.key, Err(error.clone())))
-                .collect(),
-            Ok(()) => {
-                let mut evaluations = tokio::task::JoinSet::new();
-                for round in rounds {
-                    let node = self.node.clone();
-                    let key = round.key.clone();
-                    let span = deliveries
-                        .as_ref()
-                        .map_or_else(tracing::Span::none, |deliveries| deliveries.round(&key));
-                    evaluations
-                        .spawn(async move { (key, round.refresh(&node).await) }.instrument(span));
-                }
-                let mut results = Vec::with_capacity(evaluations.len());
-                while let Some(evaluated) = evaluations.join_next().await {
-                    match evaluated {
-                        Ok(result) => results.push(result),
-                        Err(error) => {
-                            let error = NodeError::Fatal(format!("refresh failed: {error}"));
-                            self.fail_all(&error).await;
-                            return;
-                        }
-                    }
-                }
-                results
+        if !fenced.is_empty() {
+            let barrier = self.node.read_barrier().await;
+            self.refresh_batch(fenced, next_subscriber, &mut deliveries, barrier)
+                .await;
+        }
+    }
+
+    async fn refresh_batch(
+        &self,
+        rounds: Vec<Round>,
+        next_subscriber: u64,
+        deliveries: &mut Option<Deliveries>,
+        barrier: Result<(), NodeError>,
+    ) {
+        let mut evaluations = tokio::task::JoinSet::new();
+        let mut results = Vec::with_capacity(rounds.len());
+        for round in rounds {
+            if let Err(error) = &barrier {
+                results.push((round.key, Err(error.clone())));
+                continue;
             }
-        };
+            let node = self.node.clone();
+            let key = round.key.clone();
+            let span = deliveries
+                .as_ref()
+                .map_or_else(tracing::Span::none, |deliveries| deliveries.round(&key));
+            evaluations.spawn(async move { (key, round.refresh(&node).await) }.instrument(span));
+        }
+        while let Some(evaluated) = evaluations.join_next().await {
+            match evaluated {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    let error = NodeError::Fatal(format!("refresh failed: {error}"));
+                    self.fail_all(&error).await;
+                    return;
+                }
+            }
+        }
         let mut behind = HashSet::new();
         let mut entries = self.entries.lock().await;
         for (key, result) in results {
             match result {
-                Ok(refreshed) => {
+                Ok(mut refreshed) => {
                     let Some(entry) = entries.get_mut(&key) else {
                         continue;
                     };
-                    for (id, verdict) in refreshed.verdicts {
-                        let Some(at) = entry
-                            .subscribers
-                            .iter()
-                            .position(|subscriber| subscriber.id == id)
-                        else {
-                            continue;
-                        };
-                        match verdict {
-                            Verdict::Keep(mut access) => {
-                                if self.missed(&key.db, &mut access) {
-                                    behind.insert(key.clone());
-                                }
+                    // The pump processes commits and installs fresh rounds serially.
+                    // This view includes every already-noticed commit in its history.
+                    // A higher notice must belong to earlier state, even when no
+                    // subscriber from that history remains to witness the transition.
+                    if let Some(noticed) = self
+                        .noticed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&key.db)
+                    {
+                        *noticed = (*noticed).min(refreshed.revision);
+                    }
+                    if refreshed.evaluation.is_none()
+                        && entry
+                            .last
+                            .as_ref()
+                            .is_some_and(|last| last.incarnation != refreshed.incarnation)
+                    {
+                        // A grant in the replacement history cannot authorize an old
+                        // value. Reevaluate the query before publishing a snapshot.
+                        entry.observed = None;
+                        behind.insert(key.clone());
+                    }
+                    let mut access_missed = false;
+                    // One linear pass, including the case where many subscriptions
+                    // end together. A late join has its own first access decision.
+                    entry.subscribers.retain_mut(|subscriber| {
+                        match refreshed.verdicts.remove(&subscriber.id) {
+                            Some(Verdict::Keep(mut access)) => {
+                                access_missed |= self.missed(&key.db, &mut access);
                                 self.schedule(access.due_ms(None));
-                                let subscriber = &mut entry.subscribers[at];
                                 subscriber.authorized_at = refreshed.revision;
-                                subscriber.access = access;
-                            }
-                            Verdict::End(message) => {
-                                let _ = entry.subscribers.remove(at).tx.try_send(message);
-                                if let Some(deliveries) = deliveries.as_mut() {
-                                    deliveries.report(id, Delivery::Ended, 0, 0);
+                                subscriber.authorized_incarnation = refreshed.incarnation;
+                                if let Some(until) = &subscriber.grant_until {
+                                    until.store(
+                                        access.due_ms(Some(self.reauthorize)).unwrap_or(u64::MAX),
+                                        Ordering::Release,
+                                    );
                                 }
+                                subscriber.access = access;
+                                true
                             }
+                            Some(Verdict::End(message)) => {
+                                subscriber.end(message);
+                                if let Some(deliveries) = deliveries.as_mut() {
+                                    deliveries.report(subscriber.id, Delivery::Ended, 0, 0);
+                                }
+                                false
+                            }
+                            None => true,
                         }
+                    });
+                    if access_missed {
+                        behind.insert(key.clone());
                     }
                     if let Some(evaluation) = refreshed.evaluation {
                         self.evaluations.fetch_add(1, Ordering::Relaxed);
                         let Evaluation {
+                            clamped,
                             value,
                             evaluated_ms,
                             delta,
@@ -1610,8 +2267,10 @@ impl Hub {
                         }
                         self.schedule(observed.due_ms(Some(self.poll)));
                         let event = Arc::new(HubEvent {
+                            clamped,
+                            incarnation: refreshed.incarnation,
                             revision: refreshed.revision,
-                            value,
+                            value: value.into(),
                             id: self.event_id(),
                             evaluated_ms,
                         });
@@ -1621,11 +2280,18 @@ impl Hub {
                                 event,
                                 delta.as_ref(),
                                 Some(observed),
+                                next_subscriber,
                                 &mut |id, outcome, bytes| {
                                     deliveries.report(id, outcome, revision, bytes);
                                 },
                             ),
-                            None => entry.publish(event, delta.as_ref(), Some(observed)),
+                            None => entry.publish_reporting(
+                                event,
+                                delta.as_ref(),
+                                Some(observed),
+                                next_subscriber,
+                                &mut |_, _, _| {},
+                            ),
                         };
                         if held {
                             behind.insert(key.clone());
@@ -1633,21 +2299,33 @@ impl Hub {
                     }
                 }
                 Err(error) => {
-                    if let Some(entry) = entries.remove(&key) {
-                        if let Some(deliveries) = deliveries.as_mut() {
-                            for subscriber in &entry.subscribers {
-                                deliveries.report(subscriber.id, Delivery::Ended, 0, 0);
-                            }
-                        }
-                        entry.fail(&HubMessage::from_error(&error));
+                    if let Some(entry) = entries.get_mut(&key)
+                        && entry.fail_round(
+                            next_subscriber,
+                            &HubMessage::from_error(&error),
+                            |id| {
+                                if let Some(deliveries) = deliveries.as_mut() {
+                                    deliveries.report(id, Delivery::Ended, 0, 0);
+                                }
+                            },
+                        )
+                    {
+                        behind.insert(key.clone());
                     }
                 }
             }
         }
         entries.retain(|_, entry| {
-            entry
-                .subscribers
-                .retain(|subscriber| !subscriber.tx.is_closed());
+            entry.subscribers.retain(|subscriber| {
+                if subscriber.tx.is_closed() {
+                    if let Some(deliveries) = deliveries.as_mut() {
+                        deliveries.report(subscriber.id, Delivery::Ended, 0, 0);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             !entry.subscribers.is_empty()
         });
         drop(entries);
@@ -1685,14 +2363,78 @@ impl Hub {
 mod tests {
     use super::*;
 
+    mod frames;
+
+    #[test]
+    fn refresh_forward_uses_503_only_for_leader_routing() {
+        let cases = [
+            (NodeError::Forward { leader: None }, 503),
+            (
+                NodeError::application(flower_sdk::fail("forward", "application decision")),
+                422,
+            ),
+            (
+                NodeError::Failure {
+                    code: "forward".into(),
+                    message: "host failure".into(),
+                },
+                500,
+            ),
+        ];
+        for (error, expected) in cases {
+            let HubMessage::Error { status, code, .. } = HubMessage::from_error(&error) else {
+                panic!("refresh failure must end the stream");
+            };
+            assert_eq!(code, "forward");
+            assert_eq!(status, expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn reauthorization_host_failures_do_not_revoke_offline_access() {
+        for (code, expected) in [
+            (flower_engine::error::IO_FAILURE, 503),
+            (flower_engine::runtime::wasm::FUEL_EXHAUSTED, 422),
+            (flower_engine::auth::UNAUTHORIZED, 403),
+            (flower_sdk::error::codes::UNKNOWN_METHOD, 403),
+        ] {
+            let HubMessage::Error { status, .. } = HubMessage::authorization_error(
+                &flower_sdk::fail(code, "could not reauthorize"),
+                error::SSE_LIMIT,
+                true,
+            ) else {
+                panic!("expected an error frame");
+            };
+            assert_eq!(status, expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_reserved_host_statuses_from_evaluation() {
+        for (code, expected) in [
+            ("partition_moving", 503),
+            ("partition_moved", 503),
+            ("partition_retired", 410),
+            ("quorum", 503),
+        ] {
+            let error = NodeError::application(flower_sdk::fail(code, "read refused"));
+            let HubMessage::Error { status, .. } = HubMessage::from_error(&error) else {
+                panic!("a refused refresh must end the stream");
+            };
+            assert_eq!(status, expected, "{code}");
+        }
+    }
+
     fn event(revision: u64, value: &str) -> Arc<HubEvent> {
         event_with(revision, value, revision)
     }
 
     fn event_with(revision: u64, value: &str, id: u64) -> Arc<HubEvent> {
         Arc::new(HubEvent {
+            clamped: false,
+            incarnation: 0,
             revision,
-            value: value.as_bytes().to_vec(),
+            value: Bytes::copy_from_slice(value.as_bytes()),
             id,
             evaluated_ms: 0,
         })
@@ -1700,6 +2442,7 @@ mod tests {
 
     fn observed() -> Observed {
         Observed {
+            grant_until_ms: None,
             certificate: Arc::new(Certificate::default()),
             anchor: None,
             code: CodeVersion::default(),
@@ -1717,7 +2460,6 @@ mod tests {
                 args: Arc::new(Value::Null),
                 options: CallOptions::default(),
             },
-            principal: None,
             last: None,
             observed: None,
             subscribers,
@@ -1730,17 +2472,20 @@ mod tests {
         let subscriber = Subscriber {
             id,
             tx,
+            terminal: None,
+            grant_until: None,
             options: Arc::new(CallOptions::default()),
             authorized_at,
+            authorized_incarnation: last.incarnation,
             access: observed(),
             delivered: last.id,
             last,
             deltas: false,
             trace: None,
-            _charge: Charge {
+            _charge: Arc::new(Charge {
                 retained: Arc::new(AtomicUsize::new(0)),
                 bytes: 0,
-            },
+            }),
         };
         (subscriber, rx)
     }
@@ -1812,6 +2557,22 @@ mod tests {
     }
 
     #[test]
+    fn a_key_change_can_publish_within_one_clock_millisecond_at_the_same_revision() {
+        let (mut only, mut rx) = subscriber(0, 1);
+        only.last = event_with(1, "old", 10);
+        let mut entry = entry(vec![only]);
+        entry.last = Some(entry.subscribers[0].last.clone());
+        // Key rotations move the key catalog without advancing either the
+        // database revision or necessarily the wall clock.
+        let changed = event_with(1, "new", 11);
+        assert!(!entry.publish(changed.clone(), None, None));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*changed).clone())
+        );
+    }
+
+    #[test]
     fn publishing_reports_how_each_delivery_ended() {
         let (sends, _sends_rx) = subscriber(1, 9);
         let (holds, _holds_rx) = subscriber(2, 9);
@@ -1822,9 +2583,15 @@ mod tests {
         // The second subscriber already holds the value.
         entry.subscribers[1].last = event(2, "b");
         let mut reported = Vec::new();
-        let held = entry.publish_reporting(event(4, "b"), None, None, &mut |id, outcome, bytes| {
-            reported.push((id, outcome, bytes));
-        });
+        let held = entry.publish_reporting(
+            event(4, "b"),
+            None,
+            None,
+            u64::MAX,
+            &mut |id, outcome, bytes| {
+                reported.push((id, outcome, bytes));
+            },
+        );
         // The one decided before the revision is held back, unreported.
         assert!(held);
         assert_eq!(
@@ -1835,6 +2602,303 @@ mod tests {
                 (3, Delivery::Ended, 0),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_live_delta_subscriber_holding_the_base_pins_it_for_the_round() {
+        let (snapshot, _rx) = subscriber(1, 2);
+        let mut entry = entry(vec![snapshot]);
+        entry.last = Some(event(1, "a"));
+        let key = QueryKey::new(b"db", "app", "me", &Value::Null, true, None).unwrap();
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_none());
+        let (mut deltas, delta_rx) = subscriber(2, 2);
+        deltas.deltas = true;
+        entry.subscribers.push(deltas);
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_some());
+        assert!(
+            Round::new(Mode::Reauthorize, &key, &entry)
+                .previous
+                .is_none()
+        );
+        entry.last = Some(event(2, "b"));
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_none());
+        entry.last = Some(event(1, "a"));
+        drop(delta_rx);
+        assert!(Round::new(Mode::Evaluate, &key, &entry).previous.is_none());
+    }
+
+    #[test]
+    fn a_late_subscriber_waits_for_its_clock_decision_at_the_same_revision() {
+        let (only, mut rx) = subscriber(1, 5);
+        let mut entry = entry(vec![only]);
+        let next = Arc::new(HubEvent {
+            evaluated_ms: 10,
+            ..(*event(5, "b")).clone()
+        });
+        assert!(entry.publish(next.clone(), None, None));
+        assert!(rx.try_recv().is_err());
+        entry.subscribers[0].access.evaluated_ms = 10;
+        assert!(!entry.publish(next, None, None));
+        assert!(matches!(rx.try_recv(), Ok(HubMessage::Snapshot(_))));
+    }
+
+    #[test]
+    fn equal_revision_and_clock_do_not_authorize_another_rounds_frame_for_a_late_join() {
+        let (current, mut current_rx) = subscriber(0, 2);
+        let (mut joined, mut joined_rx) = subscriber(1, 2);
+        joined.last = event_with(2, "joined after rotation", 10);
+        let mut entry = entry(vec![current, joined]);
+        let old_view = event_with(2, "before rotation", 11);
+        assert!(entry.publish_reporting(old_view.clone(), None, None, 1, &mut |_, _, _| {}));
+        assert_eq!(
+            current_rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*old_view).clone())
+        );
+        assert!(joined_rx.try_recv().is_err());
+        let current_view = event_with(2, "joined after rotation", 12);
+        assert!(!entry.publish(current_view.clone(), None, None));
+        assert_eq!(
+            current_rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*current_view).clone())
+        );
+        assert!(joined_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn history_replacement_requires_a_fresh_decision_and_a_full_value() {
+        let (mut only, mut rx) = subscriber(1, 100);
+        only.last = Arc::new(HubEvent {
+            incarnation: 7,
+            ..(*event(100, "same")).clone()
+        });
+        only.authorized_incarnation = 7;
+        only.deltas = true;
+        let mut entry = entry(vec![only]);
+        entry.last = Some(entry.subscribers[0].last.clone());
+        let next = Arc::new(HubEvent {
+            incarnation: 9,
+            ..(*event(2, "same")).clone()
+        });
+        assert!(entry.publish(next.clone(), None, None));
+        assert!(
+            rx.try_recv().is_err(),
+            "an old history's decision cannot authorize the next history"
+        );
+        entry.subscribers[0].authorized_incarnation = 9;
+        entry.subscribers[0].authorized_at = 2;
+        assert!(!entry.publish(next, None, None));
+        let Ok(HubMessage::Snapshot(frame)) = rx.try_recv() else {
+            panic!("expected full reset snapshot")
+        };
+        assert_eq!((frame.revision, frame.incarnation), (2, 9));
+    }
+
+    #[test]
+    fn a_failed_refresh_barrier_cannot_end_a_later_successful_registration() {
+        let (captured, mut captured_rx) = subscriber(0, 3);
+        let (mut joined, mut late_rx) = subscriber(1, 3);
+        joined.last = event_with(3, "new registration", 10);
+        let shared = captured.last.clone();
+        let mut entry = entry(vec![captured, joined]);
+        entry.last = Some(shared);
+        entry.observed = Some(observed());
+        let error = HubMessage::from_error(&NodeError::Forward { leader: None });
+        let mut ended = Vec::new();
+        assert!(entry.fail_round(1, &error, |id| ended.push(id)));
+        assert_eq!(ended, [0]);
+        assert_eq!(captured_rx.try_recv().unwrap(), error);
+        assert!(matches!(
+            late_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let poll = Duration::from_secs(1);
+        assert_eq!(
+            entry.catch_up_mode(0, poll, |_| false),
+            Some(Mode::Evaluate)
+        );
+        let next = event_with(3, "after recovery", 11);
+        assert!(!entry.publish(next.clone(), None, Some(observed())));
+        assert_eq!(
+            late_rx.try_recv().unwrap(),
+            HubMessage::Snapshot((*next).clone())
+        );
+        assert_eq!(entry.catch_up_mode(0, poll, |_| false), None);
+    }
+
+    #[tokio::test]
+    async fn revoked_pages_discard_pending_snapshots_and_the_unread_initial_frame() {
+        use futures_util::StreamExt;
+
+        let (mut only, receiver) = subscriber(1, u64::MAX);
+        let (terminal, signal) = oneshot::channel();
+        only.terminal = Some(terminal);
+        let mut stream = DeliveryStream {
+            registration: None,
+            receiver,
+            terminal: Some(signal),
+            grant_until: None,
+            first: None,
+            _charge: None,
+        }
+        .with_initial((*only.last).clone());
+        let mut entry = entry(vec![only]);
+        entry.publish(event(2, "visible before revocation"), None, None);
+        let refusal = HubMessage::authorization_error(
+            &flower_sdk::fail("unauthorized", "session ended"),
+            error::SSE_LIMIT,
+            true,
+        );
+        entry.fail(&refusal);
+        assert_eq!(stream.next().await, Some(refusal));
+        assert_eq!(stream.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_expired_grant_discards_queued_pages_before_a_delayed_refresh_finishes() {
+        use futures_util::StreamExt as _;
+
+        for first in [true, false] {
+            let (mut only, receiver) = subscriber(0, 3);
+            let (terminal, signal) = oneshot::channel();
+            let until = Arc::new(AtomicU64::new(u64::MAX));
+            only.terminal = Some(terminal);
+            only.grant_until = Some(until.clone());
+            let mut stream = DeliveryStream {
+                receiver,
+                terminal: Some(signal),
+                grant_until: Some(until.clone()),
+                first: first.then(|| HubMessage::Snapshot((*only.last).clone())),
+                registration: None,
+                _charge: None,
+            };
+            let mut entry = entry(vec![only]);
+            entry.publish(event(2, "visible before the grant ended"), None, None);
+            until.store(now_ms(), Ordering::Release);
+            assert!(matches!(
+                stream.next().await,
+                Some(HubMessage::Error { status: 503, code, details: None, .. }) if code == PAGE_RESYNC
+            ));
+            assert_eq!(stream.next().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contraction_ends_at_handoff_or_resynchronizes_an_obsolete_pending_page() {
+        use futures_util::StreamExt as _;
+
+        for change_before_handoff in [false, true] {
+            let (mut only, receiver) = subscriber(0, 3);
+            let (terminal, signal) = oneshot::channel();
+            only.terminal = Some(terminal);
+            only.deltas = true;
+            let mut stream = DeliveryStream {
+                receiver,
+                terminal: Some(signal),
+                grant_until: None,
+                first: None,
+                registration: None,
+                _charge: None,
+            };
+            let mut entry = entry(vec![only]);
+            let contracted = Arc::new(HubEvent {
+                clamped: true,
+                ..(*event(2, "contracted")).clone()
+            });
+            entry.publish(contracted.clone(), None, None);
+            if change_before_handoff {
+                entry.publish(event(3, "new page"), None, None);
+                assert!(matches!(
+                    stream.next().await,
+                    Some(HubMessage::Error { status: 503, .. })
+                ));
+            } else {
+                assert_eq!(
+                    stream.next().await,
+                    Some(HubMessage::Snapshot((*contracted).clone()))
+                );
+            }
+            assert_eq!(stream.next().await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_history_discards_unread_numbered_frames_and_reopens() {
+        use futures_util::StreamExt as _;
+
+        let (mut only, receiver) = subscriber(0, 3);
+        let (terminal, signal) = oneshot::channel();
+        only.terminal = Some(terminal);
+        only.last = Arc::new(HubEvent {
+            incarnation: 7,
+            ..(*event(1, "old")).clone()
+        });
+        let mut stream = DeliveryStream {
+            receiver,
+            terminal: Some(signal),
+            grant_until: None,
+            first: None,
+            registration: None,
+            _charge: None,
+        }
+        .with_initial((*only.last).clone());
+        only.authorized_incarnation = 7;
+        let mut entry = entry(vec![only]);
+        entry.publish(
+            Arc::new(HubEvent {
+                incarnation: 7,
+                ..(*event(2, "old update")).clone()
+            }),
+            None,
+            None,
+        );
+        entry.subscribers[0].authorized_incarnation = 8;
+        entry.publish(
+            Arc::new(HubEvent {
+                incarnation: 8,
+                ..(*event(1, "new")).clone()
+            }),
+            None,
+            None,
+        );
+        assert!(
+            matches!(stream.next().await, Some(HubMessage::Error { status: 503, code, .. }) if code == PAGE_RESYNC)
+        );
+        assert_eq!(stream.next().await, None);
+    }
+
+    #[test]
+    fn terminal_refusal_fits_after_every_available_data_slot_is_occupied() {
+        let (only, mut rx) = subscriber(1, u64::MAX);
+        let mut entry = entry(vec![only]);
+        for sequence in 0..SUBSCRIBER_BUFFER - 1 {
+            entry.publish(
+                event(2 + sequence as u64, &sequence.to_string()),
+                None,
+                None,
+            );
+        }
+        assert_eq!(rx.len(), SUBSCRIBER_BUFFER - 1);
+        let refused = HubMessage::authorization_error(
+            &flower_sdk::fail("unauthorized", "session ended"),
+            error::SSE_LIMIT,
+            true,
+        );
+        entry.fail(&refused);
+        for _ in 0..SUBSCRIBER_BUFFER - 1 {
+            assert!(matches!(rx.try_recv(), Ok(HubMessage::Snapshot(_))));
+        }
+        assert_eq!(rx.try_recv().unwrap(), refused);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_large_wire_base_can_outweigh_body_savings() {
+        assert!(patch_fits(99, 100, 1));
+        assert!(!patch_fits(99, 100, u64::MAX));
+        assert!(patch_fits(70, 100, u64::MAX));
     }
 
     #[test]
@@ -1888,6 +2952,41 @@ mod tests {
                 patch: "[1]".into(),
             })
         );
+    }
+
+    #[test]
+    fn deltas_preserve_both_zero_signs_when_other_members_change() {
+        #[derive(serde::Deserialize)]
+        struct Replacement<'a> {
+            op: &'a str,
+            path: &'a str,
+            value: f64,
+        }
+
+        let padding = "p".repeat(300);
+        let document =
+            |zero, field| format!(r#"{{"items":[{zero}],"pad":"{padding}","x":{field}}}"#);
+        for (old, new, field) in [
+            ("-0", "0", r#"{"$serde_json::private::Number":"2"}"#),
+            ("0", "-0", r#"{"$serde_json::private::RawValue":"2"}"#),
+        ] {
+            let previous = event_with(1, &document(old, field), 7);
+            let next = document(new, "2");
+            let patch = delta(&previous, next.as_bytes()).expect("small patch");
+            let ops: Vec<Replacement> = serde_json::from_str(&patch.patch).unwrap();
+            let replacements: std::collections::BTreeMap<_, _> = ops
+                .iter()
+                .map(|op| {
+                    assert_eq!(op.op, "replace");
+                    (op.path, op.value.to_bits())
+                })
+                .collect();
+            assert_eq!(
+                replacements.get("/items/0"),
+                Some(&new.parse::<f64>().unwrap().to_bits())
+            );
+            assert_eq!(replacements.get("/x"), Some(&2f64.to_bits()));
+        }
     }
 
     #[test]

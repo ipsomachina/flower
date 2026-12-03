@@ -1,7 +1,7 @@
 //! Hand-assembled guests for the runtime's image and pool tests: they
 //! pin exactly what a guest writes where, which an SDK guest cannot.
 //!
-//! Every guest imports `flower.host_call`, exports `memory`,
+//! Every guest imports `flower.host_call_v2`, exports `memory`,
 //! `flower_alloc`, `flower_invoke`, `flower_manifest` and `flower_init`,
 //! and keeps envelopes in data segments: [`OK_AT`] holds the ok
 //! envelope and [`failure_at`] one failure envelope per entry of
@@ -193,7 +193,7 @@ pub struct Func {
     pub body: Code,
 }
 
-/// A hand-assembled guest. Function 0 is the `host_call` import; the
+/// A hand-assembled guest. Function 0 is the `host_call_v2` import; the
 /// required exports point at `alloc`, `invoke`, `manifest` and `init`.
 pub struct Guest {
     /// Initial memory pages.
@@ -236,7 +236,7 @@ impl Guest {
         section(1, types, &mut out);
         let mut imports = vec![1];
         name("flower", &mut imports);
-        name("host_call", &mut imports);
+        name("host_call_v2", &mut imports);
         imports.extend([0x00, INVOKE_TYPE]);
         section(2, imports, &mut out);
         // Functions 1 alloc, 2 invoke, 3 manifest, then init and start.

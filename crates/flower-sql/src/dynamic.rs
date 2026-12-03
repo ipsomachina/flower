@@ -86,12 +86,15 @@ impl Plan {
         }
         let plan = Self::build(
             statement,
-            key,
-            value,
+            crate::SourceSchema {
+                key,
+                value,
+                redactable,
+            },
+            None,
             Parameters::Inferred(types),
             Schema::Json,
             budget,
-            redactable,
         )?;
         plan.validate_params(params)?;
         Ok(plan)

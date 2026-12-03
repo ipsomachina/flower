@@ -1,0 +1,608 @@
+import {
+  canAdmit,
+  captureAdmission,
+  prepareErasure,
+  stillCoordinated,
+  withScopeLock,
+} from "./offline-admission.js";
+import { announce, clearLocalScope, listen, revocationStamp } from "./offline-invalidation.js";
+import type { OfflineScope } from "./offline-key.js";
+import {
+  offlineStore,
+  readErasureFence,
+  StaleView,
+  type StoredView,
+  superseded,
+  type ViewLease,
+} from "./offline-store.js";
+import type { CallError } from "./protocol.js";
+import {
+  credentialsUnavailable,
+  dependentSignal,
+  isWatchScopeChanged,
+  unavailableCredentialsError,
+  type WatchOptions,
+  type WatchSnapshot,
+  type WatchSubscription,
+} from "./watch.js";
+
+export type OfflineView<T> =
+  | { readonly kind: "empty" }
+  | (({ readonly kind: "cached" } | { readonly kind: "confirmed" }) & StoredView<T>);
+
+export interface OfflineWatchOptions<T, E> extends Pick<WatchOptions<T, E>, "deltas"> {
+  scope: OfflineScope;
+  version: string;
+  onState: (state: OfflineView<T>) => void;
+  onError?: (error: CallError<E>, reconnecting: boolean) => void;
+  onStorageError?: (error: unknown) => void;
+  signal?: AbortSignal;
+}
+
+interface ErasureReceipt {
+  order: string | null | undefined;
+  stamp: string | undefined;
+  fence: string | undefined;
+}
+
+export interface OfflineSubscription<T> {
+  readonly latest: OfflineView<T> | undefined;
+  cancel(): void;
+}
+
+// A retained, finished subscription should own only its terminal state. In
+// particular it must release the observer, credential provider and wired request.
+function subscriptionHandle<T>(source: OfflineSubscription<T> | undefined) {
+  let terminal: OfflineView<T> | undefined;
+  const subscription: OfflineSubscription<T> = {
+    get latest() {
+      return source ? source.latest : terminal;
+    },
+    cancel() {
+      source?.cancel();
+      terminal = undefined;
+    },
+  };
+  return {
+    subscription,
+    finish(state?: OfflineView<T>) {
+      source = undefined;
+      terminal = state;
+    },
+  };
+}
+
+export async function invalidateOfflineScope(scope: string): Promise<void> {
+  const removal = withScopeLock(scope, "exclusive", async (locked) => {
+    const mark = await prepareErasure(scope, undefined, locked);
+    try {
+      await offlineStore.invalidateScope(scope, undefined, (inTransaction, recordUnpublished) => {
+        if (mark(inTransaction) === undefined) {
+          recordUnpublished?.();
+          announce({ scope });
+        }
+      });
+    } finally {
+      announce({ scope });
+    }
+  });
+  clearLocalScope(scope);
+  await removal;
+}
+
+// A caller without Web Storage can still compare the database order it
+// last observed in this document with the order at admission.
+let lastObservedOrder: string | null = null;
+
+export function startOfflineWatch<T, E>(
+  scope: string,
+  key: string,
+  identity: AbortSignal,
+  subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
+  options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError">,
+  callerSignal?: AbortSignal,
+  store = offlineStore,
+): OfflineSubscription<T> {
+  const external = callerSignal && dependentSignal(callerSignal);
+  let active = true;
+  let refused = false;
+  let erasing: Promise<ErasureReceipt | undefined> | undefined;
+  let streamEnded = false;
+  let received = false;
+  const order: { history?: WatchSnapshot<T>["history"]; revision?: bigint } = {};
+  let connected = false;
+  let baseline = 0;
+  let reportingError = false;
+  let pendingError: { error: CallError<E>; reconnecting: boolean; baseline: number } | undefined;
+  let writing = false;
+  let resetBaseline = false;
+  let missingPeerBaseline = false;
+  let pending: StoredView<T> | undefined;
+  let latest: OfflineView<T> | undefined;
+  let confirmation: StoredView<T> | undefined;
+  let watch: WatchSubscription<T> | undefined;
+  let lease: ViewLease | undefined;
+  let starting: Promise<void> | undefined;
+  let unlisten: (() => void) | undefined;
+  const openingOrder = lastObservedOrder;
+  let observedOrder: string | null | undefined;
+  const fence = readErasureFence();
+  const stamp = revocationStamp();
+  const admission = captureAdmission(stamp);
+
+  function cancel() {
+    active = false;
+    pendingError = undefined;
+    if (!lease) pending = undefined;
+    latest = undefined;
+    confirmation = undefined;
+    handle.finish();
+    watch?.cancel();
+    unlisten?.();
+    identity.removeEventListener("abort", retire);
+    external?.removeEventListener("abort", cancel);
+  }
+
+  function notify<Args extends unknown[]>(
+    select: () => ((...args: Args) => void) | undefined,
+    ...args: Args
+  ) {
+    try {
+      // Selecting a callback can itself sign out or cancel a terminal handle.
+      // Use the exposed state as well because a refusal clears before reporting.
+      const state = handle.subscription.latest;
+      const wasActive = active;
+      const retired = identity.aborted;
+      const callback = select();
+      if (
+        callback &&
+        !external?.aborted &&
+        active === wasActive &&
+        identity.aborted === retired &&
+        handle.subscription.latest === state
+      ) {
+        Reflect.apply(callback, options, args);
+      }
+    } catch (error) {
+      cancel();
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  }
+
+  function rememberOrder(snapshot: WatchSnapshot<T>) {
+    order.history = snapshot.history ? { ...snapshot.history } : null;
+    order.revision = snapshot.revision;
+  }
+
+  function publish(state: OfflineView<T>) {
+    // Disconnect can downgrade this exact receipt even when its IndexedDB put
+    // failed. Give the app its own snapshot and retain the authorized source.
+    confirmation = state.kind === "confirmed" ? state : undefined;
+    if (state.kind === "confirmed") state = { ...state, snapshot: structuredClone(state.snapshot) };
+    latest = state;
+    if (!active) handle.finish(state);
+    notify(() => options.onState, state);
+  }
+
+  function clear() {
+    if (!active) return;
+    pending = undefined;
+    cancel();
+    publish({ kind: "empty" });
+  }
+
+  // A read, save or generation check can finish after the refusal headers
+  // erased its own lease. The refusal's receipt now arbitrates its diagnostic.
+  function clearStaleLease() {
+    if (!refused) clear();
+  }
+
+  function retire() {
+    if (!active) return;
+    if (external?.aborted) return cancel();
+    clear();
+    // This local failure is known even before the transport starts. It
+    // neither exposes the provider's exception nor proves a server refusal.
+    if (
+      identity.reason === credentialsUnavailable &&
+      handle.subscription.latest?.kind === "empty"
+    ) {
+      notify(() => options.onError, unavailableCredentialsError(), false);
+    }
+  }
+
+  function storageError(error: unknown) {
+    if (active) notify(() => options.onStorageError, error);
+  }
+
+  function sameLiveSession() {
+    return stamp === revocationStamp() && fence === readErasureFence();
+  }
+
+  async function recheck(matchingErasure = false, resumed = false) {
+    // A targeted notice can retire a pending denial before its body arrives,
+    // even when Web Storage cannot supply a stamp.
+    if (refused && matchingErasure && revocationStamp() === undefined) return clear();
+    await starting; // An earlier notice can arrive while a new generation is being acquired.
+    if (!active || refused) return;
+    // A pageshow alone reports no erasure. In a storage outage, the same
+    // unchanged stamp that permits live delivery also permits this resume.
+    const unchangedOnResume = () => resumed && stamp !== undefined && sameLiveSession();
+    if (!lease && !sameLiveSession()) return clear();
+    if (!lease && (!resumed || observedOrder === undefined)) {
+      if (!unchangedOnResume()) clear();
+      return;
+    }
+    try {
+      const current = lease
+        ? await store.current(lease)
+        : await store.ifErasureCurrent(
+            fence,
+            () => {},
+            stamp === undefined ? observedOrder : undefined,
+          );
+      if (!current) clearStaleLease();
+    } catch (error) {
+      if (refused) return;
+      storageError(error);
+      if (!unchangedOnResume()) clear();
+    }
+  }
+
+  async function deliver(source: "disk" | "stream", effect: () => void) {
+    let delay = 100;
+    while (active && !refused) {
+      let delivered = false;
+      const publishIfActive = () => {
+        if (!active || refused) return;
+        if (!lease && !sameLiveSession()) return clear();
+        delivered = true;
+        effect();
+      };
+      if (!lease && observedOrder === undefined) {
+        publishIfActive();
+        return;
+      }
+      try {
+        // Some admissions read IndexedDB but cannot claim a view. Check for
+        // unpublished erasures there, or for every erase if Web Storage was blocked.
+        const current = lease
+          ? await store.ifCurrent(lease, publishIfActive)
+          : await store.ifErasureCurrent(
+              fence,
+              publishIfActive,
+              stamp === undefined ? observedOrder : undefined,
+            );
+        if (!current) clearStaleLease();
+        return;
+      } catch (error) {
+        if (delay === 100) storageError(error);
+        // A read transaction can abort after running the callback under its lock.
+        // Retrying or falling back must never invoke that callback twice.
+        if (delivered || !active || refused) return;
+        // Never restore a disk result without its transactional generation check.
+        if (source === "disk") {
+          if (!received) publish({ kind: "empty" });
+          return;
+        }
+        // While IndexedDB is unreachable, a live value can still be displayed
+        // if no invalidation has occurred anywhere on this application origin.
+        if (!sameLiveSession()) return clear();
+        if (stamp !== undefined) {
+          effect();
+          return;
+        }
+        // Both stores are unavailable. Keep consuming the stream until the
+        // database can verify the lease or the last observed erasure again.
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 2000);
+      }
+    }
+  }
+
+  async function restore(show = () => !received) {
+    let entry: StoredView<T> | undefined;
+    try {
+      if (lease) entry = await store.read<T>(lease);
+    } catch (error) {
+      if (error instanceof StaleView) return clearStaleLease();
+      storageError(error);
+    }
+    if (!active || refused || !show()) return;
+    if (!entry) {
+      // Peer ordering metadata can outlive an evicted payload. A failed
+      // refresh cannot discard the already known result on this device.
+      if (!latest) publish({ kind: "empty" });
+      return;
+    }
+    const cached = entry;
+    await deliver("disk", () => {
+      if (show()) {
+        missingPeerBaseline = false;
+        rememberOrder(cached.snapshot);
+        publish({ kind: "cached", ...cached });
+      }
+    });
+  }
+
+  async function flush() {
+    writing = true;
+    try {
+      // Leaving a view stops callbacks immediately. A full value already
+      // received can finish saving under its original identity and generation.
+      while (!identity.aborted && !refused && pending) {
+        const entry = pending;
+        const source = baseline;
+        pending = undefined;
+        const reset = resetBaseline;
+        resetBaseline = false;
+        try {
+          if (lease && !(await store.save(lease, entry, reset))) {
+            missingPeerBaseline = true;
+            if (active && !refused) await restore(() => !pending);
+            continue;
+          }
+        } catch (error) {
+          resetBaseline ||= reset;
+          if (error instanceof StaleView) return clearStaleLease();
+          storageError(error);
+          // A peer already rejected this stream's ordinary frames and its
+          // authoritative replacement could not be read. A failed put cannot
+          // establish that the stream has caught up.
+          if (missingPeerBaseline && !reset) continue;
+        }
+        missingPeerBaseline = false;
+        await deliver("stream", () => {
+          // Show progress within a live baseline, without reconfirming a result
+          // from a superseded history or a connection that has since reset.
+          if (baseline === source) publish({ kind: connected ? "confirmed" : "cached", ...entry });
+        });
+      }
+    } finally {
+      writing = false;
+      if (!active) pending = undefined;
+    }
+  }
+
+  async function eraseRefused(wholeScope: boolean, locked: boolean) {
+    const notice = wholeScope ? { scope } : { scope, key };
+    // Component teardown after displaying the refusal cannot undo the erase.
+    const mark = await prepareErasure(scope, notice.key, locked);
+    let receipt: ErasureReceipt | undefined;
+    let announced = false;
+    const beforeErase = (
+      inTransaction: boolean,
+      recordUnpublished?: () => string,
+      order?: string,
+    ) => {
+      const published = mark(inTransaction);
+      receipt = {
+        // A reader without Web Storage cannot see even a normally published
+        // erase. Its own receipt must check the sequence of all durable erasures.
+        order: published === undefined ? (order ?? observedOrder) : undefined,
+        stamp: published,
+        fence: published === undefined && recordUnpublished ? recordUnpublished() : fence,
+      };
+      // The writer may close immediately after commit. Send any available
+      // targeted notice while readers still serialize behind the erase.
+      if (inTransaction && published === undefined) {
+        announce(notice, recheck);
+        announced = true;
+      }
+    };
+    const currentStamp = () =>
+      !identity.aborted && (receipt ? receipt.stamp : stamp) === revocationStamp();
+    try {
+      const removed = lease
+        ? wholeScope
+          ? await store.invalidateScope(scope, lease, beforeErase)
+          : await store.invalidateView(lease, beforeErase)
+        : await store.invalidateUnleased(scope, notice.key, currentStamp, beforeErase, {
+            fence,
+            ...(stamp === undefined && observedOrder !== undefined && { order: observedOrder }),
+          });
+      if (!removed) return;
+      if (announced) return receipt;
+    } catch (cause) {
+      storageError(cause);
+    }
+    announce(notice, recheck);
+    return receipt;
+  }
+
+  function beginRefusal(wholeScope: boolean) {
+    if (!erasing) {
+      refused = true;
+      pendingError = undefined;
+      pending = undefined;
+      erasing = withScopeLock(scope, "exclusive", (locked) => eraseRefused(wholeScope, locked));
+      publish({ kind: "empty" });
+    }
+    return erasing;
+  }
+
+  async function reportRefusal(error: CallError<E>, wholeScope: boolean) {
+    const completion = beginRefusal(wholeScope);
+    watch?.cancel();
+    const receipt = await completion;
+    if (!active) return;
+    await withScopeLock(scope, "shared", async (locked) => {
+      // The detail body can arrive much later than the HTTP denial headers.
+      // An unrelated erasure preserves delivery. A later logout of this
+      // account, or a gap that prevents proving its identity, suppresses it.
+      const checking = revocationStamp();
+      let allowed = receipt !== undefined && receipt.stamp === checking;
+      if (!allowed && locked && receipt?.stamp !== undefined) {
+        const afterErase = captureAdmission(receipt.stamp);
+        allowed =
+          !!afterErase &&
+          (await canAdmit(afterErase, scope, key)) &&
+          checking === revocationStamp();
+      }
+      function finish(report: boolean) {
+        if (!active) return;
+        cancel();
+        latest = { kind: "empty" };
+        handle.finish(latest);
+        if (report) notify(() => options.onError, error, false);
+      }
+      if (active && allowed && receipt && "onError" in options) {
+        // Another tab can commit a logout without publishing a Web Storage
+        // stamp. Check its durable fence while delivering the private body.
+        try {
+          await store.ifErasureCurrent(
+            receipt.fence,
+            () => finish(checking === revocationStamp()),
+            receipt.order,
+          );
+        } catch (cause) {
+          // A peer can commit a logout even when it cannot update Web Storage.
+          // Keep the view empty if the database cannot verify the denial body.
+          storageError(cause);
+        }
+      }
+      finish(false);
+    });
+  }
+
+  async function reportErrors() {
+    reportingError = true;
+    try {
+      while (active && !refused && pendingError) {
+        const event = pendingError;
+        pendingError = undefined;
+        if (!("onError" in options) && (connected || !confirmation)) continue;
+        // A server error can carry personal fields too. Check the same lease
+        // before passing it on, even if a cross-tab notice has been delayed.
+        await deliver("stream", () => {
+          if (baseline !== event.baseline) return;
+          if (!connected && confirmation) publish({ ...confirmation, kind: "cached" });
+          if (active && !refused) notify(() => options.onError, event.error, event.reconnecting);
+        });
+      }
+    } finally {
+      reportingError = false;
+    }
+  }
+
+  const observer: WatchOptions<T, E> = {
+    onSnapshot(snapshot) {
+      if (!active || refused || streamEnded) return;
+      // Preserve the last accepted ordering even if the next put fails or
+      // IndexedDB is disabled. A reset may still switch to another history.
+      if (snapshot.reset) connected = false;
+      if (superseded(snapshot, order)) return;
+      rememberOrder(snapshot);
+      received = true;
+      // A lagging member's reset can be superseded. Its first accepted update
+      // still fences writes and diagnostics queued by the previous connection.
+      if (!connected) baseline++;
+      connected = true;
+      // A coalesced reset still authorizes a history change for the next full value.
+      resetBaseline ||= snapshot.reset;
+      pending = { snapshot, confirmedAt: Date.now() };
+      if (!writing) void flush();
+    },
+    onError(error, reconnecting) {
+      if (!active || streamEnded) return;
+      streamEnded = !reconnecting;
+      const wholeScope = isWatchScopeChanged(error);
+      if (
+        refused ||
+        wholeScope ||
+        error.kind === "authorization" ||
+        error.status === 401 ||
+        error.status === 403
+      ) {
+        streamEnded = true;
+        void reportRefusal(error, wholeScope);
+        return;
+      }
+      connected = false;
+      pendingError = { error, reconnecting, baseline };
+      if (!reportingError) void reportErrors();
+    },
+  };
+
+  function admissionChanged() {
+    if (!active) return;
+    clear();
+    // An empty first visit normally keeps streaming. Tell the application
+    // when it must instead reopen explicitly under the current identity.
+    if (!identity.aborted && !external?.aborted && handle.subscription.latest?.kind === "empty") {
+      notify(
+        () => options.onError,
+        {
+          kind: "authorization",
+          code: "client_offline_view_changed",
+          message: "The offline view changed while opening. Reopen it under the current identity.",
+          execution: "not_started",
+          retryable: false,
+        },
+        false,
+      );
+    }
+  }
+
+  async function start() {
+    await withScopeLock(scope, "shared", async (locked) => {
+      if (!active) return;
+      if (locked && admission) {
+        if (!(await canAdmit(admission, scope, key))) return admissionChanged();
+        if (!active) return;
+      } else if (!sameLiveSession()) return admissionChanged();
+      try {
+        lease = await store.claim(scope, key, {
+          fence,
+          observeOrder(order: string | null) {
+            observedOrder = order;
+            lastObservedOrder = order;
+            if (stamp === undefined && openingOrder !== order) throw new StaleView();
+          },
+        });
+      } catch (error) {
+        if (error instanceof StaleView) return admissionChanged();
+        storageError(error);
+      }
+      // A coordinated erase of this scope cannot overtake the claim. An
+      // uncoordinated erase may have created a new generation in the meantime.
+      if (locked && admission && lease) {
+        if (!stillCoordinated(admission)) admissionChanged();
+      } else if (!sameLiveSession()) admissionChanged();
+    });
+    if (!active) return;
+    // Acquire the session generation before the first request. The snapshot
+    // and the (possibly much slower) payload read can then race independently.
+    watch = subscribe(observer, () => {
+      // The HTTP status confirms denial before the typed error body is available.
+      if (active && !streamEnded) beginRefusal(false);
+    });
+    if (!active) watch.cancel();
+    else if (!refused) void restore();
+  }
+
+  const handle = subscriptionHandle<T>({
+    get latest() {
+      // Retiring one watch can call application code before sibling listeners run.
+      if (external?.aborted || (identity.aborted && latest?.kind !== "empty")) return undefined;
+      return latest;
+    },
+    cancel,
+  });
+
+  if (identity.aborted || external?.aborted) cancel();
+  else {
+    unlisten = listen({
+      scope,
+      key,
+      clear,
+      recheck,
+    });
+    identity.addEventListener("abort", retire, { once: true });
+    external?.addEventListener("abort", cancel, { once: true });
+    starting = start();
+  }
+  return handle.subscription;
+}

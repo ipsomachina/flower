@@ -144,7 +144,7 @@ async fn put(http: &reqwest::Client, base: &str, key: &str) -> reqwest::Response
             "db": "db",
             "module": "app",
             "name": "put",
-            "args": {"key": format!("\"{key}\""), "title": key},
+            "args": {"key": key, "title": key},
         }))
         .timeout(Duration::from_secs(20))
         .send()

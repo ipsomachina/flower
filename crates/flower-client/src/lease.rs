@@ -144,18 +144,17 @@ impl<R: FlowerType> QueueLease<R> {
         options: &RequestOptions,
     ) -> Result<(), SettlementError<R>> {
         let result = async {
-            let value = crate::typed::value_json(
-                &result
-                    .encode()
-                    .map_err(|e| FlowerError::Decode(e.message))?,
-            )?;
+            let value = result
+                .encode()
+                .map_err(|why| FlowerError::Decode(why.message))?;
+            let json = flower_protocol::json::argument(&value, Some(R::SCHEMA));
             self.client
                 .complete_queue_with(
                     &self.database,
                     &self.queue,
                     &self.claim.id,
                     &self.claim.token,
-                    &value,
+                    &json,
                     options,
                 )
                 .await

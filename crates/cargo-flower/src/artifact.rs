@@ -9,11 +9,12 @@
 //! guest never runs natively.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use flower_engine::descriptors::{DefKind, ModuleDef, load_module};
+use flower_engine::descriptors::{DefKind, ModuleDef, load_deployment_module};
 use flower_engine::runtime::wasm::WasmBackend;
 use serde::Deserialize;
 use sha2::Digest;
@@ -23,6 +24,8 @@ use sha2::Digest;
 pub struct Metadata {
     pub packages: Vec<Package>,
     pub workspace_members: Vec<String>,
+    pub target_directory: PathBuf,
+    pub build_directory: Option<PathBuf>,
 }
 
 /// A package in the metadata.
@@ -36,14 +39,19 @@ pub struct Package {
 /// A build target of a package.
 #[derive(Debug, Deserialize)]
 pub struct Target {
-    pub crate_types: Vec<String>,
+    pub kind: Vec<String>,
+}
+
+impl Target {
+    // Cargo's --lib excludes examples, even those with crate-type = ["cdylib"].
+    fn is_cdylib(&self) -> bool {
+        self.kind.iter().any(|kind| kind == "cdylib")
+    }
 }
 
 impl Package {
     fn guest(&self) -> bool {
-        self.targets
-            .iter()
-            .any(|target| target.crate_types.iter().any(|kind| kind == "cdylib"))
+        self.targets.iter().any(Target::is_cdylib)
     }
 }
 
@@ -98,7 +106,7 @@ pub fn discover_artifact(messages: impl BufRead, package: &Package) -> Result<Pa
         let Some(target) = message.target else {
             continue;
         };
-        if !target.crate_types.iter().any(|kind| kind == "cdylib") {
+        if !target.is_cdylib() {
             continue;
         }
         paths.extend(message.filenames.into_iter().filter(|path| {
@@ -145,6 +153,23 @@ fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+/// Keep the lock file in place so every waiter locks the same inode.
+fn lock_file(directory: &Path, name: &str) -> Result<fs::File, String> {
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("creating {}: {error}", directory.display()))?;
+    let path = directory.join(name);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?;
+    lock.lock()
+        .map_err(|error| format!("locking {}: {error}", path.display()))?;
+    Ok(lock)
+}
+
 impl Build {
     fn manifest_arg(&self, command: &mut Command) {
         if let Some(path) = &self.manifest_path {
@@ -172,15 +197,38 @@ impl Build {
         let metadata: Metadata = serde_json::from_slice(&output.stdout)
             .map_err(|error| format!("decoding cargo metadata: {error}"))?;
         let package = select_package(&metadata, self.package.as_deref())?;
+        // Cargo names a cdylib after its library. Give each package its own
+        // build directories so another package with that name cannot replace it.
+        let build_root = metadata
+            .build_directory
+            .as_deref()
+            .unwrap_or(&metadata.target_directory);
+        let mut identity = sha2::Sha256::new();
+        for part in [
+            package.id.as_bytes(),
+            metadata.target_directory.as_os_str().as_encoded_bytes(),
+            build_root.as_os_str().as_encoded_bytes(),
+        ] {
+            identity.update(part);
+            identity.update([0]);
+        }
+        let namespace = Path::new("flower-build").join(hex(&identity.finalize()));
+        let target = metadata.target_directory.join(&namespace);
+        // Feature variants share a filename. Keep it locked through the copy.
+        let _build_lock = lock_file(&target, ".lock")?;
         let mut command = cargo();
+        command
+            .env("CARGO_BUILD_BUILD_DIR", build_root.join(&namespace))
+            .arg("build")
+            .arg("--target-dir")
+            .arg(&target);
         command.args([
-            "build",
             "--lib",
             "--target",
             "wasm32-unknown-unknown",
             "--message-format=json-render-diagnostics",
             "--package",
-            &package.name,
+            &package.id,
             "--profile",
             &self.profile,
         ]);
@@ -250,7 +298,7 @@ fn summary(module: &ModuleDef, manifest: &serde_json::Value) -> Summary {
     let count = |kind: DefKind| module.def_kinds.values().filter(|k| **k == kind).count();
     Summary {
         sql_endpoints: module.sql_endpoints.len(),
-        sql_plans: module.sql.len(),
+        sql_plans: module.sql.len() + module.sql_writes.len(),
         collections: module.collections.len(),
         queries: count(DefKind::Query),
         mutations: count(DefKind::Mutation),
@@ -282,7 +330,8 @@ pub fn embedded_manifest(name: &str, wasm: &[u8]) -> Result<serde_json::Value, S
 pub fn check_manifest(manifest: &serde_json::Value) -> Result<ModuleDef, String> {
     let text = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
     let value = flower_engine::json::parse_value(&text).map_err(|error| error.to_string())?;
-    let module = load_module(&value).map_err(|error| format!("invalid manifest: {error}"))?;
+    let module =
+        load_deployment_module(&value).map_err(|error| format!("invalid manifest: {error}"))?;
     for trigger in &module.triggers {
         if module.def_kinds.get(&trigger.name) != Some(&DefKind::Mutation) {
             return Err(format!(
@@ -483,6 +532,77 @@ pub fn describe_bindings(manifest: &serde_json::Value) -> String {
     }
 }
 
+/// Check access and preserve the destination's mode without writing through its links.
+fn stage_output(path: &Path, destination: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    match fs::metadata(destination) {
+        Ok(meta) if meta.is_file() => {
+            fs::OpenOptions::new().write(true).open(destination)?;
+            file.set_permissions(meta.permissions())?;
+        }
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "not a file: {}",
+                destination.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// Hold the output lock while publishing both files so a failed Wasm rename
+/// can restore the previous manifest.
+fn publish_outputs(
+    staged: tempfile::TempDir,
+    wasm_path: &Path,
+    manifest_path: &Path,
+) -> io::Result<()> {
+    let backup = staged.path().join("previous-manifest");
+    let had_manifest = match fs::symlink_metadata(manifest_path) {
+        Ok(meta) if meta.is_file() || meta.is_symlink() => {
+            // A hard link keeps an existing regular manifest visible until
+            // replacement. Filesystems without hard links can use rename.
+            if !meta.is_file() || fs::hard_link(manifest_path, &backup).is_err() {
+                fs::rename(manifest_path, &backup)?;
+            }
+            true
+        }
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "not a file: {}",
+                manifest_path.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let manifest = fs::rename(staged.path().join("manifest"), manifest_path);
+    let installed_manifest = manifest.is_ok();
+    let result = manifest.and_then(|()| fs::rename(staged.path().join("wasm"), wasm_path));
+    if let Err(error) = result {
+        let restore = if had_manifest {
+            fs::rename(&backup, manifest_path)
+        } else if installed_manifest {
+            fs::remove_file(manifest_path)
+        } else {
+            Ok(())
+        };
+        if let Err(restore_error) = restore {
+            let recovery = staged.keep();
+            return Err(io::Error::other(format!(
+                "{error}; restoring {}: {restore_error}; recovery files in {}",
+                manifest_path.display(),
+                recovery.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Inspect the artifact Cargo built, then write it and its manifest.
 fn emit(source: &Path, out_dir: &Path, name: &str) -> Result<Artifact, String> {
     let wasm =
@@ -491,12 +611,17 @@ fn emit(source: &Path, out_dir: &Path, name: &str) -> Result<Artifact, String> {
     // the module declares, slots unbound.
     let manifest = embedded_manifest(name, &wasm)?;
     let module = check_artifact(&manifest)?;
-    std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
+    // Independent Cargo targets can still publish the same output pair.
+    let _output_lock = lock_file(out_dir, &format!(".flower-{name}.lock"))?;
     let wasm_path = out_dir.join(format!("{name}.wasm"));
     let manifest_path = out_dir.join(format!("{name}.manifest.json"));
-    std::fs::write(&wasm_path, &wasm).map_err(|error| error.to_string())?;
     let pretty = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
-    std::fs::write(&manifest_path, pretty).map_err(|error| error.to_string())?;
+    let staged = tempfile::tempdir_in(out_dir).map_err(|error| error.to_string())?;
+    stage_output(&staged.path().join("wasm"), &wasm_path, &wasm)
+        .and_then(|()| stage_output(&staged.path().join("manifest"), &manifest_path, &pretty))
+        .map_err(|error| format!("staging {name} in {}: {error}", out_dir.display()))?;
+    publish_outputs(staged, &wasm_path, &manifest_path)
+        .map_err(|error| format!("publishing {name} in {}: {error}", out_dir.display()))?;
     let sha256 = hex(&sha2::Sha256::digest(&wasm));
     Ok(Artifact {
         name: name.to_string(),
@@ -526,12 +651,14 @@ mod tests {
     #[test]
     fn workspace_discovery_requires_one_cdylib() {
         let metadata: Metadata = serde_json::from_value(json!({
-            "workspace_members": ["a", "b", "native"],
+            "workspace_members": ["a", "b", "native", "example-only"],
+            "target_directory": "/custom target",
             "packages": [
-                {"id": "a", "name": "first-guest", "targets": [{"name": "different_name", "crate_types": ["cdylib", "rlib"]}]},
-                {"id": "b", "name": "other", "targets": [{"name": "other", "crate_types": ["cdylib"]}]},
-                {"id": "native", "name": "native", "targets": [{"name": "native", "crate_types": ["lib"]}]},
-                {"id": "dependency", "name": "dependency", "targets": [{"name": "dependency", "crate_types": ["cdylib"]}]}
+                {"id": "example-only", "name": "example-only", "targets": [{"name": "wasm_example", "kind": ["example"], "crate_types": ["cdylib"]}]},
+                {"id": "a", "name": "first-guest", "targets": [{"name": "different_name", "kind": ["cdylib", "rlib"]}]},
+                {"id": "b", "name": "other", "targets": [{"name": "other", "kind": ["cdylib"]}]},
+                {"id": "native", "name": "native", "targets": [{"name": "native", "kind": ["lib"]}]},
+                {"id": "dependency", "name": "dependency", "targets": [{"name": "dependency", "kind": ["cdylib"]}]}
             ]
         }))
         .unwrap();
@@ -542,6 +669,7 @@ mod tests {
         );
         assert_eq!(select_package(&metadata, Some("b")).unwrap().name, "other");
         assert!(select_package(&metadata, Some("native")).is_err());
+        assert!(select_package(&metadata, Some("example-only")).is_err());
         assert!(select_package(&metadata, Some("dependency")).is_err());
     }
 
@@ -553,10 +681,11 @@ mod tests {
             targets: vec![],
         };
         let messages = [
+            json!({"reason": "compiler-artifact", "package_id": "workspace-id", "target": {"name": "example", "kind": ["example"], "crate_types": ["cdylib"]}, "filenames": ["/x/example.wasm"]}),
             json!({"reason": "compiler-message", "message": {"rendered": "diagnostic"}}),
-            json!({"reason": "compiler-artifact", "package_id": "dependency", "target": {"name": "dep", "crate_types": ["cdylib"]}, "filenames": ["/wrong/dep.wasm"]}),
-            json!({"reason": "compiler-artifact", "package_id": "workspace-id", "target": {"name": "build-script-build", "crate_types": ["bin"]}, "filenames": ["/x/build.wasm"]}),
-            json!({"reason": "compiler-artifact", "package_id": "workspace-id", "target": {"name": "target-name", "crate_types": ["cdylib"]}, "filenames": ["/custom target/wasm32-unknown-unknown/custom/actual.wasm", "/custom/actual.d"]}),
+            json!({"reason": "compiler-artifact", "package_id": "dependency", "target": {"name": "dep", "kind": ["cdylib"]}, "filenames": ["/wrong/dep.wasm"]}),
+            json!({"reason": "compiler-artifact", "package_id": "workspace-id", "target": {"name": "build-script-build", "kind": ["bin"]}, "filenames": ["/x/build.wasm"]}),
+            json!({"reason": "compiler-artifact", "package_id": "workspace-id", "target": {"name": "target-name", "kind": ["cdylib"]}, "filenames": ["/custom target/wasm32-unknown-unknown/custom/actual.wasm", "/custom/actual.d"]}),
         ];
         let log = messages
             .iter()
@@ -568,6 +697,56 @@ mod tests {
             PathBuf::from("/custom target/wasm32-unknown-unknown/custom/actual.wasm")
         );
         assert!(discover_artifact(Cursor::new(""), &package).is_err());
+    }
+
+    #[test]
+    fn failed_wasm_publication_restores_the_manifest_or_its_absence() {
+        let out = tempfile::tempdir().unwrap();
+        let wasm = out.path().join("guest.wasm");
+        let manifest = out.path().join("guest.manifest.json");
+        fs::write(&wasm, b"old wasm").unwrap();
+        for published in [false, true] {
+            if published {
+                fs::write(&manifest, b"old manifest").unwrap();
+            }
+            let staged = tempfile::tempdir_in(out.path()).unwrap();
+            // The final rename will fail after the new manifest was installed.
+            stage_output(&staged.path().join("manifest"), &manifest, b"new manifest").unwrap();
+            assert!(publish_outputs(staged, &wasm, &manifest).is_err());
+            assert_eq!(fs::read(&wasm).unwrap(), b"old wasm");
+            if published {
+                assert_eq!(fs::read(&manifest).unwrap(), b"old manifest");
+            } else {
+                assert!(!manifest.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publishing_replaces_aliases_without_overwriting_other_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let out = tempfile::tempdir().unwrap();
+        let other = out.path().join("original");
+        let wasm = out.path().join("guest.wasm");
+        let manifest = out.path().join("guest.manifest.json");
+        fs::write(&other, b"original").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&other, &wasm).unwrap();
+        symlink(&other, &manifest).unwrap();
+        let staged = tempfile::tempdir_in(out.path()).unwrap();
+        stage_output(&staged.path().join("wasm"), &wasm, b"new wasm").unwrap();
+        stage_output(&staged.path().join("manifest"), &manifest, b"new manifest").unwrap();
+        publish_outputs(staged, &wasm, &manifest).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"original");
+        assert_eq!(fs::read(&wasm).unwrap(), b"new wasm");
+        assert_eq!(fs::read(&manifest).unwrap(), b"new manifest");
+        for path in [wasm, manifest] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

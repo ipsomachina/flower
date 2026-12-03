@@ -9,7 +9,7 @@
 
 mod fixtures;
 
-use fixtures::{hc, k, n, obj, s};
+use fixtures::{hc, n, obj, s};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -88,7 +88,7 @@ fn guest() -> Arc<Guest> {
             let Some(token) = field(field(args, "credentials"), "token").as_str() else {
                 return Err(fail("UNAUTHENTICATED", "no token"));
             };
-            let session = get(host, "sessions", &k(token))?;
+            let session = get(host, "sessions", token)?;
             if session.is_null() {
                 return Err(fail("UNAUTHENTICATED", "unknown session"));
             }
@@ -112,8 +112,8 @@ fn guest() -> Arc<Guest> {
         ),
         (CallKind::Derived, "cached") => hc(host, HostOp::Principal, vec![]),
         (CallKind::Mutation, "bump") => {
-            let current = get(host, "counters", &k("c"))?.as_f64().unwrap_or(0.0);
-            set(host, "counters", &k("c"), n(current + 1.0))?;
+            let current = get(host, "counters", "c")?.as_f64().unwrap_or(0.0);
+            set(host, "counters", "c", n(current + 1.0))?;
             Ok(n(current + 1.0))
         }
         (CallKind::Mutation, "grant") => {
@@ -125,7 +125,7 @@ fn guest() -> Arc<Guest> {
             if let Value::Object(map) = &mut session {
                 map.remove("token");
             }
-            set(host, "sessions", &k(&token), session)?;
+            set(host, "sessions", &token, session)?;
             Ok(Value::Null)
         }
         (CallKind::Mutation, "revoke") => {
@@ -133,11 +133,7 @@ fn guest() -> Arc<Guest> {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            hc(
-                host,
-                HostOp::Delete,
-                vec![s(""), s("sessions"), s(&k(&token))],
-            )?;
+            hc(host, HostOp::Delete, vec![s(""), s("sessions"), s(&token)])?;
             Ok(Value::Null)
         }
         (CallKind::Mutation, "remind") => {
