@@ -6,13 +6,16 @@ mod fixtures;
 
 use fixtures::{hc, s};
 
+use futures_util::{StreamExt, future::BoxFuture};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flower_client::client::{FlowerClient, MutationOptions, RequestOptions};
 use flower_client::error::FlowerError;
-use flower_client::transport::{Credentials, StreamResponse, Transport, TransportResponse};
+use flower_client::transport::{
+    Credentials, HttpTransport, StreamResponse, Transport, TransportResponse,
+};
 use flower_client::watch::{MAX_GAPS, SubscribeOptions, Update, WatchEvent, WatchOptions};
 use flower_cluster::network::{InProcessFactory, Registry};
 use flower_cluster::node::Node;
@@ -79,10 +82,12 @@ impl RuntimeFactory for Factory {
                             })
                             .collect();
                         if titles.contains(&s("refused")) {
+                            let details = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+                                .fold(Value::Number(-0.0), |value, _| Value::Array(vec![value]));
                             return Err(Failure::with_details(
                                 "LIST_REFUSED",
                                 "a task is refused",
-                                s("refused"),
+                                details,
                             ));
                         }
                         Ok(Value::Array(titles))
@@ -155,6 +160,51 @@ async fn serve_node(dir: &std::path::Path) -> String {
     base
 }
 
+/// Capture the bytes of the actual native HTTP watch without changing them.
+struct RecordingHttp {
+    http: HttpTransport,
+    received: Arc<Mutex<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl Transport for RecordingHttp {
+    async fn post(
+        &self,
+        path: &str,
+        body: &[u8],
+        credentials: Option<&Credentials>,
+    ) -> Result<TransportResponse, FlowerError> {
+        self.http.post(path, body, credentials).await
+    }
+
+    async fn get(
+        &self,
+        path: &str,
+        credentials: Option<&Credentials>,
+    ) -> Result<TransportResponse, FlowerError> {
+        self.http.get(path, credentials).await
+    }
+
+    async fn post_stream(
+        &self,
+        path: &str,
+        body: &[u8],
+        credentials: Option<&Credentials>,
+    ) -> Result<StreamResponse, FlowerError> {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(path, "/v1/watch");
+        assert_eq!(request["deltas"], true);
+        let mut response = self.http.post_stream(path, body, credentials).await?;
+        let received = self.received.clone();
+        response.body = Box::pin(response.body.inspect(move |chunk| {
+            if let Ok(bytes) = chunk {
+                received.lock().unwrap().extend_from_slice(bytes);
+            }
+        }));
+        Ok(response)
+    }
+}
+
 #[tokio::test]
 async fn watches_apply_the_patches_a_live_server_sends() {
     let dir = tempfile::tempdir().unwrap();
@@ -177,20 +227,28 @@ async fn watches_apply_the_patches_a_live_server_sends() {
         }
     };
     put("a").await;
-    let mut subscription = client.subscribe::<serde_json::Value>(
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let watcher = FlowerClient::builder(&base)
+        .transport(Arc::new(RecordingHttp {
+            http: HttpTransport::new(&base, Duration::from_secs(5)).unwrap(),
+            received: received.clone(),
+        }))
+        .build()
+        .unwrap();
+    let mut subscription = watcher.subscribe::<Vec<String>>(
         "db",
         "app",
         "list",
         &serde_json::Value::Null,
         &SubscribeOptions::default(),
     );
-    let first: Update<serde_json::Value> =
+    let first: Update<Vec<String>> =
         tokio::time::timeout(Duration::from_secs(10), subscription.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-    assert_eq!(first.value, serde_json::json!([long]));
+    assert_eq!(first.value, [long]);
     let mut expected = vec![long];
     for key in ["b", "c", "d"] {
         put(key).await;
@@ -200,13 +258,28 @@ async fn watches_apply_the_patches_a_live_server_sends() {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(update.value, serde_json::json!(expected));
+        assert_eq!(update.value, expected);
+        let oracle = client
+            .query::<_, Vec<String>>(
+                "db",
+                "app",
+                "list",
+                &serde_json::Value::Null,
+                &RequestOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update.value, oracle.value);
         assert!(!update.reset, "a patch resynced");
     }
+    let received = received.lock().unwrap();
+    let wire = std::str::from_utf8(&received).unwrap();
+    assert_eq!(wire.matches("event: snapshot\n").count(), 1, "{wire}");
+    assert!(wire.contains("event: patch\n"), "{wire}");
 }
 
 #[tokio::test]
-async fn a_watch_ending_on_a_failure_returns_its_details() {
+async fn a_watch_returns_full_depth_failure_details_before_and_after_open() {
     let dir = tempfile::tempdir().unwrap();
     let base = serve_node(dir.path()).await;
     let client = FlowerClient::builder(&base).build().unwrap();
@@ -249,7 +322,7 @@ async fn a_watch_ending_on_a_failure_returns_its_details() {
     match ended {
         Err(FlowerError::Http(problem)) => {
             assert_eq!(problem.code, "LIST_REFUSED");
-            assert_eq!(problem.details, Some(serde_json::json!("refused")));
+            assert_full_depth_details(problem.details);
             assert_eq!(problem.status, 422);
             assert_eq!(problem.origin, flower_client::Origin::Application);
             assert_eq!(problem.execution, flower_client::Execution::Decided);
@@ -257,13 +330,48 @@ async fn a_watch_ending_on_a_failure_returns_its_details() {
         }
         other => panic!("expected the query's failure, got {other:?}"),
     }
+
+    let opened = client
+        .watch::<serde_json::Value>(
+            "db",
+            "app",
+            "list",
+            &serde_json::Value::Null,
+            &WatchOptions::default(),
+        )
+        .await;
+    match opened {
+        Err(FlowerError::Business {
+            code,
+            message,
+            details,
+            ..
+        }) => {
+            assert_eq!(code, "LIST_REFUSED");
+            assert_eq!(message, "a task is refused");
+            assert_full_depth_details(details);
+        }
+        Ok(_) => panic!("a refused watch unexpectedly opened"),
+        Err(other) => panic!("expected the query's failure before open, got {other:?}"),
+    }
+}
+
+fn assert_full_depth_details(details: Option<serde_json::Value>) {
+    let details = details.expect("the application details were omitted");
+    let mut value = &details;
+    for _ in 0..flower_sdk::value::MAX_VALUE_DEPTH {
+        let items = value.as_array().expect("expected an array");
+        assert_eq!(items.len(), 1);
+        value = &items[0];
+    }
+    assert_eq!(value.as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
 }
 
 /// A transport serving scripted watch streams and recording the paths
 /// they were opened with.
 struct Scripted {
     paths: Mutex<Vec<String>>,
-    stream: Box<dyn Fn(usize) -> String + Send + Sync>,
+    stream: Box<dyn Fn(usize) -> BoxFuture<'static, StreamResponse> + Send + Sync>,
 }
 
 #[async_trait::async_trait]
@@ -296,24 +404,33 @@ impl Transport for Scripted {
             paths.push(format!("{path} {}", String::from_utf8_lossy(body)));
             paths.len() - 1
         };
-        let text = (self.stream)(connect);
-        Ok(StreamResponse {
-            status: 200,
-            retry_after_ms: None,
-            body: Box::pin(futures_util::StreamExt::chain(
-                futures_util::stream::iter(vec![Ok(text.into_bytes())]),
-                futures_util::stream::pending(),
-            )),
-        })
+        Ok((self.stream)(connect).await)
+    }
+}
+
+fn response(text: String) -> StreamResponse {
+    StreamResponse {
+        status: 200,
+        retry_after_ms: None,
+        body: Box::pin(
+            futures_util::stream::once(async { Ok(text.into_bytes()) })
+                .chain(futures_util::stream::pending()),
+        ),
     }
 }
 
 fn scripted(
     stream: impl Fn(usize) -> String + Send + Sync + 'static,
 ) -> (Arc<Scripted>, FlowerClient) {
+    scripted_response(move |connect| std::future::ready(response(stream(connect))))
+}
+
+fn scripted_response<F: Future<Output = StreamResponse> + Send + 'static>(
+    stream: impl Fn(usize) -> F + Send + Sync + 'static,
+) -> (Arc<Scripted>, FlowerClient) {
     let transport = Arc::new(Scripted {
         paths: Mutex::new(Vec::new()),
-        stream: Box::new(stream),
+        stream: Box::new(move |i| Box::pin(stream(i))),
     });
     let client = FlowerClient::builder("http://scripted.invalid")
         .transport(transport.clone())
@@ -323,7 +440,9 @@ fn scripted(
 }
 
 fn snapshot(revision: u64, id: u64, value: &str) -> String {
-    format!("event: snapshot\ndata: {{\"revision\":{revision},\"id\":{id},\"value\":{value}}}\n\n")
+    format!(
+        "event: snapshot\ndata: {{\"revision\":{revision},\"id\":{id},\"history\":null,\"value\":{value}}}\n\n"
+    )
 }
 
 fn patch(revision: u64, id: u64, base: u64, operations: &str) -> String {
@@ -429,6 +548,87 @@ async fn patches_that_do_not_apply_resync_subscriptions_as_resets() {
 }
 
 #[tokio::test]
+async fn batched_snapshots_change_or_clear_connection_history() {
+    let (_transport, client) = scripted(|_| {
+        let start = snapshot(30, 1, "1").replace(
+            r#""history":null,"value":"#,
+            r#""history":{"group":"g","incarnation":"1"},"value":"#,
+        );
+        let reset = snapshot(1, 3, "3").replace(
+            r#""history":null,"value":"#,
+            r#""history":{"group":"g","incarnation":"2"},"value":"#,
+        );
+        [
+            start,
+            patch(30, 2, 1, r#"[{"op":"replace","path":"","value":2}]"#),
+            reset,
+            snapshot(0, 4, "4"),
+        ]
+        .concat()
+    });
+    let mut watch = client.subscribe::<u64>(
+        "db",
+        "app",
+        "list",
+        &serde_json::Value::Null,
+        &SubscribeOptions::default(),
+    );
+    for (value, incarnation, reset) in [
+        (1, Some(1), true),
+        (2, Some(1), false),
+        (3, Some(2), true),
+        (4, None, true),
+    ] {
+        let update = tokio::time::timeout(Duration::from_secs(2), watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.value, value);
+        assert_eq!(update.reset, reset);
+        assert_eq!(update.history.map(|h| h.incarnation.0), incarnation);
+        assert_eq!(update.read_token.map(|t| t.incarnation.0), incarnation);
+    }
+}
+
+#[tokio::test]
+async fn malformed_patch_operations_discard_buffered_values() {
+    let (transport, client) = scripted(|connect| {
+        let snapshot = snapshot(1, 1, "1");
+        let patch = match connect {
+            0 => r#"{"revision":1,"id":2,"base":1,"patch":[{"op":"replace","path":"/"}]}"#,
+            1 => {
+                r#"{"revision":1,"id":2,"base":1,"patch":[{"op":"replace","path":"","path":"/","value":2}]}"#
+            }
+            _ => return snapshot,
+        };
+        format!(
+            "{snapshot}event: patch\ndata: {patch}\n\nevent: snapshot\ndata: {{\"revision\":2,\"id\":2,\"history\":null,\"value\":999}}\n\n"
+        )
+    });
+    let mut watch = client
+        .watch_deltas(
+            "db",
+            "app",
+            "list",
+            &serde_json::Value::Null,
+            &WatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    for index in 0..3 {
+        let frame = next(&mut watch).await;
+        assert_eq!(matches!(frame, WatchEvent::Reset { .. }), index > 0);
+        match frame {
+            WatchEvent::Reset { value, .. } | WatchEvent::Snapshot { value, .. } => {
+                assert_eq!(value, 1)
+            }
+        }
+    }
+    assert_eq!(transport.paths.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn repeated_gaps_stop_asking_for_deltas() {
     // Every connection sends a patch that never applies.
     let (transport, client) = scripted(|connect| {
@@ -451,13 +651,203 @@ async fn repeated_gaps_stop_asking_for_deltas() {
     for _ in 0..=MAX_GAPS {
         next(&mut watch).await;
     }
+    // A server ignoring the downgrade cannot keep reopening the connection.
+    assert!(matches!(
+        watch.next_event().await,
+        Some(Err(flower_client::FlowerError::Decode(_)))
+    ));
+    assert!(watch.next_event().await.is_none());
     let paths = transport.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), MAX_GAPS as usize + 1);
     for (connect, path) in paths.iter().enumerate() {
+        assert!(path.contains(r#""watch_envelope":2"#));
         assert_eq!(
             path.contains(r#""deltas":true"#),
             connect < MAX_GAPS as usize,
             "connection {connect}: {path}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_poll_resumes_resync_without_the_abandoned_body() {
+    let lane = Arc::new(());
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let (transport, client) = scripted_response({
+        let lane = Arc::downgrade(&lane);
+        let signal = signal.clone();
+        move |connect| {
+            let lane = lane.upgrade().unwrap();
+            let signal = signal.clone();
+            async move {
+                match connect {
+                    0 => {
+                        let mut reply = response(
+                            [
+                                snapshot(1, 1, "1"),
+                                patch(2, 2, 0, "[]"),
+                                snapshot(3, 3, "999"),
+                            ]
+                            .concat(),
+                        );
+                        reply.body = Box::pin(reply.body.map(move |chunk| {
+                            let _guard = &lane;
+                            chunk
+                        }));
+                        reply
+                    }
+                    1 => {
+                        signal.notify_one();
+                        std::future::pending().await
+                    }
+                    _ => {
+                        assert_eq!(
+                            Arc::strong_count(&lane),
+                            2,
+                            "abandoned response still owns its lane"
+                        );
+                        response(snapshot(4, 4, "4"))
+                    }
+                }
+            }
+        }
+    });
+    let mut watch = client
+        .watch_deltas(
+            "db",
+            "app",
+            "list",
+            &serde_json::Value::Null,
+            &WatchOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut watch).await,
+        WatchEvent::Snapshot { revision: 1, .. }
+    ));
+    tokio::select! {
+        _ = signal.notified() => {}
+        _ = watch.next_event() => panic!("the recovery request must still be waiting for headers"),
+    }
+    assert!(matches!(
+        next(&mut watch).await,
+        WatchEvent::Reset { revision: 4, .. }
+    ));
+    assert_eq!(transport.paths.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_snapshot_downgrade_survives_a_later_clean_eof() {
+    let (transport, client) = scripted_response(|connect| async move {
+        if connect == MAX_GAPS as usize {
+            let mut reply = response(String::new());
+            reply.body = Box::pin(futures_util::stream::iter([Ok(
+                snapshot(1, 1, "1").into_bytes()
+            )]));
+            reply
+        } else if connect < MAX_GAPS as usize {
+            response([snapshot(1, 1, "1"), patch(2, 3, 2, "[]")].concat())
+        } else {
+            response(snapshot(2, 2, "2"))
+        }
+    });
+    let mut watch = client.subscribe::<u64>(
+        "db",
+        "app",
+        "list",
+        &serde_json::Value::Null,
+        &SubscribeOptions::default(),
+    );
+    for _ in 0..MAX_GAPS + 2 {
+        watch.next().await.unwrap().unwrap();
+    }
+    let paths = transport.paths.lock().unwrap();
+    assert_eq!(paths.len(), MAX_GAPS as usize + 2);
+    for (index, path) in paths.iter().enumerate() {
+        assert_eq!(
+            path.contains(r#""deltas":true"#),
+            index < MAX_GAPS as usize,
+            "connection {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_with_a_stalled_body_obeys_connect_timeout_and_status() {
+    let (transport, client) = scripted_response(|_| async {
+        let mut reply = response(String::new());
+        reply.status = 403;
+        reply
+    });
+    let options = WatchOptions {
+        timeout: Some(Duration::from_millis(10)),
+        ..Default::default()
+    };
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.watch_deltas("db", "app", "list", &serde_json::Value::Null, &options),
+    )
+    .await
+    .expect("connect timeout includes the refusal body")
+    .unwrap_err();
+    assert_eq!(error.problem().unwrap().status, 403);
+    assert_eq!(transport.paths.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn monotonic_filter_preserves_the_reset_for_the_first_delivered_update() {
+    fn same_history(revision: u64, id: u64) -> String {
+        snapshot(revision, id, "5").replace(
+            r#""history":null,"value":"#,
+            r#""history":{"group":"g","incarnation":"1"},"value":"#,
+        )
+    }
+    let (_, client) = scripted_response(|connect| async move {
+        if connect == 0 {
+            let mut first = response(String::new());
+            first.body = Box::pin(futures_util::stream::iter([Ok(
+                same_history(5, 1).into_bytes()
+            )]));
+            first
+        } else {
+            response([same_history(4, 2), patch(5, 3, 2, "[]")].concat())
+        }
+    });
+    let options = SubscribeOptions {
+        monotonic: true,
+        ..Default::default()
+    };
+    let mut watch =
+        client.subscribe::<u64>("db", "app", "list", &serde_json::Value::Null, &options);
+    for _ in 0..2 {
+        let update = watch.next().await.unwrap().unwrap();
+        assert_eq!(update.revision, 5);
+        assert!(update.reset);
+    }
+}
+
+#[tokio::test]
+async fn filtered_values_do_not_replenish_the_reconnect_budget() {
+    let (transport, client) = scripted_response(|connect| async move {
+        // A later connection would eventually catch up if the budget were ignored.
+        let revision = if connect == 0 || connect > 2 { 5 } else { 4 };
+        let frame = snapshot(revision, 1, "1").replace(
+            r#""history":null,"value":"#,
+            r#""history":{"group":"g","incarnation":"1"},"value":"#,
+        );
+        let mut reply = response(String::new());
+        reply.body = Box::pin(futures_util::stream::iter([Ok(frame.into_bytes())]));
+        reply
+    });
+    let options = SubscribeOptions {
+        monotonic: true,
+        max_reconnects: Some(1),
+        ..Default::default()
+    };
+    let mut watch =
+        client.subscribe::<u64>("db", "app", "list", &serde_json::Value::Null, &options);
+    assert_eq!(watch.next().await.unwrap().unwrap().revision, 5);
+    assert!(watch.next().await.is_none());
+    assert_eq!(transport.paths.lock().unwrap().len(), 2);
 }

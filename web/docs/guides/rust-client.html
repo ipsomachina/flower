@@ -79,6 +79,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
 <p><code>CommandOutbox</code> verifies the complete contract and persists a command before allowing delivery. Its pluggable <code>CommandStore</code> supports atomic insert and compare-and-swap generations. <code>FileCommandStore</code> uses a checksummed, synced journal with OS file locking; it repairs a torn final entry and refuses complete-entry corruption. It replays the journal per operation and limits entries to 16 MiB. Use a database backend for larger histories; <code>MemoryCommandStore</code> is an ephemeral test backend.</p>
 <pre><code class="language-rust" data-include="examples/client/src/lib.rs#outbox"></code></pre>
 <p>Call <code>handle.execute(&amp;CommandOptions::retrying()).await</code> to submit saved work. <code>status()</code> exposes Pending, Sending, Succeeded, Rejected, Unknown and Unresolved; <code>updates()</code> coalesces local lifecycle snapshots. An abandoned Sending state is uncertain. Explicit <code>retry_uncertain</code> replays the identical ID. Unresolved history or retention requires <code>resolve</code> with evidence of a decided business outcome. A later cancellation does not erase earlier uncertainty.</p>
+<p>A guest can refuse a mutation with a code also used by Flower. When the mutation envelope proves a recorded refusal, the outbox preserves its code, details and commit coordinates as <code>Rejected</code>. A restored database can refuse the old scoped key with <code>wrong_history</code>. Without a matching receipt, that command stays <code>Unresolved</code>.</p>
 <p>Command format 2 carries structural argument, result and declared-error fingerprints. Recovery checks all three schemas, retaining the original scope, ID and revision precondition. Pre-fingerprint snapshots require explicit migration or reconciliation. Fingerprints describe wire contracts, not unchanged business semantics. Credentials and delivery settings are supplied when executing, not persisted with commands.</p>
 
 <h2 id="causal-sessions">Causal sessions</h2>
@@ -124,6 +125,20 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
 <h2 id="queues-timers-and-admin">Queues, timers and admin calls</h2>
 
 <p>The same client speaks the worker protocol — <code>claim_queue</code>, <code>heartbeat_queue</code>, <code>report_queue</code>, <code>complete_queue_with</code>, <code>queue_readiness</code>, <code>get_queue_job</code> and more — though you will usually let <a href="workers.html"><code>flower-worker</code></a> drive it. Jobs are only ever enqueued by guest mutations. With the admin token it also deploys and stages modules, changes membership, lists and inspects timers, reads metrics and drives backups; these are the calls <code>cargo flower</code> itself makes.</p>
+
+<h3 id="recovery-capture">Inspect a source group for recovery</h3>
+
+<p>Configure the client with <code>Credentials::token</code> using the server's admin token. On a recovery-enabled source, <code>recovery_probe</code> asks the named group's leader for its quorum-confirmed applied position and membership. For example, an operator can print root's position with the client built in <a href="#connecting">Connecting</a>.</p>
+
+<pre><code class="language-rust">use flower_client::{FlowerClient, FlowerError, RequestOptions};
+
+async fn print_root_position(client: &amp;FlowerClient) -&gt; Result&lt;(), FlowerError&gt; {
+    let probe = client.recovery_probe("root", &amp;RequestOptions::new()).await?;
+    println!("root history {} at index {}", probe["incarnation"], probe["index"]);
+    Ok(())
+}</code></pre>
+
+<p><code>recovery_base(group, &amp;options)</code> returns the group's sealed base reference. <code>recovery_archive(group, range, &amp;options)</code> takes a <code>serde_json::Value</code> with the probe's <code>group</code> and <code>incarnation</code> and the range <code>(after, through]</code>, and returns an array of segment references. <code>recovery_attest(group, &amp;options)</code> requests positive protocol v2 and capture capability evidence from every effective group member. Check <code>recovery_protocol == 2</code> and <code>members_attested == true</code> on the returned JSON. All four methods return <code>Result&lt;serde_json::Value, FlowerError&gt;</code>. To publish a cluster-wide point, select a target or install a replacement, use the operator CLI. See the <a href="../reference/http.html#group-capture">capture fields and limits</a> and <a href="backups.html#distributed">multi-group recovery procedure</a>.</p>
 
 <h2 id="offline-replicas">Offline replicas</h2>
 

@@ -679,3 +679,220 @@ async fn a_transaction_its_caller_abandoned_is_still_resolved() {
     hosts.registry.heal();
     hosts.stop().await;
 }
+
+mod archived;
+
+/// Capture both participants after prepare. Only root learns of the commit;
+/// its second participant never receives a notification in the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archived_decision_finishes_every_participant_after_leader_and_source_loss() {
+    use archived::Archived;
+    let hosts = two_groups().await;
+    // Keep protocol transport and Raft running but stop the background
+    // resolver at a deterministic boundary, as when notifications are lost.
+    for h in hosts.hosts.iter().flatten() {
+        h.stop_following().await;
+    }
+    let current = hosts.leader_of("root").await;
+    if current.id() != 1 {
+        current.transfer_leadership(1).await.unwrap();
+    }
+    drop(current);
+    let root = hosts.host(1).root();
+    let east = hosts.leader_of("east").await;
+    let id = "cafe";
+    let mut begin = begun(id, east.group().uid);
+    if let TxnCommand::Begin { record } = &mut begin {
+        record.key = Some("abcdef".into());
+    }
+    root.txn_command(begin).await.unwrap().unwrap();
+    root.prepare_txn(prepare_request(id, "a", 0))
+        .await
+        .unwrap()
+        .unwrap();
+    east.prepare_txn(prepare_request(id, "b", 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let escrow = tempfile::tempdir().unwrap();
+    let mut a = Archived::take(escrow.path(), &root).await;
+    let mut b = Archived::take(escrow.path(), &east).await;
+    let undecided = a.base.probe.index;
+    let prepared = b.base.probe.index;
+    root.txn_command(TxnCommand::Decide {
+        id: id.into(),
+        decision: Decision::Commit,
+        results: vec!["1".into(), "1".into()],
+        reason: None,
+        details: None,
+        code: None,
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let decided = a.archive(&root).await;
+    root.finish_txn(id, Decision::Commit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&root, "a").await, 1.0);
+    assert_eq!(read(&east, "b").await, 0.0);
+
+    // Cut the former coordinator off from *both* quorum peers. The two
+    // healthy nodes elect a new leader; once it confirms a prefix, the old
+    // leader cannot authorize another linearizable capture.
+    for peer in [2, 3] {
+        hosts.registry.block(1, peer);
+        hosts.registry.block(peer, 1);
+    }
+    let elected = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            for id in [2, 3] {
+                let node = hosts.host(id).root();
+                if node.status().leader == Some(id) && node.ensure_leader().await.is_ok() {
+                    return node;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after_finish = a.archive(&elected).await;
+    assert!(after_finish > decided);
+    let fenced = tokio::time::timeout(Duration::from_secs(3), root.ensure_leader()).await;
+    assert!(!matches!(fenced, Ok(Ok(()))));
+    let silent = b.archive(&east).await;
+    assert_eq!(silent, prepared);
+    hosts.registry.heal();
+    drop((root, elected, east));
+    hosts.stop().await;
+
+    for (name, target, expected) in [
+        ("before", undecided, 0.0),
+        ("decision", decided, 1.0),
+        ("one-delivered", after_finish, 1.0),
+    ] {
+        let dir = escrow.path().join(name);
+        Archived::restore_all(&dir, &[(&a, target), (&b, prepared)]).await;
+        let root = a.engine(&dir, b"a");
+        let east = b.engine(&dir, b"b");
+        assert_eq!(Archived::count(&root, b"a"), Value::Number(expected));
+        assert_eq!(Archived::count(&east, b"b"), Value::Number(expected));
+        for (node, db) in [(&root, b"a"), (&east, b"b")] {
+            let read = node.store().begin_read().unwrap();
+            assert!(
+                flower_engine::txn::read_lock_holder(&read, db)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let read = root.store().begin_read().unwrap();
+        let receipt = flower_engine::txn::by_key(&read, "abcdef")
+            .unwrap()
+            .unwrap();
+        assert!(receipt.complete);
+        if expected == 1.0 {
+            assert_eq!(receipt.decision, Some(Decision::Commit));
+            assert_eq!(receipt.results, ["1", "1"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_router_cannot_resurrect_a_collected_native_key_after_clock_rollback() {
+    use flower_cluster::txn::{restored_receipt_key, restored_until};
+    use flower_engine::txn::{RESTORED_UNTIL, TXN_DB};
+
+    let mut hosts = Hosts::start(1).await;
+    hosts.group("east", vec![1]).await;
+    hosts.deploy("a").await;
+    hosts.partition("b", "east").await;
+    let steps = [step("a", "incr"), step("b", "incr")];
+    let key = b"lost";
+    let options = MutationOptions {
+        idempotency_key: Some(key.to_vec()),
+        ..Default::default()
+    };
+    let original = hosts
+        .host(1)
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&original.outcome),
+        Value::Array(vec![Value::Number(1.0); 2])
+    );
+    {
+        let root = hosts.host(1).root();
+        let receipt = root
+            .coordinator_by_key(&flower_engine::hex::encode(key))
+            .await
+            .unwrap()
+            .unwrap();
+        let image = root.reader().store().begin_write().unwrap();
+        image
+            .set_meta(
+                TXN_DB,
+                &restored_receipt_key(b"a", key),
+                &serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        image
+            .set_meta_u64(TXN_DB, RESTORED_UNTIL, restored_until(&receipt))
+            .unwrap();
+        image.commit().unwrap();
+        // Advance the replicated collector past the first receipt. The next
+        // leader will see a wall clock still inside its original window.
+        root.txn_command(TxnCommand::Collect {
+            records_before_ms: u64::MAX,
+            tombstones_before_ms: u64::MAX,
+            limit: 128,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let second = hosts
+        .host(1)
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(!second.duplicate);
+    assert_eq!(
+        value(&second.outcome),
+        Value::Array(vec![Value::Number(2.0); 2])
+    );
+    hosts.crash(1).await;
+    hosts.restart_with_index(1, true).await;
+    let host = hosts.host(1);
+    hosts.owner("a").await;
+    let retried = host
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(retried.duplicate);
+    assert_eq!(value(&retried.outcome), value(&second.outcome));
+    assert_eq!(read(&hosts.owner("a").await, "a").await, 2.0);
+    assert_eq!(read(&hosts.owner("b").await, "b").await, 2.0);
+    host.root()
+        .txn_command(TxnCommand::Collect {
+            records_before_ms: u64::MAX,
+            tombstones_before_ms: u64::MAX,
+            limit: 128,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let reused = host
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(!reused.duplicate);
+    assert_eq!(
+        value(&reused.outcome),
+        Value::Array(vec![Value::Number(3.0); 2])
+    );
+    drop(host);
+    hosts.stop().await;
+}

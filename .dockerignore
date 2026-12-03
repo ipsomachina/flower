@@ -1,4 +1,6 @@
 **/target
+**/node_modules
+sdk/typescript/dist
 .git
 .github
 .flower
@@ -7,6 +9,7 @@ result
 result-*
 **/__pycache__
 web
+examples/tasks-compose
 scripts
 *.log
 data

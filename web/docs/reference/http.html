@@ -96,12 +96,12 @@
 
 <h2 id="protocol">Version and capabilities</h2>
 <p><code>GET /v1/protocol</code> returns <code>{"version":1,"capabilities":["read_tokens","scoped_commands","watch_history","sync_since"]}</code>. Responses report <code>x-flower-protocol-version</code>. Optional capabilities are checked explicitly; unknown required versions are refused.</p>
-<p>Queries accept <code>x-flower-at-least</code>, an opaque scope-qualified read token. Successful queries report <code>x-flower-read-token</code> and <code>x-flower-consistency</code>; successful mutation envelopes may include <code>read_token</code>. Wrong-history read tokens answer 409 and malformed tokens 400. Token counters are canonical decimal strings. Never compare a database revision with a group log position.</p>
+<p>Queries accept <code>x-flower-at-least</code>, an opaque scope-qualified read token. A successful bounded query echoes the exact <code>x-flower-at-least</code> header after validating its history and counters. Successful queries report <code>x-flower-read-token</code> and <code>x-flower-consistency</code>; successful mutation envelopes may include <code>read_token</code>. Wrong-history read tokens answer 409 and malformed tokens 400. Token counters are canonical decimal strings. Never compare a database revision with a group log position.</p>
 <p>Error bodies and terminal watch errors include a <code>problem</code> extension with <code>status</code>, <code>code</code>, <code>message</code>, <code>details?</code>, <code>origin</code>, <code>execution</code>, <code>retryable</code> and <code>retry_after_ms?</code>. Retry advice and outcome certainty are separate. Watch snapshots include <code>history</code> when established. Sync batches require <code>version</code>, <code>since</code> and their covered position.</p>
 <h2 id="calls">Calls</h2>
 
 <h3 id="query"><span class="method">POST</span> /v1/query</h3>
-<p>Modules can expose request-time SQL through a normal query backed by <code>SqlEndpoint</code>. Its arguments typically contain <code>statement</code> and <code>params</code>; the module fixes the allowed collections, budgets and access rules. This uses the same query envelope and authentication as other methods. There is no generic <code>/v1/sql</code> route. See <a href="../guides/sql.html">SQL queries</a>.</p>
+<p>Modules can expose request-time SQL through a normal query backed by <code>SqlEndpoint</code>. Its arguments typically contain <code>statement</code> and <code>params</code>; the module fixes the allowed collections, budgets and access rules. Use <code>POST /v1/query</code> for the wrapping query. To execute a named UPDATE or DELETE, call its public mutation through <code>POST /v1/mutate</code> with the parameters declared by that mutation. See <a href="../guides/sql.html#writes">Indexed SQL writes</a>.</p>
 
 <table>
   <thead><tr><th>Field</th><th>Type</th><th></th></tr></thead>
@@ -161,7 +161,7 @@
 
 <h3 id="watch"><span class="method">POST</span> /v1/watch</h3>
 
-<p>The body is exactly a query's — <code>db</code>, <code>module</code>, <code>name</code>, <code>args</code>, <code>credentials</code>?, <code>principal</code>? (trusted gateway) — plus <code>"deltas": true</code> to accept <code>patch</code> events:</p>
+<p>The body accepts the query fields <code>db</code>, <code>module</code>, <code>name</code>, <code>args</code>, optional <code>credentials</code> and a trusted gateway’s optional <code>principal</code>. The optional boolean <code>deltas</code> defaults to false. Set it to true to allow a smaller patch after the first snapshot.</p>
 
 <pre><code class="language-bash">curl -sN http://127.0.0.1:8080/v1/watch -H 'content-type: application/json' \
   -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{},"deltas":true}'</code></pre>
@@ -169,22 +169,23 @@
 <p>A failure before the first snapshot answers an ordinary JSON error, with the query's status (<code>422</code> for its own failure). Then <code>text/event-stream</code>:</p>
 
 <pre><code class="language-sse">event: snapshot
-data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
+data: {"revision":3,"id":1,"history":{"group":"root","incarnation":"1"},"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
+data: {"revision":4,"id":3,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
 
 event: error
-data: {"code":"unauthorized","message":"…"}
+data: {"ok":false,"code":"unauthorized","message":"Access denied","problem":{"status":403,"code":"unauthorized","message":"Access denied","origin":"authorization","execution":"not_started","retryable":false}}
 
 : watching</code></pre>
 
 <ul>
-  <li><code>snapshot</code> carries a whole value; it is always first. <code>patch</code> (with <code>deltas</code>) applies RFC 6902 <code>add</code>/<code>remove</code>/<code>replace</code> operations to the value whose <code>id</code> is <code>base</code>, whenever the patch is smaller than the value.</li>
-  <li><code>error</code> ends the stream: <code>unauthorized</code>, <code>watch_scope_changed</code>, <code>shutdown</code>, <code>forward</code>, <code>overloaded</code>, the query's own failure (with its <code>details</code>, if any), <code>UNKNOWN_METHOD</code> after a redeploy, <code>partition_moving</code>, and others. Reconnect for a fresh snapshot.</li>
+  <li>Clients can request <code>watch_envelope: 2</code> independently of <code>deltas</code>. A supporting server replies with <code>Content-Type: text/event-stream; flower-envelope=2</code>. Version 2 requires the snapshot ID and history (possibly null), and the terminal error discriminator and problem. A snapshot-only browser watch accepts older v1 frames when the server omits the acknowledgement.</li>
+  <li><code>snapshot</code> carries a whole value; it is always first. A negotiated <code>patch</code> applies RFC 6902 <code>add</code>/<code>remove</code>/<code>replace</code> operations to the value whose <code>id</code> is <code>base</code>, when the bounded patch yields a smaller SSE frame. Each connection starts from its own full snapshot. The JSON envelope carries the unsigned 64-bit frame IDs. Patches inherit history from the current snapshot. See <a href="../concepts/watches.html#live-deltas">live deltas</a>.</li>
+  <li><code>error</code> ends the stream: <code>unauthorized</code>, <code>watch_scope_changed</code>, <code>shutdown</code>, <code>forward</code>, <code>overloaded</code>, the query's own failure (with its <code>details</code>, if any), <code>UNKNOWN_METHOD</code> after a redeploy, <code>partition_moving</code>, and others. Reconnect after a retryable interruption to receive a fresh snapshot. An authorization refusal stops the watch. After a change of principal, open a new subscription under the current identity.</li>
   <li><code>: watching</code> comments keep idle streams open every 15 s. There are no <code>id:</code> fields and no resume.</li>
   <li>Later refreshes run on the member's clock, without the subscribing request's deadline. Subscribers are reauthorized at least every 30 s.</li>
-  <li>A subscriber more than 32 events behind is disconnected without an error event. The member holds at most 64 MiB of watches' arguments and credentials; past it a new watch answers <code>503 overloaded</code>.</li>
+  <li>Each queue reserves one of its 32 slots for a terminal error. If a new value arrives with 31 values already queued, the server closes that slow subscription. The member holds at most 64 MiB of watches' arguments and credentials; past it a new watch answers <code>503 overloaded</code>.</li>
 </ul>
 
 <h3 id="retry"><span class="method">GET</span> /v1/retry, <span class="method">POST</span> /v1/retry/session</h3>
@@ -236,6 +237,7 @@ GET /health/ready  {"applied":14,"committed":14,"leader":1,"ok":true,"reason":nu
     <tr><td><code>/v1/admin/membership</code></td><td>View; <code>{"members": […], expected_log_id?, retain?}</code> to change.</td><td><code>membership</code></td></tr>
     <tr><td><code>/v1/admin/leadership</code></td><td><code>{"to": id}</code>.</td><td><code>leadership</code></td></tr>
     <tr><td><code>/v1/admin/backup</code></td><td>Continuous backup status; POST takes a full backup (<code>503 unavailable</code> without backups configured).</td><td><code>backup</code></td></tr>
+    <tr><td><a href="#group-capture"><code>/v1/admin/recovery/*</code></a></td><td>Acquire a group component or prove its applied position.</td><td><code>recovery create</code>, <code>tick</code>, <code>watch</code></td></tr>
     <tr><td><code>/v1/admin/keys</code></td><td>Managed-key catalogs, one per database. GET lists every database's, or one with <code>?db=</code>; POST <code>{db, operation, requestId?, …}</code> changes one (camelCase fields). Refusals answer 400 with their own code (<code>KEY_REQUEST</code> and the like); a member without the wrapping key answers 503 <code>KEYS_LOCKED</code>.</td><td><code>keys</code></td></tr>
     <tr><td><code>/v1/admin/retention</code></td><td>Retry retention: status, <code>rotate</code>, <code>advance</code>, <code>collect</code>, <code>budget</code>.</td><td><code>retention</code></td></tr>
     <tr><td><code>/v1/admin/groups</code>, <code>/partitions</code>, <code>/transactions</code></td><td>Groups, partition placement and moves, cross-group transactions.</td><td><code>group</code>, <code>partition</code>, <code>transactions</code></td></tr>
@@ -245,6 +247,23 @@ GET /health/ready  {"applied":14,"committed":14,"leader":1,"ok":true,"reason":nu
 </table>
 
 <p>Deployment bodies may be up to 64 MiB (<code>--deploy-max-bytes</code>); every other body up to 2 MiB.</p>
+
+<h2 id="group-capture">Multi-group recovery capture</h2>
+
+<p>Enable <code>serve --multi-group-recovery</code> with the backup store, keystore and KEK on every source member. These routes require the admin bearer token. Select the group with <code>?group=g0</code> or <code>x-flower-group: g0</code>. The header takes precedence and the default group is <code>root</code>. Each request goes to that group's leader and requires a quorum-backed read of the applied state. An idle group can return the same index on successive probes.</p>
+
+<table>
+  <thead><tr><th>Endpoint</th><th>Request body</th><th>Success response (200 JSON)</th></tr></thead>
+  <tbody>
+    <tr><td><span class="method">POST</span><code>/v1/admin/recovery/probe</code></td><td>None required. Use <code>?attest_members=true</code> for a full group capability check.</td><td><code>recovery_protocol: 2</code> identifies a leader supporting fenced publications. With a successful full check, <code>members_attested: true</code> confirms every voter and learner. These fields describe the live response. <code>group</code> contains the name and numeric creation UID (<code>{"name":"root","uid":0}</code> for root). <code>incarnation</code> identifies the Raft history. <code>index</code> includes every applied entry, including blank and membership entries. <code>voters</code> and <code>learners</code> are arrays of member IDs in the stable configuration. Root returns its <code>catalog</code> from the same read. Data groups return <code>catalog: null</code>.</td></tr>
+    <tr><td><span class="method">POST</span><code>/v1/admin/recovery/base</code></td><td>None required.</td><td><code>recovery_protocol: 2</code> and <code>members_attested: true</code> describe the live capture. <code>probe</code> gives the exact state pinned for the base. <code>manifest</code> names its sealed archive object. <code>sha256</code> is the plaintext manifest digest as an array of 32 bytes. <code>pin_wait_ns</code> measures time spent waiting for the engine mutex and <code>pin_hold_ns</code> measures time holding it. Upload happens after the mutex is released.</td></tr>
+    <tr><td><span class="method">POST</span><code>/v1/admin/recovery/archive</code></td><td><code>group</code> and <code>incarnation</code> from the probe, plus numeric indices <code>after</code> (exclusive) and <code>through</code> (inclusive). The end must already be applied. Request at most 8,192 entries at a time.</td><td>An array of sealed segment references. Each has <code>group</code>, <code>incarnation</code>, inclusive indices <code>first</code> and <code>last</code>, an array of membership-change indices <code>membership</code>, the archive object name <code>object</code>, and its plaintext <code>sha256</code> as an array of 32 bytes. An empty interval returns <code>[]</code>.</td></tr>
+  </tbody>
+</table>
+
+<p>Keep the full unsigned 64-bit values of UIDs, incarnations, member IDs and indices when decoding and resending JSON. A base also requires every voter and learner to be reachable, initialized and recovery-enabled, with stable membership throughout capture. Archiving an interval containing a membership change also checks all current voters and learners.</p>
+
+<p>The CLI combines these per-group results with the root catalog and publishes certified targets. Use <code>cargo flower recovery create</code> for a named point, <code>tick</code> or <code>watch</code> for incremental targets, then <code>plan</code>, <code>verify</code> and <code>restore</code> from the external archive after source loss. See the <a href="../guides/backups.html#distributed">operator procedure</a> and <a href="errors.html#group-capture-errors">capture errors</a>.</p>
 
 <h2 id="errors">Errors</h2>
 
@@ -261,9 +280,9 @@ GET /health/ready  {"applied":14,"committed":14,"leader":1,"ok":true,"reason":nu
     <tr><td>413</td><td><code>transaction_too_large</code>; <code>payload_too_large</code> for a body past its limit</td><td>No</td></tr>
     <tr><td>415</td><td><code>unsupported_media_type</code></td><td>No</td></tr>
     <tr><td>422</td><td>The call's own failure: every <code>UPPER_SNAKE_CASE</code> code (yours, <code>INVALID_ARGUMENT</code>, <code>INVALID_INVOCATION</code>, <code>SCHEMA_MISMATCH</code>, <code>MODULE_PRIVATE</code>, …), the limits it ran out of (<code>deadline_exceeded</code>, <code>budget_exhausted</code>, <code>out_of_memory</code>, <code>stack_overflow</code>, <code>nesting_too_deep</code>), <code>init_failed</code>, <code>host_trap</code>, and every failure a mutation or transaction records (<code>stale_revision</code>, receipt refusals, …)</td><td>No</td></tr>
-    <tr><td>500</td><td>Other host failures: <code>invalid_module</code>, <code>invalid_manifest</code>, <code>fatal</code>, …</td><td>No</td></tr>
+    <tr><td>500</td><td>Other host failures: <code>invalid_module</code>, <code>invalid_manifest</code>, <code>recovery_capture</code>, <code>fatal</code>, …</td><td>No</td></tr>
     <tr><td>503</td><td><code>overloaded</code>, <code>caller_deadline_exceeded</code>, <code>quorum</code>, <code>forward</code>, <code>stale_replica</code>, <code>recovering</code>, <code>rejoining</code>, <code>storage_failed</code>, <code>host_io</code>, <code>leadership_transfer</code>, <code>leader_isolated</code>, <code>forward_failed</code>, <code>instances_exhausted</code>, <code>instantiation_failed</code>, <code>module_unavailable</code>, <code>partition_moving</code>, <code>partition_moved</code></td><td>Yes; a write with its same request ID</td></tr>
-    <tr><td>503</td><td><code>unavailable</code>: the server was not configured for it (backups, a group it does not host)</td><td>No</td></tr>
+    <tr><td>503</td><td><code>unavailable</code>: missing configuration, or a group capture waiting for a ready replica or stable membership</td><td>Inspect the message before retrying</td></tr>
   </tbody>
 </table>
 

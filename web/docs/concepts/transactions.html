@@ -71,3 +71,7 @@
 <p>The cost is that work spanning partitions in different groups becomes a cross-group transaction, with the locking described above. Design partitions so that most mutations touch one database.</p>
 
 <p>Operators create groups and place, move and retire partitions with <code>cargo flower group</code> and <code>cargo flower partition</code>; see <a href="../guides/operations.html#groups-and-partitions">Operating a cluster</a>. While a partition moves, its calls briefly answer <code>503 partition_moving</code> with <code>Retry-After: 1</code>; after the move, the old owner answers <code>partition_moved</code> and the server retries at the new owner for you.</p>
+
+<h3 id="restore-a-distributed-transaction">Restore a distributed transaction</h3>
+
+<p>A coordinated restore uses the decision that was durable at its selected cut. Before the decision it releases preparations and locks without publishing the transfer. After a commit decision it finishes outstanding participants once, including a participant that had yet to hear from the coordinator. A lost response can be retried on the replacement with the same ordinary idempotency key and arguments while its receipt remains valid. The <a href="../guides/recovery-contract.html">recovery contract</a> defines this boundary and the <a href="../guides/backups.html#distributed">backup guide</a> shows how to select it.</p>

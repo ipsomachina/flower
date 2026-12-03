@@ -129,14 +129,16 @@ cargo flower membership \
 
 <p>Every member carries a <strong>compatibility contract</strong>: how entries apply, how snapshots and values encode, how peers frame messages, and the Wasm engine. <code>cargo flower membership</code> prints each member's:</p>
 
-<pre><code class="language-console">compatibility=wire7-state12-snapshot1-value4-wasmtime-49.0.0 build=0.1.0</code></pre>
+<pre><code class="language-console">compatibility=wire7-state22291-snapshot1-value4-wasmtime-49.0.0 build=0.0.20261105</code></pre>
+
+<p>The default JSON number decoder reports <code>value4</code>. Builds with <code>serde_json/float_roundtrip</code> report <code>value5</code>. Use the source decoder when restoring backups.</p>
 
 <ul>
   <li><strong>Same contract, new build</strong> (a bugfix release): roll the cluster one member at a time — move leadership away, stop the member, start the new binary on the same directory, wait for it to be ready. Members of one contract join each other whatever their build.</li>
   <li><strong>Another contract</strong>: members of different contracts refuse each other's connections, and a member refuses at start to open files another contract wrote (<code>incompatible_store</code>, naming both contracts). There is no in-place upgrade across a contract change: take a backup with the old build, stop every member, and <a href="backups.html#restore">restore</a> it with the new build into fresh directories.</li>
 </ul>
 
-<p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves.</p>
+<p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves. For a multi-group deployment, verify an explicitly coordinated point against the destination software before retiring the source. When the source release lacks coordinated capture, its separate group backups cannot prove a common transaction cut. See <a href="recovery-contract.html">archive compatibility and rollout</a>.</p>
 
 <h2 id="timing">Raft timing and read leases</h2>
 
@@ -160,3 +162,55 @@ cargo flower transactions       # cross-group transactions in flight</code></pre
   <li>New groups spread their preferred leaders over their members. <code>group prefer-leader</code> selects a voter, or disables placement for that group when <code>--node</code> is omitted. Placement waits for the target to catch up and suspends during catalog outages. <code>serve --leader-placement off</code> disables it on a host.</li>
   <li>Every change takes an <code>--op</code> ID (defaulting to the operation and name), so repeating a command is safe.</li>
 </ul>
+
+<h2 id="recover-deployment">Recover a deployment after source loss</h2>
+
+<p>Remove the old cluster from service discovery and worker endpoints. Isolate its peer network. Prepare fresh member directories, escrowed keys and replacement addresses. A voter-only plan preserves logical node IDs and each data group's voting subset. In <code>peers.json</code> map each root voter ID to a distinct dialable Raft socket address, for example <code>{"1":"127.0.0.1:31001","2":"127.0.0.1:31002","3":"127.0.0.1:31003"}</code> for a one-host exercise. A stable two-member data group on nodes 2 and 3 needs both for quorum. Joint configurations, learners, unsupported group lifecycles and invalid peer maps fail before opening.</p>
+
+<p>Choose and seal the plan using the <a href="backups.html#distributed">recovery commands</a>. Creating a plan writes a sealed plan object into the archive and a small reference file on the operator's machine. Copy that reference to the replacement members. Plan creation and verification use private scratch space. Use <code>FLOWER_RECOVERY_SCRATCH_DIR</code> to select a private, quota-limited volume. Allow room for all reconstructed groups, one group's temporary download and the member's final copies. Materialization handles one group at a time; the collector performs at most four concurrent quorum reads. Independent installers consume separate space. The per-group Raft hold retains the entry and byte caps configured for ordinary backup.</p>
+
+<pre><code class="language-bash">rec verify --plan before.plan
+rec restore --plan before.plan --member 1 --dir "$MEMBER1"
+rec resume --plan before.plan --member 1 --dir "$MEMBER1"
+rec restore --plan before.plan --member 2 --dir "$MEMBER2"
+rec restore --plan before.plan --member 3 --dir "$MEMBER3"</code></pre>
+
+<p>The installer copies this member's voter images into a private directory on the destination filesystem and flushes its files and directories. It publishes the complete directory with an atomic no-replace rename, flushes the parent, then commits the installed marker at the final path. <code>serve</code> requires that marker. On a fresh member it checks the root image and each planned local voter's image and group ID. Install and serve a restored member on Linux, Android or Apple platforms using a filesystem that supports these operations. On native Windows, <code>recovery restore</code> and <code>recovery resume</code> refuse before writing any member or replay files. This platform restriction applies to member installation and serving a restored directory. Archive creation, inspection and verification have their own storage requirements.</p>
+
+<p>After SIGKILL or disk exhaustion, free space and run <code>resume</code> with the same plan, member number and final directory. The installer reconstructs the verified source images and compares any staged copies byte for byte. It replaces a damaged copy before committing the installed marker. A foreign destination stops the operation. Give each intentional restoration of the same point a new plan and fresh directories.</p>
+
+<pre><code class="language-bash">"$FLOWER" serve --dir "$MEMBER1" --id 1 --raft "$RAFT1" --http "$HTTP1"
+"$FLOWER" serve --dir "$MEMBER2" --id 2 --raft "$RAFT2" --http "$HTTP2"
+"$FLOWER" serve --dir "$MEMBER3" --id 3 --raft "$RAFT3" --http "$HTTP3"</code></pre>
+
+<p>Run the recovery-aware binary on every replacement member. For a rollback across an incompatible contract, rebuild fresh directories from compatible archives. Launch these processes on their assigned machines, with their normal TLS, application wrapping keys, peer credentials and Wasm limits. The plan supplies bootstrap membership. The Raft listeners establish matching histories and quorums before the application HTTP listener and maintenance duties open. Read both sides of a known transfer, the partition owner and epoch, the ordinary idempotency receipt and a new confirmed write before enabling traffic. Reconcile already-delivered external effects against the external system before reconnecting workers. Synced replicas rebuild after the history change; discard old scoped retry identities and queue claims.</p>
+
+<p>Each designated founder journals its first election before starting Raft. If it restarts during that election, it resumes campaigning and keeps its rejoin restrictions until a quorum confirms its local state. Once all required groups have quorum, root records the opening decision in Raft. Each member waits for its local root to apply that decision and flushes deferred applies before recording its opened marker. A subsequent restart verifies the same root decision and checks each planned local voter that remains active in the catalog before starting scheduled work or opening HTTP. Groups removed since the restore can stay absent. If the member reports <code>missing local voter image</code> or <code>restore_activation</code> after partial disk recovery, reinstall its sealed plan in a fresh directory and let it catch up from the surviving members.</p>
+
+<p>Keep each voter's <code>group.redb</code>, <code>raft.redb</code> and <code>snapshots/</code> together across volume recovery. Current Raft journals record the member ID and restored group origin before replay. A journal from another operation, group or voter is rejected with <code>restore_origin</code>.</p>
+
+<p>Older unbound journals require the original, intact volume from that voter. During upgrade, the snapshot checksum and group origin identify the restore operation and group. Those fields are shared by every voter in the group. They cannot identify which voter previously owned a separately copied journal. If you cannot establish that the files stayed together on the original voter, keep the copy offline and reinstall that member's sealed plan in a fresh directory, then let it catch up from a surviving quorum. If the deployment has lost quorum and the original volumes cannot be identified, create a new replacement operation from the verified archive for all members. A legacy installation interrupted before its first snapshot must complete bootstrap on its original release or be reinstalled.</p>
+
+<h3 id="recovery-drill">Exercise the archive</h3>
+
+<p>Periodically run a full source-loss drill with isolated endpoints and a fresh destination. Retain the operation IDs, last confirmed recoverable transfer, acknowledged operations beyond the target and elapsed time to a new public transfer. The repository harness uses the external-transactions Rust guest. From the repository root, the following commands ran against a built operator binary and guest:</p>
+
+<pre><code class="language-bash">python3 crates/flower-bench/recovery/drill.py --server "$FLOWER" --guest "$GUEST"
+python3 crates/flower-bench/recovery/transitions.py --server "$FLOWER" --guest "$GUEST"
+python3 crates/flower-bench/recovery/coverage.py --server "$FLOWER" --guest "$GUEST"
+python3 crates/flower-bench/recovery/rotation.py --server "$FLOWER" --guest "$GUEST"
+python3 crates/flower-bench/recovery/two_bases.py --server "$FLOWER" --guest "$GUEST"
+python3 crates/flower-bench/recovery/lifecycle.py --server "$FLOWER" --guest "$GUEST"
+python3 crates/flower-bench/recovery/effects.py --server "$FLOWER" --guest "$GUEST" --task-guest "$TASK_GUEST"</code></pre>
+
+<p>The transition exercise restores the prefixes immediately before and through a durable decision, then immediately before and through catalog cutover. The coverage exercise truncates a required view and removes a publication in a dedicated archive, checks the limiting object and reopens independent points. The rotation exercise verifies a previously issued plan and resumes its member after resealing the archive.</p>
+
+<p>Use <code>--legacy-server "$BASE_FLOWER"</code> with the coverage exercise to leave one voter on the previous binary during rollout and verify refusal. The two-base exercise restores both sides of the deletion directly from the second publication. The warm coverage drill changes one byte of an inherited view while preserving its length. The running collector refuses further publication and catches up after the original object returns. The lifecycle exercise creates, captures and retires a data group. The effects exercise keeps a separate SQLite delivery ledger across the outage, retries an external delivery and checks that one pending timer emits one new item. The archive alone cannot reverse a payment or notification already accepted by an external system.</p>
+
+<p>The <code>enospc.py</code> drill writes real blocks to an isolated filesystem and forces an installation to fail before publication. After the drill frees the blocks, it resumes the same plan, boots the member and commits a mutation against the restored balance. Use a disposable mounted volume of at most 128 MiB. On the macOS test host, from a private exercise directory:</p>
+
+<pre><code class="language-bash">mkdir -p "$VOLUME"
+hdiutil create -size 40m -fs HFS+ -volname FlowerC6Recovery "$IMAGE"
+hdiutil attach -nobrowse -owners on -mountpoint "$VOLUME" "$IMAGE"
+python3 "$REPO/crates/flower-bench/recovery/enospc.py" --volume "$VOLUME" --server "$FLOWER" --guest "$GUEST"
+hdiutil detach "$VOLUME"</code></pre>

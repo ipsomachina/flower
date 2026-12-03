@@ -1,3 +1,6 @@
+#[path = "fixtures/sql_example.rs"]
+mod example;
+
 use flower_engine::{
     engine::{CallOptions, Engine, MutationOptions},
     json::parse_value,
@@ -8,37 +11,20 @@ use flower_sdk::Value;
 
 #[test]
 fn typed_sql_example_executes_through_real_wasm() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let target = root.join("target/sql-wasm-tests");
-    let output = std::process::Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--offline",
-            "--quiet",
-            "--target",
-            "wasm32-unknown-unknown",
-            "-p",
-            "sql-queries",
-        ])
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", &target)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let wasm = std::fs::read(target.join("wasm32-unknown-unknown/debug/sql_queries.wasm")).unwrap();
+    // The artifact override exercises older guests against the current host.
+    let old = std::env::var_os("FLOWER_TEST_SQL_READ_WASM");
+    let wasm = old.as_ref().map_or_else(example::wasm, |p| {
+        std::fs::read(p).expect("prebuilt sql-queries Wasm")
+    });
     let mut runtime = WasmBackend::new().unwrap();
     runtime.register("sql", &wasm).unwrap();
     let manifest = runtime.manifest("sql").unwrap();
     let module = flower_engine::descriptors::load_module(&manifest).unwrap();
-    assert_eq!(module.sql.len(), 1);
+    assert!(module.sql.contains_key("orders.open"));
+    if old.is_none() {
+        assert!(module.sql.contains_key("tasks.with_project"));
+        assert!(module.sql.contains_key("tasks.with_optional_project"));
+    }
     assert_eq!(module.sql_endpoints.len(), 1);
     assert!(module.http.contains_key("sql"));
     assert_eq!(
@@ -128,6 +114,144 @@ fn typed_sql_example_executes_through_real_wasm() {
         explain.as_object().unwrap()["index"],
         Value::from("by_owner_status")
     );
+    if old.is_some() {
+        drop(engine);
+        std::fs::remove_file(path).unwrap();
+        return;
+    }
+    let mutate = |engine: &mut Engine, subject: Option<&str>, name, args: serde_json::Value| {
+        let args = parse_value(&serde_json::to_vec(&args).unwrap()).unwrap();
+        let options = MutationOptions {
+            call: CallOptions {
+                external: true,
+                principal: subject
+                    .map(|s| flower_sdk::Principal::new(s.into(), None, None).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        engine.invoke_mutation(b"db", "sql", name, &args, &options)
+    };
+    use serde_json::json;
+    for (id, shared, show) in [
+        ("p", true, true),
+        ("hidden", false, true),
+        ("masked", true, false),
+    ] {
+        mutate(
+            &mut engine, Some("ada"),
+            "put_project",
+            json!({"id":id, "project":{"owner":"ada", "shared":shared, "show_name":show, "name":id}}),
+        ).unwrap();
+    }
+    for (title, project) in [
+        ("b", Some("p")),
+        ("a", Some("p")),
+        ("c", None),
+        ("d", Some("hidden")),
+        ("e", Some("masked")),
+    ] {
+        mutate(
+            &mut engine,
+            Some("ada"),
+            "put_task",
+            json!({"id":title, "task":{"title":title,"owner":"ada","project":project}}),
+        )
+        .unwrap();
+    }
+    for (id, title) in [("A", "second"), ("\n", "first")] {
+        mutate(
+            &mut engine,
+            Some("bea"),
+            "put_task",
+            json!({"id":id, "task":{"title":title,"owner":"bea","project":"p"}}),
+        )
+        .unwrap();
+    }
+    for (subject, method, args) in [
+        (
+            None,
+            "put_task",
+            json!({"id":"new", "task":{"title":"new","owner":"ada","project":null}}),
+        ),
+        (
+            Some("bea"),
+            "put_task",
+            json!({"id":"a", "task":{"title":"changed","owner":"bea","project":null}}),
+        ),
+        (
+            Some("ada"),
+            "put_task",
+            json!({"id":"a", "task":{"title":"changed","owner":"bea","project":null}}),
+        ),
+        (
+            Some("bea"),
+            "put_project",
+            json!({"id":"hidden","project":{"name":"changed","owner":"bea","shared":true,"show_name":true}}),
+        ),
+    ] {
+        assert_eq!(
+            mutate(&mut engine, subject, method, args).unwrap_err().code,
+            "ACCESS_DENIED"
+        );
+    }
+    let run = |name, args, principal, external| {
+        let args = parse_value(&serde_json::to_vec(&args).unwrap()).unwrap();
+        let value = engine
+            .invoke_query(
+                b"db",
+                "sql",
+                name,
+                &args,
+                &CallOptions {
+                    principal,
+                    external,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&flower_engine::json::render(&value).unwrap())
+            .unwrap()
+    };
+    let tasks = |name, owner: &str, limit, principal: Option<flower_sdk::Principal>| {
+        let args = json!({"owner":owner,"limit":limit});
+        let sql = run(name, args.clone(), principal.clone(), true);
+        let mut reference = args;
+        reference["keep_unmatched"] = json!(name == "all_project_tasks");
+        assert_eq!(
+            sql,
+            run("reference_project_tasks", reference, principal, false)
+        );
+        sql
+    };
+    let visible = json!([{"task_title":"a","project_name":"p"},{"task_title":"b","project_name":"p"},{"task_title":"e"}]);
+    let owner = json!([visible[0], visible[1], {"task_title":"d","project_name":"hidden"},{"task_title":"e","project_name":"masked"}]);
+    let ada = || Some(flower_sdk::Principal::new("ada".into(), None, None).unwrap());
+    assert_eq!(tasks("project_tasks", "ada", 10, None), visible);
+    assert_eq!(tasks("project_tasks", "ada", 1, None), json!([visible[0]]));
+    assert_eq!(tasks("project_tasks", "nobody", 10, None), json!([]));
+    assert_eq!(tasks("project_tasks", "ada", 10, ada()), owner);
+    let no_reference = json!({"task_title":"c","project_name":null});
+    let hidden = json!({"task_title":"d","project_name":null});
+    assert_eq!(
+        tasks("all_project_tasks", "ada", 10, None),
+        json!([visible[0], visible[1], no_reference, hidden, visible[2]])
+    );
+    assert_eq!(
+        tasks("all_project_tasks", "ada", 3, None),
+        json!([visible[0], visible[1], no_reference])
+    );
+    assert_eq!(tasks("all_project_tasks", "nobody", 10, None), json!([]));
+    assert_eq!(
+        tasks("all_project_tasks", "ada", 10, ada()),
+        json!([owner[0], owner[1], no_reference, owner[2], owner[3]])
+    );
+    for plan in ["project_tasks", "all_project_tasks"] {
+        assert_eq!(
+            tasks(plan, "bea", 1, None),
+            json!([{"task_title":"first","project_name":"p"}])
+        );
+    }
     drop(engine);
     std::fs::remove_file(path).unwrap();
 }

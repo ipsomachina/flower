@@ -1,0 +1,2486 @@
+{
+  "hostLoadNote": "Concurrent unrelated Rust build observed during timed runs",
+  "base": "024da0bedff710a6148a13ec0f31b9fe7278ed43",
+  "candidateArchiveSHA256": "8f34465fa1f0a23e9e0df7f5018614b3d2ae503a6c18f883cf1ec4a654ced7f2",
+  "inactiveSeries": [
+    {
+      "version": 1,
+      "test": "inactive",
+      "passes": 10,
+      "order": "alternating AB/BA",
+      "chrome": "158.0.8127.89",
+      "cpu": "Apple M4",
+      "builds": {
+        "base": {
+          "tarballBytes": 40809,
+          "sha256": "86f9c5f91a92f193fdedc3e27af80e2940d90d0b911c61b0b01902a435d2f230"
+        },
+        "candidate": {
+          "tarballBytes": 54509,
+          "sha256": "8f34465fa1f0a23e9e0df7f5018614b3d2ae503a6c18f883cf1ec4a654ced7f2"
+        }
+      },
+      "summary": {
+        "base": {
+          "importMs": {
+            "median": 11.299999952316284,
+            "q1": 10.149999916553497,
+            "q3": 12.824999988079071,
+            "min": 9.100000143051147,
+            "max": 18.600000143051147
+          },
+          "mutateMs": {
+            "median": 0.03266666690508525,
+            "q1": 0.0325,
+            "q3": 0.033083333174387615,
+            "min": 0.032333333094914755,
+            "max": 0.03366666674613952
+          },
+          "watchMs": {
+            "median": 0.03099999964237213,
+            "q1": 0.03062499940395355,
+            "q3": 0.03137499988079071,
+            "min": 0.029499999284744262,
+            "max": 0.03200000047683716
+          },
+          "offlineMs": {
+            "median": 0.9549999982118607,
+            "q1": 0.9100000023841858,
+            "q3": 1.098749999701977,
+            "min": 0.8675000011920929,
+            "max": 1.119999998807907
+          },
+          "loadBytes": {
+            "median": 115522,
+            "q1": 115522,
+            "q3": 115522,
+            "min": 115522,
+            "max": 115522
+          },
+          "modules": {
+            "median": 13,
+            "q1": 13,
+            "q3": 13,
+            "min": 13,
+            "max": 13
+          }
+        },
+        "candidate": {
+          "importMs": {
+            "median": 13.100000023841858,
+            "q1": 12.024999976158142,
+            "q3": 15.425000011920929,
+            "min": 8.799999952316284,
+            "max": 18.40000009536743
+          },
+          "mutateMs": {
+            "median": 0.0326666667064031,
+            "q1": 0.03254166662693024,
+            "q3": 0.033249999980131784,
+            "min": 0.03233333349227905,
+            "max": 0.03366666634877523
+          },
+          "watchMs": {
+            "median": 0.03125,
+            "q1": 0.03100000023841858,
+            "q3": 0.031499999761581424,
+            "min": 0.03,
+            "max": 0.0325
+          },
+          "offlineMs": {
+            "median": 1.0724999964237214,
+            "q1": 0.892500002682209,
+            "q3": 1.088749997317791,
+            "min": 0.825,
+            "max": 1.1
+          },
+          "loadBytes": {
+            "median": 98679,
+            "q1": 98679,
+            "q3": 98679,
+            "min": 98679,
+            "max": 98679
+          },
+          "modules": {
+            "median": 13,
+            "q1": 13,
+            "q3": 13,
+            "min": 13,
+            "max": 13
+          }
+        }
+      },
+      "samples": {
+        "base": [
+          {
+            "importMs": 11.400000095367432,
+            "mutateMs": 0.03266666690508525,
+            "watchMs": 0.030999999046325683,
+            "offlineMs": 0.8675000011920929,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 11.299999952316284,
+            "mutateMs": 0.03366666674613952,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 1.1100000023841858,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 16.700000047683716,
+            "mutateMs": 0.032333333094914755,
+            "watchMs": 0.030499999523162843,
+            "offlineMs": 1.119999998807907,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 11.299999952316284,
+            "mutateMs": 0.03283333341280619,
+            "watchMs": 0.03,
+            "offlineMs": 0.9524999976158142,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 10.099999904632568,
+            "mutateMs": 0.03316666642824809,
+            "watchMs": 0.03200000047683716,
+            "offlineMs": 0.9050000011920929,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 9.100000143051147,
+            "mutateMs": 0.03233333349227905,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 0.9574999988079071,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 10.299999952316284,
+            "mutateMs": 0.0325,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 0.9100000023841858,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 13.299999952316284,
+            "mutateMs": 0.03333333333333333,
+            "watchMs": 0.030999999046325683,
+            "offlineMs": 1.094999998807907,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 18.600000143051147,
+            "mutateMs": 0.03266666690508525,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 1.1,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 9.200000047683716,
+            "mutateMs": 0.0325,
+            "watchMs": 0.029499999284744262,
+            "offlineMs": 0.9100000023841858,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          }
+        ],
+        "candidate": [
+          {
+            "importMs": 12,
+            "mutateMs": 0.03333333333333333,
+            "watchMs": 0.031999999284744264,
+            "offlineMs": 1.0899999976158141,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 13.700000047683716,
+            "mutateMs": 0.032666666507720946,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 1.1,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 13.400000095367432,
+            "mutateMs": 0.03299999992052714,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 1.0774999976158142,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 8.799999952316284,
+            "mutateMs": 0.0325,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 0.825,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 17.800000190734863,
+            "mutateMs": 0.0325,
+            "watchMs": 0.030500000715255736,
+            "offlineMs": 0.8775000035762787,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 12.799999952316284,
+            "mutateMs": 0.03366666634877523,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 0.9375,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 18.40000009536743,
+            "mutateMs": 0.03266666690508525,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 1.0674999952316284,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 16,
+            "mutateMs": 0.032666666507720946,
+            "watchMs": 0.03,
+            "offlineMs": 1.0849999964237214,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 9.299999952316284,
+            "mutateMs": 0.03366666634877523,
+            "watchMs": 0.0325,
+            "offlineMs": 1.1,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 12.099999904632568,
+            "mutateMs": 0.03233333349227905,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 0.8650000035762787,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          }
+        ]
+      }
+    },
+    {
+      "version": 1,
+      "test": "inactive",
+      "passes": 10,
+      "order": "alternating AB/BA",
+      "chrome": "158.0.8127.89",
+      "cpu": "Apple M4",
+      "builds": {
+        "base": {
+          "tarballBytes": 40809,
+          "sha256": "86f9c5f91a92f193fdedc3e27af80e2940d90d0b911c61b0b01902a435d2f230"
+        },
+        "candidate": {
+          "tarballBytes": 54509,
+          "sha256": "8f34465fa1f0a23e9e0df7f5018614b3d2ae503a6c18f883cf1ec4a654ced7f2"
+        }
+      },
+      "summary": {
+        "base": {
+          "importMs": {
+            "median": 11.5,
+            "q1": 10,
+            "q3": 12.325000047683716,
+            "min": 9.5,
+            "max": 17.200000047683716
+          },
+          "mutateMs": {
+            "median": 0.032749999960263565,
+            "q1": 0.0325,
+            "q3": 0.03283333341280619,
+            "min": 0.03199999968210856,
+            "max": 0.03316666682561239
+          },
+          "watchMs": {
+            "median": 0.03100000023841858,
+            "q1": 0.030999999344348907,
+            "q3": 0.031875000298023225,
+            "min": 0.030499999523162843,
+            "max": 0.03300000071525574
+          },
+          "offlineMs": {
+            "median": 0.9087499976158142,
+            "q1": 0.8906249970197677,
+            "q3": 1.0231250002980232,
+            "min": 0.8224999964237213,
+            "max": 1.2625
+          },
+          "loadBytes": {
+            "median": 115522,
+            "q1": 115522,
+            "q3": 115522,
+            "min": 115522,
+            "max": 115522
+          },
+          "modules": {
+            "median": 13,
+            "q1": 13,
+            "q3": 13,
+            "min": 13,
+            "max": 13
+          }
+        },
+        "candidate": {
+          "importMs": {
+            "median": 10.25,
+            "q1": 9.524999976158142,
+            "q3": 12.875000059604645,
+            "min": 8,
+            "max": 16.299999952316284
+          },
+          "mutateMs": {
+            "median": 0.03283333341280619,
+            "q1": 0.0325,
+            "q3": 0.03299999992052714,
+            "min": 0.03166666666666667,
+            "max": 0.03349999984105428
+          },
+          "watchMs": {
+            "median": 0.031499999761581424,
+            "q1": 0.030625000298023224,
+            "q3": 0.031875000298023225,
+            "min": 0.03,
+            "max": 0.0325
+          },
+          "offlineMs": {
+            "median": 0.9862500011920929,
+            "q1": 0.8868749976158142,
+            "q3": 1.0793750017881394,
+            "min": 0.825,
+            "max": 1.1375
+          },
+          "loadBytes": {
+            "median": 98679,
+            "q1": 98679,
+            "q3": 98679,
+            "min": 98679,
+            "max": 98679
+          },
+          "modules": {
+            "median": 13,
+            "q1": 13,
+            "q3": 13,
+            "min": 13,
+            "max": 13
+          }
+        }
+      },
+      "samples": {
+        "base": [
+          {
+            "importMs": 11.099999904632568,
+            "mutateMs": 0.0325,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 0.8224999964237213,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 10,
+            "mutateMs": 0.032666666507720946,
+            "watchMs": 0.030499999523162843,
+            "offlineMs": 1.0774999976158142,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 13,
+            "mutateMs": 0.03200000007947286,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 1.2625,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 10,
+            "mutateMs": 0.03316666682561239,
+            "watchMs": 0.03200000047683716,
+            "offlineMs": 0.9074999988079071,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 9.5,
+            "mutateMs": 0.03283333341280619,
+            "watchMs": 0.030999999046325683,
+            "offlineMs": 0.9099999964237213,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 12.400000095367432,
+            "mutateMs": 0.03199999968210856,
+            "watchMs": 0.030500000715255736,
+            "offlineMs": 0.8924999952316284,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 11.900000095367432,
+            "mutateMs": 0.0325,
+            "watchMs": 0.0325,
+            "offlineMs": 0.8824999988079071,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 9.600000143051147,
+            "mutateMs": 0.03283333341280619,
+            "watchMs": 0.03300000071525574,
+            "offlineMs": 1.0550000011920928,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 12.099999904632568,
+            "mutateMs": 0.03299999992052714,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 0.9274999976158143,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          },
+          {
+            "importMs": 17.200000047683716,
+            "mutateMs": 0.03283333341280619,
+            "watchMs": 0.03100000023841858,
+            "offlineMs": 0.8899999976158142,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 115522,
+            "modules": 13
+          }
+        ],
+        "candidate": [
+          {
+            "importMs": 10.899999856948853,
+            "mutateMs": 0.032166666587193804,
+            "watchMs": 0.03,
+            "offlineMs": 1.0775000035762787,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 16.299999952316284,
+            "mutateMs": 0.0325,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 1.1225000023841858,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 9.599999904632568,
+            "mutateMs": 0.03166666666666667,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 1.080000001192093,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 12.799999952316284,
+            "mutateMs": 0.03283333341280619,
+            "watchMs": 0.030500000715255736,
+            "offlineMs": 0.825,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 12.900000095367432,
+            "mutateMs": 0.03349999984105428,
+            "watchMs": 0.03,
+            "offlineMs": 0.9400000035762787,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 9.5,
+            "mutateMs": 0.03283333341280619,
+            "watchMs": 0.0325,
+            "offlineMs": 0.8824999988079071,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 9.300000190734863,
+            "mutateMs": 0.03299999992052714,
+            "watchMs": 0.03200000047683716,
+            "offlineMs": 1.032499998807907,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 9.600000143051147,
+            "mutateMs": 0.03299999992052714,
+            "watchMs": 0.030999999046325683,
+            "offlineMs": 1.1375,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 8,
+            "mutateMs": 0.0325,
+            "watchMs": 0.031499999761581424,
+            "offlineMs": 0.8849999964237213,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          },
+          {
+            "importMs": 13.400000095367432,
+            "mutateMs": 0.03316666642824809,
+            "watchMs": 0.0325,
+            "offlineMs": 0.8925000011920929,
+            "importEffects": {
+              "opens": {},
+              "timeouts": 0,
+              "intervals": 0,
+              "channels": 0,
+              "messages": 0,
+              "mutate": 0,
+              "watch": 0,
+              "retry": 0
+            },
+            "operations": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "afterOptional": {
+              "opens": {
+                "flower.offline-views": 1
+              },
+              "timeouts": 931,
+              "intervals": 0,
+              "channels": 45,
+              "messages": 0,
+              "mutate": 605,
+              "watch": 250,
+              "retry": 0
+            },
+            "iterations": {
+              "mutate": 600,
+              "watch": 200,
+              "watchOffline": 40
+            },
+            "loadBytes": 98679,
+            "modules": 13
+          }
+        ]
+      }
+    }
+  ],
+  "active": [
+    {
+      "pass": 1,
+      "n": 1,
+      "case": "nominal",
+      "enqueueP50Ms": 1.8999998569488525,
+      "enqueueP95Ms": 1.8999998569488525,
+      "reopenMs": 16.90000009536743,
+      "browserReopenMs": 528.6360839999999,
+      "enqueueRows": 0,
+      "enqueueRequests": 3,
+      "pageRows": 1,
+      "drainMs": 29,
+      "completionP50Ms": 29,
+      "completionP95Ms": 29,
+      "effectsPerSec": 34.48275862068966,
+      "requests": 1,
+      "duplicates": 0,
+      "identityGets": 2,
+      "effects": 1
+    },
+    {
+      "pass": 1,
+      "n": 1,
+      "case": "backoff",
+      "enqueueP50Ms": 1.7000000476837158,
+      "enqueueP95Ms": 1.7000000476837158,
+      "reopenMs": 14.900000095367432,
+      "browserReopenMs": 512.890292,
+      "enqueueRows": 0,
+      "enqueueRequests": 3,
+      "pageRows": 1,
+      "drainMs": 2024.699951171875,
+      "completionP50Ms": 2024.699951171875,
+      "completionP95Ms": 2024.699951171875,
+      "effectsPerSec": 0.49390034282423456,
+      "requests": 2,
+      "duplicates": 1,
+      "replayDelayMs": 1995.3531659999999,
+      "identityGets": 3,
+      "effects": 1
+    },
+    {
+      "pass": 1,
+      "n": 100,
+      "case": "nominal",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 19.5,
+      "browserReopenMs": 491.91525,
+      "enqueueRows": 0,
+      "enqueueRequests": 201,
+      "pageRows": 17,
+      "drainMs": 1059.300048828125,
+      "completionP50Ms": 523.300048828125,
+      "completionP95Ms": 998.800048828125,
+      "effectsPerSec": 94.40195920941125,
+      "requests": 100,
+      "duplicates": 0,
+      "identityGets": 14,
+      "effects": 100
+    },
+    {
+      "pass": 1,
+      "n": 100,
+      "case": "backoff",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 16,
+      "browserReopenMs": 494.64687499999854,
+      "enqueueRows": 0,
+      "enqueueRequests": 201,
+      "pageRows": 17,
+      "drainMs": 3071.800048828125,
+      "completionP50Ms": 2556.800048828125,
+      "completionP95Ms": 3022.5,
+      "effectsPerSec": 32.554202230105915,
+      "requests": 101,
+      "duplicates": 1,
+      "replayDelayMs": 3047.0390829999997,
+      "identityGets": 16,
+      "effects": 100
+    },
+    {
+      "pass": 1,
+      "n": 1000,
+      "case": "nominal",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 18,
+      "browserReopenMs": 522.3449170000004,
+      "enqueueRows": 0,
+      "enqueueRequests": 2001,
+      "pageRows": 17,
+      "drainMs": 11094.400146484375,
+      "completionP50Ms": 5493.400146484375,
+      "completionP95Ms": 10537.5,
+      "effectsPerSec": 90.13556269798713,
+      "requests": 1000,
+      "duplicates": 0,
+      "identityGets": 124,
+      "effects": 1000
+    },
+    {
+      "pass": 1,
+      "n": 1000,
+      "case": "backoff",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1.0999999046325684,
+      "reopenMs": 17.199999809265137,
+      "browserReopenMs": 525.0100840000014,
+      "enqueueRows": 0,
+      "enqueueRequests": 2001,
+      "pageRows": 17,
+      "drainMs": 13168.39990234375,
+      "completionP50Ms": 7564.699951171875,
+      "completionP95Ms": 12636.89990234375,
+      "effectsPerSec": 75.93937057014931,
+      "requests": 1001,
+      "duplicates": 1,
+      "replayDelayMs": 13136.285875000001,
+      "identityGets": 126,
+      "effects": 1000
+    },
+    {
+      "pass": 2,
+      "n": 1000,
+      "case": "backoff",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1.0999999046325684,
+      "reopenMs": 19.200000047683716,
+      "browserReopenMs": 507.0361669999984,
+      "enqueueRows": 0,
+      "enqueueRequests": 2001,
+      "pageRows": 17,
+      "drainMs": 12985.300048828125,
+      "completionP50Ms": 7621.60009765625,
+      "completionP95Ms": 12439.60009765625,
+      "effectsPerSec": 77.01015735021436,
+      "requests": 1001,
+      "duplicates": 1,
+      "replayDelayMs": 12952.616125,
+      "identityGets": 126,
+      "effects": 1000
+    },
+    {
+      "pass": 2,
+      "n": 1000,
+      "case": "nominal",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 16.700000047683716,
+      "browserReopenMs": 519.6406669999997,
+      "enqueueRows": 0,
+      "enqueueRequests": 2001,
+      "pageRows": 17,
+      "drainMs": 10673.900146484375,
+      "completionP50Ms": 5314.60009765625,
+      "completionP95Ms": 10113.10009765625,
+      "effectsPerSec": 93.6864675775861,
+      "requests": 1000,
+      "duplicates": 0,
+      "identityGets": 124,
+      "effects": 1000
+    },
+    {
+      "pass": 2,
+      "n": 100,
+      "case": "backoff",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1.1000001430511475,
+      "reopenMs": 19.5,
+      "browserReopenMs": 490.2938329999888,
+      "enqueueRows": 0,
+      "enqueueRequests": 201,
+      "pageRows": 17,
+      "drainMs": 3124.39990234375,
+      "completionP50Ms": 2598.699951171875,
+      "completionP95Ms": 3083.599853515625,
+      "effectsPerSec": 32.006146180258675,
+      "requests": 101,
+      "duplicates": 1,
+      "replayDelayMs": 3082.9121669999877,
+      "identityGets": 15,
+      "effects": 100
+    },
+    {
+      "pass": 2,
+      "n": 100,
+      "case": "nominal",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 0.9000000953674316,
+      "reopenMs": 17.40000009536743,
+      "browserReopenMs": 510.5709999999963,
+      "enqueueRows": 0,
+      "enqueueRequests": 201,
+      "pageRows": 17,
+      "drainMs": 1156.199951171875,
+      "completionP50Ms": 615.5,
+      "completionP95Ms": 1105.599853515625,
+      "effectsPerSec": 86.49023025701071,
+      "requests": 100,
+      "duplicates": 0,
+      "identityGets": 14,
+      "effects": 100
+    },
+    {
+      "pass": 2,
+      "n": 1,
+      "case": "backoff",
+      "enqueueP50Ms": 1.7999999523162842,
+      "enqueueP95Ms": 1.7999999523162842,
+      "reopenMs": 13.200000047683716,
+      "browserReopenMs": 491.93879200000083,
+      "enqueueRows": 0,
+      "enqueueRequests": 3,
+      "pageRows": 1,
+      "drainMs": 2024.199951171875,
+      "completionP50Ms": 2024.199951171875,
+      "completionP95Ms": 2024.199951171875,
+      "effectsPerSec": 0.49402234172620524,
+      "requests": 2,
+      "duplicates": 1,
+      "replayDelayMs": 1995.0402909999975,
+      "identityGets": 3,
+      "effects": 1
+    },
+    {
+      "pass": 2,
+      "n": 1,
+      "case": "nominal",
+      "enqueueP50Ms": 1.6000001430511475,
+      "enqueueP95Ms": 1.6000001430511475,
+      "reopenMs": 12.800000190734863,
+      "browserReopenMs": 498.70991700000013,
+      "enqueueRows": 0,
+      "enqueueRequests": 3,
+      "pageRows": 1,
+      "drainMs": 23.300048828125,
+      "completionP50Ms": 23.300048828125,
+      "completionP95Ms": 23.300048828125,
+      "effectsPerSec": 42.918364994708554,
+      "requests": 1,
+      "duplicates": 0,
+      "identityGets": 2,
+      "effects": 1
+    },
+    {
+      "pass": 3,
+      "n": 1,
+      "case": "nominal",
+      "enqueueP50Ms": 1.7999999523162842,
+      "enqueueP95Ms": 1.7999999523162842,
+      "reopenMs": 15.400000095367432,
+      "browserReopenMs": 511.6246669999964,
+      "enqueueRows": 0,
+      "enqueueRequests": 3,
+      "pageRows": 1,
+      "drainMs": 28.599609375,
+      "completionP50Ms": 28.599609375,
+      "completionP95Ms": 28.599609375,
+      "effectsPerSec": 34.965512531585055,
+      "requests": 1,
+      "duplicates": 0,
+      "identityGets": 2,
+      "effects": 1
+    },
+    {
+      "pass": 3,
+      "n": 1,
+      "case": "backoff",
+      "enqueueP50Ms": 1.7999999523162842,
+      "enqueueP95Ms": 1.7999999523162842,
+      "reopenMs": 18,
+      "browserReopenMs": 500.27841700000863,
+      "enqueueRows": 0,
+      "enqueueRequests": 3,
+      "pageRows": 1,
+      "drainMs": 2029.60009765625,
+      "completionP50Ms": 2029.60009765625,
+      "completionP95Ms": 2029.60009765625,
+      "effectsPerSec": 0.49270789903626044,
+      "requests": 2,
+      "duplicates": 1,
+      "replayDelayMs": 1999.1573329999956,
+      "identityGets": 3,
+      "effects": 1
+    },
+    {
+      "pass": 3,
+      "n": 100,
+      "case": "nominal",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 19.899999856948853,
+      "browserReopenMs": 482.83695799999987,
+      "enqueueRows": 0,
+      "enqueueRequests": 201,
+      "pageRows": 17,
+      "drainMs": 1091.5,
+      "completionP50Ms": 541.5,
+      "completionP95Ms": 1009.5,
+      "effectsPerSec": 91.61704076958314,
+      "requests": 100,
+      "duplicates": 0,
+      "identityGets": 14,
+      "effects": 100
+    },
+    {
+      "pass": 3,
+      "n": 100,
+      "case": "backoff",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 16,
+      "browserReopenMs": 485.9207500000048,
+      "enqueueRows": 0,
+      "enqueueRequests": 201,
+      "pageRows": 17,
+      "drainMs": 3075.60009765625,
+      "completionP50Ms": 2576.699951171875,
+      "completionP95Ms": 3031.400146484375,
+      "effectsPerSec": 32.513979979453325,
+      "requests": 101,
+      "duplicates": 1,
+      "replayDelayMs": 3045.160625000004,
+      "identityGets": 15,
+      "effects": 100
+    },
+    {
+      "pass": 3,
+      "n": 1000,
+      "case": "nominal",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1.0999999046325684,
+      "reopenMs": 22.800000190734863,
+      "browserReopenMs": 533.4343749999971,
+      "enqueueRows": 0,
+      "enqueueRequests": 2001,
+      "pageRows": 17,
+      "drainMs": 10620.5,
+      "completionP50Ms": 5391.10009765625,
+      "completionP95Ms": 10105.2001953125,
+      "effectsPerSec": 94.1575255402288,
+      "requests": 1000,
+      "duplicates": 0,
+      "identityGets": 124,
+      "effects": 1000
+    },
+    {
+      "pass": 3,
+      "n": 1000,
+      "case": "backoff",
+      "enqueueP50Ms": 0.7999999523162842,
+      "enqueueP95Ms": 1,
+      "reopenMs": 17.699999809265137,
+      "browserReopenMs": 471.3553749999992,
+      "enqueueRows": 0,
+      "enqueueRequests": 2001,
+      "pageRows": 17,
+      "drainMs": 13113.800048828125,
+      "completionP50Ms": 7568.2001953125,
+      "completionP95Ms": 12561.300048828125,
+      "effectsPerSec": 76.25554730715618,
+      "requests": 1001,
+      "duplicates": 1,
+      "replayDelayMs": 13082.853333000006,
+      "identityGets": 126,
+      "effects": 1000
+    }
+  ]
+}

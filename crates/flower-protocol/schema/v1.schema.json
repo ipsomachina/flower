@@ -201,6 +201,10 @@
         "duplicate": {
           "type": "boolean"
         },
+        "receipt_recorded": {
+          "type": "boolean",
+          "description": "True when Flower recorded or replayed this mutation refusal."
+        },
         "revisions": {
           "anyOf": [
             {
@@ -246,6 +250,54 @@
         "ok"
       ],
       "allOf": [
+        {
+          "if": {
+            "required": [
+              "receipt_recorded"
+            ],
+            "properties": {
+              "receipt_recorded": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "revision",
+              "position"
+            ],
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "revision": {
+                "type": "integer"
+              },
+              "position": {
+                "type": "integer"
+              }
+            },
+            "anyOf": [
+              {
+                "properties": {
+                  "position": {
+                    "minimum": 1
+                  }
+                }
+              },
+              {
+                "required": [
+                  "duplicate"
+                ],
+                "properties": {
+                  "duplicate": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
+        },
         {
           "if": {
             "properties": {
@@ -349,6 +401,7 @@
       ]
     },
     "WatchSnapshot": {
+      "description": "Complete snapshot for a negotiated version 2 envelope or a delta stream. An older snapshot-only v1 peer may omit id and history.",
       "type": "object",
       "properties": {
         "revision": {
@@ -375,6 +428,8 @@
       },
       "required": [
         "revision",
+        "id",
+        "history",
         "value"
       ]
     },
@@ -399,8 +454,55 @@
         "patch": {
           "type": "array",
           "items": {
-            "type": "object"
-          }
+            "type": "object",
+            "required": [
+              "op",
+              "path"
+            ],
+            "properties": {
+              "op": {
+                "enum": [
+                  "add",
+                  "remove",
+                  "replace"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "anyOf": [
+                  {
+                    "const": ""
+                  },
+                  {
+                    "pattern": "^/"
+                  }
+                ],
+                "not": {
+                  "pattern": "~(?![01])"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "remove"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "path": {
+                  "minLength": 1
+                }
+              }
+            },
+            "else": {
+              "required": [
+                "value"
+              ]
+            }
+          },
+          "maxItems": 256
         }
       },
       "required": [
@@ -411,6 +513,7 @@
       ]
     },
     "WatchError": {
+      "description": "Terminal failure for a negotiated version 2 envelope or a delta stream. An older snapshot-only v1 peer may omit ok and problem.",
       "type": "object",
       "properties": {
         "ok": {
@@ -428,8 +531,10 @@
         }
       },
       "required": [
+        "ok",
         "code",
-        "message"
+        "message",
+        "problem"
       ]
     },
     "CommandContract": {
@@ -621,10 +726,17 @@
           "type": "object",
           "properties": {
             "deltas": {
-              "type": "boolean"
+              "type": "boolean",
+              "default": false,
+              "description": "Allow a patch against the last delivered frame on this connection."
+            },
+            "watch_envelope": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 255,
+              "description": "Request an SSE envelope version independently of deltas. Version 2 is acknowledged with Content-Type: text/event-stream; flower-envelope=2."
             }
-          },
-          "required": []
+          }
         }
       ]
     },

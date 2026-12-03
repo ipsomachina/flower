@@ -535,8 +535,8 @@ async fn typed_watches_and_subscriptions_decode_updates() {
 #[tokio::test]
 async fn a_value_that_does_not_decode_ends_the_typed_watch() {
     let (reply, stream) = MockReply::event_stream(
-        "event: snapshot\ndata: {\"revision\":1,\"value\":{\"title\":\"a\"}}\n\n\
-         event: snapshot\ndata: {\"revision\":2,\"value\":7}\n\n",
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":{\"title\":\"a\"}}\n\n\
+         event: snapshot\ndata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":7}\n\n",
     );
     let mock = MockTransport::scripted([reply]);
     let client = mock.client();

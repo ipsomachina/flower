@@ -21,6 +21,21 @@ fn tokens_preserve_full_width_counters_and_reject_other_versions() {
 }
 
 #[test]
+fn rendered_finite_numbers_keep_their_bits_in_protocol_json() {
+    for number in [
+        f64::MAX,
+        f64::MIN,
+        2.0_f64.next_down(),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+    ] {
+        let wire = json::to_json(&flower_sdk::Value::Number(number)).unwrap();
+        assert_eq!(wire.as_f64().unwrap().to_bits(), number.to_bits());
+    }
+}
+
+#[test]
 fn missing_values_do_not_become_null_or_successful_writes() {
     let missing: CallEnvelope = serde_json::from_str(r#"{"ok":true}"#).unwrap();
     assert!(missing.validate(false).is_err());

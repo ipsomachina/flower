@@ -353,7 +353,8 @@ async fn read_body(
 pub(crate) struct Prebuffered;
 
 /// The request headers a cross-group forward carries.
-const FORWARD_HEADERS: [&str; 6] = [
+const FORWARD_HEADERS: [&str; 7] = [
+    flower_protocol::AT_LEAST_HEADER,
     "authorization",
     "content-type",
     "accept",

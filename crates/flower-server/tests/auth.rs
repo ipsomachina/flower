@@ -86,10 +86,14 @@ fn handler(seen: Seen) -> Handler {
                 }
                 (CallKind::Query, "whoami" | "whoami_local") => {
                     let principal = hc(host, HostOp::Principal, vec![])?;
+                    let note = get(host, "notes", &k("n"))?;
+                    if field(&note, "failure").as_str().is_some() {
+                        return Err(Failure::with_details("note_error", "note rejected", note));
+                    }
                     Ok(obj(vec![
                         ("subject", field(&principal, "subject").clone()),
                         ("role", field(field(&principal, "claims"), "role").clone()),
-                        ("note", get(host, "notes", &k("n"))?),
+                        ("note", note),
                     ]))
                 }
                 (CallKind::Mutation, "note") => {
@@ -127,6 +131,14 @@ fn handler(seen: Seen) -> Handler {
                         HostOp::Delete,
                         vec![s(""), s("sessions"), s(&k(&token))],
                     )?;
+                    // A revocation and an application change can commit together.
+                    if let Some(note) = args.as_object().and_then(|fields| fields.get("note")) {
+                        hc(
+                            host,
+                            HostOp::Set,
+                            vec![s(""), s("notes"), s(&k("n")), note.clone()],
+                        )?;
+                    }
                     Ok(Value::Null)
                 }
                 _ => Err(fail("UNKNOWN_METHOD", "unknown definition")),
@@ -319,11 +331,15 @@ impl Served {
     }
 
     async fn watch(&self, bearer: Option<&str>) -> reqwest::Response {
+        self.watch_with(bearer, false).await
+    }
+
+    async fn watch_with(&self, bearer: Option<&str>, deltas: bool) -> reqwest::Response {
         let args: serde_json::Value = serde_json::from_slice(b"{}").unwrap();
         let mut request = self
             .http
             .post(format!("{}/v1/watch", self.base))
-            .json(&serde_json::json!({"db": "db", "module": "app", "name": "me", "args": args}));
+            .json(&serde_json::json!({"db": "db", "module": "app", "name": "me", "args": args, "deltas": deltas}));
         if let Some(bearer) = bearer {
             request = request.header("authorization", format!("Bearer {bearer}"));
         }
@@ -551,7 +567,7 @@ async fn subscribers_share_an_evaluation_but_not_access() {
         .grant("t2", "ada", "reader", now_ms() + HOUR_MS)
         .await;
     let mut first = served.watch(Some("t1")).await;
-    let mut second = served.watch(Some("t2")).await;
+    let mut second = served.watch_with(Some("t2"), true).await;
     assert!(read_dispatch(&mut first).await.contains("snapshot"));
     assert!(read_dispatch(&mut second).await.contains("snapshot"));
     assert_eq!(served.hub.keys().await, 1);
@@ -561,6 +577,63 @@ async fn subscribers_share_an_evaluation_but_not_access() {
     // The other subscriber keeps its stream and its updates.
     served.note("hello", "t1").await;
     read_until(&mut first, "hello").await;
+}
+
+#[tokio::test]
+async fn terminal_errors_follow_each_subscribers_decision_on_the_failing_view() {
+    let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
+    for token in ["active", "revoked"] {
+        served
+            .grant(token, "ada", "reader", now_ms() + HOUR_MS)
+            .await;
+    }
+    let mut active = served.watch(Some("active")).await;
+    let mut revoked = served.watch_with(Some("revoked"), true).await;
+    assert!(read_dispatch(&mut active).await.contains("event: snapshot"));
+    assert!(
+        read_dispatch(&mut revoked)
+            .await
+            .contains("event: snapshot")
+    );
+    let mutation = served
+        .call(
+            "mutate",
+            "revoke",
+            serde_json::json!({
+                "token":"revoked","note":{"failure":"protected detail"}
+            }),
+            None,
+            serde_json::json!({}),
+        )
+        .await;
+    let status = mutation.status();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        mutation.text().await.unwrap()
+    );
+    let refused = read_until_end(&mut revoked, "event: error").await;
+    assert!(refused.contains("unauthorized"));
+    assert!(!refused.contains("protected detail"));
+    let failure = read_until_end(&mut active, "event: error").await;
+    assert!(failure.contains("note_error"));
+    assert!(failure.contains("protected detail"));
+    assert_eq!(served.hub.keys().await, 0);
+    let activity: serde_json::Value = served
+        .http
+        .get(format!("{}/v1/admin/activity", served.base))
+        .bearer_auth("secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(activity["watches"]["active"], 0);
+    assert_eq!(activity["watches"]["ended"], 2);
+    assert_eq!(activity["watches"]["updates"], 2);
 }
 
 /// Three members serving the test module, each with its own API.

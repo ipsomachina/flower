@@ -107,6 +107,8 @@ pub enum HostOp {
     Sql = 35,
     /// Bind and execute/explain request-time SQL through a declared endpoint.
     SqlDynamic = 36,
+    /// Execute or explain a named, deployment-bound SQL write.
+    SqlWrite = 0x57,
 }
 
 impl HostOp {
@@ -116,6 +118,7 @@ impl HostOp {
             1 => Some(HostOp::Get),
             35 => Some(HostOp::Sql),
             36 => Some(HostOp::SqlDynamic),
+            0x57 => Some(HostOp::SqlWrite),
             2 => Some(HostOp::RawGet),
             3 => Some(HostOp::GetDerived),
             4 => Some(HostOp::Scan),
@@ -1048,27 +1051,32 @@ pub(crate) fn manifest_value(app: &App) -> Result<Value> {
     map.insert(String::from("http"), Value::Array(http));
     map.insert(String::from("authorize"), Value::Bool(authorizes));
     let mut sql = Vec::new();
+    let sql_entry =
+        |name: &str, statement: &str, params: &Schema, budget: crate::SqlBudget| -> Result<_> {
+            Ok(BTreeMap::from([
+                (String::from("name"), Value::from(name)),
+                (String::from("statement"), Value::from(statement)),
+                (String::from("params"), schema_value(params, 0)?),
+                (
+                    String::from("candidates"),
+                    Value::Number(budget.candidates.into()),
+                ),
+                (String::from("bytes"), Value::Number(budget.bytes.into())),
+                (String::from("work"), Value::Number(budget.work.into())),
+            ]))
+        };
     for plan in all.iter().filter_map(|component| component.sql()) {
-        let mut entry = BTreeMap::new();
+        let mut entry = sql_entry(plan.name, plan.statement, &plan.params, plan.budget)?;
         if !plan.allow_scan {
             entry.insert(String::from("allow_scan"), Value::Bool(false));
         }
-        entry.insert(String::from("name"), Value::String(String::from(plan.name)));
-        entry.insert(
-            String::from("statement"),
-            Value::String(String::from(plan.statement)),
-        );
-        entry.insert(String::from("params"), schema_value(&plan.params, 0)?);
         entry.insert(String::from("row"), schema_value(&plan.row, 0)?);
-        entry.insert(
-            String::from("candidates"),
-            Value::Number(plan.budget.candidates.into()),
-        );
-        entry.insert(
-            String::from("bytes"),
-            Value::Number(plan.budget.bytes.into()),
-        );
-        entry.insert(String::from("work"), Value::Number(plan.budget.work.into()));
+        sql.push(Value::Object(entry));
+    }
+    for plan in all.iter().filter_map(|component| component.sql_write()) {
+        let mut entry = sql_entry(plan.name, plan.statement, &plan.params, plan.budget)?;
+        entry.insert(String::from("kind"), Value::from("write"));
+        entry.insert(String::from("targets"), Value::Number(plan.targets.into()));
         sql.push(Value::Object(entry));
     }
     if !sql.is_empty() {
@@ -1704,6 +1712,8 @@ mod tests {
         }
         assert!(HostOp::from_u32(0).is_none());
         assert!(HostOp::from_u32(37).is_none());
+        assert_eq!(HostOp::SqlWrite as u32, 0x57);
+        assert_eq!(HostOp::from_u32(0x57), Some(HostOp::SqlWrite));
         assert_eq!(
             InvocationKind::from_u32(3),
             Some(InvocationKind::Transaction)

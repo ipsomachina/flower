@@ -1658,6 +1658,52 @@ async fn acknowledged_intent_previews_until_receipt_syncs() {
 }
 
 #[tokio::test]
+async fn replica_intents_distinguish_recorded_refusals_from_a_new_history() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_engine::intent::IntentStatus;
+    let mut body = serde_json::json!({
+        "ok": false, "code": "wrong_history", "message": "refused",
+        "revision": 3, "position": 11, "duplicate": false
+    });
+    let restored = MockReply::json(422, &body);
+    body["receipt_recorded"] = true.into();
+    let transport = MockTransport::scripted([MockReply::json(422, &body), restored]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = device_engine(dir.path(), "queue.redb");
+    let queue = IntentQueue::new(transport.client(), engine.clone());
+    queue
+        .bind_identity(
+            b"db",
+            &flower_client::RetryIdentity {
+                incarnation: 9,
+                epoch: 0,
+                min_epoch: 0,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .await
+        .unwrap();
+    for key in ["recorded", "old-history"] {
+        queue
+            .enqueue(
+                b"db",
+                "app",
+                "put",
+                &obj(vec![("key", s(key)), ("title", s(key))]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let summary = queue.submit_pending(2).await.unwrap();
+    assert_eq!(summary.failed_business, 1);
+    let records = engine.lock().await.list_intents(None).unwrap();
+    assert!(matches!(records[0].status, IntentStatus::Failed { .. }));
+    assert!(matches!(records[1].status, IntentStatus::Unresolved { .. }));
+}
+
+#[tokio::test]
 async fn intent_queue_stops_at_first_unknown_outcome() {
     use flower_engine::intent::IntentStatus;
     let dir = tempfile::tempdir().unwrap();
@@ -1728,7 +1774,9 @@ async fn subscription_heartbeats_keep_idle_watch_alive() {
     // One snapshot, 1.2 s of heartbeat comments, then a second
     // snapshot: far past the 400 ms stall timeout, but never silent.
     let transport = scripted(no_post, |connect| {
-        let first = format!("event: snapshot\ndata: {{\"revision\":1,\"value\":{connect}}}\n\n");
+        let first = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"history\":null,\"value\":{connect}}}\n\n"
+        );
         Box::pin(futures_util::stream::unfold(0u32, move |step| {
             let first = first.clone();
             async move {
@@ -1739,7 +1787,9 @@ async fn subscription_heartbeats_keep_idle_watch_alive() {
                         Some((sse(":keepalive\n\n"), step + 1))
                     }
                     61 => Some((
-                        sse("event: snapshot\ndata: {\"revision\":2,\"value\":99}\n\n"),
+                        sse(
+                            "event: snapshot\ndata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":99}\n\n",
+                        ),
                         62,
                     )),
                     _ => std::future::pending().await,
@@ -1776,8 +1826,9 @@ async fn subscription_reconnect_budget_restarts_after_data() {
     use flower_client::watch::SubscribeOptions;
     // Every connection delivers one snapshot, then closes.
     let transport = scripted(no_post, |connect| {
-        let event =
-            format!("event: snapshot\ndata: {{\"revision\":{connect},\"value\":{connect}}}\n\n");
+        let event = format!(
+            "event: snapshot\ndata: {{\"revision\":{connect},\"id\":{connect},\"history\":null,\"value\":{connect}}}\n\n"
+        );
         Box::pin(futures_util::stream::iter(vec![sse(&event)]))
     });
     let client = scripted_client(transport);
@@ -1806,8 +1857,12 @@ async fn watch_dispatches_crlf_and_cr_framed_events() {
     let transport = scripted(no_post, |_| {
         Box::pin(futures_util::StreamExt::chain(
             futures_util::stream::iter(vec![
-                sse("event: snapshot\r\ndata: {\"revision\":1,\"value\":\"one\"}\r\n\r\n"),
-                sse("event: snapshot\rdata: {\"revision\":2,\"value\":\"two\"}\r\r"),
+                sse(
+                    "event: snapshot\r\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":\"one\"}\r\n\r\n",
+                ),
+                sse(
+                    "event: snapshot\rdata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":\"two\"}\r\r",
+                ),
             ]),
             futures_util::stream::pending(),
         ))

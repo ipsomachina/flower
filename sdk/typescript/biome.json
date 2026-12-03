@@ -1,0 +1,21 @@
+{
+  "files": {
+    "includes": [
+      "**",
+      "!!dist",
+      "!!node_modules",
+      "!!test/goblin-pizza.ts",
+      "!!test/provider.ts",
+      "!!test/routes.ts",
+      "!!package-lock.json"
+    ]
+  },
+  "formatter": {
+    "indentStyle": "space"
+  },
+  "javascript": {
+    "formatter": {
+      "lineWidth": 100
+    }
+  }
+}

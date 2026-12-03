@@ -1,7 +1,7 @@
 //! `cargo-flower`: operator tooling for contracts, calls, membership,
 //! backups and serving a node.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -63,6 +63,7 @@ use flower_server::listener::{ApiTls, HttpOptions};
 mod artifact;
 mod codegen;
 mod dev;
+mod recovery;
 
 /// Flower operator tooling.
 #[derive(Parser, Debug)]
@@ -258,6 +259,8 @@ enum Command {
     /// Take a full backup through a node (admin), or list and restore
     /// backups offline.
     Backup(BackupArgs),
+    /// Coordinate and restore authenticated multi-group recovery points.
+    Recovery(recovery::Args),
     /// Operate durable work queues.
     Queue {
         /// Server base URL.
@@ -1606,6 +1609,10 @@ struct ServeArgs {
     /// Time in-flight HTTP requests get to finish on shutdown, in ms.
     #[arg(long, env = "FLOWER_SHUTDOWN_TIMEOUT_MS", default_value_t = 30_000)]
     shutdown_timeout_ms: u64,
+    /// Enable authenticated group capture for coordinated recovery. Set this
+    /// on every source member together with its backup store and group keys.
+    #[arg(long, env = "FLOWER_MULTI_GROUP_RECOVERY", default_value_t = false)]
+    multi_group_recovery: bool,
     /// Backup object directory (needs keystore and KEK too); turns on
     /// continuous backup. Give every member the same one: the leader
     /// takes bases and archives the log, and every member keeps purged
@@ -2205,11 +2212,10 @@ async fn run(command: Command) -> Result<(), String> {
             let plan = module
                 .sql
                 .get(&plan)
+                .map(|read| read.explain())
+                .or_else(|| module.sql_writes.get(&plan).map(|write| write.explain()))
                 .ok_or_else(|| "SQL plan is not declared".to_string())?;
-            println!(
-                "{}",
-                plan.explain().canonical_json().map_err(|e| e.message)?
-            );
+            println!("{}", plan.canonical_json().map_err(|e| e.message)?);
             Ok(())
         }
         Command::Contract { command } => run_contract(command),
@@ -2436,6 +2442,7 @@ async fn run(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Backup(args) => run_backup(args).await,
+        Command::Recovery(args) => recovery::run(args).await,
         Command::Queue {
             endpoint,
             db,
@@ -3359,11 +3366,16 @@ fn run_contract(command: ContractCommand) -> Result<(), String> {
                 println!("  {}: {}", trigger.name, trigger.source);
             }
             println!("sql plans:");
-            let plans: BTreeMap<_, _> = module.sql.iter().collect();
+            let plans: BTreeMap<_, _> = module
+                .sql
+                .iter()
+                .map(|(n, p)| (n, p.explain()))
+                .chain(module.sql_writes.iter().map(|(n, p)| (n, p.explain())))
+                .collect();
             for (name, plan) in plans {
                 println!(
                     "  {name}: {}",
-                    plan.explain().canonical_json().map_err(|e| e.message)?
+                    plan.canonical_json().map_err(|e| e.message)?
                 );
             }
             println!("sql endpoints:");
@@ -3499,31 +3511,39 @@ fn diff_modules(old: &ModuleDef, current: &ModuleDef) -> bool {
             _ => {}
         }
     }
-    let mut plans = BTreeSet::new();
-    plans.extend(old.sql.keys());
-    plans.extend(current.sql.keys());
-    for name in plans {
-        match (old.sql.get(name), current.sql.get(name)) {
-            (None, Some(_)) => println!("+ SQL plan {name}"),
-            (Some(_), None) => println!("- SQL plan {name}"),
-            (Some(old), Some(current)) if old != current => println!("~ SQL plan {name} changed"),
-            _ => {}
-        }
-    }
-    let mut endpoints = BTreeSet::new();
-    endpoints.extend(old.sql_endpoints.keys());
-    endpoints.extend(current.sql_endpoints.keys());
-    for name in endpoints {
-        match (old.sql_endpoints.get(name), current.sql_endpoints.get(name)) {
-            (None, Some(_)) => println!("+ SQL endpoint {name}"),
-            (Some(_), None) => println!("- SQL endpoint {name}"),
+    diff_sql_entries(
+        "write plan",
+        &old.sql_writes,
+        &current.sql_writes,
+        "changed",
+    );
+    diff_sql_entries("plan", &old.sql, &current.sql, "changed");
+    diff_sql_entries(
+        "endpoint",
+        &old.sql_endpoints,
+        &current.sql_endpoints,
+        "scope or limits changed",
+    );
+    compatible
+}
+
+fn diff_sql_entries<T: PartialEq>(
+    kind: &str,
+    old: &HashMap<String, T>,
+    current: &HashMap<String, T>,
+    change: &str,
+) {
+    let names: BTreeSet<_> = old.keys().chain(current.keys()).collect();
+    for name in names {
+        match (old.get(name), current.get(name)) {
+            (None, Some(_)) => println!("+ SQL {kind} {name}"),
+            (Some(_), None) => println!("- SQL {kind} {name}"),
             (Some(old), Some(current)) if old != current => {
-                println!("~ SQL endpoint {name} scope or limits changed")
+                println!("~ SQL {kind} {name} {change}")
             }
             _ => {}
         }
     }
-    compatible
 }
 
 /// The replicated key catalog's runtime: the mounted wrapping keys and
@@ -3712,10 +3732,24 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let wrapping_file = args.wrapping_key_file();
     let tls = args.peer_tls()?;
+    let replacement = flower_backup::deployment::Installed::read(&args.dir)?;
+    let mut token = peer_token(args.peer_token, args.admin_token.as_deref(), &raft_addr)?;
+    let mut founding = false;
+    if let Some(marker) = &replacement {
+        if !args.bootstrap.is_empty() {
+            return Err(
+                "a restored directory takes its membership from its sealed plan; omit --bootstrap"
+                    .into(),
+            );
+        }
+        marker.check_installed(&args.dir)?;
+        marker.check_listener(args.id, raft_addr)?;
+        founding = !marker.opened(&args.dir)?;
+        token = Some(marker.peer_token(token.as_deref())?);
+    }
     let peers = PeerConfig {
         tls,
-        token: peer_token(args.peer_token, args.admin_token.as_deref(), &raft_addr)?
-            .map(Into::into),
+        token: token.map(Into::into),
         max_frame: args.raft_max_frame_bytes,
         max_connections: args.raft_max_connections,
         max_queued_bytes: args.raft_queued_input_bytes,
@@ -3834,6 +3868,10 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
             );
         }
     };
+    let multi_group_recovery = args.multi_group_recovery;
+    if multi_group_recovery && backups.is_none() {
+        return Err("--multi-group-recovery needs a backup store, keystore and KEK".into());
+    }
     let backup_duty: DutyStarter = {
         let (drivers, runtimes_for) = (drivers.clone(), runtimes_for.clone());
         Arc::new(move |node: Arc<Node>, stopped| {
@@ -3865,7 +3903,13 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
                 }
             };
             let driver = match group_backup_driver(
-                &location, &keystore, *kek, part_bytes, &node, runtimes,
+                &location,
+                &keystore,
+                *kek,
+                part_bytes,
+                &node,
+                runtimes,
+                multi_group_recovery,
             ) {
                 Ok(driver) => driver,
                 Err(error) => {
@@ -3909,12 +3953,29 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         drive: true,
         leader_placement: args.leader_placement == "on",
     };
-    let host = Host::open(
+    let deployment = replacement
+        .as_ref()
+        .map(|m| {
+            Ok::<_, String>(flower_cluster::host::RestoredDeployment {
+                digest: m.replacement.origin()?,
+                installed: m
+                    .replacement
+                    .groups
+                    .iter()
+                    .filter(|g| g.voters.contains(&args.id))
+                    .map(|g| g.group.clone())
+                    .collect(),
+                founding,
+            })
+        })
+        .transpose()?;
+    let mut host = Host::open_deployment(
         args.id,
         &args.dir,
         runtimes,
         Transport::Tcp(peers.clone()),
         settings,
+        deployment,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -3946,7 +4007,21 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         }
     }
     drop(root);
+    if multi_group_recovery {
+        host.enable_native_transaction_receipts();
+    }
+    if replacement.is_some() {
+        host.enable_restored_receipts().map_err(|e| e.to_string())?;
+    }
     let host = Arc::new(host);
+    if let Some(marker) = &replacement {
+        if founding {
+            marker.bootstrap(&host).await?;
+        } else {
+            marker.check_local_voters(&host)?;
+        }
+        host.enable_duties().await;
+    }
     host.start();
     let factory: StateFactory = {
         let (host, drivers) = (host.clone(), drivers.clone());
@@ -3958,6 +4033,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
             let mut state = AppState::new(node)
                 .with_deploy_limit(deploy_limit)
                 .with_snapshot_policy(snapshot_policy)
+                .with_recovery_capture(multi_group_recovery)
                 .with_admin_ui(admin_ui)
                 .with_host(host.clone());
             if let Some(token) = &admin_token {
@@ -4081,11 +4157,12 @@ fn group_backup_driver(
     part_bytes: usize,
     node: &Node,
     runtimes: Arc<dyn RuntimeFactory>,
+    multi_group_recovery: bool,
 ) -> Result<Arc<Driver>, String> {
     let raft = node.raft().clone();
     let id = node.status().id;
     let driver = Driver::new(
-        location.open(true)?,
+        location.open_with_fsync(true, multi_group_recovery)?,
         keystore,
         kek,
         node.engine().clone(),
@@ -4097,7 +4174,11 @@ fn group_backup_driver(
         raft.metrics().borrow().current_leader == Some(id)
     }))
     .with_part_bytes(part_bytes);
-    Ok(Arc::new(driver))
+    Ok(Arc::new(if multi_group_recovery {
+        driver.with_recovery_group(node.group().clone())
+    } else {
+        driver
+    }))
 }
 
 /// Where backup objects live: a directory, or an S3 bucket and prefix.
@@ -4153,13 +4234,23 @@ impl BackupLocation {
     /// The object store here, a directory created when `create` asks.
     /// S3 reads its settings from the environment.
     fn open(&self, create: bool) -> Result<Arc<dyn object_store::ObjectStore>, String> {
+        self.open_with_fsync(create, false)
+    }
+
+    fn open_with_fsync(
+        &self,
+        create: bool,
+        fsync: bool,
+    ) -> Result<Arc<dyn object_store::ObjectStore>, String> {
         match self {
             BackupLocation::Dir(dir) => {
                 if create {
                     std::fs::create_dir_all(dir)
                         .map_err(|error| format!("{}: {error}", dir.display()))?;
                 }
-                Driver::local_store(dir).map_err(|error| error.to_string())
+                let store = object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|error| error.to_string())?;
+                Ok(Arc::new(store.with_fsync(fsync)))
             }
             BackupLocation::S3(url) => Driver::s3_from_url(url, |name| std::env::var(name).ok())
                 .map_err(|error| error.to_string()),

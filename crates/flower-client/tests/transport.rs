@@ -3,8 +3,11 @@
 //! header, against a local hyper server that serves HTTP/1.1 and
 //! HTTP/2 on one port and counts the connections it accepts.
 
+#[path = "../src/testing/conformance/tls.rs"]
+mod tls;
+
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,22 +52,14 @@ impl TestServer {
     }
 }
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("tls")
-        .join(name)
-}
-
 /// A TLS acceptor for `localhost` offering h2 and HTTP/1.1, with the
 /// given leaf certificate.
-fn acceptor(certificate: &str) -> TlsAcceptor {
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(fixture(certificate))
+fn acceptor(dir: &Path) -> TlsAcceptor {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join("node.crt"))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let key = PrivateKeyDer::from_pem_file(fixture("node.key")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.join("node.key")).unwrap();
     let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -98,8 +93,9 @@ async fn handle(
     });
     let _ = request.into_body().collect().await;
     if path == "/v1/watch" {
-        let first =
-            format!("event: snapshot\ndata: {{\"revision\":1,\"value\":\"{version:?}\"}}\n\n");
+        let first = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"history\":null,\"value\":\"{version:?}\"}}\n\n"
+        );
         let stream = futures_util::stream::once(async move {
             Ok::<_, Infallible>(Frame::data(Bytes::from(first)))
         })
@@ -203,9 +199,10 @@ async fn version(client: &FlowerClient) -> Result<String, FlowerError> {
 
 #[tokio::test]
 async fn https_with_a_ca_file_negotiates_http2() {
-    let server = serve(Some(acceptor("node.crt"))).await;
+    let trusted = tls::localhost().unwrap();
+    let server = serve(Some(acceptor(trusted.path()))).await;
     let client = FlowerClient::builder(&server.base)
-        .ca_file(fixture("ca.crt"))
+        .ca_file(trusted.path().join("ca.crt"))
         .build()
         .unwrap();
     assert_eq!(version(&client).await.unwrap(), "HTTP/2.0");
@@ -213,7 +210,7 @@ async fn https_with_a_ca_file_negotiates_http2() {
     let only = self::client(
         &server.base,
         TransportOptions::new()
-            .ca_file(fixture("ca.crt"))
+            .ca_file(trusted.path().join("ca.crt"))
             .roots_only(true),
     );
     assert_eq!(version(&only).await.unwrap(), "HTTP/2.0");
@@ -224,7 +221,8 @@ async fn https_with_a_ca_file_negotiates_http2() {
 #[tokio::test]
 async fn https_refuses_servers_its_roots_do_not_vouch_for() {
     // No extra root: the test CA is unknown to the platform.
-    let server = serve(Some(acceptor("node.crt"))).await;
+    let trusted = tls::localhost().unwrap();
+    let server = serve(Some(acceptor(trusted.path()))).await;
     let plain = FlowerClient::builder(&server.base).build().unwrap();
     let error = version(&plain).await.unwrap_err();
     assert!(
@@ -232,11 +230,12 @@ async fn https_refuses_servers_its_roots_do_not_vouch_for() {
         "{error:?}"
     );
     // A leaf signed by a root the client does not trust.
-    let untrusted = serve(Some(acceptor("untrusted.crt"))).await;
+    let other = tls::localhost().unwrap();
+    let untrusted = serve(Some(acceptor(other.path()))).await;
     let client = client(
         &untrusted.base,
         TransportOptions::new()
-            .ca_file(fixture("ca.crt"))
+            .ca_file(trusted.path().join("ca.crt"))
             .roots_only(true),
     );
     let error = version(&client).await.unwrap_err();
@@ -246,9 +245,12 @@ async fn https_refuses_servers_its_roots_do_not_vouch_for() {
 
 #[tokio::test]
 async fn ca_files_must_hold_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = dir.path().join("invalid.crt");
+    std::fs::write(&invalid, "not a PEM certificate").unwrap();
     let missing = HttpTransport::with_options(
         "https://localhost:1",
-        TransportOptions::new().ca_file(fixture("absent.crt")),
+        TransportOptions::new().ca_file(dir.path().join("absent.crt")),
     );
     assert!(
         matches!(&missing, Err(FlowerError::Transport(message)) if message.contains("absent.crt")),
@@ -256,7 +258,7 @@ async fn ca_files_must_hold_certificates() {
     );
     let not_pem = HttpTransport::with_options(
         "https://localhost:1",
-        TransportOptions::new().ca_file(fixture("README.md")),
+        TransportOptions::new().ca_file(&invalid),
     );
     assert!(matches!(not_pem, Err(FlowerError::Transport(_))));
     // Other schemes and URLs with credentials are refused up front.

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tasks · Flower</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="tasks.js"></script>
+</head>
+<body>
+  <main>
+    <header><h1>Open tasks</h1><p id="connection" role="status">Connecting…</p></header>
+    <form>
+      <label for="title">New task</label>
+      <div><input id="title" name="title" required maxlength="200" autocomplete="off"><button>Add task</button></div>
+    </form>
+    <p id="error" role="alert"></p>
+    <ul></ul>
+    <p id="empty" hidden>No open tasks.</p>
+    <nav><a href="/routes.html">Tournées et livraisons hors ligne</a></nav>
+  </main>
+</body>
+</html>

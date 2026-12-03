@@ -187,59 +187,72 @@ impl Rows for Layered<'_> {
             Some(end) => Bound::Excluded(end),
             None => Bound::Unbounded,
         };
-        let mut staged: Vec<(&[u8], Option<&[u8]>)> = self
+        let mut range = self
             .overlay
-            .range::<[u8], _>((Bound::Included(start), upper))
-            .map(|(key, value)| (key.as_slice(), value.as_deref()))
-            .collect();
-        if reverse {
-            staged.reverse();
-        }
-        // Merge in walk order; a staged row replaces the committed one.
-        let mut staged = staged.into_iter().peekable();
-        let mut stopped = false;
-        let before = |staged: &[u8], key: &[u8]| -> bool {
-            if reverse { staged > key } else { staged < key }
-        };
-        self.base.walk(start, end, reverse, &mut |key, value| {
-            while let Some((staged_key, staged_value)) =
-                staged.next_if(|(staged_key, _)| before(staged_key, key))
+            .range::<[u8], _>((Bound::Included(start), upper));
+        let staged = std::iter::from_fn(|| {
+            let (key, value) = if reverse {
+                range.next_back()?
+            } else {
+                range.next()?
+            };
+            Some((key.as_slice(), value.as_deref()))
+        });
+        walk_merged(&self.base, staged, start, end, reverse, visit)
+    }
+}
+
+/// Merge lazily so the visitor can stop before the rest of a bucket is read.
+fn walk_merged<'a>(
+    base: &dyn Rows,
+    staged: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    start: &[u8],
+    end: Option<&[u8]>,
+    reverse: bool,
+    visit: Visit<'_>,
+) -> Result<()> {
+    let mut staged = staged.peekable();
+    let mut stopped = false;
+    let before =
+        |staged: &[u8], key: &[u8]| -> bool { if reverse { staged > key } else { staged < key } };
+    base.walk(start, end, reverse, &mut |key, value| {
+        while let Some((staged_key, staged_value)) =
+            staged.next_if(|(staged_key, _)| before(staged_key, key))
+        {
+            if let Some(staged_value) = staged_value
+                && !visit(staged_key, staged_value)?
             {
-                if let Some(staged_value) = staged_value
-                    && !visit(staged_key, staged_value)?
-                {
-                    stopped = true;
-                    return Ok(false);
-                }
-            }
-            if let Some((staged_key, staged_value)) =
-                staged.next_if(|(staged_key, _)| *staged_key == key)
-            {
-                if let Some(staged_value) = staged_value
-                    && !visit(staged_key, staged_value)?
-                {
-                    stopped = true;
-                    return Ok(false);
-                }
-                return Ok(true);
-            }
-            if !visit(key, value)? {
                 stopped = true;
                 return Ok(false);
             }
-            Ok(true)
-        })?;
-        if !stopped {
-            for (staged_key, staged_value) in staged {
-                if let Some(staged_value) = staged_value
-                    && !visit(staged_key, staged_value)?
-                {
-                    break;
-                }
+        }
+        if let Some((staged_key, staged_value)) =
+            staged.next_if(|(staged_key, _)| *staged_key == key)
+        {
+            if let Some(staged_value) = staged_value
+                && !visit(staged_key, staged_value)?
+            {
+                stopped = true;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if !visit(key, value)? {
+            stopped = true;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    if !stopped {
+        for (staged_key, staged_value) in staged {
+            if let Some(staged_value) = staged_value
+                && !visit(staged_key, staged_value)?
+            {
+                break;
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// One row a staged transaction put or deleted.
@@ -552,6 +565,31 @@ mod tests {
         assert_eq!(layered.get(b"e").unwrap(), Some(b"50".to_vec()));
         assert_eq!(layered.get(b"c").unwrap(), None);
         assert_eq!(layered.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn bounded_visitor_stops_before_reading_the_rest_of_the_overlay() {
+        let db = store_with(&[(b"z", b"v")]);
+        let read = redb::ReadableDatabase::begin_read(&db).unwrap();
+        let base = read.open_table(super::super::RECORDS).unwrap();
+        for reverse in [false, true] {
+            let key = if reverse {
+                b"zz".as_slice()
+            } else {
+                b"a".as_slice()
+            };
+            // Detect read-ahead even when the visitor sees only one item.
+            let staged = std::iter::once((key, Some(b"first".as_slice())))
+                .chain(std::iter::from_fn(|| panic!("read past a stopped walk")));
+            let mut visits = 0;
+            walk_merged(&base, staged, b"", None, reverse, &mut |seen, value| {
+                assert_eq!((seen, value), (key, b"first".as_slice()));
+                visits += 1;
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(visits, 1);
+        }
     }
 
     #[test]

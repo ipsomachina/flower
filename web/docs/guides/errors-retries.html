@@ -7,9 +7,9 @@
   <thead><tr><th>Case</th><th>What you see over HTTP</th><th>What to do</th></tr></thead>
   <tbody>
     <tr>
-      <td><strong>The application said no</strong></td>
-      <td><strong>422</strong> with <code>"ok":false</code>: the call's own failure, for queries, mutations and transactions alike. Your method's <code>code</code>, <code>message</code> and <code>details</code>; <code>INVALID_ARGUMENT</code> with <code>details.path</code> for arguments that do not match; <code>stale_revision</code>; <code>deadline_exceeded</code> when the call ran past its own declared deadline. Also 403 (authorization), 404 <code>UNKNOWN_METHOD</code>, 400 <code>bad_request</code> (malformed body), 413 (too large) and 415 (no JSON content type).</td>
-      <td>Never retry blindly: the same request gets the same answer. Show it, or fix the call.</td>
+      <td><strong>The call was refused</strong></td>
+      <td><strong>422</strong> with <code>"ok":false</code>: a refusal from the method or from Flower. Your method's <code>code</code>, <code>message</code> and <code>details</code>; <code>INVALID_ARGUMENT</code> with <code>details.path</code> for arguments that do not match; <code>stale_revision</code>; <code>deadline_exceeded</code> when the call ran past its own declared deadline. Also 403 (authorization), 404 <code>UNKNOWN_METHOD</code>, 400 <code>bad_request</code> (malformed body), 413 (too large) and 415 (no JSON content type).</td>
+      <td>Show a recorded business refusal. For an admission error, follow the structured retry advice. Keep any uncertainty from an earlier attempt.</td>
     </tr>
     <tr>
       <td><strong>Nothing ran</strong></td>
@@ -24,7 +24,7 @@
   </tbody>
 </table>
 
-<p>Queries never change anything, so they are always safe to retry. Mutations and transactions are safe to retry with their request ID — which is why you should give every write one.</p>
+<p>Queries never change anything, so they are always safe to retry. Give every write a stable request ID. The <a href="../concepts/retries.html#scoped-ids">ID type and retention policy</a> determine whether Flower can recover its outcome.</p>
 
 <p>Over HTTP, the bodies look like this (all live answers):</p>
 
@@ -60,7 +60,7 @@
 <table>
   <thead><tr><th>Variant</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>Business { code, message, revision, position, details }</code></td><td>The call's own failure, and only that: a 422 answer carrying the <code>"ok":false</code> envelope, from a query, a mutation or a transaction.</td></tr>
+    <tr><td><code>Business { code, message, revision, position, details }</code></td><td>A 422 refusal carrying the <code>"ok":false</code> envelope, from a query, a mutation or a transaction.</td></tr>
     <tr><td><code>Server { code, message }</code></td><td>Any other non-2xx answer: <code>UNKNOWN_METHOD</code>, <code>bad_request</code>, a failure of the server itself. A body that is not JSON (a proxy's page, the 413 body limit) gives <code>code: "status 413"</code> and the text.</td></tr>
     <tr><td><code>Auth(_)</code></td><td>401 or 403. The server's body (<code>unauthorized</code>, <code>ACCESS_DENIED</code>…) is not kept.</td></tr>
     <tr><td><code>RetryExhausted(_)</code></td><td>Retryable refusals until the policy gave up — or the first one when retries are off.</td></tr>
@@ -81,7 +81,7 @@
 
 <pre><code class="language-rust" data-include="examples/client/src/lib.rs#scoped"></code></pre>
 
-<p>Receipts last for the database's retry window — by default 24 to 27 hours. A retry after that runs as a new write.</p>
+<p>Receipts last for the database's retry window — by default 24 to 27 hours. A plain key may execute again after collection. A scoped ID from a retired epoch is refused with <code>epoch_retired</code>. If an earlier attempt may have committed, preserve its key and reconcile against an authorized business record.</p>
 
 <h2 id="optimistic-concurrency">Stale revisions</h2>
 

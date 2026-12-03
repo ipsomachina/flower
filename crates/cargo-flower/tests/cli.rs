@@ -13,6 +13,66 @@ use common::{Server as Booted, bin};
 // together on CI can exhaust the client's deployment timeout.
 static SERVER_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[test]
+fn reclaim_key_uses_requires_quiescence_and_preserves_other_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let objects = tmp.path().join("objects");
+    let keys = tmp.path().join("archive.keys");
+    let kek = tmp.path().join("archive.kek");
+    std::fs::write(&kek, [7; 32]).unwrap();
+    let key = flower_backup::object::BackupKey::open(&keys, [7; 32]).unwrap();
+    key.seal_current(b"test").unwrap();
+    assert_eq!(key.rotate().unwrap(), 2);
+    let pending = objects.join("flower-recovery-key-use/v1/pending");
+    let intent = |v: &str| {
+        let dir = pending.join(v);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("a".repeat(32));
+        std::fs::write(&marker, []).unwrap();
+        marker
+    };
+    let abandoned = intent("1");
+    let current = intent("2");
+    let command = || {
+        let mut cmd = Command::new(bin());
+        cmd.args(["recovery", "--backup-dir"])
+            .arg(&objects)
+            .arg("--keystore")
+            .arg(&keys)
+            .arg("--kek-file")
+            .arg(&kek)
+            .args([
+                "--generation",
+                &"a".repeat(32),
+                "reclaim-key-uses",
+                "--group",
+                "root",
+                "--version",
+                "1",
+            ]);
+        cmd
+    };
+    let refused = command().output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--writers-stopped"));
+    assert!(abandoned.exists());
+    for count in [1, 0] {
+        let result = command().arg("--writers-stopped").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({"group":"root", "version":1, "reclaimed_key_uses":count})
+        );
+        assert!(!abandoned.exists());
+        assert!(current.exists());
+    }
+}
+
 fn manifest_v1() -> serde_json::Value {
     serde_json::json!({
         "collections": [{
@@ -1220,6 +1280,57 @@ async fn serve_member(
     Booted::start(node_dir, &args, envs).await
 }
 
+#[tokio::test]
+async fn interrupted_in_place_restore_blocks_restart_and_bootstrap() {
+    let _serial = SERVER_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let node_dir = dir.path().join("node");
+    let mut server = serve_node(&node_dir, &[]).await;
+    server.child.kill().await.unwrap();
+
+    // Reproduce the persistent state immediately after parking the old log.
+    let group = node_dir.join("group.redb");
+    let raft = node_dir.join("raft.redb");
+    let old_group = std::fs::read(&group).unwrap();
+    for staging_name in [".flower-restore-pending", ".flower-restore-LegtX0"] {
+        let staging = node_dir.join(staging_name);
+        let parked = staging.join("previous-raft.redb");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::rename(&raft, &parked).unwrap();
+        for bootstrap in [true, false] {
+            let mut command = tokio::process::Command::new(bin());
+            command
+                .args(["serve", "--dir"])
+                .arg(&node_dir)
+                .args([
+                    "--id",
+                    "1",
+                    "--http",
+                    "127.0.0.1:0",
+                    "--raft",
+                    "127.0.0.1:0",
+                ])
+                .env("FLOWER_ADMIN_TOKEN", "secret")
+                .kill_on_drop(true);
+            if bootstrap {
+                command.args(["--bootstrap", "1"]);
+            }
+            let output = tokio::time::timeout(Duration::from_secs(8), command.output())
+                .await
+                .expect("server stayed up over the pre-restore group")
+                .unwrap();
+            assert!(!output.status.success());
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(message.contains("interrupted restore"), "{message}");
+            assert!(!raft.exists(), "startup created a fresh history");
+            assert!(parked.is_file());
+            assert_eq!(std::fs::read(&group).unwrap(), old_group);
+        }
+        std::fs::rename(&parked, &raft).unwrap();
+        std::fs::remove_dir(staging).unwrap();
+    }
+}
+
 /// A member without a wrapping key builds its guests with a crypto host
 /// all the same, over a locked catalog: it refuses a module whose key
 /// declarations conflict, as a member with the key does (so no member
@@ -1355,7 +1466,7 @@ async fn serve_backs_up_continuously_and_restores_by_index() {
 async fn serve_backs_up_continuously_to_s3_and_restores_by_index() {
     let _turn = SERVER_TEST.lock().await;
     let root = tempfile::tempdir().unwrap();
-    let endpoint = serve_s3(root.path()).await;
+    let endpoint = serve_s3(root.path(), Default::default()).await;
     let envs = [
         ("FLOWER_BACKUP_S3_ENDPOINT", endpoint.as_str()),
         ("FLOWER_BACKUP_S3_REGION", S3_REGION),
@@ -1377,9 +1488,141 @@ const S3_SECRET_KEY: &str = "testadmin-secret";
 const S3_BUCKET: &str = "flowertest";
 const S3_REGION: &str = "us-east-1";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanFault {
+    Reject,
+    LoseReply,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_plan_after_rejected_put() {
+    retry_plan_publication(PlanFault::Reject).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_plan_after_successful_put_with_lost_reply() {
+    retry_plan_publication(PlanFault::LoseReply).await;
+}
+
+async fn retry_plan_publication(fault: PlanFault) {
+    use serde_json::Value;
+    let _turn = SERVER_TEST.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let armed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let endpoint = serve_s3(root.path(), armed.clone()).await;
+    let envs = [
+        ("FLOWER_BACKUP_S3_ENDPOINT", endpoint.as_str()),
+        ("FLOWER_BACKUP_S3_REGION", S3_REGION),
+        ("FLOWER_BACKUP_S3_ACCESS_KEY_ID", S3_ACCESS_KEY),
+        ("FLOWER_BACKUP_S3_SECRET_ACCESS_KEY", S3_SECRET_KEY),
+    ];
+    let keystore = root.path().join("store.keys");
+    let kek = root.path().join("kek");
+    std::fs::write(&kek, [7; 32]).unwrap();
+    let url = format!("s3://{S3_BUCKET}");
+    let archive = [
+        "--backup-url",
+        &url,
+        "--keystore",
+        keystore.to_str().unwrap(),
+        "--kek-file",
+        kek.to_str().unwrap(),
+    ];
+    let mut serve = archive.to_vec();
+    serve.push("--multi-group-recovery");
+    let source = Booted::start(&root.path().join("source"), &serve, &envs).await;
+    let generation = "a".repeat(32);
+    let rec = |args: &[&str]| {
+        common::authenticated_command()
+            .arg("recovery")
+            .args(archive)
+            .args(["--generation", &generation])
+            .args(args)
+            .envs(envs)
+            .output()
+            .unwrap()
+    };
+    let success = |out: std::process::Output| -> Value {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let create = |name: &str| rec(&["create", "--endpoint", &source.endpoint, "--point", name]);
+    let original = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let output = create(&"1".repeat(32));
+            if output.status.success()
+                || !String::from_utf8_lossy(&output.stderr).contains("history not established")
+            {
+                break success(output);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let peers = root.path().join("peers.json");
+    std::fs::write(&peers, br#"{"1":"127.0.0.1:18001"}"#).unwrap();
+    let path = root.path().join("first.plan");
+    let plan = || {
+        rec(&[
+            "plan",
+            "--latest",
+            "--peers",
+            peers.to_str().unwrap(),
+            "--out",
+            path.to_str().unwrap(),
+        ])
+    };
+    let verify = || rec(&["verify", "--plan", path.to_str().unwrap()]);
+    *armed.lock().unwrap() = Some(fault);
+    let first = plan();
+    assert!(!first.status.success(), "expected an upload failure");
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("publication"),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    *armed.lock().unwrap() = None;
+    let bytes = std::fs::read(&path).unwrap();
+    let locator: Value = serde_json::from_slice(&bytes).unwrap();
+    let directory = root
+        .path()
+        .join(S3_BUCKET)
+        .join("flower-recovery/v1/plan")
+        .join(&generation);
+    let object = directory.join(locator["operation"].as_str().unwrap());
+    let committed = std::fs::read(&object).ok();
+    assert_eq!(committed.is_some(), fault == PlanFault::LoseReply);
+    assert_eq!(verify().status.success(), committed.is_some());
+    let newer = success(create(&"2".repeat(32)));
+    assert_ne!(original["token"], newer["token"]);
+    if committed.is_some() {
+        // Confirmation of the original PUT only needs a read.
+        *armed.lock().unwrap() = Some(PlanFault::Reject);
+    }
+    let retried = success(plan());
+    assert_eq!(retried["operation"], locator["operation"]);
+    assert_eq!(retried["resolved"]["token"], original["token"]);
+    assert_eq!(success(verify())["operation"], locator["operation"]);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let published = std::fs::read(&object).unwrap();
+    if let Some(first) = committed {
+        assert_eq!(published, first);
+    }
+    std::fs::write(&peers, br#"{"1":"127.0.0.1:19002"}"#).unwrap();
+    assert!(!plan().status.success());
+    assert_eq!(std::fs::read(&object).unwrap(), published);
+}
 /// Serve S3 in-process from a directory, with the bucket made; its
 /// endpoint URL. It serves until the test's runtime drops.
-async fn serve_s3(root: &std::path::Path) -> String {
+async fn serve_s3(
+    root: &std::path::Path,
+    plan_fault: std::sync::Arc<std::sync::Mutex<Option<PlanFault>>>,
+) -> String {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder as ConnBuilder;
     std::fs::create_dir_all(root.join(S3_BUCKET)).unwrap();
@@ -1394,8 +1637,46 @@ async fn serve_s3(root: &std::path::Path) -> String {
     tokio::spawn(async move {
         let http = ConnBuilder::new(TokioExecutor::new());
         while let Ok((socket, _)) = listener.accept().await {
+            let service = service.clone();
+            let fault = plan_fault.clone();
+            let intercept = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let action = if request.method() == hyper::Method::PUT
+                        && request.uri().path().contains("/flower-recovery/v1/plan/")
+                    {
+                        let mut armed = fault.lock().unwrap();
+                        let action = *armed;
+                        // Keep a transport retry from turning a lost acknowledgement into success.
+                        if action == Some(PlanFault::LoseReply) {
+                            *armed = Some(PlanFault::Reject);
+                        }
+                        action
+                    } else {
+                        None
+                    };
+                    let service = service.clone();
+                    async move {
+                        if action == Some(PlanFault::Reject) {
+                            return Ok(hyper::Response::builder()
+                                .status(403)
+                                .body(Default::default())
+                                .unwrap());
+                        }
+                        let response = hyper::service::Service::call(&service, request)
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        if action == Some(PlanFault::LoseReply) && response.status().is_success() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionAborted,
+                                "dropped successful plan upload response",
+                            ));
+                        }
+                        Ok(response)
+                    }
+                },
+            );
             let conn = http
-                .serve_connection(TokioIo::new(socket), service.clone())
+                .serve_connection(TokioIo::new(socket), intercept)
                 .into_owned();
             tokio::spawn(async move {
                 let _ = conn.await;

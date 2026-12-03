@@ -1,6 +1,8 @@
 //! A reusable loopback HTTP/1 + HTTP/2 probe server for custom transports.
 //! It deliberately never ends a streaming response until the caller drops it,
 //! detecting implementations that buffer streams or retain abandoned responses.
+pub mod tls;
+
 use crate::{Credentials, FlowerError, TIMEOUT_HEADER, Transport};
 use axum::{
     Json, Router,

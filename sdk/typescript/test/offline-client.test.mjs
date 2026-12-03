@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as settled } from "node:timers/promises";
+import { createClient } from "../dist/index.js";
+import { offlineStore } from "../dist/offline-store.js";
+
+const address = { endpoint: "https://flower.test", db: "db", module: "routes" };
+const view = { scope: { account: "local-alice" }, version: "1" };
+
+test("sign-out while obtaining the old scope cannot open it with the next account", async (t) => {
+  const claim = t.mock.method(offlineStore, "claim", async () => ({ generation: "old" }));
+  const send = t.mock.fn();
+  let bearer = "Alice";
+  const client = createClient({ ...address, credentials: () => bearer, fetch: send });
+  const sub = client.watchOffline(
+    "route",
+    {},
+    {
+      get scope() {
+        client.invalidateIdentity();
+        bearer = "Karim";
+        return { account: "Alice" };
+      },
+      version: "1",
+      onState: assert.fail,
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(sub.latest, undefined);
+  assert.equal(claim.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+});
+
+test("a view keeps the component's original cancellation signal through argument serialization", async (t) => {
+  const claim = t.mock.method(offlineStore, "claim", async () => ({ generation: "old" }));
+  const send = t.mock.fn(() => new Promise(() => {}));
+  const client = createClient({ ...address, fetch: send });
+  const states = [];
+  let component = new AbortController();
+  const args = {
+    toJSON() {
+      component.abort();
+      component = new AbortController();
+      return { id: "previous-route" };
+    },
+  };
+  const sub = client.watchOffline("route", args, {
+    ...view,
+    get signal() {
+      return component.signal;
+    },
+    onState: (state) => states.push(state),
+  });
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(claim.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(sub.latest, undefined);
+  assert.deepEqual(states, []);
+});
+
+test("cancellation during offline scope selection skips credential and argument hooks", async () => {
+  const component = new AbortController();
+  const client = createClient({ ...address, credentials: () => assert.fail("read credentials") });
+  const sub = client.watchOffline(
+    "route",
+    { toJSON: () => assert.fail("read arguments") },
+    {
+      get scope() {
+        component.abort();
+        return view.scope;
+      },
+      version: view.version,
+      signal: component.signal,
+      onState: assert.fail,
+    },
+  );
+  assert.equal(sub.latest, undefined);
+  sub.cancel();
+});
+
+test("raw numeric arguments select their exact wire view and credentials retain their precision", async (t) => {
+  const keys = [];
+  t.mock.method(offlineStore, "claim", async (_scope, key) => {
+    keys.push(key);
+    throw new Error("offline storage unavailable");
+  });
+  const requests = [];
+  let principal = "9007199254740992";
+  const client = createClient({
+    ...address,
+    credentials: () => ({ principal: JSON.rawJSON(principal) }),
+    fetch: async (url, init) => {
+      requests.push(init.body);
+      if (url.pathname.endsWith("/watch")) return new Promise(() => {});
+      return Response.json({ ok: true, value: null, revision: 1, position: 4 });
+    },
+  });
+  const previous = client.prepareMutation("write", {});
+  for (const id of ["9007199254740992", "9007199254740993"]) {
+    principal = id;
+    const sub = client.watchOffline("route", { id: JSON.rawJSON(id) }, { ...view, onState() {} });
+    await settled();
+    sub.cancel();
+    assert.equal(keys.at(-1), `numeric:["1","route",{"id":${id}}]`);
+    assert.ok(requests.at(-1)?.includes(`"args":{"id":${id}}`));
+    assert.ok(requests.at(-1)?.includes(`"credentials":{"principal":${id}}`));
+  }
+  assert.equal((await previous.send()).error.code, "client_identity_changed");
+  assert.equal(requests.length, 2);
+  const args = { id: JSON.rawJSON(principal) };
+  assert.equal((await client.query("route", args)).ok, true);
+  assert.equal((await client.mutate("write", args)).ok, true);
+  for (const body of requests.slice(2)) {
+    assert.ok(body.includes(`"args":{"id":${principal}}`));
+    assert.ok(body.includes(`"credentials":{"principal":${principal}}`));
+  }
+});
+
+test("a credential change while acquiring an offline view prevents the first request and restore", async (t) => {
+  const opening = Promise.withResolvers();
+  let bearer = "first";
+  const send = t.mock.fn();
+  const states = [];
+  t.mock.method(offlineStore, "claim", () => opening.promise);
+  t.mock.method(offlineStore, "read", async () => ({
+    snapshot: { id: 1n, history: null, value: ["old"], revision: 1n, reset: true },
+    confirmedAt: 123,
+  }));
+  t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
+    effect();
+    return true;
+  });
+  const client = createClient({ ...address, credentials: () => ({ bearer }), fetch: send });
+  const sub = client.watchOffline("route", {}, { ...view, onState: (state) => states.push(state) });
+  t.after(() => sub.cancel());
+  bearer = "next";
+  opening.resolve({ scope: "old", key: "key", generation: "one" });
+  await settled();
+  assert.equal(send.mock.callCount(), 0);
+  assert.deepEqual(states, [{ kind: "empty" }]);
+});
+
+test("a credential provider unavailable on reconnect clears the screen and preserves the saved view", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const entry = {
+    snapshot: { id: 1n, history: null, value: ["saved"], revision: 1n, reset: true },
+    confirmedAt: 123,
+  };
+  let saved = entry;
+  t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
+  t.mock.method(offlineStore, "read", async () => saved);
+  t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
+    effect();
+    return true;
+  });
+  for (const erase of ["invalidateView", "invalidateScope", "invalidateUnleased"]) {
+    t.mock.method(offlineStore, erase, async () => {
+      saved = undefined;
+      return true;
+    });
+  }
+  let available = true;
+  let stream;
+  const client = createClient({
+    ...address,
+    credentials() {
+      if (!available) throw new Error("private provider detail");
+      return { bearer: "user" };
+    },
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            stream = controller;
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  });
+  const errors = [];
+  const states = [];
+  const open = () =>
+    client.watchOffline(
+      "route",
+      {},
+      {
+        ...view,
+        onState: (state) => states.push(state),
+        onError: (error, retry) => errors.push({ error, retry }),
+      },
+    );
+  const first = open();
+  t.after(() => first.cancel());
+  await settled();
+  assert.equal(first.latest.kind, "cached");
+  available = false;
+  stream.close();
+  await settled();
+  t.mock.timers.tick(250);
+  await settled();
+  assert.deepEqual(states.at(-1), { kind: "empty" });
+  const terminal = errors.filter(({ retry }) => !retry);
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0].error.code, "client_credentials_unavailable");
+  assert.doesNotMatch(JSON.stringify(terminal), /private provider detail/);
+  assert.equal(saved, entry);
+  available = true;
+  const restored = open();
+  t.after(() => restored.cancel());
+  await settled();
+  assert.deepEqual(restored.latest, { kind: "cached", ...entry });
+});
+
+function mockViewErase(t) {
+  t.mock.method(offlineStore, "ifErasureCurrent", async (_fence, effect) => {
+    effect();
+    return true;
+  });
+  return t.mock.method(offlineStore, "invalidateView", async (_lease, beforeErase) => {
+    beforeErase(true);
+    return true;
+  });
+}
+
+test("HTTP denial fences a pending cache read before the error body arrives", async (t) => {
+  const disk = Promise.withResolvers();
+  const errors = [];
+  const states = [];
+  const lease = { scope: "old", key: "key", generation: "one" };
+  t.mock.method(offlineStore, "claim", async () => lease);
+  t.mock.method(offlineStore, "read", () => disk.promise);
+  t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
+    effect();
+    return true;
+  });
+  const erase = mockViewErase(t);
+  let body;
+  const client = createClient({
+    ...address,
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            body = controller;
+          },
+        }),
+        { status: 403 },
+      ),
+  });
+  const sub = client.watchOffline(
+    "route",
+    {},
+    {
+      ...view,
+      onState: (state) => states.push(state),
+      onError: (error, retry) => errors.push({ error, retry }),
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(erase.mock.callCount(), 1);
+  assert.equal(erase.mock.calls[0].arguments[0], lease);
+  disk.resolve({
+    snapshot: { id: 1n, history: null, value: ["old"], revision: 1n, reset: true },
+    confirmedAt: 123,
+  });
+  await settled();
+  assert.deepEqual(states, [{ kind: "empty" }]);
+  assert.equal(errors.length, 0);
+  body.enqueue(
+    new TextEncoder().encode('{"ok":false,"code":"forbidden","message":"route access revoked"}'),
+  );
+  body.close();
+  await settled();
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].error.status, 403);
+  assert.equal(errors[0].error.message, "route access revoked");
+  assert.equal(errors[0].retry, false);
+  assert.equal(erase.mock.callCount(), 1);
+  assert.deepEqual(states, [{ kind: "empty" }]);
+});
+
+test("an authorization hook's error code cannot revoke sibling views", async (t) => {
+  const viewErase = mockViewErase(t);
+  const scopeErase = t.mock.method(offlineStore, "invalidateScope", assert.fail);
+  t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
+  t.mock.method(offlineStore, "read", async () => undefined);
+  const client = createClient({
+    ...address,
+    fetch: async () =>
+      new Response(
+        'event: error\ndata: {"ok":false,"code":"watch_scope_changed","message":"access denied","problem":{"code":"watch_scope_changed","message":"access denied","status":403,"origin":"authorization","execution":"not_started","retryable":false}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  });
+  const errors = [];
+  const sub = client.watchOffline(
+    "route",
+    {},
+    {
+      ...view,
+      onState() {},
+      onError: (error) => errors.push(error),
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(errors[0]?.kind, "authorization");
+  assert.equal(viewErase.mock.callCount(), 1);
+  assert.equal(scopeErase.mock.callCount(), 0);
+});

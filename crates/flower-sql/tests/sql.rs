@@ -97,6 +97,41 @@ fn typed_parameters_logical_sort_and_total_limit() {
     );
 }
 
+#[test]
+fn json_equality_and_inequality_compare_nested_values() {
+    #[derive(FlowerType)]
+    struct Payload {
+        data: Value,
+    }
+    #[derive(FlowerType)]
+    struct Id {
+        id: String,
+    }
+    let payload = |n| {
+        let data = Value::Object([("values".into(), Value::Array(vec![Value::Number(n)]))].into());
+        Payload { data }.encode().unwrap()
+    };
+    let args = payload(0.0);
+    for (op, expected) in [("=", "same"), ("!=", "different")] {
+        let plan = Plan::bind(
+            &format!("SELECT _key AS id FROM items WHERE data {op} :data LIMIT 2"),
+            String::SCHEMA,
+            Payload::SCHEMA,
+            Payload::SCHEMA,
+            Id::SCHEMA,
+            budget(),
+            false,
+        )
+        .unwrap();
+        let mut eval = plan.evaluator(&args, 0).unwrap();
+        eval.push(Value::from("same"), payload(-0.0)).unwrap();
+        eval.push(Value::from("different"), payload(1.0)).unwrap();
+        let result = eval.finish().unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].as_object().unwrap()["id"], Value::from(expected));
+    }
+}
+
 #[derive(FlowerType)]
 struct Maybe {
     note: Omittable<Option<String>>,
