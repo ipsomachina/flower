@@ -23,12 +23,23 @@ fn definition_args(name: &str, kind: &str, args: Value) -> Value {
 
 fn manifest() -> Value {
     obj(vec![
-        ("collections", arr(vec![])),
+        (
+            "collections",
+            arr(vec![obj(vec![
+                ("name", s("parcels")),
+                ("key", fixtures::str_schema()),
+                ("value", fixtures::str_schema()),
+                ("indexes", arr(vec![])),
+                ("references", arr(vec![])),
+            ])]),
+        ),
         (
             "definitions",
             arr(vec![
                 definition("schedule", "mutation"),
                 definition("handle", "mutation"),
+                definition("update_parcel", "mutation"),
+                definition("edit", "query"),
                 definition("boom", "mutation"),
                 definition_args("strict", "mutation", obj(vec![("type", s("string"))])),
                 definition("read", "query"),
@@ -145,6 +156,16 @@ fn app_runtime() -> Box<dyn Runtime> {
                     raw_set(host, &arg_str("mark"), "fired")?;
                     Ok(s("handled"))
                 }
+                (CallKind::Mutation, "update_parcel") => hc(
+                    host,
+                    HostOp::Set,
+                    vec![s(""), s("parcels"), args.clone(), s("ready")],
+                ),
+                (CallKind::Query, "edit") => hc(
+                    host,
+                    HostOp::GetVersioned,
+                    vec![s(""), s("parcels"), args.clone()],
+                ),
                 (CallKind::Mutation, "boom") => Err(fail("BOOM", "handler failed")),
                 (CallKind::Mutation, "strict") => Ok(Value::Null),
                 (CallKind::Query, "read") => {
@@ -642,5 +663,37 @@ fn cancel_retry_purge() {
     assert!(engine.get_timer(b"db", "t2").unwrap().is_none());
     let stats = engine.timer_stats(b"db").unwrap();
     assert_eq!((stats.pending, stats.dead), (0, 0));
+    teardown(engine, path);
+}
+
+#[test]
+fn an_equal_value_written_by_a_timer_invalidates_an_open_edit() {
+    let (mut engine, path) = setup("guarded-fire", app_runtime());
+    engine
+        .invoke_mutation(
+            b"db",
+            "app",
+            "update_parcel",
+            &s("a"),
+            &MutationOptions::default(),
+        )
+        .unwrap();
+    let read = |engine: &Engine| {
+        engine
+            .invoke_query(b"db", "app", "edit", &s("a"), &CallOptions::default())
+            .unwrap()
+    };
+    let before = read(&engine);
+    engine
+        .schedule_timer(b"db", "refresh", "app", "update_parcel", &s("a"), 0, 2, 0)
+        .unwrap();
+    assert_eq!(before, read(&engine));
+    apply_fire(&mut engine, "refresh", 1);
+    let after = read(&engine);
+    let (Value::Object(before), Value::Object(after)) = (before, after) else {
+        panic!("expected versioned rows")
+    };
+    assert_eq!(before["value"], after["value"]);
+    assert_ne!(before["version"], after["version"]);
     teardown(engine, path);
 }

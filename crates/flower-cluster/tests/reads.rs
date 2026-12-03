@@ -127,7 +127,7 @@ impl RuntimeFactory for App {
 }
 
 fn key(name: &str) -> Value {
-    s(&format!("\"{name}\""))
+    s(name)
 }
 
 fn put_args(name: &str, title: &str) -> Value {

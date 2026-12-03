@@ -6,7 +6,7 @@ use alloc::{string::String, vec, vec::Vec};
 use core::marker::PhantomData;
 
 use crate::schema::Schema;
-use crate::{Component, FlowerType, HostOp, ReadCtx, Result, Value, fail};
+use crate::{Component, FlowerType, HostOp, MutationCtx, ReadCtx, Result, Value, fail};
 
 /// Maximum bytes in one request-time SQL statement.
 pub const MAX_SQL_BYTES: usize = 16_384;
@@ -57,9 +57,10 @@ impl TryFrom<Value> for SqlExplain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqlBudget {
     /// Maximum committed/staged rows (scan) or index entries (equality bucket),
-    /// including hidden rows. A point lookup observes at most one overlay row.
+    /// including hidden rows. Primary-key equality counts matching records
+    /// across all physical encodings of numeric zero.
     pub candidates: u32,
-    /// Maximum input plus projected/sort bytes retained by the evaluator.
+    /// Maximum bytes charged for input, cached parent lookups, projected rows and sort keys.
     pub bytes: u32,
     /// Maximum input-byte, expression and comparison work, sharing host fuel.
     pub work: u32,
@@ -105,7 +106,9 @@ pub struct SqlDef {
 /// Rust types; no macro relies on discovering declarations in another module.
 /// Use `Omittable<T>` for projected fields a policy can redact when returning
 /// rows from a typed callback; `typed::Field<T>` deliberately rejects encoding
-/// a redacted value.
+/// a redacted value. On the right of a LEFT JOIN, use `Option<T>` for an
+/// always-present field or key, and `Omittable<Option<T>>` for a field that
+/// a matched parent can omit. An unmatched row yields an explicit null.
 pub struct SqlQuery<P, R> {
     definition: SqlDef,
     marker: PhantomData<fn(P) -> R>,
@@ -115,7 +118,7 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     pub fn explain_typed(&self, ctx: &mut impl ReadCtx) -> Result<SqlExplain> {
         self.explain(ctx)?.try_into()
     }
-    /// Declare a plan. Its collection must be local to this application.
+    /// Declare a plan. Every source must be local to this application.
     pub const fn new(name: &'static str, statement: &'static str, budget: SqlBudget) -> Self {
         Self {
             definition: SqlDef {
@@ -130,22 +133,33 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
         }
     }
 
-    /// Reject deployment unless a primary-key lookup or a complete index
-    /// equality bucket can be proven. Candidate/byte/work ceilings still apply.
+    /// Require a primary-key lookup or equality on every field of an index
+    /// on the driving collection. Deployment rejects a plan whose only lookup
+    /// is on the joined collection. All execution budgets still apply.
     pub const fn require_index(mut self) -> Self {
         self.definition.allow_scan = false;
         self
     }
 
     /// Execute at the invocation's pinned snapshot, including staged writes.
-    /// Returns the complete limited result; this version has no continuation cursor.
+    /// Returns the complete limited result.
     pub fn run(&self, ctx: &mut impl ReadCtx, params: &P) -> Result<Vec<R>> {
+        self.rows(ctx, params, Value::Bool(false))
+    }
+
+    /// Opt in to server-bound pagination. Ordinary query invocations return the
+    /// usual bounded result. A paginated invocation must return these rows verbatim.
+    pub fn page(&self, ctx: &mut impl ReadCtx, params: &P) -> Result<Vec<R>> {
+        self.rows(ctx, params, Value::String(String::from("page")))
+    }
+
+    fn rows(&self, ctx: &mut impl ReadCtx, params: &P, mode: Value) -> Result<Vec<R>> {
         let value = ctx.host_op(
             HostOp::Sql,
             vec![
                 Value::String(String::from(self.definition.name)),
                 params.encode()?,
-                Value::Bool(false),
+                mode,
             ]
             .into(),
         )?;
@@ -177,9 +191,81 @@ impl<P: FlowerType, R: FlowerType> Component for SqlQuery<P, R> {
     }
 }
 
+/// Manifest declaration for an indexed write bound at deployment.
+#[derive(Clone, Copy, Debug)]
+pub struct SqlWriteDef {
+    pub name: &'static str,
+    pub statement: &'static str,
+    pub params: Schema,
+    pub budget: SqlBudget,
+    /// Maximum distinct, visible rows the statement may target.
+    pub targets: u32,
+}
+
+/// A named write over one local collection. Register it as an App component.
+pub struct SqlWrite<P> {
+    definition: SqlWriteDef,
+    marker: PhantomData<fn(P)>,
+}
+
+impl<P: FlowerType> SqlWrite<P> {
+    /// Require exact primary-key or complete index equality. Both physical
+    /// candidates and visible targets have independent, inclusive ceilings.
+    pub const fn new(
+        name: &'static str,
+        statement: &'static str,
+        budget: SqlBudget,
+        targets: u32,
+    ) -> Self {
+        Self {
+            definition: SqlWriteDef {
+                name,
+                statement,
+                params: P::SCHEMA,
+                budget,
+                targets,
+            },
+            marker: PhantomData,
+        }
+    }
+
+    /// Return the number of directly targeted rows, including unchanged assignments.
+    /// The count excludes cascades and hooks. A recoverable statement error
+    /// rolls back the batch and lets the caller continue its mutation. Fatal
+    /// failures and commit-time constraints can still abort the whole mutation.
+    pub fn run(&self, ctx: &mut MutationCtx<'_, '_>, params: &P) -> Result<u32> {
+        u32::decode(ctx.host_op(
+            HostOp::SqlWrite,
+            Value::Array(vec![
+                Value::from(self.definition.name),
+                params.encode()?,
+                Value::Bool(false),
+            ]),
+        )?)
+    }
+
+    /// Describe the bound plan without selecting or changing rows.
+    pub fn explain(&self, ctx: &mut impl ReadCtx) -> Result<Value> {
+        ctx.host_op(
+            HostOp::SqlWrite,
+            Value::Array(vec![
+                Value::from(self.definition.name),
+                Value::Null,
+                Value::Bool(true),
+            ]),
+        )
+    }
+}
+
+impl<P: FlowerType> Component for SqlWrite<P> {
+    fn sql_write(&self) -> Option<&SqlWriteDef> {
+        Some(&self.definition)
+    }
+}
+
 /// A request-time SQL capability, declared once in App. A module query chooses
 /// who may call it; the host fixes its source collections and resource ceilings.
-/// Statements use the same read-only dialect as named plans.
+/// Statements read one collection. Foreign-key joins require a named plan.
 #[derive(Clone, Copy, Debug)]
 pub struct SqlEndpoint {
     /// Module-local capability name, not an HTTP alias.

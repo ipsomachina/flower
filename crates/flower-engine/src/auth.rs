@@ -23,7 +23,7 @@
 //! while it holds, without running the hook (see [`crate::decisions`]).
 //!
 //! Credentials reach the hook only: never the business arguments, the
-//! retry fingerprint or any receipt. Unscoped idempotency receipts belong
+//! retry fingerprint or any receipt. Unscoped and f1 idempotency receipts belong
 //! to the stable part of the principal that produced them, subject and
 //! tenant ([`receipt_owner`]), so a key reused by another principal never
 //! replays its result.
@@ -41,7 +41,7 @@ use crate::host::{Env, Host};
 use crate::query_cache::CodeVersion;
 use crate::retry::HASH_LEN;
 use crate::runtime::CallKind;
-use crate::session::{CallerKind, Invocation};
+use crate::session::{CallerKind, Invocation, PageProof};
 use crate::storage::ReadTxn;
 use crate::storage::keys::push_sized;
 
@@ -86,6 +86,7 @@ impl Authorized {
 
 /// One call's authentication input.
 pub(crate) struct Presented<'a> {
+    pub numeric_inputs: &'a std::collections::BTreeMap<Vec<u8>, Arc<str>>,
     /// The caller-asserted principal.
     pub principal: Option<&'a Principal>,
     /// Opaque credentials for the hook.
@@ -139,8 +140,19 @@ pub(crate) fn authorize(
     args: &Value,
     presented: &Presented<'_>,
 ) -> HostResult<Authorized> {
-    decide(recall, read, env, db, module, name, args, presented, false)
-        .map(|(authorized, _)| authorized)
+    decide(
+        recall,
+        read,
+        env,
+        db,
+        module,
+        name,
+        args,
+        presented,
+        false,
+        PageProof::Ordinary,
+    )
+    .map(|(authorized, _)| authorized)
 }
 
 /// [`authorize`], also returning the certificate of what the decision
@@ -157,9 +169,11 @@ pub(crate) fn authorize_certified(
     name: &str,
     args: &Value,
     presented: &Presented<'_>,
+    proof: PageProof,
 ) -> HostResult<(Authorized, Certificate)> {
-    let (authorized, certificate) =
-        decide(recall, read, env, db, module, name, args, presented, true)?;
+    let (authorized, certificate) = decide(
+        recall, read, env, db, module, name, args, presented, true, proof,
+    )?;
     Ok((
         authorized,
         certificate.map(Arc::unwrap_or_clone).unwrap_or_default(),
@@ -178,8 +192,19 @@ fn decide(
     args: &Value,
     presented: &Presented<'_>,
     certify: bool,
+    proof: PageProof,
 ) -> HostResult<(Authorized, Option<Arc<Certificate>>)> {
     let defs = env.descriptors.get(module);
+    let check_precision = |authorized: &Authorized| -> HostResult<()> {
+        if let Some(raw) = presented.numeric_inputs.get(db)
+            && let Some(schema) = defs.and_then(|defs| defs.args_schema(authorized.definition()))
+        {
+            // Validate on the executing catalog even when authorization was
+            // recalled. Admission and a watch refresh can span redeployment.
+            flower_protocol::json::check_integer_args(raw.as_bytes(), *schema, "call arguments")?;
+        }
+        Ok(())
+    };
     let hooked = defs.is_some_and(|defs| defs.authorize);
     // Only a hook's decision is worth keeping, and only one made on a
     // state the change journal follows.
@@ -207,6 +232,7 @@ fn decide(
             &recall.standing(db, *revision, presented.timestamp_ms),
         )
     {
+        check_precision(&authorized)?;
         return Ok((authorized, Some(certificate)));
     }
     let definition = if presented.external {
@@ -229,6 +255,7 @@ fn decide(
             args,
             presented,
             certify || memo.is_some(),
+            proof,
         )?),
         // Unknown modules fail later, as unknown definitions do.
         _ => None,
@@ -246,6 +273,7 @@ fn decide(
         definition,
         principal,
     };
+    check_precision(&authorized)?;
     if let Some((recall, revision, call)) = memo
         && let Some(certificate) = &certificate
     {
@@ -285,6 +313,7 @@ fn run_hook(
     args: &Value,
     presented: &Presented<'_>,
     certify: bool,
+    proof: PageProof,
 ) -> HostResult<(Decided, Option<Certificate>)> {
     let mut request = std::collections::BTreeMap::new();
     request.insert(
@@ -310,6 +339,7 @@ fn run_hook(
         crate::engine::DEFAULT_FUEL,
     );
     session.budget.caller = presented.deadline;
+    session.page_proof = proof;
     session.enter_definer();
     // Caches the hook computes never persist: it is not a query of record.
     session.set_ephemeral(true);
@@ -333,6 +363,14 @@ fn run_hook(
             ),
         )
     })?;
+    // A real denial above must still retire a client's visible data. An
+    // otherwise granted decision needs a temporal proof before disclosure.
+    if proof == PageProof::Export && (session.time_polled() || session.read_volatile()) {
+        return Err(fail(
+            "page_unsupported",
+            "authorization has no stable export proof",
+        ));
+    }
     let certificate = if certify {
         // The decision's own expiry bounds it like a declared instant.
         if let Some(until) = decided.until {
@@ -418,7 +456,7 @@ fn decode_decision(decision: Value) -> HostResult<Decided> {
     })
 }
 
-/// The owner of an unscoped idempotency receipt: zeros for anonymous
+/// The stable owner used in idempotency fingerprints: zeros for anonymous
 /// callers (the fingerprint such receipts always carried), else SHA-256
 /// over the framed subject and tenant. Claims own nothing: they change as
 /// tokens refresh, and a refreshed token must still recover its result.

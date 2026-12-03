@@ -33,7 +33,7 @@ use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
 use crate::storage::{GroupStore, ReadTxn, Row, SnapshotTable, meta};
 
 /// Snapshot payload tag.
-const SNAPSHOT_TAG: u8 = 0x01;
+const SNAPSHOT_TAG: u8 = crate::storage::VALUE_FORMAT;
 /// Snapshot file framing tag.
 const FILE_TAG: u8 = 0x01;
 /// Default chunk payload length.
@@ -177,10 +177,9 @@ pub fn apply_snapshot(store: &GroupStore, meta: &SnapshotMeta, payload: &[u8]) -
             "snapshot header disagrees with its payload".to_string(),
         ));
     }
-    let read = store.begin_read()?;
-    let local_incarnation = read.meta_u64(&meta.db, meta::HISTORY_INCARNATION)?;
-    let local_applied = read.meta_u64(&meta.db, meta::APPLIED_LOG)?;
-    drop(read);
+    let write = store.begin_write()?;
+    let local_incarnation = write.meta_u64(&meta.db, meta::HISTORY_INCARNATION)?;
+    let local_applied = write.meta_u64(&meta.db, meta::APPLIED_LOG)?;
     // Within one incarnation a position names exactly one state, so
     // reinstalling the same position is a harmless no-op while older
     // positions never overwrite newer local state.
@@ -190,7 +189,6 @@ pub fn apply_snapshot(store: &GroupStore, meta: &SnapshotMeta, payload: &[u8]) -
             meta.applied_log, local_applied
         )));
     }
-    let write = store.begin_write()?;
     write.clear_database(&meta.db)?;
     for (table, rows) in &tables.tables {
         for (key, value) in rows {
@@ -199,6 +197,23 @@ pub fn apply_snapshot(store: &GroupStore, meta: &SnapshotMeta, payload: &[u8]) -
     }
     write.commit()?;
     Ok(())
+}
+
+/// Read a metadata row from a validated snapshot payload for one database.
+pub fn snapshot_meta_row(payload: &[u8], db: &[u8], name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let decoded = decode_snapshot_payload(payload)?;
+    if decoded.db != db {
+        return Err(Error::corrupt(
+            "snapshot database does not match".to_string(),
+        ));
+    }
+    let key = crate::storage::keys::encode_meta_key(db, name)?;
+    Ok(decoded
+        .tables
+        .into_iter()
+        .filter(|(table, _)| *table == SnapshotTable::Meta)
+        .flat_map(|(_, rows)| rows)
+        .find_map(|(k, v)| (k == key).then_some(v)))
 }
 
 /// A decoded snapshot payload: header values plus table rows.
@@ -210,33 +225,70 @@ struct DecodedSnapshot {
     tables: Vec<(SnapshotTable, Vec<Row>)>,
 }
 
+/// Archive readers support only explicit migrations. A future format must
+/// decide whether its decoder can still consume an older stored value.
+pub fn supports_value_format(source: u32) -> bool {
+    let local = u32::from(SNAPSHOT_TAG);
+    source == local || matches!((source, local), (7..=10, 11))
+}
+
+/// Check a database view's first byte before journaling a multi-view install.
+pub fn check_snapshot_format(tag: Option<u8>) -> Result<()> {
+    let found = tag.ok_or_else(|| Error::corrupt("missing snapshot value format"))?;
+    if !supports_value_format(u32::from(found)) {
+        return Err(Error::corrupt(format!(
+            "unsupported snapshot value format {found}, expected {SNAPSHOT_TAG}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate historical provenance before journaling a multi-database image.
+/// Only an ambiguous format 8 candidate needs its database metadata. Smaller
+/// historical views and all uniquely tagged formats keep the header-only check.
+pub fn check_snapshot_source(payload: &[u8]) -> Result<()> {
+    check_snapshot_format(payload.first().copied())?;
+    if payload[0] == 8 && (payload.len() as u64) >= crate::storage::codec::MIN_V7_MAX_FRAME {
+        decode_snapshot_payload(payload)?;
+    }
+    Ok(())
+}
+
 /// Decode a payload, verifying its header values against its `meta`
 /// rows so a truncated payload cannot install under a valid header.
 fn decode_snapshot_payload(payload: &[u8]) -> Result<DecodedSnapshot> {
     let mut reader = Reader::new(payload);
-    match reader.byte()? {
-        SNAPSHOT_TAG => {}
-        _ => return Err(Error::corrupt("unknown snapshot tag".to_string())),
-    }
+    let source = reader.byte()?;
+    check_snapshot_format(Some(source))?;
     let db = reader.sized()?;
     let revision = reader.u64()?;
     let applied_log = reader.u64()?;
     let incarnation = reader.u64()?;
     let count = reader.u32()? as usize;
     let mut tables = Vec::with_capacity(count.min(16));
+    let mut shared_rows = Vec::new();
     for _ in 0..count {
         let table = SnapshotTable::from_tag(reader.byte()?)?;
         let rows = reader.u32()? as usize;
         let mut pairs = Vec::with_capacity(rows.min(1024));
         for _ in 0..rows {
-            pairs.push((reader.sized()?, reader.sized()?));
+            let key = reader.sized()?;
+            let mut value = reader.sized()?;
+            if table == SnapshotTable::Records {
+                if source == 7 {
+                    crate::storage::codec::normalize_v7_record(&mut value)?;
+                } else if source == 8 && crate::storage::codec::could_be_v7_max(&value) {
+                    shared_rows.push((tables.len(), pairs.len()));
+                }
+            }
+            pairs.push((key, value));
         }
         tables.push((table, pairs));
     }
     if reader.pos() != payload.len() {
         return Err(Error::corrupt("trailing snapshot bytes".to_string()));
     }
-    let decoded = DecodedSnapshot {
+    let mut decoded = DecodedSnapshot {
         db,
         revision,
         applied_log,
@@ -245,6 +297,23 @@ fn decode_snapshot_payload(payload: &[u8]) -> Result<DecodedSnapshot> {
     };
     decoded.verify_scope()?;
     decoded.verify_header()?;
+    if !shared_rows.is_empty() {
+        let active = crate::storage::keys::encode_meta_key(&decoded.db, meta::ENTITY_SECRET)?;
+        let suspended =
+            crate::storage::keys::encode_meta_key(&decoded.db, crate::entity::RESTORING_KEY)?;
+        let activated = decoded
+            .tables
+            .iter()
+            .filter(|(table, _)| *table == SnapshotTable::Meta)
+            .flat_map(|(_, rows)| rows)
+            .any(|(key, value)| key == &active || (key == &suspended && !value.is_empty()));
+        for (table, row) in shared_rows {
+            let value = &mut decoded.tables[table].1[row].1;
+            if crate::storage::codec::shared_v8_is_plain(value, revision, activated)? {
+                crate::storage::codec::normalize_v7_record(value)?;
+            }
+        }
+    }
     Ok(decoded)
 }
 
@@ -333,6 +402,30 @@ mod tests {
         path.push(format!("flower-snapshot-{test}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn old_snapshot_value_format_cannot_replace_current_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("db")).unwrap();
+        let (meta, mut old) = encode_snapshot(&store, b"db").unwrap();
+        assert_eq!(old[0], crate::storage::VALUE_FORMAT);
+        old[0] = 6;
+        let local = store.begin_write().unwrap();
+        local.set_meta_u64(b"db", b"sentinel", 42).unwrap();
+        local.commit().unwrap();
+        let error = apply_snapshot(&store, &meta, &old).unwrap_err();
+        assert!(error.to_string().contains(&format!(
+            "unsupported snapshot value format 6, expected {SNAPSHOT_TAG}"
+        )));
+        assert_eq!(
+            store
+                .begin_read()
+                .unwrap()
+                .meta_u64(b"db", b"sentinel")
+                .unwrap(),
+            42
+        );
     }
 
     #[test]
@@ -456,9 +549,27 @@ mod tests {
         assert_eq!(meta.applied_log, 12);
         let write = store.begin_write().unwrap();
         write.set_meta_u64(b"db", meta::APPLIED_LOG, 20).unwrap();
-        write.commit().unwrap();
-        let error = apply_snapshot(&store, &meta, &payload).unwrap_err();
+        // A concurrent install must check the fence after acquiring the
+        // writer, including when it started while position 12 was visible.
+        let start = std::sync::Barrier::new(2);
+        let error = std::thread::scope(|workers| {
+            let install = workers.spawn(|| {
+                start.wait();
+                apply_snapshot(&store, &meta, &payload)
+            });
+            start.wait();
+            write.commit().unwrap();
+            install.join().unwrap().unwrap_err()
+        });
         assert!(error.to_string().contains("is behind local"), "{error}");
+        assert_eq!(
+            store
+                .begin_read()
+                .unwrap()
+                .meta_u64(b"db", meta::APPLIED_LOG)
+                .unwrap(),
+            20
+        );
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

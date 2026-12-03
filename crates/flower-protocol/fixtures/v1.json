@@ -50,6 +50,73 @@
     }
   },
   {
+    "name": "ordinary-mutation-refuses-entity-guard",
+    "kind": "mutation_request",
+    "valid": false,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      },
+      "expected_entity_version": "opaque"
+    }
+  },
+  {
+    "name": "conditional-mutation-requires-a-version",
+    "kind": "entity_mutation_request",
+    "valid": false,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      }
+    }
+  },
+  {
+    "name": "conditional-mutation-opaque-string",
+    "kind": "entity_mutation_request",
+    "valid": true,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      },
+      "expected_entity_version": "opaque-9007199254740993"
+    }
+  },
+  {
+    "name": "conditional-mutation-refuses-two-guards",
+    "kind": "entity_mutation_request",
+    "valid": false,
+    "payload": {
+      "db": "parcels",
+      "module": "m",
+      "name": "save",
+      "args": {
+        "parcel": "A"
+      },
+      "expected_entity_version": "opaque",
+      "expected_revision": 0
+    }
+  },
+  {
+    "name": "watch-request-snapshot-default",
+    "kind": "watch_request",
+    "valid": true,
+    "payload": {
+      "db": "db",
+      "module": "tasks",
+      "name": "list",
+      "args": {}
+    }
+  },
+  {
     "name": "watch-request-deltas",
     "kind": "watch_request",
     "valid": true,
@@ -62,6 +129,30 @@
     }
   },
   {
+    "name": "watch-request-strict-snapshots",
+    "kind": "watch_request",
+    "valid": true,
+    "payload": {
+      "db": "db",
+      "module": "tasks",
+      "name": "list",
+      "args": {},
+      "watch_envelope": 2
+    }
+  },
+  {
+    "name": "watch-request-malformed-envelope-version",
+    "kind": "watch_request",
+    "valid": false,
+    "payload": {
+      "db": "db",
+      "module": "tasks",
+      "name": "list",
+      "args": {},
+      "watch_envelope": "2"
+    }
+  },
+  {
     "name": "watch-request-malformed-deltas",
     "kind": "watch_request",
     "valid": false,
@@ -71,6 +162,56 @@
       "name": "list",
       "args": {},
       "deltas": "yes"
+    }
+  },
+  {
+    "name": "transaction-refuses-entity-guard",
+    "kind": "transaction_request",
+    "valid": false,
+    "payload": {
+      "steps": [
+        {
+          "db": "parcels",
+          "module": "m",
+          "method": "save"
+        }
+      ],
+      "expected_entity_version": "opaque"
+    }
+  },
+  {
+    "name": "transaction-step-refuses-database-guard",
+    "kind": "transaction_request",
+    "valid": false,
+    "payload": {
+      "steps": [
+        {
+          "db": "parcels",
+          "module": "m",
+          "method": "save",
+          "expected_revision": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "transaction-keeps-null-guards-and-extensions-compatible",
+    "kind": "transaction_request",
+    "valid": true,
+    "payload": {
+      "steps": [
+        {
+          "db": "parcels",
+          "module": "m",
+          "method": "save",
+          "expected_entity_version": null,
+          "extension": {
+            "x": 4
+          }
+        }
+      ],
+      "expected_revision": null,
+      "extension": "ok"
     }
   },
   {
@@ -145,6 +286,33 @@
       "revision": 7,
       "position": 12,
       "duplicate": true
+    }
+  },
+  {
+    "name": "recorded-mutation-refusal",
+    "kind": "mutation",
+    "valid": true,
+    "payload": {
+      "ok": false,
+      "code": "partition_moved",
+      "message": "case was already transferred",
+      "revision": 7,
+      "position": 12,
+      "duplicate": false,
+      "receipt_recorded": true
+    }
+  },
+  {
+    "name": "unproven-mutation-refusal",
+    "kind": "mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "epoch_retired",
+      "message": "cannot admit",
+      "revision": 7,
+      "position": 0,
+      "receipt_recorded": true
     }
   },
   {
@@ -364,12 +532,26 @@
     }
   },
   {
+    "name": "old-live-sync-requires-a-compatible-device",
+    "kind": "sync",
+    "since": 12,
+    "valid": false,
+    "payload": {
+      "version": 9,
+      "since": 12,
+      "entries": [],
+      "current": 15,
+      "snapshot": null,
+      "incarnation": 9
+    }
+  },
+  {
     "name": "empty-sync-coverage",
     "kind": "sync",
     "since": 12,
     "valid": true,
     "payload": {
-      "version": 1,
+      "version": 11,
       "since": 12,
       "entries": [],
       "current": 15,
@@ -383,7 +565,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 1,
+      "version": 11,
       "since": 11,
       "entries": [],
       "current": 15,
@@ -397,7 +579,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 1,
+      "version": 11,
       "since": 12,
       "entries": [
         {
@@ -424,6 +606,117 @@
         "read_tokens",
         "future_extension"
       ]
+    }
+  },
+  {
+    "name": "entity-fresh-success-needs-commit-position",
+    "kind": "entity_mutation",
+    "valid": false,
+    "payload": {
+      "ok": true,
+      "value": null,
+      "revision": 3,
+      "position": 0
+    }
+  },
+  {
+    "name": "entity-replayed-success-at-zero-position",
+    "kind": "entity_mutation",
+    "valid": true,
+    "payload": {
+      "ok": true,
+      "value": null,
+      "revision": 3,
+      "position": 0,
+      "duplicate": true
+    }
+  },
+  {
+    "name": "entity-replayed-business-refusal-needs-recorded-marker",
+    "kind": "entity_mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "DECLINED",
+      "message": "Refused",
+      "revision": 3,
+      "position": 6,
+      "duplicate": true
+    }
+  },
+  {
+    "name": "entity-replayed-recorded-business-refusal",
+    "kind": "entity_mutation",
+    "valid": true,
+    "payload": {
+      "ok": false,
+      "code": "DECLINED",
+      "message": "Refused",
+      "revision": 3,
+      "position": 6,
+      "duplicate": true,
+      "receipt_recorded": true
+    }
+  },
+  {
+    "name": "entity-recovered-conflict",
+    "kind": "entity_mutation",
+    "valid": true,
+    "payload": {
+      "ok": false,
+      "code": "stale_entity",
+      "message": "the edit is stale",
+      "duplicate": true,
+      "receipt_recorded": true,
+      "problem": {
+        "status": 422,
+        "code": "stale_entity",
+        "message": "the edit is stale",
+        "origin": "application",
+        "execution": "decided",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "name": "entity-duplicate-needs-receipt",
+    "kind": "entity_mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "stale_entity",
+      "message": "the edit is stale",
+      "duplicate": true,
+      "receipt_recorded": false,
+      "problem": {
+        "status": 422,
+        "code": "stale_entity",
+        "message": "the edit is stale",
+        "origin": "application",
+        "execution": "decided",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "name": "entity-conflict-has-no-ordering",
+    "kind": "entity_mutation",
+    "valid": false,
+    "payload": {
+      "ok": false,
+      "code": "stale_entity",
+      "message": "the edit is stale",
+      "duplicate": true,
+      "receipt_recorded": true,
+      "problem": {
+        "status": 422,
+        "code": "stale_entity",
+        "message": "the edit is stale",
+        "origin": "application",
+        "execution": "decided",
+        "retryable": false
+      },
+      "revision": 15
     }
   }
 ]

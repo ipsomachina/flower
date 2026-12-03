@@ -19,6 +19,8 @@ pub enum FlowerError {
     },
     /// A transport or peer cannot enforce a requested guarantee.
     Unsupported(String),
+    /// The request combined a database revision and an entity version.
+    IncompatiblePreconditions,
     /// Transport failure: connection, DNS, TLS or protocol.
     Transport(String),
     /// Attempt timeout elapsed.
@@ -33,10 +35,17 @@ pub enum FlowerError {
         revision: Option<u64>,
         /// Applied log position, when reported.
         position: Option<u64>,
+        /// The mutation response proves its own refusal was durably recorded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt_recorded: bool,
         /// Structured details, when the failure carries any (a declared
         /// error variant's payload).
         details: Option<serde_json::Value>,
     },
+    /// The authorized handler compared the submitted token with its own storage key.
+    EntityConflict { receipt_recorded: bool },
+    /// A later refusal cannot establish what happened to the earlier delivery.
+    UnconfirmedEntitySave,
     /// The server is not the leader.
     Forward {
         /// Known leader, if any.
@@ -90,6 +99,11 @@ impl std::fmt::Display for FlowerError {
             FlowerError::Transport(message) => write!(f, "transport: {message}"),
             FlowerError::Timeout => write!(f, "attempt timed out"),
             FlowerError::Business { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::IncompatiblePreconditions => {
+                write!(f, "database and entity preconditions cannot be combined")
+            }
+            Self::EntityConflict { .. } => write!(f, "entity version changed"),
+            Self::UnconfirmedEntitySave => write!(f, "original save outcome unavailable"),
             FlowerError::Forward { leader } => write!(f, "forward to leader: {leader:?}"),
             FlowerError::Auth(message) => write!(f, "auth: {message}"),
             FlowerError::Server { code, message } => write!(f, "server {code}: {message}"),
@@ -141,7 +155,11 @@ impl FlowerError {
             Self::RetryFailed { last, .. } => last.is_transient(),
             FlowerError::Transport(_) | FlowerError::Timeout | FlowerError::Forward { .. } => true,
             FlowerError::RetryExhausted(_) => true,
-            FlowerError::Business { code, .. } => CLEARING_REFUSALS.contains(&code.as_str()),
+            FlowerError::Business {
+                code,
+                receipt_recorded,
+                ..
+            } => !receipt_recorded && CLEARING_REFUSALS.contains(&code.as_str()),
             FlowerError::Server { code, .. } => matches!(
                 code.as_str(),
                 "status 429" | "status 502" | "status 503" | "status 504"
@@ -164,14 +182,20 @@ impl FlowerError {
         match self {
             Self::Http(problem) => problem.execution,
             Self::RetryFailed { execution, .. } => *execution,
+            Self::Business {
+                receipt_recorded: true,
+                ..
+            } => Execution::Decided,
             Self::Business { code, .. } if flower_protocol::unresolved_outcome(code) => {
                 Execution::Unknown
             }
             Self::Business { code, .. } if CLEARING_REFUSALS.contains(&code.as_str()) => {
                 Execution::NotStarted
             }
-            Self::Business { .. } => Execution::Decided,
-            Self::Auth(_) | Self::Unsupported(_) => Execution::NotStarted,
+            Self::EntityConflict { .. } | Self::Business { .. } => Execution::Decided,
+            Self::Auth(_) | Self::Unsupported(_) | Self::IncompatiblePreconditions => {
+                Execution::NotStarted
+            }
             _ => Execution::Unknown,
         }
     }
@@ -179,6 +203,9 @@ impl FlowerError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Business { code, .. } | Self::Server { code, .. } => Some(code),
+            Self::IncompatiblePreconditions => Some("incompatible_preconditions"),
+            Self::EntityConflict { .. } => Some("stale_entity"),
+            Self::UnconfirmedEntitySave => Some("outcome_unavailable"),
             Self::Http(problem) => Some(&problem.code),
             Self::RetryFailed { last, .. } => last.code(),
             _ => None,
@@ -221,6 +248,7 @@ mod tests {
             message: String::new(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: None,
         }
     }

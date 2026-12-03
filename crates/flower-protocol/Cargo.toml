@@ -9,9 +9,9 @@ homepage.workspace = true
 description = "Versioned Flower wire contracts, ordering tokens and value codecs"
 
 [dependencies]
-flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+flower-sdk = { version = "0.0.20261105", path = "../flower-sdk", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 base64 = "0.22"
 sha2 = "0.10"
 

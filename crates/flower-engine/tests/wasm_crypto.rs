@@ -3,12 +3,12 @@
 //! verifies session tokens only for the module that declares it.
 
 mod fixtures;
+#[path = "fixtures/wasm_guest.rs"]
+mod wasm_guest;
 
 use fixtures::s;
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use flower_crypto::catalog::apply_change;
 use flower_crypto::host::CryptoHost;
@@ -19,45 +19,9 @@ use flower_engine::storage::GroupStore;
 use flower_sdk::Value;
 use flower_sdk::crypto::hex_encode;
 
-fn cargo() -> String {
-    option_env!("CARGO")
-        .map(str::to_string)
-        .or_else(|| std::env::var("CARGO").ok())
-        .unwrap_or_else(|| "cargo".to_string())
-}
-
-/// Build the guest crate for `wasm32` in an isolated target dir, as
-/// `wasm_guest.rs` does.
-fn guest_wasm() -> Vec<u8> {
-    let root: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let target = root.join("target").join("wasm-guest");
-    let status = Command::new(cargo())
-        .args([
-            "build",
-            "--offline",
-            "--quiet",
-            "--target",
-            "wasm32-unknown-unknown",
-            "-p",
-            "flower-guest-crypto",
-        ])
-        .current_dir(&root)
-        .env("CARGO_TARGET_DIR", &target)
-        .status()
-        .unwrap();
-    assert!(status.success(), "guest build failed");
-    std::fs::read(
-        target
-            .join("wasm32-unknown-unknown")
-            .join("debug")
-            .join("flower_guest_crypto.wasm"),
-    )
-    .unwrap()
+fn guest_wasm() -> &'static [u8] {
+    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    WASM.get_or_init(|| wasm_guest::build("flower-guest-crypto"))
 }
 
 fn args(pairs: Vec<(&str, Value)>) -> Value {
@@ -124,7 +88,7 @@ fn real_guest_runs_nacl_jose_and_declared_catalog_keys() {
     // The guest's manifest carries its key declarations.
     let mut probe = WasmBackend::new().unwrap();
     probe.set_crypto(Arc::new(base.clone()));
-    probe.register("app", &wasm).unwrap();
+    probe.register("app", wasm).unwrap();
     let manifest = probe.manifest("app").unwrap();
     let Value::Object(map) = &manifest else {
         panic!("manifest is an object");
@@ -137,7 +101,7 @@ fn real_guest_runs_nacl_jose_and_declared_catalog_keys() {
     let mut path = std::env::temp_dir();
     path.push(format!("flower-wasm-guest-crypto-{}", std::process::id()));
     let scoped = base.for_module(b"db", "app", &manifest).unwrap();
-    let mut engine = engine_with(&path, &wasm, scoped);
+    let mut engine = engine_with(&path, wasm, scoped);
 
     for _ in 0..2 {
         assert_eq!(
@@ -237,7 +201,7 @@ fn real_guest_runs_nacl_jose_and_declared_catalog_keys() {
     drop(engine);
 
     // The same guest without its declarations resolves no catalog key.
-    let mut engine = engine_with(&path, &wasm, base);
+    let mut engine = engine_with(&path, wasm, base);
     let refused = engine
         .invoke_mutation(
             b"db",
@@ -267,7 +231,7 @@ fn catalog_key_results_never_answer_from_the_cache() {
     let base = CryptoHost::new().with_catalog(keys.clone());
     let mut probe = WasmBackend::new().unwrap();
     probe.set_crypto(Arc::new(base.clone()));
-    probe.register("app", &wasm).unwrap();
+    probe.register("app", wasm).unwrap();
     let manifest = probe.manifest("app").unwrap();
     let mut path = std::env::temp_dir();
     path.push(format!(
@@ -276,7 +240,7 @@ fn catalog_key_results_never_answer_from_the_cache() {
     ));
     let engine = engine_with(
         &path,
-        &wasm,
+        wasm,
         base.for_module(b"db", "app", &manifest).unwrap(),
     );
     let sign = || {

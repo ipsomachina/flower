@@ -510,9 +510,10 @@ impl HttpTransport {
     /// Send a request and convert the response.
     async fn convert(
         &self,
+        path: &str,
         response: Result<reqwest::Response, reqwest::Error>,
     ) -> Result<TransportResponse, FlowerError> {
-        self.convert_with_headers(response)
+        self.convert_with_headers(path, response)
             .await
             .map(|(response, _)| response)
     }
@@ -521,9 +522,10 @@ impl HttpTransport {
     /// headers.
     async fn convert_with_headers(
         &self,
+        path: &str,
         response: Result<reqwest::Response, reqwest::Error>,
     ) -> Result<(TransportResponse, Headers), FlowerError> {
-        let response = response.map_err(request_error)?;
+        let mut response = response.map_err(request_error)?;
         let status = response.status().as_u16();
         let retry_after_ms = retry_after(response.headers());
         let headers = response
@@ -536,11 +538,32 @@ impl HttpTransport {
                 Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
             })
             .collect();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| FlowerError::Transport(error.to_string()))?
-            .to_vec();
+        let body = if path == "/v1/page" {
+            let read = async {
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+                    if chunk.len() > flower_protocol::pagination::MAX_PAGE_BYTES - body.len() {
+                        return Err(FlowerError::Decode(
+                            "page response exceeds its byte limit".into(),
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(body)
+            };
+            // A broken detail body cannot turn an established denial into a retryable read.
+            match read.await {
+                Ok(body) => body,
+                Err(_) if matches!(status, 401 | 403) => Vec::new(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            response
+                .bytes()
+                .await
+                .map_err(|error| FlowerError::Transport(error.to_string()))?
+                .to_vec()
+        };
         Ok((
             TransportResponse {
                 status,
@@ -596,7 +619,7 @@ impl Transport for HttpTransport {
         credentials: Option<&Credentials>,
     ) -> Result<TransportResponse, FlowerError> {
         let request = self.post_request(path, body, credentials);
-        self.convert(request.send().await).await
+        self.convert(path, request.send().await).await
     }
 
     async fn post_with_headers(
@@ -610,7 +633,7 @@ impl Transport for HttpTransport {
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        self.convert_with_headers(request.send().await).await
+        self.convert_with_headers(path, request.send().await).await
     }
 
     async fn get(
@@ -619,7 +642,7 @@ impl Transport for HttpTransport {
         credentials: Option<&Credentials>,
     ) -> Result<TransportResponse, FlowerError> {
         let request = self.get_request(self.lanes.unary(), path, credentials);
-        self.convert(request.send().await).await
+        self.convert(path, request.send().await).await
     }
 
     async fn get_with_headers(
@@ -632,7 +655,7 @@ impl Transport for HttpTransport {
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        self.convert_with_headers(request.send().await).await
+        self.convert_with_headers(path, request.send().await).await
     }
 
     async fn post_stream(

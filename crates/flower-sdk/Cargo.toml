@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Guest runtime, codecs, descriptors and transactional components for Flower applications"
 
 [dependencies]
+serde = { version = "1", optional = true, default-features = false, features = ["alloc", "derive"] }
 # Build-time only: derive and attribute macros expand on the host and emit
 # no runtime code of their own, so the guest still links core plus alloc.
 flower-sdk-macros = { version = "0.0.20261105", path = "../flower-sdk-macros" }

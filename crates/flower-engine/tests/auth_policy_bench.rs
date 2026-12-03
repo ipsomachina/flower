@@ -169,7 +169,7 @@ fn scans(
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s(coll), s(&format!("\"r{row:06}\"")), value.clone()],
+                        vec![s(""), s(coll), s(&format!("r{row:06}")), value.clone()],
                     )?;
                 }
             }

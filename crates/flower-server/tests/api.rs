@@ -3,7 +3,7 @@
 
 mod fixtures;
 
-use fixtures::{hc, k, obj, read_dispatch, read_until_end, s};
+use fixtures::{hc, obj, read_dispatch, read_until_end, s};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -68,6 +68,9 @@ fn app_handler() -> Handler {
                             "this task is refused",
                             obj(vec![("key", s(&key))]),
                         ));
+                    }
+                    if row == obj(vec![("title", s("forward"))]) {
+                        return Err(fail("forward", "application decision"));
                     }
                     Ok(row)
                 }
@@ -224,14 +227,48 @@ async fn transaction_commits_two_databases() {
     deploy_db(&http, &served.base, "dba").await;
     deploy_db(&http, &served.base, "dbb").await;
 
+    // A caller cannot turn a guarded save into an unconditional transaction
+    // by putting the option on a participant or on the enclosing call.
+    let mut statement = serde_json::json!({"steps":[
+        {"db":"dba","module":"app","method":"put","args":{"key":"guard-test","title":"changed"}}
+    ]});
+    for field in ["expected_entity_version", "expected_revision"] {
+        let guard = if field == "expected_revision" {
+            serde_json::json!(0)
+        } else {
+            serde_json::json!("old-draft")
+        };
+        for step in [false, true] {
+            let at = if step {
+                &mut statement["steps"][0]
+            } else {
+                &mut statement
+            };
+            at[field] = guard.clone();
+            let refused = http
+                .post(format!("{}/v1/transaction", served.base))
+                .json(&statement)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 400);
+            let at = if step {
+                &mut statement["steps"][0]
+            } else {
+                &mut statement
+            };
+            at.as_object_mut().unwrap().remove(field);
+        }
+    }
+
     let response = http
         .post(format!("{}/v1/transaction", served.base))
         .json(&serde_json::json!({
             "steps": [
                 {"db": "dba", "module": "app", "method": "put",
-                 "args": {"key": k("a"), "title": "first"}},
+                 "args": {"key": "a", "title": "first"}},
                 {"db": "dbb", "module": "app", "method": "put",
-                 "args": {"key": k("b"), "title": "second"}},
+                 "args": {"key": "b", "title": "second"}},
             ],
             "idempotency_key": "txn-1",
         }))
@@ -255,7 +292,7 @@ async fn transaction_commits_two_databases() {
                 "db": db,
                 "module": "app",
                 "name": "get",
-                "args": {"key": k(key)},
+                "args": {"key": key},
             }))
             .send()
             .await
@@ -280,7 +317,7 @@ async fn transaction_aborts_without_committing() {
         .json(&serde_json::json!({
             "steps": [
                 {"db": "dba", "module": "app", "method": "put",
-                 "args": {"key": k("a"), "title": "first"}},
+                 "args": {"key": "a", "title": "first"}},
                 {"db": "dbb", "module": "app", "method": "put", "args": 7},
             ],
         }))
@@ -298,7 +335,7 @@ async fn transaction_aborts_without_committing() {
             "db": "dba",
             "module": "app",
             "name": "get",
-            "args": {"key": k("a")},
+            "args": {"key": "a"},
         }))
         .send()
         .await
@@ -321,7 +358,7 @@ async fn deploy_mutate_query_roundtrip() {
             "db": "db",
             "module": "app",
             "name": "put",
-            "args": {"key": k("a"), "title": "first"},
+            "args": {"key": "a", "title": "first"},
             "idempotency_key": "call-1",
         }))
         .send()
@@ -338,7 +375,7 @@ async fn deploy_mutate_query_roundtrip() {
             "db": "db",
             "module": "app",
             "name": "get",
-            "args": {"key": k("a")},
+            "args": {"key": "a"},
         }))
         .send()
         .await
@@ -378,7 +415,7 @@ async fn business_failure_shapes() {
             "db": "db",
             "module": "app",
             "name": "nope",
-            "args": {"key": k("a")},
+            "args": {"key": "a"},
         }))
         .send()
         .await
@@ -393,7 +430,7 @@ async fn business_failure_shapes() {
             "db": "db",
             "module": "app",
             "name": "nope",
-            "args": {"key": k("a")},
+            "args": {"key": "a"},
         }))
         .send()
         .await
@@ -438,7 +475,7 @@ async fn uninitialized_node_forwards() {
             "db": "db",
             "module": "app",
             "name": "get",
-            "args": {"key": k("a")},
+            "args": {"key": "a"},
         }))
         .send()
         .await
@@ -516,6 +553,98 @@ async fn queue_readiness_is_its_own_read() {
         .await
         .unwrap();
     assert_eq!(bad["ok"], false, "{bad}");
+}
+
+#[tokio::test]
+async fn queue_completion_validates_raw_integers_before_settling_or_claiming() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    for (module, result) in [("a", "number"), ("b", "int")] {
+        let manifest = serde_json::json!({
+            "collections": [], "definitions": [], "triggers": [],
+            "queues": [{"name": "exact", "result": {"type": result}}]
+        });
+        let deployed = http
+            .post(format!("{}/v1/deploy", served.base))
+            .json(&serde_json::json!({
+                "db": "db", "module": module, "wasm_b64": "e30=", "manifest": manifest
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deployed.status(), 200);
+        let deployed: serde_json::Value = deployed.json().await.unwrap();
+        assert_eq!(deployed["ok"], true, "{deployed}");
+    }
+    let now = test_now_ms();
+    let first = {
+        let engine = served.node.engine().lock().await;
+        engine
+            .enqueue(b"db", "exact", &s("first"), 0, 5, now)
+            .unwrap();
+        let mut first = engine.poll_queue(b"db", "exact", now, 1, 60_000).unwrap();
+        engine
+            .enqueue(b"db", "exact", &s("second"), 0, 5, now)
+            .unwrap();
+        first.pop().unwrap()
+    };
+    let report = |key: &str, token: &str, rest: &str| {
+        http.post(format!("{}/v1/queue/complete", served.base))
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"db":"db","queue":"exact","id":"{key}","token":"{token}",{rest}}}"#
+            ))
+    };
+    for fields in [
+        r#""result":1.9999999999999999999"#,
+        r#""result":1.9999999999999999999,"next":{"limit":1}"#,
+    ] {
+        let response = report(&first.id, &first.token, fields)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let outcome: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(outcome["code"], "SCHEMA_MISMATCH", "{outcome}");
+    }
+    let ok: serde_json::Value = report(
+        &first.id,
+        &first.token,
+        r#""result":1267650600228229401496703205376,"next":{"limit":1}"#,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    let item = &ok["items"][0];
+    assert_eq!(item["payload"], "second");
+    let removed: serde_json::Value = report(
+        item["id"].as_str().unwrap(),
+        item["token"].as_str().unwrap(),
+        r#""result":null"#,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(removed["ok"], true, "{removed}");
+    let engine = served.node.engine().lock().await;
+    let read = engine
+        .get_queue_item(b"db", "exact", &first.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.result, Some(Value::Number(2.0_f64.powi(100))));
+    assert!(
+        engine
+            .get_queue_item(b"db", "exact", item["id"].as_str().unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1017,6 +1146,42 @@ async fn membership_changes_and_validates() {
 }
 
 #[tokio::test]
+async fn distributed_capture_requires_explicit_activation_and_admin() {
+    let (_off_dir, off) = serve_node().await;
+    let (_on_dir, on) = serve_configured(|state| state.with_recovery_capture(true)).await;
+    for op in ["base", "probe", "archive"] {
+        let path = format!("/v1/admin/recovery/{op}");
+        assert_eq!(
+            admin_http()
+                .post(format!("{}{path}", off.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            reqwest::Client::new()
+                .post(format!("{}{path}", on.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(
+        admin_http()
+            .post(format!("{}/v1/admin/recovery/probe", on.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+}
+
+#[tokio::test]
 async fn backup_needs_a_driver_then_reports() {
     let (dir, served) = serve_node().await;
     let http = admin_http();
@@ -1117,13 +1282,13 @@ async fn watch_streams_snapshots() {
             "db": "db",
             "module": "app",
             "name": "put",
-            "args": {"key": k("a"), "title": "first"},
+            "args": {"key": "a", "title": "first"},
         }))
         .send()
         .await
         .unwrap();
 
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let mut response = http
         .post(format!("{}/v1/watch", served.base))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -1140,7 +1305,7 @@ async fn watch_streams_snapshots() {
             "db": "db",
             "module": "app",
             "name": "put",
-            "args": {"key": k("a"), "title": "second"},
+            "args": {"key": "a", "title": "second"},
         }))
         .send()
         .await
@@ -1158,7 +1323,7 @@ async fn put_task(http: &reqwest::Client, base: &str, key: &str, title: &str) {
             "db": "db",
             "module": "app",
             "name": "put",
-            "args": {"key": k(key), "title": title},
+            "args": {"key": key, "title": title},
         }))
         .send()
         .await
@@ -1173,7 +1338,7 @@ async fn a_watch_failing_before_its_first_snapshot_keeps_the_details() {
     deploy(&http, &served.base).await;
     put_task(&http, &served.base, "a", "refused").await;
     let body =
-        serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": k("a")}});
+        serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": "a"}});
     // The watch answers the failure the query does, details included.
     for path in ["/v1/query", "/v1/watch"] {
         let response = http
@@ -1187,7 +1352,7 @@ async fn a_watch_failing_before_its_first_snapshot_keeps_the_details() {
         assert_eq!(answer["code"], "TASK_REFUSED", "{path}: {answer}");
         assert_eq!(
             answer["details"],
-            serde_json::json!({"key": k("a")}),
+            serde_json::json!({"key": "a"}),
             "{path}: {answer}"
         );
     }
@@ -1201,7 +1366,9 @@ async fn a_watch_error_event_keeps_the_details() {
     put_task(&http, &served.base, "a", "first").await;
     let mut response = http
         .post(format!("{}/v1/watch", served.base))
-        .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": k("a")}}))
+        .json(
+            &serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": "a"}}),
+        )
         .send()
         .await
         .unwrap();
@@ -1221,11 +1388,39 @@ async fn a_watch_error_event_keeps_the_details() {
         .unwrap();
     let error: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(error["code"], "TASK_REFUSED", "{error}");
-    assert_eq!(
-        error["details"],
-        serde_json::json!({"key": k("a")}),
-        "{error}"
-    );
+    assert_eq!(error["details"], serde_json::json!({"key": "a"}), "{error}");
+}
+
+#[tokio::test]
+async fn a_watch_refresh_preserves_a_payload_free_application_forward() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+    let body =
+        serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": "a"}});
+    let mut watch = http
+        .post(format!("{}/v1/watch", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(read_dispatch(&mut watch).await.contains("event: snapshot"));
+
+    put_task(&http, &served.base, "a", "forward").await;
+    let event = read_dispatch(&mut watch).await;
+    assert!(event.contains("event: error"), "{event}");
+    let data = event
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let error: serde_json::Value = serde_json::from_str(data).unwrap();
+    let problem: flower_protocol::Problem =
+        serde_json::from_value(error["problem"].clone()).unwrap();
+    assert_eq!(problem.code, "forward");
+    assert_eq!(problem.status, 422);
+    assert_eq!(problem.origin, flower_protocol::Origin::Application);
+    assert_eq!(problem.execution, flower_protocol::Execution::Decided);
+    assert!(!problem.retryable);
 }
 
 #[tokio::test]
@@ -1233,7 +1428,7 @@ async fn watch_rejects_unknown_definitions() {
     let (_dir, served) = serve_node().await;
     let http = reqwest::Client::new();
     deploy(&http, &served.base).await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let response = http
         .post(format!("{}/v1/watch", served.base))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "nope", "args": args}))
@@ -1253,7 +1448,7 @@ async fn sync_status_and_metrics() {
             "db": "db",
             "module": "app",
             "name": "put",
-            "args": {"key": k("a"), "title": "first"},
+            "args": {"key": "a", "title": "first"},
         }))
         .send()
         .await
@@ -1266,6 +1461,7 @@ async fn sync_status_and_metrics() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let batch: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(batch["version"], flower_protocol::VALUE_FORMAT);
     assert!(batch["entries"].as_array().unwrap().len() >= 2);
     let current = batch["current"].as_u64().unwrap();
     assert!(current >= 1);
@@ -1425,7 +1621,7 @@ async fn callers_shorten_deadlines_but_never_buy_fuel() {
         "db": "db",
         "module": "app",
         "name": "put",
-        "args": {"key": k("a"), "title": "first"},
+        "args": {"key": "a", "title": "first"},
         "fuel": 0,
     });
     // Nobody states fuel: the member means nothing, from an anonymous
@@ -1453,7 +1649,7 @@ async fn callers_shorten_deadlines_but_never_buy_fuel() {
             "db": "db",
             "module": "app",
             "name": "get",
-            "args": {"key": k("a")},
+            "args": {"key": "a"},
         }))
         .send()
         .await
@@ -1503,7 +1699,7 @@ async fn watch_ends_with_an_error_when_refresh_fails() {
     let (_dir, served) = serve_node().await;
     let http = reqwest::Client::new();
     deploy(&http, &served.base).await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let mut response = http
         .post(format!("{}/v1/watch", served.base))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -1544,7 +1740,7 @@ async fn watch_keys_on_the_whole_principal() {
     let http = reqwest::Client::new();
     deploy(&http, &served.base).await;
     let hub = flower_server::watch::Hub::new(served.node.clone());
-    let args = obj(vec![("key", s(&k("a")))]);
+    let args = obj(vec![("key", s("a"))]);
     let mut streams = Vec::new();
     for tenant in ["acme", "globex"] {
         let options = flower_engine::engine::CallOptions {
@@ -1602,7 +1798,7 @@ async fn serve_until_drains_and_releases_the_node() {
     ));
     let http = reqwest::Client::new();
     deploy(&http, &base).await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let mut watch = http
         .post(format!("{base}/v1/watch"))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))

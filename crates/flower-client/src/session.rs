@@ -6,10 +6,10 @@ use std::{
 };
 
 type DatabaseState = Arc<tokio::sync::Mutex<Option<ReadToken>>>;
-pub(crate) async fn acquire<'a>(
-    state: &'a tokio::sync::Mutex<Option<ReadToken>>,
+pub(crate) async fn acquire<'a, T>(
+    state: &'a tokio::sync::Mutex<T>,
     options: &RequestOptions,
-) -> Result<tokio::sync::MutexGuard<'a, Option<ReadToken>>, FlowerError> {
+) -> Result<tokio::sync::MutexGuard<'a, T>, FlowerError> {
     let cancelled = async {
         match &options.cancel {
             Some(cancel) => cancel.cancelled().await,

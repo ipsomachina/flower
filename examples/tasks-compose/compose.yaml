@@ -1,0 +1,65 @@
+x-flower: &flower
+  image: ${FLOWER_IMAGE:-ghcr.io/ipsomachina/flower:@VERSION@}
+  platform: ${DOCKER_DEFAULT_PLATFORM:-}
+
+services:
+  flower:
+    <<: *flower
+    volumes:
+      - data:/data
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        cat /proc/sys/kernel/random/uuid > /data/.demo-token
+        export FLOWER_ADMIN_TOKEN="$$(cat /data/.demo-token)"
+        exec /usr/local/bin/flower serve --dir /data --id 1 --bootstrap 1 --http 0.0.0.0:8080
+    healthcheck:
+      # The release image includes Bash but no HTTP client.
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/8080
+          printf 'GET /health/ready HTTP/1.0\r\n\r\n' >&3
+          read -r proto code rest <&3
+          test "$$code" = 200
+      interval: 2s
+      timeout: 2s
+      retries: 45
+
+  deploy:
+    <<: *flower
+    depends_on:
+      flower:
+        condition: service_healthy
+    volumes:
+      - data:/server:ro
+      - sessions:/data
+      - ./tasks.wasm:/demo/tasks.wasm:ro
+      - ./routes.wasm:/demo/routes.wasm:ro
+      - ./provision.sh:/demo/provision.sh:ro
+    entrypoint: ["/bin/bash", "/demo/provision.sh"]
+
+  web:
+    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
+    platform: ${DOCKER_DEFAULT_PLATFORM:-}
+    depends_on:
+      deploy:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${FLOWER_DEMO_PORT:-8080}:8080"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./public:/srv:ro
+      - sessions:/demo-sessions:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export DEMO_DISPATCH_TOKEN="$$(cat /demo-sessions/dispatcher)"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+
+volumes:
+  data:
+  sessions:

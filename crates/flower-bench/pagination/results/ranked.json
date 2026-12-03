@@ -1,0 +1,918 @@
+{
+  "trials": [
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 8.739,
+            "p95": 55.929,
+            "p99": 56.151
+          },
+          "writesPerSecond": 63,
+          "serverCpuMs": 50,
+          "serverRssKiB": 131424,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 16.483,
+            "p95": 32.377,
+            "p99": 39.113
+          },
+          "writesPerSecond": 60,
+          "serverCpuMs": 40,
+          "serverRssKiB": 131584,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 16.76,
+            "p95": 42.494,
+            "p99": 47.181
+          },
+          "writesPerSecond": 165,
+          "serverCpuMs": 160,
+          "serverRssKiB": 132528,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.112,
+            "p95": 2.55,
+            "p99": 2.616
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 2.911,
+            "p95": 4.989,
+            "p99": 5.904
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.197,
+            "p95": 6.832,
+            "p99": 6.847
+          },
+          "writesPerSecond": 160,
+          "serverCpuMs": 20,
+          "serverRssKiB": 131120,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.423,
+            "p95": 10.859,
+            "p99": 11.236
+          },
+          "writesPerSecond": 149,
+          "serverCpuMs": 20,
+          "serverRssKiB": 131152,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 11.666,
+            "p95": 17.221,
+            "p99": 23.952
+          },
+          "writesPerSecond": 300,
+          "serverCpuMs": 90,
+          "serverRssKiB": 132112,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.136,
+            "p95": 2.849,
+            "p99": 3.079
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 8.147,
+            "p95": 9.741,
+            "p99": 10.293
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.901,
+            "p95": 10.795,
+            "p99": 11.841
+          },
+          "writesPerSecond": 123,
+          "serverCpuMs": 50,
+          "serverRssKiB": 134512,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 8.217,
+            "p95": 26.793,
+            "p99": 28.71
+          },
+          "writesPerSecond": 98,
+          "serverCpuMs": 40,
+          "serverRssKiB": 134592,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 11.689,
+            "p95": 33.618,
+            "p99": 67.283
+          },
+          "writesPerSecond": 238,
+          "serverCpuMs": 130,
+          "serverRssKiB": 135536,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.729,
+            "p95": 4.37,
+            "p99": 6.946
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 3.763,
+            "p95": 6.532,
+            "p99": 22.133
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 4.333,
+            "p95": 4.741,
+            "p99": 5.067
+          },
+          "writesPerSecond": 229,
+          "serverCpuMs": 30,
+          "serverRssKiB": 131824,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 4.78,
+            "p95": 5.9,
+            "p99": 6.171
+          },
+          "writesPerSecond": 206,
+          "serverCpuMs": 30,
+          "serverRssKiB": 131840,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 7.735,
+            "p95": 9.143,
+            "p99": 11.825
+          },
+          "writesPerSecond": 480,
+          "serverCpuMs": 100,
+          "serverRssKiB": 132848,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.908,
+            "p95": 2.955,
+            "p99": 3.002
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 8.44,
+            "p95": 13.073,
+            "p99": 16.703
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.114,
+            "p95": 8.815,
+            "p99": 9.134
+          },
+          "writesPerSecond": 135,
+          "serverCpuMs": 40,
+          "serverRssKiB": 131296,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.879,
+            "p95": 10.151,
+            "p99": 11.639
+          },
+          "writesPerSecond": 125,
+          "serverCpuMs": 50,
+          "serverRssKiB": 131312,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 11.099,
+            "p95": 24.445,
+            "p99": 49.254
+          },
+          "writesPerSecond": 283,
+          "serverCpuMs": 120,
+          "serverRssKiB": 132144,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.633,
+            "p95": 1.854,
+            "p99": 1.911
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 2.392,
+            "p95": 2.608,
+            "p99": 2.715
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.009,
+            "p95": 8.395,
+            "p99": 8.858
+          },
+          "writesPerSecond": 159,
+          "serverCpuMs": 30,
+          "serverRssKiB": 133200,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.041,
+            "p95": 7.432,
+            "p99": 7.656
+          },
+          "writesPerSecond": 162,
+          "serverCpuMs": 30,
+          "serverRssKiB": 133360,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 10.785,
+            "p95": 12.378,
+            "p99": 14.072
+          },
+          "writesPerSecond": 349,
+          "serverCpuMs": 100,
+          "serverRssKiB": 134576,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 3.032,
+            "p95": 3.925,
+            "p99": 6.84
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 8.414,
+            "p95": 13.3,
+            "p99": 16.171
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    }
+  ],
+  "concurrentBuildTrials": [
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 8.817,
+            "p95": 18.137,
+            "p99": 19.062
+          },
+          "writesPerSecond": 104,
+          "serverCpuMs": 30,
+          "serverRssKiB": 131824,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 9.529,
+            "p95": 17.388,
+            "p99": 18.012
+          },
+          "writesPerSecond": 99,
+          "serverCpuMs": 30,
+          "serverRssKiB": 131856,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 14.058,
+            "p95": 26.096,
+            "p99": 38.199
+          },
+          "writesPerSecond": 218,
+          "serverCpuMs": 90,
+          "serverRssKiB": 132736,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.628,
+            "p95": 2.086,
+            "p99": 2.1
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 3.479,
+            "p95": 3.79,
+            "p99": 4.092
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.966,
+            "p95": 10.016,
+            "p99": 12.217
+          },
+          "writesPerSecond": 123,
+          "serverCpuMs": 30,
+          "serverRssKiB": 132800,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.081,
+            "p95": 8.164,
+            "p99": 8.387
+          },
+          "writesPerSecond": 138,
+          "serverCpuMs": 40,
+          "serverRssKiB": 132960,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 11.509,
+            "p95": 16.418,
+            "p99": 21.406
+          },
+          "writesPerSecond": 314,
+          "serverCpuMs": 120,
+          "serverRssKiB": 134000,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.462,
+            "p95": 2.887,
+            "p99": 2.902
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 10.739,
+            "p95": 15.032,
+            "p99": 15.411
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 7.802,
+            "p95": 14.475,
+            "p99": 15.638
+          },
+          "writesPerSecond": 119,
+          "serverCpuMs": 40,
+          "serverRssKiB": 133104,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 11.386,
+            "p95": 15.92,
+            "p99": 20.997
+          },
+          "writesPerSecond": 81,
+          "serverCpuMs": 60,
+          "serverRssKiB": 133248,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 20.88,
+            "p95": 49.802,
+            "p99": 91.211
+          },
+          "writesPerSecond": 146,
+          "serverCpuMs": 140,
+          "serverRssKiB": 134336,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.383,
+            "p95": 3.089,
+            "p99": 3.103
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 4.139,
+            "p95": 5.413,
+            "p99": 6.241
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 11.333,
+            "p95": 32.396,
+            "p99": 52.16
+          },
+          "writesPerSecond": 68,
+          "serverCpuMs": 60,
+          "serverRssKiB": 135552,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 15.83,
+            "p95": 29.98,
+            "p99": 58.665
+          },
+          "writesPerSecond": 59,
+          "serverCpuMs": 50,
+          "serverRssKiB": 135584,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 26.082,
+            "p95": 39.572,
+            "p99": 72.17
+          },
+          "writesPerSecond": 132,
+          "serverCpuMs": 120,
+          "serverRssKiB": 136528,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.902,
+            "p95": 2.295,
+            "p99": 2.476
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 10.118,
+            "p95": 16.715,
+            "p99": 17.348
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    },
+    {
+      "node": "v26.8.1",
+      "platform": "darwin",
+      "arch": "arm64",
+      "repeats": 30,
+      "results": [
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 6.149,
+            "p95": 7.688,
+            "p99": 12.006
+          },
+          "writesPerSecond": 162,
+          "serverCpuMs": 20,
+          "serverRssKiB": 131760,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 11.95,
+            "p95": 14.92,
+            "p99": 16.217
+          },
+          "writesPerSecond": 94,
+          "serverCpuMs": 20,
+          "serverRssKiB": 131840,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 24.692,
+            "p95": 37.567,
+            "p99": 40.054
+          },
+          "writesPerSecond": 146,
+          "serverCpuMs": 100,
+          "serverRssKiB": 132608,
+          "seedAllocatedBytes": 4210688
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 1.912,
+            "p95": 2.236,
+            "p99": 2.262
+          },
+          "rowPayloadBytes": 10312
+        },
+        {
+          "variant": "ranked",
+          "size": 201,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 2.995,
+            "p95": 3.652,
+            "p99": 3.833
+          },
+          "rowPayloadBytes": 10318
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "payload",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 5.649,
+            "p95": 9.613,
+            "p99": 10.167
+          },
+          "writesPerSecond": 152,
+          "serverCpuMs": 30,
+          "serverRssKiB": 131424,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 1,
+          "samples": 30,
+          "writerMs": {
+            "p50": 5.993,
+            "p95": 10.685,
+            "p99": 12.232
+          },
+          "writesPerSecond": 146,
+          "serverCpuMs": 40,
+          "serverRssKiB": 131424,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "move",
+          "concurrency": 4,
+          "samples": 120,
+          "writerMs": {
+            "p50": 10.17,
+            "p95": 13.987,
+            "p99": 16.175
+          },
+          "writesPerSecond": 344,
+          "serverCpuMs": 100,
+          "serverRssKiB": 132240,
+          "seedAllocatedBytes": 7360512
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "hot",
+          "readMs": {
+            "p50": 2.207,
+            "p95": 2.991,
+            "p99": 3.064
+          },
+          "rowPayloadBytes": 106562
+        },
+        {
+          "variant": "ranked",
+          "size": 2000,
+          "workload": "ordinary_query",
+          "cache": "invalidated",
+          "readMs": {
+            "p50": 8.773,
+            "p95": 12.216,
+            "p99": 16.183
+          },
+          "rowPayloadBytes": 106568
+        }
+      ]
+    }
+  ]
+}

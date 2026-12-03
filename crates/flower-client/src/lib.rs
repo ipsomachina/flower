@@ -37,6 +37,7 @@ pub mod lease;
 pub mod membership;
 pub mod options;
 pub mod outbox;
+pub mod pagination;
 pub mod partitions;
 pub mod protocol;
 #[cfg(feature = "replica")]
@@ -61,13 +62,14 @@ pub use client::{
 pub use contract::CommandContract;
 pub use error::FlowerError;
 pub use flower_protocol::{
-    Execution, Incarnation, LogPosition, Origin, Problem, ReadToken, Revision,
+    EntityVersion, Execution, Incarnation, LogPosition, Origin, Problem, ReadToken, Revision,
+    Versioned,
 };
 pub use lease::{ClaimDecodeError, ClaimOutcome, QueueLease, SettlementError, TypedClaim};
 pub use options::{CommandOptions, QueryOptions};
 pub use outbox::{
     CommandHandle, CommandOutbox, CommandRecord, CommandStatus, CommandStore, FileCommandStore,
-    OutboxError, Resolution, StoreError,
+    LegacyJournalRecord, OutboxError, Resolution, StoreError,
 };
 #[cfg(feature = "replica")]
 pub use queue::{IntentHandle, IntentQueue, SubmitSummary};

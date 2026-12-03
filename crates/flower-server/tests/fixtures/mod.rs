@@ -28,10 +28,6 @@ pub fn obj(pairs: Vec<(&str, Value)>) -> Value {
     )
 }
 
-pub fn k(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 pub fn field(args: &Value, name: &str) -> Value {
     match args {
         Value::Object(map) => map.get(name).cloned().unwrap_or(Value::Null),

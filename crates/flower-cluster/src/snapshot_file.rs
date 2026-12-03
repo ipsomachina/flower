@@ -6,7 +6,7 @@
 //! A member builds an image straight into a file, one database view at
 //! a time, and a follower's InstallSnapshot segments spool into a file
 //! as they arrive; installing reads the file twice, once for the header
-//! and the database list (payloads skipped unparsed into memory), then
+//! and the database list (checking each view's tag without retaining its bytes), then
 //! once more handing each database view to the install as it decodes.
 //! So no image is ever whole in memory: one database's payload at a
 //! time is. The bytes are exactly a [`SyncSnapshotFile`]'s JSON, the
@@ -394,7 +394,7 @@ impl<W: Write> FileWriter<W> {
     }
 }
 
-/// An image's header and database list, read without its payloads.
+/// An image's header and database list, read without retaining its payloads.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct FileHeader {
     /// Wire version.
@@ -408,10 +408,44 @@ pub struct FileHeader {
     pub dbs: Vec<SyncDbMeta>,
 }
 
-/// A view's metadata; its payload is skipped as it parses.
+/// A view's metadata. Read its format tag before installation can journal
+/// the image or clear local databases. Shared historical format 8 may need
+/// the metadata of one database to disambiguate its rows.
 #[derive(serde::Deserialize)]
 struct ViewMeta {
     meta: SyncDbMeta,
+    #[serde(rename = "payload", deserialize_with = "check_view_format")]
+    _format: (),
+}
+
+fn check_view_format<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
+    struct Format;
+    impl<'de> Visitor<'de> for Format {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a tagged database snapshot")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut bytes: A) -> Result<(), A::Error> {
+            let tag = bytes.next_element()?;
+            flower_engine::snapshot::check_snapshot_format(tag).map_err(de::Error::custom)?;
+            if tag == Some(8) {
+                // Both historical branches used tag 8. Resolve any ambiguous
+                // physical rows before the image can be published or installed.
+                let mut payload = vec![8];
+                while let Some(byte) = bytes.next_element()? {
+                    payload.push(byte);
+                }
+                flower_engine::snapshot::check_snapshot_source(&payload)
+                    .map_err(de::Error::custom)?;
+            } else {
+                while bytes.next_element::<IgnoredAny>()?.is_some() {}
+            }
+            Ok(())
+        }
+    }
+    de.deserialize_seq(Format)
 }
 
 fn view_metas<'de, D: serde::Deserializer<'de>>(
@@ -583,7 +617,8 @@ mod tests {
 
     #[test]
     fn headers_skip_payloads_and_views_stream_in_order() {
-        let views = [view(b"a", vec![5; 1000]), view(b"b", vec![6; 10])];
+        let tag = flower_protocol::VALUE_FORMAT;
+        let views = [view(b"a", vec![tag; 1000]), view(b"b", vec![tag; 10])];
         let bytes = written(&views);
         let header = read_header(bytes.as_slice()).unwrap();
         let names: Vec<_> = header.dbs.iter().map(|meta| meta.db.clone()).collect();
@@ -607,7 +642,15 @@ mod tests {
 
     #[test]
     fn truncated_trailing_and_foreign_images_fail_the_header() {
-        let bytes = written(&[view(b"a", vec![1; 100])]);
+        let tag = flower_protocol::VALUE_FORMAT;
+        let mixed = written(&[view(b"a", vec![tag]), view(b"b", vec![6])]);
+        assert!(
+            read_header(mixed.as_slice())
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported snapshot value format 6")
+        );
+        let bytes = written(&[view(b"a", vec![tag; 100])]);
         assert!(read_header(&bytes[..bytes.len() - 1]).is_err());
         assert!(read_header([bytes.as_slice(), b"junk"].concat().as_slice()).is_err());
         let foreign =

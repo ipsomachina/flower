@@ -95,7 +95,7 @@ export function renderTiles(container, view) {
   tiles.push(tile('Fresh reads', rate(latest.reads), { trend: sparkline(trend.reads), detail: 'proven per second: lease, quorum or fence' }));
   tiles.push(tile('Query cache hits', percent(latest.hitRate), { trend: sparkline(trend.hitRate), detail: 'of lookups, last interval' }));
   if (activity) {
-    tiles.push(tile('Live watches', count(activity.watches.active), { detail: `${count(activity.watches.updates)} snapshots sent` }));
+    tiles.push(tile('Live watches', count(activity.watches.active), { detail: `${count(activity.watches.updates)} values sent` }));
     // Uptime is measured on the server's clock: client skew does not show.
     tiles.push(tile('Process up', duration(view.uptime), {
       detail: `${shortHex(activity.process_id, 8)} · ${restarts === 0 ? 'no restart seen' : `${restarts} restart${restarts === 1 ? '' : 's'} seen`}`,

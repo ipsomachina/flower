@@ -71,8 +71,8 @@ pub use ctx::{
 };
 pub use error::{Failure, Result, fail, fail_with};
 pub use remote::{MutationOp, QueryOp};
-pub use sql::{SqlBudget, SqlDef, SqlEndpoint, SqlExplain, SqlQuery};
-pub use typed::{BusinessError, FlowerType, Nullable, Omittable};
+pub use sql::{SqlBudget, SqlDef, SqlEndpoint, SqlExplain, SqlQuery, SqlWrite, SqlWriteDef};
+pub use typed::{BusinessError, EntityVersion, FlowerType, Nullable, Omittable, Versioned};
 pub use value::Value;
 
 // Derive and attribute macros. The `FlowerType` derive shares its name with

@@ -84,6 +84,11 @@ pub fn preview_intents(
     {
         let mut host = Host::new(read, &mut session, env);
         for intent in intents {
+            // The sync overlay cannot attest the server's entity history. Stop at
+            // this command and leave its dependants behind the same ordering fence.
+            if intent.expected_entity_version.is_some() {
+                break;
+            }
             let Some((module, name)) = split_alias(&intent.alias) else {
                 break;
             };
@@ -97,6 +102,20 @@ pub fn preview_intents(
                 Some(DefKind::Mutation) => CallKind::Mutation,
                 _ => break,
             };
+            if let Some(raw) = &intent.numeric_source
+                && let Some(schema) = host
+                    .descriptors
+                    .get(module)
+                    .and_then(|d| d.args_schema(name))
+                && flower_protocol::json::check_integer_args(
+                    raw.as_bytes(),
+                    *schema,
+                    "intent arguments",
+                )
+                .is_err()
+            {
+                break;
+            }
             host.session.push_savepoint();
             let outcome = host.invoke_nested(kind, module, name, &intent.args);
             match outcome {

@@ -30,8 +30,117 @@ pub use crate::ctx::{
     CallError, CallOutcome, DerivedCtx, MethodCtx, MutationCtx, QueryCtx, ReadCtx,
 };
 
+/// Opaque strong validator for one storage entity. Transport it unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize, serde::Serialize),
+    serde(transparent)
+)]
+pub struct EntityVersion(pub String);
+
+impl EntityVersion {
+    /// Whether this opaque token fits the public wire and journal representation.
+    pub fn is_valid(&self) -> bool {
+        !self.0.is_empty() && self.0.len() <= 256
+    }
+}
+
+impl FlowerType for EntityVersion {
+    const SCHEMA: Schema = String::SCHEMA;
+    fn encode(&self) -> Result<Value> {
+        self.0.encode()
+    }
+    fn decode(value: Value) -> Result<Self> {
+        String::decode(value).map(Self)
+    }
+}
+
+/// A visible row and the write version captured in its read snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Versioned<T> {
+    /// Value after collection access rules and field redaction.
+    pub value: T,
+    /// Supply this on the save for this edit.
+    pub version: EntityVersion,
+}
+
+impl<T: FlowerType> FlowerType for Versioned<T> {
+    const SCHEMA: Schema = v::object(&[
+        v::field("value", T::SCHEMA),
+        v::field("version", EntityVersion::SCHEMA),
+    ]);
+    fn encode(&self) -> Result<Value> {
+        Ok(Value::Object(
+            [
+                (String::from("value"), self.value.encode()?),
+                (String::from("version"), self.version.encode()?),
+            ]
+            .into(),
+        ))
+    }
+    fn decode(value: Value) -> Result<Self> {
+        let Value::Object(mut object) = value else {
+            return Err(fail(codes::TYPE_MISMATCH, "expected a versioned entity"));
+        };
+        let mut field = |key| {
+            object
+                .remove(key)
+                .ok_or_else(|| fail(codes::MISSING_FIELD, key))
+        };
+        Ok(Self {
+            value: T::decode(field("value")?)?,
+            version: EntityVersion::decode(field("version")?)?,
+        })
+    }
+}
+
 /// Largest magnitude exactly representable for integer duty: `2^53 - 1`.
 pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// Whether a valid decimal number token denotes exactly the integral binary64
+/// value it parsed to. Shared by schema-bound JSON and SQL literal binding.
+/// The exponent only moves the decimal point. No untrusted exponent can force
+/// us to materialize its zeros or allocate a big integer.
+#[doc(hidden)]
+pub fn exact_integer_token(text: &str, number: f64) -> bool {
+    if !number.is_finite() || number % 1.0 != 0.0 {
+        return false;
+    }
+    let unsigned = text.trim_start_matches(['-', '+']);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let digits = || mantissa.bytes().filter(|&b| b != b'.');
+    if number == 0.0 {
+        return digits().all(|b| b == b'0');
+    }
+    let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    });
+    let fractional = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len()) as i64;
+    let trailing = digits().rev().take_while(|&b| b == b'0').count() as i64;
+    if exponent < fractional - trailing {
+        return false;
+    }
+    if number.abs() <= MAX_SAFE_INTEGER as f64 {
+        return true;
+    }
+    // Outside the safe interval even a whole decimal token can round. Fixed
+    // precision prints the actual integer (at most 309 digits), unlike the
+    // shortest round-trip rendering. Compare significands without expansion.
+    let integer = alloc::format!("{:.0}", number.abs());
+    let significant = digits().skip_while(|&b| b == b'0');
+    let width = significant.clone().count() as i64;
+    width.saturating_add(exponent.saturating_sub(fractional)) == integer.len() as i64
+        && significant
+            .chain(core::iter::repeat(b'0'))
+            .zip(integer.bytes())
+            .all(|(a, b)| a == b)
+}
 
 /// Typed wire contract: schema, encoding and decoding.
 pub trait FlowerType: Sized + 'static {

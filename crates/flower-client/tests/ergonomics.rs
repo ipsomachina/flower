@@ -161,24 +161,50 @@ fn token() -> ReadToken {
 }
 #[tokio::test]
 async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
-    let mut reply = MockReply::ok(json!("value"));
-    reply.headers.push((
-        flower_protocol::TOKEN_HEADER.into(),
-        token().encode().unwrap(),
-    ));
-    let mock = MockTransport::scripted([reply, MockReply::ok(json!("value"))]);
+    let mut minimum = token();
+    minimum.position = LogPosition(19);
+    let bound = minimum.encode().unwrap();
+    let reply = |observed: &ReadToken| {
+        MockReply::ok(json!("value"))
+            .with_header(flower_protocol::TOKEN_HEADER, &observed.encode().unwrap())
+    };
+    let mut behind = minimum.clone();
+    behind.position = LogPosition(18);
+    let mut moved = minimum.clone();
+    moved.group = "west".into();
+    moved.incarnation = Incarnation(10);
+    moved.position = LogPosition(0);
+    let mock = MockTransport::scripted([
+        reply(&behind).with_header(flower_protocol::AT_LEAST_HEADER, &bound),
+        reply(&minimum),
+        reply(&minimum).with_header(flower_protocol::AT_LEAST_HEADER, &behind.encode().unwrap()),
+        reply(&moved).with_header(flower_protocol::AT_LEAST_HEADER, &bound),
+        MockReply::ok(json!("value")),
+    ]);
     let scope = mock.client().database("db").module("app");
     let args = Args { key: "a".into() };
-    let read = scope.query(&GET, &args).at_least(token()).await.unwrap();
-    assert_eq!(read.read_token, Some(token()));
-    assert!(
-        mock.requests()[0]
-            .header(flower_protocol::AT_LEAST_HEADER)
-            .is_some()
+    for _ in 0..3 {
+        assert!(
+            scope
+                .query(&GET, &args)
+                .at_least(minimum.clone())
+                .await
+                .is_err()
+        );
+    }
+    let read = scope
+        .query(&GET, &args)
+        .at_least(minimum.clone())
+        .await
+        .unwrap();
+    assert_eq!(read.read_token, Some(moved));
+    assert_eq!(
+        mock.requests()[0].header(flower_protocol::AT_LEAST_HEADER),
+        Some(bound.as_str())
     );
     let error = scope
         .query(&GET, &args)
-        .at_least(token())
+        .at_least(minimum)
         .await
         .unwrap_err();
     assert!(matches!(error.source(), FlowerError::Unsupported(_)));
@@ -186,8 +212,8 @@ async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
 
 #[tokio::test]
 async fn monotonic_watches_reset_when_history_changes_and_surface_terminal_errors() {
-    let first = "event: snapshot\ndata: {\"revision\":100,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":\"old\"}\n\n";
-    let second = "event: snapshot\ndata: {\"revision\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"10\"},\"value\":\"new\"}\n\nevent: error\ndata: {\"ok\":false,\"code\":\"denied\",\"message\":\"revoked\",\"problem\":{\"status\":403,\"code\":\"denied\",\"message\":\"revoked\",\"origin\":\"authorization\",\"execution\":\"not_started\",\"retryable\":false}}\n\n";
+    let first = "event: snapshot\ndata: {\"revision\":100,\"id\":100,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":\"old\"}\n\n";
+    let second = "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"10\"},\"value\":\"new\"}\n\nevent: error\ndata: {\"ok\":false,\"code\":\"denied\",\"message\":\"revoked\",\"problem\":{\"status\":403,\"code\":\"denied\",\"message\":\"revoked\",\"origin\":\"authorization\",\"execution\":\"not_started\",\"retryable\":false}}\n\n";
     let mock = MockTransport::scripted([MockReply::events(first), MockReply::events(second)]);
     let options = SubscribeOptions {
         monotonic: true,
@@ -340,8 +366,9 @@ async fn typed_lease_operations_keep_the_queue_and_secret_bound_to_the_claim() {
 
 #[tokio::test]
 async fn cancelling_a_watch_closes_its_stream_and_ends_after_one_error() {
-    let (reply, handle) =
-        MockReply::event_stream("event: snapshot\ndata: {\"revision\":1,\"value\":\"one\"}\n\n");
+    let (reply, handle) = MockReply::event_stream(
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":\"one\"}\n\n",
+    );
     let mock = MockTransport::scripted([reply]);
     let cancel = CancellationToken::new();
     let options = watch::WatchOptions {

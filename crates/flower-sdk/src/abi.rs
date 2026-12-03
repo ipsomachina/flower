@@ -1,7 +1,7 @@
 //! Guest ABI: invocation dispatch, envelopes, manifests and exports.
 //!
 //! Guests export `flower_alloc`, `flower_invoke`, `flower_manifest` and
-//! `flower_init` (see [`export!`]), and import `flower.host_call` plus
+//! `flower_init` (see [`export!`]), and import `flower.host_call_v2` plus
 //! `flower.crypto_call`. All buffers cross as packed `u64` (`ptr << 32 |
 //! len`); a zero return means the guest failed to respond (out of memory or
 //! an unencodable envelope), which the host treats as fatal for the
@@ -107,6 +107,12 @@ pub enum HostOp {
     Sql = 35,
     /// Bind and execute/explain request-time SQL through a declared endpoint.
     SqlDynamic = 36,
+    /// Execute or explain a named, deployment-bound SQL write.
+    SqlWrite = 0x57,
+    /// Read a visible row with its opaque write version.
+    GetVersioned = 0x58,
+    /// Bind the supplied precondition to this mutation's actual target key.
+    RequireEntityVersion = 0x59,
 }
 
 impl HostOp {
@@ -116,6 +122,9 @@ impl HostOp {
             1 => Some(HostOp::Get),
             35 => Some(HostOp::Sql),
             36 => Some(HostOp::SqlDynamic),
+            0x57 => Some(HostOp::SqlWrite),
+            0x58 => Some(HostOp::GetVersioned),
+            0x59 => Some(HostOp::RequireEntityVersion),
             2 => Some(HostOp::RawGet),
             3 => Some(HostOp::GetDerived),
             4 => Some(HostOp::Scan),
@@ -189,7 +198,7 @@ impl InvocationKind {
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "flower")]
 unsafe extern "C" {
-    #[link_name = "host_call"]
+    #[link_name = "host_call_v2"]
     fn host_call_import(op: u32, in_ptr: *const u8, in_len: u32) -> u64;
     #[link_name = "crypto_call"]
     fn crypto_call_import(op: u32, in_ptr: *const u8, in_len: u32) -> u64;
@@ -251,7 +260,7 @@ pub mod native {
     /// Which guest import a bridged call stands for.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Import {
-        /// `flower.host_call`.
+        /// `flower.host_call_v2`.
         Host,
         /// `flower.crypto_call`.
         Crypto,
@@ -1048,27 +1057,32 @@ pub(crate) fn manifest_value(app: &App) -> Result<Value> {
     map.insert(String::from("http"), Value::Array(http));
     map.insert(String::from("authorize"), Value::Bool(authorizes));
     let mut sql = Vec::new();
+    let sql_entry =
+        |name: &str, statement: &str, params: &Schema, budget: crate::SqlBudget| -> Result<_> {
+            Ok(BTreeMap::from([
+                (String::from("name"), Value::from(name)),
+                (String::from("statement"), Value::from(statement)),
+                (String::from("params"), schema_value(params, 0)?),
+                (
+                    String::from("candidates"),
+                    Value::Number(budget.candidates.into()),
+                ),
+                (String::from("bytes"), Value::Number(budget.bytes.into())),
+                (String::from("work"), Value::Number(budget.work.into())),
+            ]))
+        };
     for plan in all.iter().filter_map(|component| component.sql()) {
-        let mut entry = BTreeMap::new();
+        let mut entry = sql_entry(plan.name, plan.statement, &plan.params, plan.budget)?;
         if !plan.allow_scan {
             entry.insert(String::from("allow_scan"), Value::Bool(false));
         }
-        entry.insert(String::from("name"), Value::String(String::from(plan.name)));
-        entry.insert(
-            String::from("statement"),
-            Value::String(String::from(plan.statement)),
-        );
-        entry.insert(String::from("params"), schema_value(&plan.params, 0)?);
         entry.insert(String::from("row"), schema_value(&plan.row, 0)?);
-        entry.insert(
-            String::from("candidates"),
-            Value::Number(plan.budget.candidates.into()),
-        );
-        entry.insert(
-            String::from("bytes"),
-            Value::Number(plan.budget.bytes.into()),
-        );
-        entry.insert(String::from("work"), Value::Number(plan.budget.work.into()));
+        sql.push(Value::Object(entry));
+    }
+    for plan in all.iter().filter_map(|component| component.sql_write()) {
+        let mut entry = sql_entry(plan.name, plan.statement, &plan.params, plan.budget)?;
+        entry.insert(String::from("kind"), Value::from("write"));
+        entry.insert(String::from("targets"), Value::Number(plan.targets.into()));
         sql.push(Value::Object(entry));
     }
     if !sql.is_empty() {
@@ -1340,6 +1354,9 @@ fn collection_value(collection: &Collection) -> Result<Value> {
             Value::String(String::from(index.name)),
         );
         map.insert(String::from("fields"), Value::Array(fields));
+        if index.ranked {
+            map.insert(String::from("ranked"), Value::Bool(true));
+        }
         indexes.push(Value::Object(map));
     }
     let mut references = Vec::with_capacity(collection.references.len());
@@ -1704,6 +1721,8 @@ mod tests {
         }
         assert!(HostOp::from_u32(0).is_none());
         assert!(HostOp::from_u32(37).is_none());
+        assert_eq!(HostOp::SqlWrite as u32, 0x57);
+        assert_eq!(HostOp::from_u32(0x57), Some(HostOp::SqlWrite));
         assert_eq!(
             InvocationKind::from_u32(3),
             Some(InvocationKind::Transaction)

@@ -100,7 +100,8 @@
 
 <h2 id="sql">sql</h2>
 <p><code>SqlQuery&lt;P, R&gt;</code> is a registered, deployment-checked statement with typed parameters and rows. <code>SqlEndpoint</code> is a registered capability for request-time SQL over an explicit collection allowlist. Both use <code>SqlBudget::new(candidates, bytes, work)</code> (<code>scan</code> remains available), and offer <code>require_index</code>, <code>run</code>, <code>explain</code> and <code>explain_typed</code>. Endpoints additionally provide <code>run_as&lt;R&gt;</code> and accept any <code>FlowerType</code> parameter object. <code>SqlExplain</code> exposes common fields and retains the original response in <code>raw</code>.</p>
-<p>SQL executes with the enclosing invocation's snapshot, staged writes, authority and policies. Neither declaration creates an HTTP alias. Results have no continuation cursor. See <a href="../guides/sql.html">SQL queries</a> for supported syntax, limits and examples.</p>
+<p>Register <code>SqlWrite&lt;P&gt;</code> with <code>SqlWrite::new(name, statement, budget, max_targets)</code> for an indexed UPDATE or DELETE. Its <code>run</code> method takes a <code>MutationCtx</code> and returns <code>Result&lt;u32&gt;</code>, counting each directly matched row once. Its <code>explain</code> method accepts a read context and returns the plan as a <code>Value</code>.</p>
+<p>SQL plans use the enclosing invocation's snapshot, staged writes, authority and policies. The wrapping query or mutation controls HTTP exposure. See <a href="../guides/sql.html">Bounded SQL</a> for syntax, limits and examples.</p>
 <h2 id="features">features</h2>
 
 <table>

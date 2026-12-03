@@ -546,6 +546,7 @@ async fn the_leader_gives_unconfigured_databases_the_default_retention() {
         let engine = node.engine().lock().await;
         let write = engine.store().begin_write().unwrap();
         let receipt = Receipt {
+            entity_target: None,
             result: Some(flower_engine::retry::Outcome::Value(b"1".to_vec())),
             fingerprint: [0; 32],
             floor: 0,

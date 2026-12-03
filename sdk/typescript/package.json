@@ -1,0 +1,50 @@
+{
+  "name": "@flower-local/browser",
+  "version": "0.4.1",
+  "private": true,
+  "description": "Typed Flower queries, mutations, watches and offline storage for the browser",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./actions": {
+      "types": "./dist/actions.d.ts",
+      "import": "./dist/actions.js"
+    },
+    "./examples/entity-editor": {
+      "types": "./dist/entity-editor.d.ts",
+      "import": "./dist/entity-editor.js"
+    },
+    "./examples/mark-delivered": {
+      "types": "./dist/mark-delivered.d.ts",
+      "import": "./dist/mark-delivered.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', {recursive:true, force:true})\"",
+    "build": "node node_modules/typescript/bin/tsc -p tsconfig.json --removeComments && node node_modules/typescript/bin/tsc -p tsconfig.json --emitDeclarationOnly",
+    "check": "biome check . && node node_modules/typescript/bin/tsc -p tsconfig.test.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:pack": "node test/pack.mjs",
+    "test:integration": "bash integration/run.sh",
+    "test:browsers": "bash integration/run.sh --browsers",
+    "test:entity-editor": "bash integration/run.sh --test-entity",
+    "example:entity-editor": "bash integration/run.sh --entity-editor",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.8",
+    "playwright-core": "1.65.2",
+    "typescript": "5.9.3",
+    "typescript-minimum": "npm:typescript@5.4.2"
+  }
+}

@@ -24,7 +24,7 @@
 //! replays the first receipt, so concurrent duplicates never
 //! double-apply.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,9 @@ use crate::auth::{
 };
 use crate::certificate::{Anchor, Certificate, ChangeJournal, ChangeSet, KeySequence, Validity};
 use crate::decisions::{DecisionMemo, DecisionMemoStats};
-use crate::descriptors::{DefKind, ModuleDef, ReadConsistency, load_module};
+use crate::descriptors::{
+    DefKind, ModuleDef, ReadConsistency, load_deployment_module, load_module,
+};
 use crate::error::{Error, HostResult};
 use crate::history::{EmptyHistory, HistoryProvider};
 use crate::host::{Env, PermissivePolicy, Policy};
@@ -382,7 +384,7 @@ fn purge_records(write: &WriteTxn, db: &[u8], collection: u32) -> Result<(), Err
     let mut after = None;
     loop {
         let (_, resume) =
-            write.delete_record_prefix(db, collection, after.as_deref(), STAGING_PAGE)?;
+            write.purge_record_prefix(db, collection, after.as_deref(), STAGING_PAGE)?;
         match resume {
             None => return Ok(()),
             Some(cursor) => after = Some(cursor),
@@ -407,15 +409,25 @@ pub struct CallOptions {
     /// Credentials for the module's authorization hook: opaque to the
     /// engine, and never part of arguments, fingerprints or receipts.
     pub credentials: Option<Value>,
+    /// Original JSON for inputs where binary64 conversion may have changed an
+    /// integer. The executing snapshot supplies the argument schema. Each
+    /// database occurs at most once in a transaction.
+    pub numeric_inputs: BTreeMap<Vec<u8>, Arc<str>>,
     /// Whether the definition name is an external HTTP alias, resolved
     /// through the module's allowlist, rather than an internal name.
     pub external: bool,
 }
 
 impl CallOptions {
+    /// Additional input retained by admission until schema validation.
+    pub fn numeric_input_bytes(&self, db: &[u8]) -> usize {
+        self.numeric_inputs.get(db).map_or(0, |text| text.len())
+    }
+
     /// The authentication input these options present.
     fn presented(&self, timestamp_ms: u64) -> Presented<'_> {
         Presented {
+            numeric_inputs: &self.numeric_inputs,
             principal: self.principal.as_ref(),
             credentials: self.credentials.as_ref(),
             external: self.external,
@@ -449,6 +461,21 @@ pub struct MutationOptions {
     /// Revision the submission was written against: the commit or apply
     /// rejects when the database moved.
     pub expected_revision: Option<u64>,
+    /// Opaque validator consumed by the mutation at its own storage target.
+    pub expected_entity_version: Option<flower_protocol::EntityVersion>,
+}
+
+fn validate_preconditions(
+    revision: Option<u64>,
+    entity: Option<&flower_protocol::EntityVersion>,
+) -> HostResult<()> {
+    if revision.is_some() && entity.is_some() {
+        return Err(fail(
+            "incompatible_preconditions",
+            "choose one write precondition",
+        ));
+    }
+    Ok(())
 }
 
 /// A prepared patch ready to propose, or an admission short-circuit to
@@ -603,7 +630,9 @@ pub enum FirePrepare {
 /// the database now carries.
 #[derive(Clone, Debug)]
 pub struct ApplyOutcome {
-    /// The replicated value or business failure.
+    /// The replicated value or failure. A duplicate with
+    /// [`crate::entity::REPLAY_REQUIRED`] carries no original result;
+    /// resolve it through [`Engine::replay_entity_mutation`] before replying.
     pub result: Result<Value, Failure>,
     /// Database revision after the apply; for a duplicate whose receipt
     /// records it, the revision the original left.
@@ -611,10 +640,12 @@ pub struct ApplyOutcome {
     /// For a duplicate whose receipt records it, the log position the
     /// original committed at; `None` answers with this entry's.
     pub replayed_position: Option<u64>,
-    /// Whether a stored receipt answered: the original committed earlier and
-    /// nothing ran again. Receipts written before they recorded where they
-    /// committed answer as duplicates too, with no position.
+    /// Whether a durable receipt prevented re-execution. A conditional
+    /// duplicate requires fresh authorization to recover its decision.
+    /// Older unstamped receipts can also give no original position.
     pub duplicate: bool,
+    /// The entry installed a receipt for its returned outcome in this transaction.
+    pub receipt_recorded: bool,
 }
 
 /// A patch checked against local state and ready to commit: the
@@ -1406,6 +1437,24 @@ fn rederive(
     Standing::Stands(certificate)
 }
 
+/// A stored native transaction outcome, authorized on a committed read view.
+pub struct TransactionReceipt {
+    pub result: HostResult<Value>,
+    pub committed: Option<Committed>,
+    reply_revision: u64,
+}
+
+impl TransactionReceipt {
+    /// An older receipt has no log position. Report the database revision on
+    /// the same pinned view that supplied the authorized outcome in that case.
+    pub fn reply_coordinates(&self) -> (u64, u64) {
+        (
+            self.reply_revision,
+            self.committed.map_or(0, |c| c.position),
+        )
+    }
+}
+
 /// One pinned snapshot plus the catalog committed for it, for callers
 /// that decide access and evaluate against exactly the same state: a
 /// watch hub reauthorizes every subscriber and refreshes their shared
@@ -1424,6 +1473,18 @@ impl ReadView {
     pub fn revision(&self, db: &[u8]) -> HostResult<u64> {
         self.read
             .meta_u64(db, meta::REVISION)
+            .map_err(Failure::from)
+    }
+
+    /// Verify that this group serves the database on this exact snapshot.
+    pub fn serving(&self, db: &[u8]) -> HostResult<()> {
+        serving(&self.read, db)
+    }
+
+    /// The database's history incarnation on this same snapshot, zero until established.
+    pub fn incarnation(&self, db: &[u8]) -> HostResult<u64> {
+        self.read
+            .meta_u64(db, meta::HISTORY_INCARNATION)
             .map_err(Failure::from)
     }
 
@@ -1466,6 +1527,48 @@ impl ReadView {
         )
     }
 
+    /// Reauthorize a submitted retry step on a snapshot that serves its
+    /// database. A stale router cannot authorize against a frozen old owner.
+    pub fn authorize_transaction_step(
+        &self,
+        step: &MultiStep,
+        call: &CallOptions,
+    ) -> HostResult<Authorized> {
+        serving(&self.read, &step.db)?;
+        self.authorize(&step.db, &step.module, &step.method, &step.args, call)
+    }
+
+    /// Reauthorize and read a durable caller receipt stored with the first
+    /// database of a transaction that used to fit in one group. An absent
+    /// receipt needs no authorization because it exposes no outcome.
+    pub fn transaction_receipt(
+        &self,
+        first: &MultiStep,
+        key: &[u8],
+        call: &CallOptions,
+    ) -> HostResult<Option<TransactionReceipt>> {
+        let now = call.timestamp_ms.unwrap_or_else(now_ms);
+        let Some(receipt) = Engine::durable_receipt(&self.read, &first.db, key, now)? else {
+            return Ok(None);
+        };
+        let principal = self.authorize_transaction_step(first, call)?;
+        if receipt_owner(principal.principal())? != receipt.owner {
+            return Err(foreign_receipt());
+        }
+        if receipt.entity_target.is_some() {
+            return Err(guarded_receipt_unavailable());
+        }
+        let reply_revision = match receipt.committed {
+            Some(c) => c.revision,
+            None => self.revision(&first.db)?,
+        };
+        Ok(Some(TransactionReceipt {
+            result: receipt.result,
+            committed: receipt.committed,
+            reply_revision,
+        }))
+    }
+
     /// [`ReadView::authorize`], also returning the certificate of what
     /// the decision read (see [`crate::certificate`]): the module's
     /// authorization hook's reads, nothing for a module without one.
@@ -1487,6 +1590,69 @@ impl ReadView {
             name,
             args,
             &options.presented(timestamp),
+            crate::session::PageProof::Ordinary,
+        )
+    }
+
+    /// Re-evaluate a numbered or moving page's authorization, observing every
+    /// guest clock read, including reads inside a derived authorization input.
+    pub fn authorize_page_certified(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+    ) -> HostResult<(Authorized, Certificate)> {
+        self.authorize_page(
+            db,
+            module,
+            name,
+            args,
+            options,
+            crate::session::PageProof::Live,
+        )
+    }
+
+    /// Obtain the fresh, separately certified decision for an export page.
+    pub fn authorize_export_certified(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+    ) -> HostResult<(Authorized, Certificate)> {
+        self.authorize_page(
+            db,
+            module,
+            name,
+            args,
+            options,
+            crate::session::PageProof::Export,
+        )
+    }
+
+    fn authorize_page(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+        proof: crate::session::PageProof,
+    ) -> HostResult<(Authorized, Certificate)> {
+        let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
+        authorize_certified(
+            None,
+            &self.read,
+            &self.catalog.env(db),
+            db,
+            module,
+            name,
+            args,
+            &options.presented(timestamp),
+            proof,
         )
     }
 
@@ -1525,6 +1691,163 @@ impl ReadView {
         Ok((answer.into_value()?, certificate))
     }
 
+    /// Execute an explicitly pageable query on this pinned, authorized read.
+    /// The caller sets private navigation state; the guest still checks arguments
+    /// and identity and must return the actual SQL page unchanged.
+    pub fn sql_page(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> HostResult<(crate::pagination::SqlPage, Arc<Certificate>)> {
+        self.sql_page_checked(db, authorized, args, options, request)
+            .map_err(|error| match error {
+                crate::pagination::SqlPageError::Host(failure)
+                | crate::pagination::SqlPageError::Application(failure) => failure,
+            })
+    }
+
+    /// Keep a guest's application error distinct from a host refusal even when
+    /// both use the same code. Network cursors rely on this distinction.
+    pub fn sql_page_checked(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> std::result::Result<
+        (crate::pagination::SqlPage, Arc<Certificate>),
+        crate::pagination::SqlPageError,
+    > {
+        self.sql_page_with_proof(
+            db,
+            authorized,
+            args,
+            options,
+            request,
+            crate::session::PageProof::Live,
+        )
+    }
+
+    /// Read an export page with host-observed time and derived dependencies.
+    pub fn sql_export_page(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> std::result::Result<
+        (crate::pagination::SqlPage, Arc<Certificate>),
+        crate::pagination::SqlPageError,
+    > {
+        self.sql_page_with_proof(
+            db,
+            authorized,
+            args,
+            options,
+            request,
+            crate::session::PageProof::Export,
+        )
+    }
+
+    fn sql_page_with_proof(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+        proof: crate::session::PageProof,
+    ) -> std::result::Result<
+        (crate::pagination::SqlPage, Arc<Certificate>),
+        crate::pagination::SqlPageError,
+    > {
+        use crate::pagination::SqlPagePosition;
+        if !(1..=256).contains(&request.size)
+            || matches!(request.position, SqlPagePosition::Numbered(0))
+            || matches!(&request.position, SqlPagePosition::After{key:Some(key),..} if key.len()>crate::pagination::KEY_BYTES)
+        {
+            return Err(flower_sdk::fail(
+                flower_sdk::error::codes::INVALID_ARGUMENT,
+                "invalid SQL page request",
+            )
+            .into());
+        }
+        serving(&self.read, db)?;
+        let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
+        let mut session = begin_invocation(
+            self.catalog
+                .modules(db)
+                .descriptors
+                .get(authorized.module()),
+            authorized.definition(),
+            options.deadline,
+            |fuel| {
+                Invocation::new(
+                    authorized.module().to_string(),
+                    db.to_vec(),
+                    CallerKind::Query,
+                    authorized.principal().cloned(),
+                    None,
+                    timestamp,
+                    fuel,
+                )
+            },
+        );
+        session.page_request = Some(request);
+        session.page_proof = proof;
+        session.set_ephemeral(true);
+        let target = Target {
+            kind: CallKind::Query,
+            module: authorized.module(),
+            name: authorized.definition(),
+            args,
+        };
+        let result = lane::run_query_certified(
+            &self.shared.store,
+            &self.read,
+            &mut session,
+            &self.catalog.env(db),
+            target,
+            &|| self.shared.current(&self.catalog) && self.shared.keys.settled(self.mark.keys),
+        );
+        if proof == crate::session::PageProof::Export
+            && (session.time_polled() || session.read_volatile())
+        {
+            return Err(flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "query has no stable export proof",
+            )
+            .into());
+        }
+        let (value, cert) = result.map_err(|failure| match &session.page_result {
+            Some(Err(host)) if host == &failure => crate::pagination::SqlPageError::Host(failure),
+            _ => crate::pagination::SqlPageError::Application(failure),
+        })?;
+        let page = session.page_result.transpose()?.ok_or_else(|| {
+            flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "query did not run a pageable SQL plan",
+            )
+        })?;
+        // Compare the rendered result as well as length: a wrapper which filters,
+        // reorders, masks, or changes the sign of a Number cannot expose native rows.
+        if render(&value).map_err(Failure::from)?
+            != render(&Value::Array(page.rows.clone())).map_err(Failure::from)?
+        {
+            return Err(flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "pageable query changed its SQL result",
+            )
+            .into());
+        }
+        Ok((page, Arc::new(cert)))
+    }
+
     /// Where an evaluation of `db` on this view sits in the change
     /// journal, for [`EngineReader::unchanged`]; `None` when the
     /// journal cannot follow it (a chain broke since the snapshot).
@@ -1548,6 +1871,8 @@ impl ReadView {
 
 /// What a patch's stored receipt decides when the patch applies.
 enum Recorded {
+    /// A conditional result may only be read by admission under current credentials.
+    Reauthorize,
     /// The original's outcome, and where it committed when the receipt
     /// records it: a duplicate.
     Replay(HostResult<Value>, Option<Committed>),
@@ -1574,25 +1899,14 @@ impl StoredReceipt {
         if receipt.expired(now) {
             return Ok(StoredReceipt::Expired);
         }
-        let result = match receipt.result.as_ref() {
-            None => return Ok(StoredReceipt::Released),
-            Some(Outcome::Value(json)) => Ok(parse_value(json)?),
-            Some(Outcome::Failure(data)) => {
-                let mut failure = fail(data.code.clone(), data.message.clone());
-                failure.details = data.details.as_deref().map(parse_value).transpose()?;
-                Err(failure)
-            }
+        let Some(result) = receipt.decoded_outcome()? else {
+            return Ok(StoredReceipt::Released);
         };
         Ok(StoredReceipt::Replay(
             result,
             receipt.expires_at,
             receipt.committed,
         ))
-    }
-
-    /// Decode stored receipt bytes and read them at `now`.
-    fn decode(bytes: &[u8], now: u64) -> crate::error::Result<Self> {
-        Self::of(&Receipt::decode(bytes)?, now)
     }
 }
 
@@ -1926,7 +2240,7 @@ impl Engine {
         if module.is_empty() || module.contains('\0') || module.starts_with('$') {
             return Err(Error::Manifest("invalid module identity".to_string()).into());
         }
-        let target = load_module(manifest).map_err(Failure::from)?;
+        let target = load_deployment_module(manifest).map_err(Failure::from)?;
         Self::check_triggers(&target)?;
         crate::contracts::check_links(&self.modules(db).descriptors, module, &target)?;
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
@@ -2043,7 +2357,8 @@ impl Engine {
         {
             return Err(Error::corrupt("staged code is missing").into());
         }
-        let scanned = staged::drain_in(&write, db, &mut state, budget).map_err(Failure::from)?;
+        let scanned =
+            staged::drain_in(&write, db, &mut state, budget, false).map_err(Failure::from)?;
         put_staging(&write, db, module, Some(&state)).map_err(Failure::from)?;
         write.commit().map_err(Failure::from)?;
         Ok(StagingProgress {
@@ -2712,6 +3027,7 @@ impl Engine {
             retry: None,
             idempotency_key: None,
             expected_revision: None,
+            expected_entity_version: None,
         };
         let begun = self.begin_mutation(
             db,
@@ -2851,6 +3167,7 @@ impl Engine {
             receipts: Vec::new(),
             result: render(&Value::Null).map_err(Failure::from)?,
             expected_revision: Some(revision),
+            entity: Default::default(),
             base_revision: revision,
         };
         let bytes = encode_patch(&patch).map_err(Failure::from)?;
@@ -2953,30 +3270,34 @@ impl Engine {
             let Some(bytes) = write.get_receipt(db, identity).map_err(Failure::from)? else {
                 continue;
             };
-            match StoredReceipt::decode(&bytes, proposed_ms).map_err(Failure::from)? {
-                StoredReceipt::Expired => continue,
-                StoredReceipt::Released => {
-                    return Ok(Some(Recorded::Refused(reject(RejectReason::Released))));
-                }
-                StoredReceipt::Replay(result, _, committed) => {
-                    // Requests that both missed at prepare under one key
-                    // but differ never answer each other: two principals
-                    // racing on one idempotency key, or one scoped
-                    // identity reused for other content (a conflict, as
-                    // admission would have said).
-                    let stored = Receipt::decode(&bytes).map_err(Failure::from)?;
-                    let proposed = Receipt::decode(proposed).map_err(Failure::from)?;
-                    if stored.fingerprint != proposed.fingerprint {
-                        let refusal = if identity.starts_with(UNSCOPED_PREFIX) {
-                            foreign_receipt()
-                        } else {
-                            reject(RejectReason::Conflict)
-                        };
-                        return Ok(Some(Recorded::Refused(refusal)));
-                    }
-                    return Ok(Some(Recorded::Replay(result, committed)));
-                }
+            let stored = Receipt::decode(&bytes).map_err(Failure::from)?;
+            if stored.expired(proposed_ms) {
+                continue;
             }
+            if stored.result.is_none() {
+                return Ok(Some(Recorded::Refused(reject(RejectReason::Released))));
+            }
+            let proposed = Receipt::decode(proposed).map_err(Failure::from)?;
+            if stored.fingerprint != proposed.fingerprint {
+                let refusal = if identity.starts_with(UNSCOPED_PREFIX) {
+                    foreign_receipt()
+                } else {
+                    reject(RejectReason::Conflict)
+                };
+                return Ok(Some(Recorded::Refused(refusal)));
+            }
+            match (&stored.entity_target, &proposed.entity_target) {
+                // Method admission with credentials will check both the original request
+                // and the permissions on its stored target against a committed snapshot.
+                (Some(_), Some(_)) => return Ok(Some(Recorded::Reauthorize)),
+                (None, None) => {}
+                _ => return Ok(Some(Recorded::Refused(guarded_receipt_unavailable()))),
+            }
+            let result = stored
+                .decoded_outcome()
+                .map_err(Failure::from)?
+                .ok_or_else(|| Failure::from(Error::corrupt("missing receipt result")))?;
+            return Ok(Some(Recorded::Replay(result, stored.committed)));
         }
         Ok(None)
     }
@@ -3012,6 +3333,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // A prepared participant's read and write footprint must remain
@@ -3022,6 +3344,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Retention decides first, here as at preparation: a retired,
@@ -3036,6 +3359,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Duplicates replay before any other verdict: the key already
@@ -3048,35 +3372,66 @@ impl Engine {
                 .set_meta_u64(&patch.db, meta::APPLIED_LOG, position)
                 .map_err(Failure::from)?;
             return Ok(match recorded {
+                Recorded::Reauthorize => ApplyOutcome {
+                    result: Err(fail(
+                        crate::entity::REPLAY_REQUIRED,
+                        "reauthorize the conditional replay",
+                    )),
+                    revision: checked.revision,
+                    replayed_position: None,
+                    duplicate: true,
+                    receipt_recorded: false,
+                },
                 Recorded::Replay(result, committed) => ApplyOutcome {
                     result,
                     revision: committed.map_or(checked.revision, |committed| committed.revision),
                     replayed_position: committed.map(|committed| committed.position),
                     duplicate: true,
+                    receipt_recorded: false,
                 },
                 Recorded::Refused(failure) => ApplyOutcome {
                     result: Err(failure),
                     revision: checked.revision,
                     replayed_position: None,
                     duplicate: false,
+                    receipt_recorded: false,
                 },
             });
         }
-        if let Some(failure) = &checked.rejected {
+        // A caller can check several patches against the same snapshot. Both
+        // the database guard and row stamps use the state inside this write.
+        let current = write
+            .meta_u64(&patch.db, meta::REVISION)
+            .map_err(Failure::from)?;
+        if let Some(failure) = checked
+            .rejected
+            .clone()
+            .or_else(|| patch.revision_refusal(current))
+        {
             write
                 .set_meta_u64(&patch.db, meta::APPLIED_LOG, position)
                 .map_err(Failure::from)?;
             return Ok(ApplyOutcome {
-                result: Err(failure.clone()),
-                revision: checked.revision,
+                result: Err(failure),
+                revision: current,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
-        let revision = if patch.failed {
-            checked.revision
+        let conflict;
+        let patch = if let Some(guard) = &patch.entity.guard
+            && !guard.matches(write, &patch.db).map_err(Failure::from)?
+        {
+            conflict = patch.entity_conflict().map_err(Failure::from)?;
+            &conflict
         } else {
-            next_revision(checked.revision).map_err(Failure::from)?
+            patch
+        };
+        let revision = if patch.failed {
+            current
+        } else {
+            next_revision(current).map_err(Failure::from)?
         };
         let stamped = Self::stamped(write, patch, revision, position)?;
         // Retention's byte budget decides before anything is written: a
@@ -3092,10 +3447,11 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
-        let fresh = checked.revision == patch.base_revision;
-        apply_journal(write, patch, fresh).map_err(Failure::from)?;
+        let fresh = current == patch.base_revision;
+        apply_journal(write, patch, fresh, revision).map_err(Failure::from)?;
         if !patch.failed {
             write
                 .set_meta_u64(&patch.db, meta::REVISION, revision)
@@ -3129,6 +3485,7 @@ impl Engine {
             revision,
             replayed_position: None,
             duplicate: false,
+            receipt_recorded: !stamped.is_empty() && !write.is_scratch(),
         })
     }
 
@@ -3245,6 +3602,37 @@ impl Engine {
         receipt_owner(authorized.principal())
     }
 
+    /// Reauthorize a duplicate conditional command on committed state. This path
+    /// only reads its receipt. A missing decision cannot execute the mutation.
+    pub fn replay_entity_mutation(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &MutationOptions,
+    ) -> HostResult<(HostResult<Value>, Option<Committed>)> {
+        if options.expected_entity_version.is_none()
+            || (options.retry.is_none() && options.idempotency_key.is_none())
+        {
+            return Err(guarded_receipt_unavailable());
+        }
+        let dedup = self.dedup.read().unwrap_or_else(PoisonError::into_inner);
+        let on = PrepareOn {
+            catalog: &self.catalog,
+            dedup: &dedup,
+            read: self.shared.store.begin_read().map_err(Failure::from)?,
+            committed: None,
+            clock: None,
+            recall: None,
+        };
+        match begin_mutation_in(on, db, module, name, args, options, false)? {
+            BeginOutcome::Replayed(result, committed) => Ok((result, committed)),
+            BeginOutcome::Done(Err(failure)) => Err(failure),
+            _ => Err(guarded_receipt_unavailable()),
+        }
+    }
+
     /// Apply a committed patch atomically at one log position: check it
     /// against local state, then commit the journal, the revision bump
     /// and the applied-log advance in one transaction. Receipt expiry
@@ -3341,10 +3729,23 @@ impl Engine {
         // committed key answers its outcome, never a stale error.
         let settled = match Self::duplicate_multi_outcome(write, checked, proposed_ms)? {
             Some(((results, committed), duplicate)) => Some((results, committed, duplicate)),
-            None => checked
-                .rejected
-                .as_ref()
-                .map(|failure| (vec![Err(failure.clone())], None, false)),
+            None => {
+                let mut refusal = checked.rejected.clone();
+                // Recheck every participant before installing the first one.
+                // Multi-patches contain each database exactly once.
+                for entry in &checked.patches {
+                    if refusal.is_some() {
+                        break;
+                    }
+                    if entry.patch.expected_revision.is_some() {
+                        let current = write
+                            .meta_u64(&entry.patch.db, meta::REVISION)
+                            .map_err(Failure::from)?;
+                        refusal = entry.patch.revision_refusal(current);
+                    }
+                }
+                refusal.map(|failure| (vec![Err(failure)], None, false))
+            }
         };
         if let Some((results, committed, duplicate)) = settled {
             let mut revisions = Vec::with_capacity(checked.patches.len());
@@ -3426,6 +3827,12 @@ impl Engine {
             )?;
             match found {
                 None => continue,
+                Some(Recorded::Reauthorize) => {
+                    return Ok(Some((
+                        (vec![Err(guarded_receipt_unavailable())], None),
+                        false,
+                    )));
+                }
                 Some(Recorded::Refused(failure)) => {
                     return Ok(Some(((vec![Err(failure)], None), false)));
                 }
@@ -3528,6 +3935,132 @@ impl Engine {
         expected_revision: Option<u64>,
         bound: usize,
     ) -> HostResult<u64> {
+        self.enqueue_input(
+            db,
+            alias,
+            args,
+            None,
+            identity,
+            fingerprint,
+            expected_revision,
+            None,
+            IntentStatus::Queued,
+            bound,
+        )
+    }
+
+    /// Enqueue a prepared HTTP command, keeping the same admission inputs for
+    /// its offline preview, a retry, and the cloud's executing schema.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_prepared_intent(
+        &mut self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        raw: &str,
+        identity: &[u8],
+        expected_revision: Option<u64>,
+        bound: usize,
+    ) -> HostResult<u64> {
+        self.enqueue_command_intent(
+            db,
+            module,
+            name,
+            raw,
+            identity,
+            expected_revision,
+            None,
+            bound,
+        )
+    }
+
+    /// Enqueue the immutable command, preserving both guards across device restarts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_command_intent(
+        &mut self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        raw: &str,
+        identity: &[u8],
+        expected_revision: Option<u64>,
+        expected_entity_version: Option<&flower_protocol::EntityVersion>,
+        bound: usize,
+    ) -> HostResult<u64> {
+        self.enqueue_command_with_delivery(
+            db,
+            module,
+            name,
+            raw,
+            identity,
+            expected_revision,
+            expected_entity_version,
+            false,
+            bound,
+        )
+    }
+
+    /// Import a prepared command with its delivery provenance. A previously
+    /// submitted identity starts in recovery even if this journal is empty.
+    /// A matching queued row can acquire that same evidence. Terminal decisions survive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_command_with_delivery(
+        &mut self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        raw: &str,
+        identity: &[u8],
+        expected_revision: Option<u64>,
+        expected_entity_version: Option<&flower_protocol::EntityVersion>,
+        previously_submitted: bool,
+        bound: usize,
+    ) -> HostResult<u64> {
+        let (args, ambiguous) = flower_protocol::json::parse_args(raw.as_bytes())
+            .map_err(|why| fail(codes::INVALID_ARGUMENT, why))?;
+        validate_preconditions(expected_revision, expected_entity_version)?;
+        if expected_entity_version.is_some_and(|version| !version.is_valid()) {
+            return Err(fail(codes::INVALID_ARGUMENT, "invalid entity version"));
+        }
+        let fingerprint = crate::retention::request_fingerprint_with_entity(
+            module,
+            name,
+            &args,
+            expected_revision,
+            expected_entity_version,
+        )?;
+        self.enqueue_input(
+            db,
+            &format!("{module}/{name}"),
+            &args,
+            ambiguous.then_some(raw),
+            identity,
+            &fingerprint,
+            expected_revision,
+            expected_entity_version,
+            if previously_submitted {
+                IntentStatus::Submitted
+            } else {
+                IntentStatus::Queued
+            },
+            bound,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_input(
+        &mut self,
+        db: &[u8],
+        alias: &str,
+        args: &Value,
+        numeric_source: Option<&str>,
+        identity: &[u8],
+        fingerprint: &[u8; HASH_LEN],
+        expected_revision: Option<u64>,
+        expected_entity_version: Option<&flower_protocol::EntityVersion>,
+        status: IntentStatus,
+        bound: usize,
+    ) -> HostResult<u64> {
         let mut parts = alias.splitn(2, '/');
         match (parts.next(), parts.next()) {
             (Some(module), Some(name)) if !module.is_empty() && !name.is_empty() => {}
@@ -3541,37 +4074,50 @@ impl Engine {
         if identity.is_empty() {
             return Err(fail(codes::INVALID_VALUE, "intent identity is empty"));
         }
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        if let Some((collection, index)) = intent_ids(&read).map_err(Failure::from)?
-            && let Some(intent) =
-                Self::find_intent(&read, collection, index, identity).map_err(Failure::from)?
-        {
+        let staged = self.shared.store.begin_staged().map_err(Failure::from)?;
+        let write = staged.write();
+        let (collection, index) = match intent_ids(&staged.read())? {
+            Some(ids) => ids,
+            None => ensure_intent_log(write)?,
+        };
+        let existing = Self::find_intent(&staged.read(), collection, index, identity)?;
+        if let Some(mut intent) = existing {
             if intent.fingerprint != *fingerprint
                 || intent.db != db
                 || intent.alias != alias
+                || intent.expected_entity_version.as_ref() != expected_entity_version
                 || intent.expected_revision != expected_revision
-                || intent.args != *args
+                || intent.args.encode_binary()? != args.encode_binary()?
+                || match (intent.numeric_source.as_deref(), numeric_source) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => !flower_protocol::json::same_arguments(a, b)
+                        .map_err(|why| fail(codes::INVALID_VALUE, why))?,
+                    (Some(raw), None) | (None, Some(raw)) => {
+                        let typed = flower_protocol::json::argument_json(args, None)
+                            .map_err(|why| fail(codes::INVALID_VALUE, why))?;
+                        !flower_protocol::json::same_arguments(raw, typed.get())
+                            .map_err(|why| fail(codes::INVALID_VALUE, why))?
+                    }
+                }
             {
                 return Err(fail(
                     "identity_conflict",
                     "intent identity was reused for different work",
                 ));
             }
+            if status == IntentStatus::Submitted && intent.status == IntentStatus::Queued {
+                intent.status = status;
+                Self::store_intent(write, collection, &intent)?;
+                staged.commit().map_err(Failure::from)?;
+            }
             return Ok(intent.sequence);
         }
-        let (_, count) = intent_counters(&read).map_err(Failure::from)?;
+        let (last, count) = intent_counters(&staged.read()).map_err(Failure::from)?;
         check_bound(count, bound)?;
-        drop(read);
-        let write = self.shared.store.begin_write().map_err(Failure::from)?;
-        let (collection, index) = ensure_intent_log(&write).map_err(Failure::from)?;
-        let sequence = write
-            .meta_u64(INTENT_DB, seq_meta())
-            .map_err(Failure::from)?
+        let sequence = last
             .checked_add(1)
             .ok_or_else(|| Error::Exhausted("intent sequences".to_string()))?;
-        let count = write
-            .meta_u64(INTENT_DB, count_meta())
-            .map_err(Failure::from)?
+        let count = count
             .checked_add(1)
             .ok_or_else(|| Error::Exhausted("intent count".to_string()))?;
         let intent = Intent {
@@ -3579,21 +4125,16 @@ impl Engine {
             db: db.to_vec(),
             alias: alias.to_string(),
             args: args.clone(),
+            numeric_source: numeric_source.map(str::to_owned),
             identity: identity.to_vec(),
             fingerprint: *fingerprint,
             expected_revision,
-            status: IntentStatus::Queued,
+            expected_entity_version: expected_entity_version.cloned(),
+            status,
             enqueued_ms: now_ms(),
         };
         let key = sequence_key(sequence);
-        write
-            .put_record(
-                INTENT_DB,
-                collection,
-                &key,
-                &encode_intent(&intent).map_err(Failure::from)?,
-            )
-            .map_err(Failure::from)?;
+        Self::store_intent(write, collection, &intent)?;
         let component = crate::hex::encode(identity);
         write
             .put_index_entry(INTENT_DB, index, &[component.as_bytes()], &key)
@@ -3604,17 +4145,14 @@ impl Engine {
         write
             .set_meta_u64(INTENT_DB, count_meta(), count)
             .map_err(Failure::from)?;
-        write.commit().map_err(Failure::from)?;
+        staged.commit().map_err(Failure::from)?;
         Ok(sequence)
     }
 
     /// Read one intent by its stable identity.
     pub fn get_intent(&self, identity: &[u8]) -> HostResult<Option<Intent>> {
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let Some((collection, index)) = intent_ids(&read).map_err(Failure::from)? else {
-            return Ok(None);
-        };
-        Self::find_intent(&read, collection, index, identity).map_err(Failure::from)
+        Ok(Self::indexed_intent(&read, identity)?.map(|(_, _, intent)| intent))
     }
 
     /// List intents in sequence order, optionally for one database.
@@ -3639,51 +4177,28 @@ impl Engine {
     /// Move an intent through its lifecycle, rejecting unknown intents
     /// and illegal transitions loudly.
     pub fn mark_intent(&mut self, identity: &[u8], status: IntentStatus) -> HostResult<()> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let found = match intent_ids(&read).map_err(Failure::from)? {
-            None => None,
-            Some((collection, index)) => {
-                Self::find_intent(&read, collection, index, identity).map_err(Failure::from)?
-            }
-        };
-        drop(read);
-        let Some(mut intent) = found else {
+        let staged = self.shared.store.begin_staged().map_err(Failure::from)?;
+        let found = Self::indexed_intent(&staged.read(), identity)?;
+        let Some((collection, _, mut intent)) = found else {
             return Err(fail(codes::INVALID_VALUE, "unknown intent"));
         };
         if !intent.status.can_transition_to(&status) {
             return Err(fail(codes::INVALID_VALUE, "illegal intent transition"));
         }
         intent.status = status;
-        let write = self.shared.store.begin_write().map_err(Failure::from)?;
-        let (collection, _) = ensure_intent_log(&write).map_err(Failure::from)?;
-        let key = sequence_key(intent.sequence);
-        write
-            .put_record(
-                INTENT_DB,
-                collection,
-                &key,
-                &encode_intent(&intent).map_err(Failure::from)?,
-            )
-            .map_err(Failure::from)?;
-        write.commit().map_err(Failure::from)?;
+        Self::store_intent(staged.write(), collection, &intent)?;
+        staged.commit().map_err(Failure::from)?;
         Ok(())
     }
 
     /// Drop an intent from the queue, reporting whether it existed.
     pub fn drop_intent(&mut self, identity: &[u8]) -> HostResult<bool> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let found = match intent_ids(&read).map_err(Failure::from)? {
-            None => None,
-            Some((collection, index)) => {
-                Self::find_intent(&read, collection, index, identity).map_err(Failure::from)?
-            }
-        };
-        drop(read);
-        let Some(intent) = found else {
+        let staged = self.shared.store.begin_staged().map_err(Failure::from)?;
+        let found = Self::indexed_intent(&staged.read(), identity)?;
+        let Some((collection, index, intent)) = found else {
             return Ok(false);
         };
-        let write = self.shared.store.begin_write().map_err(Failure::from)?;
-        let (collection, index) = ensure_intent_log(&write).map_err(Failure::from)?;
+        let write = staged.write();
         let key = sequence_key(intent.sequence);
         write
             .delete_record(INTENT_DB, collection, &key)
@@ -3698,8 +4213,27 @@ impl Engine {
         write
             .set_meta_u64(INTENT_DB, count_meta(), count.saturating_sub(1))
             .map_err(Failure::from)?;
-        write.commit().map_err(Failure::from)?;
+        staged.commit().map_err(Failure::from)?;
         Ok(true)
+    }
+
+    fn store_intent(write: &WriteTxn, collection: u32, intent: &Intent) -> HostResult<()> {
+        write
+            .put_record(
+                INTENT_DB,
+                collection,
+                &sequence_key(intent.sequence),
+                &encode_intent(intent)?,
+            )
+            .map_err(Failure::from)
+    }
+
+    fn indexed_intent(read: &ReadTxn, identity: &[u8]) -> HostResult<Option<(u32, u32, Intent)>> {
+        let Some((collection, index)) = intent_ids(read)? else {
+            return Ok(None);
+        };
+        Ok(Self::find_intent(read, collection, index, identity)?
+            .map(|intent| (collection, index, intent)))
     }
 
     /// Look one intent up by identity through the identity index.
@@ -4135,6 +4669,7 @@ impl Engine {
                     fingerprint: owner,
                     floor,
                     expires_at,
+                    entity_target: None,
                     committed: None,
                 };
                 Some((
@@ -4160,7 +4695,7 @@ impl Engine {
                 "a multi-database transaction takes no retry identity",
             ));
         }
-        if options.expected_revision.is_some() {
+        if options.expected_revision.is_some() || options.expected_entity_version.is_some() {
             return Err(fail(
                 codes::INVALID_VALUE,
                 "a multi-database transaction guards each database automatically",
@@ -4179,13 +4714,11 @@ impl Engine {
         let revision = write
             .meta_u64(&patch.db, meta::REVISION)
             .map_err(Failure::from)?;
-        apply_journal(write, patch, revision == patch.base_revision).map_err(Failure::from)?;
+        let next = next_revision(revision).map_err(Failure::from)?;
+        apply_journal(write, patch, revision == patch.base_revision, next)
+            .map_err(Failure::from)?;
         write
-            .set_meta_u64(
-                &patch.db,
-                meta::REVISION,
-                next_revision(revision).map_err(Failure::from)?,
-            )
+            .set_meta_u64(&patch.db, meta::REVISION, next)
             .map_err(Failure::from)?;
         Ok(())
     }
@@ -4434,6 +4967,10 @@ fn begin_mutation_in(
     if let Some(committed) = &committed {
         serving(committed, db)?;
     }
+    validate_preconditions(
+        options.expected_revision,
+        options.expected_entity_version.as_ref(),
+    )?;
     if options.retry.is_some() && options.idempotency_key.is_some() {
         return Err(fail(
             codes::INVALID_VALUE,
@@ -4458,16 +4995,69 @@ fn begin_mutation_in(
             name,
             args,
             &options.call.presented(timestamp),
-        )?
+        )
+        .map_err(|failure| {
+            crate::entity::guest_failure(options.expected_entity_version.is_some(), failure)
+        })?
     };
     let principal = authorized.principal();
+    let request = match &options.expected_entity_version {
+        Some(version) if options.retry.is_some() || options.idempotency_key.is_some() => {
+            Some(crate::retention::request_fingerprint_with_entity(
+                module,
+                name,
+                args,
+                options.expected_revision,
+                Some(version),
+            )?)
+        }
+        _ => None,
+    };
+    if let (Some(fingerprint), Some(retry)) = (request, &options.retry)
+        && retry.fingerprint != fingerprint
+    {
+        return Err(fail(
+            "identity_conflict",
+            "retry identity has a different request fingerprint",
+        ));
+    }
+    let receipt_proof = request.map(crate::entity::outer_request_proof);
+    let reauthorize = |target: Option<&crate::retry::EntityTarget>| -> HostResult<()> {
+        let Some(target) = target else { return Ok(()) };
+        if Some(target.request) != receipt_proof {
+            return Err(guarded_receipt_unavailable());
+        }
+        let env = catalog.env(db);
+        env.policy
+            .allow_invoke(principal, module, authorized.definition())
+            .map_err(|failure| crate::entity::guest_failure(true, failure))?;
+        let mut session = begin_invocation(
+            catalog.modules(db).descriptors.get(module),
+            authorized.definition(),
+            options.call.deadline,
+            |fuel| {
+                Invocation::new(
+                    module.to_owned(),
+                    db.to_vec(),
+                    CallerKind::Mutation,
+                    principal.cloned(),
+                    None,
+                    timestamp,
+                    fuel,
+                )
+            },
+        );
+        crate::host::Host::new(&read, &mut session, &env)
+            .authorize_entity_replay(target)
+            .map_err(|error| crate::entity::guest_failure(true, error.failure))
+    };
     if let Some(key) = options.idempotency_key.as_ref() {
         let owner = receipt_owner(principal)?;
         if let Some(hit) = dedup_hit(dedup, &read, db, key, &owner, timestamp)? {
-            return Ok(hit.into_begin());
+            return hit.into_begin(reauthorize, options.expected_entity_version.is_some());
         }
         if let Some(hit) = Engine::durable_dedup_hit(&read, db, key, &owner, timestamp)? {
-            return Ok(hit.into_begin());
+            return hit.into_begin(reauthorize, options.expected_entity_version.is_some());
         }
     }
     let receipt = match options.retry.as_ref() {
@@ -4497,7 +5087,11 @@ fn begin_mutation_in(
             let owner = receipt_owner(principal)?;
             match Engine::admit(&read, db, retry, &owner, timestamp)? {
                 AdmitOutcome::Done(done) => return Ok(BeginOutcome::Done(done)),
-                AdmitOutcome::Replayed(done, committed) => {
+                AdmitOutcome::Replayed(done, committed, target) => {
+                    if request.is_some() && target.is_none() {
+                        return Err(guarded_receipt_unavailable());
+                    }
+                    reauthorize(target.as_deref())?;
                     return Ok(BeginOutcome::Replayed(done, committed));
                 }
                 AdmitOutcome::Execute(spec) => Some(spec),
@@ -4520,6 +5114,8 @@ fn begin_mutation_in(
             )
         },
     ));
+    session.entity_request_proof = receipt_proof;
+    session.expected_entity_version = options.expected_entity_version.clone();
     if system {
         session.enter_definer();
     }
@@ -4531,13 +5127,9 @@ fn begin_mutation_in(
     })
 }
 
-/// Look up an unscoped idempotency result in memory for one database:
-/// the stored outcome envelope, decoded, when `owner` produced it;
-/// another owner's entry answers with a conflict. Expired entries miss;
-/// undecodable entries miss too, since the memory path only mirrors the
-/// durable table, which then answers. Memory answers only while the
-/// receipt it mirrors is kept (retention collects receipts in the log,
-/// out of its sight), and that receipt says where the outcome committed.
+/// A cached binary outcome is valid only for the exact durable receipt
+/// it was decoded from. A remote apply, collection or snapshot install
+/// can replace the row without touching this writer's memory cache.
 fn dedup_hit(
     dedup: &UnscopedDedup,
     read: &ReadTxn,
@@ -4552,13 +5144,7 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let Some((stored_owner, envelope)) = bytes.split_at_checked(HASH_LEN) else {
-        return Ok(None);
-    };
-    if stored_owner != owner {
-        return Ok(Some(Hit::Refuse(foreign_receipt())));
-    }
-    let Ok(value) = Value::decode_binary(envelope) else {
+    let Some((digest, envelope)) = bytes.split_at_checked(HASH_LEN) else {
         return Ok(None);
     };
     let Some(stored) = read
@@ -4567,8 +5153,22 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let committed = Receipt::decode(&stored).map_err(Failure::from)?.committed;
-    Ok(Some(Hit::Replay(decode_envelope(value), committed)))
+    if durable_digest(&stored) != digest {
+        return Ok(None);
+    }
+    let durable = Receipt::decode(&stored).map_err(Failure::from)?;
+    if &durable.fingerprint != owner {
+        return Ok(Some(Hit::Refuse(foreign_receipt())));
+    }
+    let Ok(value) = Value::decode_binary(envelope) else {
+        return Ok(None);
+    };
+    let committed = durable.committed;
+    Ok(Some(Hit::Replay(
+        decode_envelope(value),
+        committed,
+        durable.entity_target,
+    )))
 }
 
 impl Engine {
@@ -4604,7 +5204,11 @@ impl Engine {
         if found.owner != *owner {
             return Ok(Some(Hit::Refuse(foreign_receipt())));
         }
-        Ok(Some(Hit::Replay(found.result, found.committed)))
+        Ok(Some(Hit::Replay(
+            found.result,
+            found.committed,
+            found.entity_target,
+        )))
     }
 
     /// The live durable unscoped receipt for a key.
@@ -4618,11 +5222,13 @@ impl Engine {
         let Some(bytes) = read.get_receipt(db, &identity).map_err(Failure::from)? else {
             return Ok(None);
         };
-        let owner = Receipt::decode(&bytes).map_err(Failure::from)?.fingerprint;
-        match StoredReceipt::decode(&bytes, now).map_err(Failure::from)? {
+        let receipt = Receipt::decode(&bytes).map_err(Failure::from)?;
+        match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
             StoredReceipt::Expired | StoredReceipt::Released => Ok(None),
             StoredReceipt::Replay(result, expires_at, committed) => Ok(Some(LiveReceipt {
-                owner,
+                bytes,
+                owner: receipt.fingerprint,
+                entity_target: receipt.entity_target,
                 result,
                 expires_at,
                 committed,
@@ -4649,30 +5255,21 @@ impl Engine {
             .ok()
             .and_then(|read| Self::durable_receipt(&read, db, key, now).ok().flatten());
         if let Some(found) = found {
-            self.remember(db, key, &found.owner, &found.result, found.expires_at);
+            self.remember(db, key, &found, found.expires_at);
         }
     }
 
-    /// Insert one outcome into the memory fast path with the owner its
-    /// receipt records, skipping outcomes whose envelope cannot encode
-    /// rather than failing the call.
-    fn remember(
-        &mut self,
-        db: &[u8],
-        key: &[u8],
-        owner: &[u8; HASH_LEN],
-        outcome: &HostResult<Value>,
-        expires_at: u64,
-    ) {
-        let envelope = match outcome {
+    /// Tie the binary outcome to the exact durable bytes from which it was decoded.
+    fn remember(&mut self, db: &[u8], key: &[u8], found: &LiveReceipt, expires_at: u64) {
+        let envelope = match &found.result {
             Ok(value) => encode_ok(value.clone()),
             Err(failure) => encode_err(failure),
         };
         if let (Ok(bytes), Ok(key)) = (envelope.encode_binary(), dedup_key(db, key)) {
-            let mut owned = Vec::with_capacity(HASH_LEN + bytes.len());
-            owned.extend_from_slice(owner);
-            owned.extend_from_slice(&bytes);
-            self.dedup_mut().insert(&key, owned, expires_at);
+            let mut cached = Vec::with_capacity(HASH_LEN + bytes.len());
+            cached.extend_from_slice(&durable_digest(&found.bytes));
+            cached.extend_from_slice(&bytes);
+            self.dedup_mut().insert(&key, cached, expires_at);
         }
     }
 
@@ -4694,12 +5291,16 @@ impl Engine {
                 .ok()
                 .flatten()
         });
-        if let Some(found) = found {
+        // A losing proposal can return a refusal without writing a receipt.
+        // Its callback must never replace the winner's result in the cache.
+        if let Some(found) = found
+            && &found.result == outcome
+        {
             let expires_at = match found.expires_at {
                 0 => horizon,
                 expires_at => expires_at.min(horizon),
             };
-            self.remember(db, key, &found.owner, outcome, expires_at);
+            self.remember(db, key, &found, expires_at);
         }
     }
 
@@ -4712,14 +5313,24 @@ impl Engine {
         db: &[u8],
         options: &MutationOptions,
     ) -> crate::error::Result<Option<Option<Committed>>> {
+        let read = self.shared.store.begin_read()?;
+        Ok(Self::read_call_receipt(&read, db, options)?.map(|receipt| receipt.committed))
+    }
+
+    /// The exact receipt on this snapshot, including its intent/owner
+    /// fingerprint. A writer can compare a staged replay with durable evidence.
+    pub fn read_call_receipt(
+        read: &ReadTxn,
+        db: &[u8],
+        options: &MutationOptions,
+    ) -> crate::error::Result<Option<Receipt>> {
         let identity = match (&options.retry, &options.idempotency_key) {
             (Some(retry), _) => retry.identity.encode()?,
             (None, Some(key)) => unscoped_identity_key(key),
             (None, None) => return Ok(None),
         };
-        let read = self.shared.store.begin_read()?;
         read.get_receipt(db, &identity)?
-            .map(|bytes| Receipt::decode(&bytes).map(|receipt| receipt.committed))
+            .map(|bytes| Receipt::decode(&bytes))
             .transpose()
     }
 
@@ -4759,22 +5370,47 @@ impl Engine {
             .map(|bytes| Receipt::decode(&bytes))
             .transpose()
             .map_err(Failure::from)?;
+        // Session rows identify their owner. Standalone f1 receipts bind the subject
+        // and tenant to the content digest so apply can verify the same owner.
+        let fingerprint = if crate::retention::session_of(&retry.identity.intent).is_some() {
+            retry.fingerprint
+        } else {
+            use sha2::{Digest, Sha256};
+            // A content-only fingerprint cannot establish who may read this receipt.
+            if stored
+                .as_ref()
+                .is_some_and(|r| r.fingerprint == retry.fingerprint)
+            {
+                return Ok(AdmitOutcome::Done(Err(fail(
+                    "outcome_unavailable",
+                    "the stored receipt does not identify its original principal",
+                ))));
+            }
+            Sha256::new()
+                .chain_update(b"flower/f1/owner/v1\0")
+                .chain_update(owner)
+                .chain_update(retry.fingerprint)
+                .finalize()
+                .into()
+        };
         match admit(
             &history,
             floor,
             now,
             true,
             &retry.identity,
-            &retry.fingerprint,
+            &fingerprint,
             stored.as_ref(),
         ) {
             Admit::Replay(receipt) => {
                 match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
-                    // A replayed business failure fails the call itself, as
-                    // the original call did; replayed values answer as results.
-                    StoredReceipt::Replay(result, _, committed) => {
-                        Ok(AdmitOutcome::Replayed(Ok(result?), committed))
-                    }
+                    // Both a value and a business refusal are committed outcomes.
+                    // Keep the receipt location so the caller can identify a replay.
+                    StoredReceipt::Replay(result, _, committed) => Ok(AdmitOutcome::Replayed(
+                        result,
+                        committed,
+                        receipt.entity_target,
+                    )),
                     StoredReceipt::Released => {
                         Ok(AdmitOutcome::Done(Err(reject(RejectReason::Released))))
                     }
@@ -4785,7 +5421,7 @@ impl Engine {
             }
             Admit::Execute => Ok(AdmitOutcome::Execute(ReceiptSpec {
                 identity: identity_bytes,
-                fingerprint: retry.fingerprint,
+                fingerprint,
                 floor,
                 expires_at: 0,
             })),
@@ -4822,7 +5458,11 @@ enum AdmitOutcome {
     /// Return this result without executing.
     Done(HostResult<Value>),
     /// The stored receipt answered, with where it committed.
-    Replayed(HostResult<Value>, Option<Committed>),
+    Replayed(
+        HostResult<Value>,
+        Option<Committed>,
+        Option<Box<crate::retry::EntityTarget>>,
+    ),
     /// Execute and commit with this receipt spec.
     Execute(ReceiptSpec),
 }
@@ -4830,22 +5470,37 @@ enum AdmitOutcome {
 /// An idempotency key that already has an outcome.
 enum Hit {
     /// The caller's own: replay the outcome, with where it committed.
-    Replay(HostResult<Value>, Option<Committed>),
+    Replay(
+        HostResult<Value>,
+        Option<Committed>,
+        Option<Box<crate::retry::EntityTarget>>,
+    ),
     /// Another principal's: refuse, revealing nothing of the receipt.
     Refuse(Failure),
 }
 
 impl Hit {
-    fn into_begin(self) -> BeginOutcome {
-        match self {
-            Hit::Replay(result, committed) => BeginOutcome::Replayed(result, committed),
+    fn into_begin(
+        self,
+        reauthorize: impl FnOnce(Option<&crate::retry::EntityTarget>) -> HostResult<()>,
+        protected: bool,
+    ) -> HostResult<BeginOutcome> {
+        Ok(match self {
+            Hit::Replay(result, committed, target) => {
+                if protected && target.is_none() {
+                    return Err(guarded_receipt_unavailable());
+                }
+                reauthorize(target.as_deref())?;
+                BeginOutcome::Replayed(result, committed)
+            }
             Hit::Refuse(failure) => BeginOutcome::Done(Err(failure)),
-        }
+        })
     }
 
     fn into_multi(self) -> MultiEvaluated {
         match self {
-            Hit::Replay(result, committed) => MultiEvaluated::Replayed(result, committed),
+            Hit::Replay(_, _, Some(_)) => MultiEvaluated::Done(Err(guarded_receipt_unavailable())),
+            Hit::Replay(result, committed, None) => MultiEvaluated::Replayed(result, committed),
             Hit::Refuse(failure) => MultiEvaluated::Done(Err(failure)),
         }
     }
@@ -4853,6 +5508,9 @@ impl Hit {
 
 /// A live durable unscoped receipt.
 struct LiveReceipt {
+    entity_target: Option<Box<crate::retry::EntityTarget>>,
+    /// Exact stored row, used to identify its in-memory mirror.
+    bytes: Vec<u8>,
     /// Who produced it.
     owner: [u8; HASH_LEN],
     /// Its recorded outcome.
@@ -4861,6 +5519,18 @@ struct LiveReceipt {
     expires_at: u64,
     /// Where the outcome committed, when the receipt records it.
     committed: Option<Committed>,
+}
+
+fn guarded_receipt_unavailable() -> Failure {
+    fail(
+        "outcome_unavailable",
+        "replay the original conditional command",
+    )
+}
+
+fn durable_digest(bytes: &[u8]) -> [u8; HASH_LEN] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
 }
 
 /// The memory dedup key for an idempotency key: scoped by database, so

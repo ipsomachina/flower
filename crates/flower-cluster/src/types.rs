@@ -129,6 +129,16 @@ pub enum ClusterWrite {
         #[serde(default)]
         proposed_ms: u64,
     },
+    /// Establish a new history and its entity-validator namespace. A distinct
+    /// variant makes an older applier reject a proposal whose salt it cannot use.
+    SaltedIncarnation {
+        /// Public history identifier used by existing clients.
+        incarnation: u64,
+        /// Independently chosen by the proposer exactly once for this proposal.
+        salt: [u8; 32],
+        /// Leader proposal time in ms.
+        proposed_ms: u64,
+    },
 }
 
 impl ClusterWrite {
@@ -139,6 +149,7 @@ impl ClusterWrite {
             | ClusterWrite::MultiPatch { proposed_ms, .. }
             | ClusterWrite::Deploy { proposed_ms, .. }
             | ClusterWrite::Incarnation { proposed_ms, .. }
+            | ClusterWrite::SaltedIncarnation { proposed_ms, .. }
             | ClusterWrite::Batch { proposed_ms, .. }
             | ClusterWrite::Keys { proposed_ms, .. }
             | ClusterWrite::Remove { proposed_ms, .. } => *proposed_ms,
@@ -254,6 +265,9 @@ pub struct WriteResponse {
     /// the receipt records them) without running anything again.
     #[serde(default)]
     pub duplicate: bool,
+    /// This entry installed a receipt for the outcome. Older responses omit this proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt_recorded: bool,
 }
 
 impl WriteResponse {
@@ -267,6 +281,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 
@@ -280,6 +295,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 
@@ -293,6 +309,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 }

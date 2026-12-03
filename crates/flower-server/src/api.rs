@@ -49,6 +49,8 @@
 //! `x-flower-timeout-ms` deadline. A hook sees an
 //! asserted principal as its request's `principal`, and decides.
 
+pub(crate) mod pagination;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -79,7 +81,7 @@ use flower_engine::auth::UNAUTHORIZED;
 use flower_engine::descriptors::MAX_STALENESS_MS;
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
 use flower_engine::error::IO_FAILURE;
-use flower_engine::json::{canonicalize, parse_value, render};
+use flower_engine::json::{canonicalize, parse_value};
 use flower_engine::query_cache::Encoded;
 use flower_sdk::abi::decode_envelope;
 use flower_sdk::error::codes;
@@ -119,12 +121,15 @@ pub(crate) enum Role {
 /// Shared handler state.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) cursor_key: Arc<pagination::CursorKey>,
     /// The cluster node serving calls.
     pub node: Arc<Node>,
     /// Watch hub sharing query evaluation across subscribers.
     pub hub: Arc<crate::watch::Hub>,
     /// Backup driver for admin-triggered backups, if configured.
     pub backup: Option<Arc<BackupDriver>>,
+    /// Whether this replica participates in distributed recovery capture.
+    pub recovery_capture: bool,
     /// Admin bearer token; admin endpoints 403 without one.
     pub admin_token: Option<Arc<str>>,
     /// Worker bearer token for the queue protocol.
@@ -153,9 +158,11 @@ impl AppState {
     /// Share a node with no backup driver and no credentials.
     pub fn new(node: Arc<Node>) -> Self {
         AppState {
+            cursor_key: Arc::default(),
             hub: Arc::new(crate::watch::Hub::new(node.clone())),
             node,
             backup: None,
+            recovery_capture: false,
             admin_token: None,
             worker_token: None,
             sync_token: None,
@@ -167,6 +174,13 @@ impl AppState {
             admin_ui: true,
             host: None,
         }
+    }
+
+    /// Accept SQL page continuations sealed under this deployment's dedicated
+    /// secret. Replacing the key invalidates outstanding continuations.
+    pub fn with_sql_cursor_key(mut self, secret: [u8; 32]) -> Self {
+        self.cursor_key = Arc::new(pagination::CursorKey::from_secret(secret));
+        self
     }
 
     /// Serve as one group of `host`.
@@ -191,6 +205,12 @@ impl AppState {
     /// Attach a backup driver.
     pub fn with_backup(mut self, backup: Arc<BackupDriver>) -> Self {
         self.backup = Some(backup);
+        self
+    }
+
+    /// Enable the distributed recovery admin routes on this source.
+    pub fn with_recovery_capture(mut self, enabled: bool) -> Self {
+        self.recovery_capture = enabled;
         self
     }
 
@@ -336,6 +356,13 @@ impl Trust {
 /// there from a follower ([`crate::forward`]), after their credential
 /// checks.
 pub fn router(state: AppState) -> Router {
+    state.node.member_desk().set_recovery_ready(
+        state.recovery_capture
+            && state
+                .backup
+                .as_ref()
+                .is_some_and(|d| d.captures_replica(state.node.group(), state.node.engine())),
+    );
     let forward = || middleware::from_fn_with_state(state.clone(), crate::forward::layer);
     let admin = Router::new()
         .route(
@@ -349,6 +376,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/admin/leadership", post(post_leadership))
         .route("/v1/admin/backup", get(get_backup).post(post_backup))
         .route("/v1/admin/keys", get(get_keys).post(post_keys))
+        .merge(if state.recovery_capture {
+            crate::recovery::routes()
+        } else {
+            Router::new()
+        })
         .merge(crate::retention::admin_routes())
         .route("/v1/metrics", get(get_metrics))
         .merge(crate::timer::routes())
@@ -376,7 +408,13 @@ pub fn router(state: AppState) -> Router {
     };
     Router::new()
         .route("/v1/query", post(post_query))
+        .route("/v1/page", post(pagination::post_page))
+        .route("/v1/watch-page", post(post_watch_page))
         .route("/v1/mutate", post(post_mutate))
+        .route(
+            flower_protocol::ENTITY_MUTATION_PATH,
+            post(post_mutate_entity),
+        )
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
         .merge(crate::retention::routes())
@@ -570,6 +608,23 @@ pub(crate) enum ApiError {
     },
 }
 
+impl From<flower_protocol::request::MutationRequestError> for ApiError {
+    fn from(error: flower_protocol::request::MutationRequestError) -> Self {
+        use flower_protocol::request::MutationRequestError;
+        let code = match error {
+            MutationRequestError::VersionRequired => "entity_version_required",
+            MutationRequestError::IncompatiblePreconditions => "incompatible_preconditions",
+            MutationRequestError::EntityEndpointRequired | MutationRequestError::InvalidVersion => {
+                return Self::BadRequest(error.to_string());
+            }
+        };
+        Self::Refused {
+            code: code.into(),
+            message: error.to_string(),
+        }
+    }
+}
+
 impl ApiError {
     /// One line saying what failed, as the JSON body's code and message
     /// would.
@@ -586,6 +641,16 @@ impl ApiError {
             ApiError::Unavailable(message) => format!("unavailable: {message}"),
             ApiError::Overloaded { message, .. } => format!("overloaded: {message}"),
         }
+    }
+
+    fn mutation(error: NodeError, entity_guarded: bool) -> Self {
+        if entity_guarded
+            && let NodeError::Failure { code, .. } | NodeError::Call { code, .. } = &error
+            && let Some(redacted) = entity_refusal(code)
+        {
+            return redacted;
+        }
+        Self::node(error)
     }
 
     /// Map a node error: forwards stay forwards, everything else is
@@ -673,6 +738,19 @@ pub(crate) fn own_failure(code: &str) -> bool {
 /// unknown: another attempt, or another member, can serve the request. A
 /// call's own failure is 422. Other host failures are 500.
 fn failure_status(code: &str) -> StatusCode {
+    match code {
+        "cursor_restart" => return StatusCode::CONFLICT,
+        "cursor_expired" => return StatusCode::GONE,
+        "cursor_scope" => return StatusCode::FORBIDDEN,
+        "page_group_unavailable"
+        | "page_history_unavailable"
+        | crate::watch::PAGE_RESYNC
+        | crate::watch::SCOPE_CHANGED => {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        "page_budget" | "page_unsupported" => return StatusCode::UNPROCESSABLE_ENTITY,
+        _ => {}
+    }
     if code == "invalid_read_token" {
         return StatusCode::BAD_REQUEST;
     }
@@ -875,28 +953,31 @@ impl PrincipalWire for PrincipalDto {
     }
 }
 
-/// Shared call fields.
-type CallRequest = flower_protocol::request::QueryRequest;
+type HttpCall<Extra> = flower_protocol::request::IncomingCall<HttpArgs, Extra>;
 
-trait CallWire {
-    fn call_options(&self, trust: &Trust) -> Result<CallOptions, ApiError>;
+#[derive(serde::Deserialize)]
+struct QueryFields {}
+type QueryRequest = HttpCall<QueryFields>;
+
+type MutateRequest = HttpCall<flower_protocol::request::MutationFields>;
+
+#[derive(serde::Deserialize)]
+struct WatchFields {
+    #[serde(default)]
+    deltas: bool,
+    watch_envelope: Option<u8>,
 }
-impl CallWire for CallRequest {
-    /// Engine call options under the request's trust.
-    fn call_options(&self, trust: &Trust) -> Result<CallOptions, ApiError> {
-        trust.call_options(
-            self.principal.as_ref(),
-            self.timestamp_ms,
-            self.credentials.as_ref(),
+type WatchRequest = HttpCall<WatchFields>;
+
+impl Trust {
+    fn options<Extra>(&self, call: &HttpCall<Extra>) -> Result<CallOptions, ApiError> {
+        self.call_options(
+            call.principal.as_ref(),
+            call.timestamp_ms,
+            call.credentials.as_ref(),
         )
     }
 }
-
-/// A query request.
-type QueryRequest = CallRequest;
-
-/// A mutation request.
-type MutateRequest = flower_protocol::request::MutationRequest;
 
 /// HTTP wrapper over the shared wire envelope.
 #[derive(serde::Serialize, Clone, Debug)]
@@ -918,7 +999,9 @@ impl IntoResponse for CallResponse {
     fn into_response(self) -> Response {
         let status = if self.ok {
             StatusCode::OK
-        } else if self.code.as_deref() == Some(flower_engine::patch::TRANSACTION_TOO_LARGE) {
+        } else if !self.receipt_recorded
+            && self.code.as_deref() == Some(flower_engine::patch::TRANSACTION_TOO_LARGE)
+        {
             StatusCode::PAYLOAD_TOO_LARGE
         } else {
             StatusCode::UNPROCESSABLE_ENTITY
@@ -945,6 +1028,7 @@ impl CallResponse {
             positions: positions_from(response),
             details: None,
             duplicate: response.duplicate,
+            receipt_recorded: response.receipt_recorded || response.duplicate,
             read_token: None,
         })
     }
@@ -955,13 +1039,38 @@ fn args_from_json(json: &serde_json::Value) -> Result<Option<Value>, ApiError> {
     if json.is_null() {
         return Ok(None);
     }
-    let text = serde_json::to_string(json)
-        .map_err(|error| ApiError::BadRequest(format!("args encode: {error}")))?;
-    let canonical = canonicalize(text.as_bytes())
-        .map_err(|error| ApiError::BadRequest(format!("args canonicalize: {error}")))?;
-    parse_value(&canonical)
+    flower_protocol::json::from_json(json)
         .map(Some)
         .map_err(|error| ApiError::BadRequest(format!("args parse: {error}")))
+}
+
+/// Decode directly from the body buffer. Only an integer whose exactness
+/// depends on the active schema needs an owned copy of its source arguments.
+#[derive(Default)]
+struct HttpArgs {
+    value: Value,
+    source: Option<Arc<str>>,
+}
+
+impl<'de> serde::Deserialize<'de> for HttpArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let raw = <&serde_json::value::RawValue>::deserialize(de)?.get();
+        let (value, needs_source) =
+            flower_protocol::json::parse_args(raw.as_bytes()).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            value,
+            source: needs_source.then(|| Arc::from(raw)),
+        })
+    }
+}
+
+impl HttpArgs {
+    fn for_call(self, db: &str, options: &mut CallOptions) -> Value {
+        if let Some(raw) = self.source {
+            options.numeric_inputs.insert(db.as_bytes().to_vec(), raw);
+        }
+        self.value
+    }
 }
 
 /// A render failure as a host failure.
@@ -994,8 +1103,7 @@ fn value_response(value: &Encoded) -> Response {
 
 /// Convert an engine value to response JSON.
 pub(crate) fn value_to_json(value: &Value) -> Result<serde_json::Value, ApiError> {
-    let bytes = render(value).map_err(render_failure)?;
-    serde_json::from_slice(&bytes).map_err(render_failure)
+    flower_protocol::json::to_json(value).map_err(render_failure)
 }
 
 /// Map a patch/mutation write response to the call contract.
@@ -1005,7 +1113,9 @@ pub(crate) fn response_from(
     use flower_cluster::types::ResponseOutcome;
     match &response.outcome {
         ResponseOutcome::Value(bytes) => {
-            let value: serde_json::Value = serde_json::from_slice(bytes).map_err(render_failure)?;
+            // Receipt values use storage JSON. Apply the same numeric decoding
+            // and compact wire representation as a query, including signed zero.
+            let value = value_to_json(&parse_value(bytes).map_err(render_failure)?)?;
             Ok(CallResponse(flower_protocol::CallEnvelope {
                 ok: true,
                 value: Some(value),
@@ -1017,6 +1127,7 @@ pub(crate) fn response_from(
                 positions: positions_from(response),
                 details: None,
                 duplicate: response.duplicate,
+                receipt_recorded: false,
                 read_token: None,
             }))
         }
@@ -1026,7 +1137,10 @@ pub(crate) fn response_from(
                 Err(failure) => (failure.code, failure.message, failure.details),
                 Ok(_) => ("business".to_string(), "business failure".to_string(), None),
             };
-            if crate::groups::placement_status(&code).is_some() {
+            if !response.receipt_recorded
+                && !response.duplicate
+                && crate::groups::placement_status(&code).is_some()
+            {
                 return Err(ApiError::Failure { code, message });
             }
             let mut failed = CallResponse::failed(code, message, response);
@@ -1106,8 +1220,8 @@ async fn post_query(
     headers: HeaderMap,
     TimedJson(body): TimedJson<QueryRequest>,
 ) -> Result<Response, ApiError> {
-    let args = args_from_json(&body.args)?.unwrap_or(Value::Null);
-    let options = body.call_options(&state.trust(&headers))?;
+    let mut options = state.trust(&headers).options(&body)?;
+    let args = body.args.for_call(&body.db, &mut options);
     let mut read = read_options(&headers)?;
     read.at_least = headers
         .get(flower_protocol::AT_LEAST_HEADER)
@@ -1145,6 +1259,11 @@ async fn post_query(
                 })?,
         );
     }
+    if let Some(bound) = headers.get(flower_protocol::AT_LEAST_HEADER) {
+        response
+            .headers_mut()
+            .insert(flower_protocol::AT_LEAST_HEADER, bound.clone());
+    }
     let consistency = if matches!(served, Served::Fresh) {
         "linearizable"
     } else {
@@ -1167,28 +1286,83 @@ async fn post_query(
 }
 
 /// Run a mutation through consensus.
-#[tracing::instrument(skip(state, headers, body), fields(db = %body.call.db, module = %body.call.module, name = %body.call.name))]
+#[tracing::instrument(skip(state, headers, body), fields(db = %body.db, module = %body.module, name = %body.name))]
 async fn post_mutate(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<MutateRequest>,
 ) -> Result<CallResponse, ApiError> {
-    let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let call = body.call.call_options(&state.trust(&headers))?;
+    let request = flower_protocol::request::MutationRequest::try_from(body)?;
+    mutate(
+        state,
+        headers,
+        request.call,
+        request.idempotency_key,
+        request.expected_revision,
+        None,
+    )
+    .await
+}
+
+async fn post_mutate_entity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<MutateRequest>,
+) -> Result<CallResponse, ApiError> {
+    let request = flower_protocol::request::EntityMutationRequest::try_from(body)?;
+    mutate(
+        state,
+        headers,
+        request.call,
+        request.idempotency_key,
+        None,
+        Some(request.expected_entity_version),
+    )
+    .await
+}
+
+// Admission and committed outcomes take different paths through the node.
+// Both must expose the same response when access or command identity fails.
+fn entity_refusal(code: &str) -> Option<ApiError> {
+    match code {
+        codes::ACCESS_DENIED | UNAUTHORIZED => Some(ApiError::Forbidden("access denied".into())),
+        "identity_conflict" => Some(ApiError::Refused {
+            code: code.into(),
+            message: "the scoped identity belongs to a different command".into(),
+        }),
+        _ => None,
+    }
+}
+
+async fn mutate(
+    state: AppState,
+    headers: HeaderMap,
+    body: flower_protocol::request::QueryRequest<HttpArgs>,
+    idempotency_key: Option<String>,
+    expected_revision: Option<u64>,
+    expected_entity_version: Option<flower_protocol::EntityVersion>,
+) -> Result<CallResponse, ApiError> {
+    let mut call = state.trust(&headers).call_options(
+        body.principal.as_ref(),
+        body.timestamp_ms,
+        body.credentials.as_ref(),
+    )?;
+    let args = body.args.for_call(&body.db, &mut call);
     // An `f1:`/`f2:` request ID is a scoped retry identity, whose
     // receipt pins the call's business intent; any other key is the
     // caller's own.
-    let (retry, idempotency_key) = match body.idempotency_key {
+    let (retry, idempotency_key) = match idempotency_key {
         None => (None, None),
         Some(key) => match flower_engine::retention::parse_request_id(&key) {
             None => (None, Some(key.into_bytes())),
             Some(identity) => {
                 let identity = identity.map_err(|failure| ApiError::BadRequest(failure.message))?;
-                let fingerprint = flower_engine::retention::request_fingerprint(
-                    &body.call.module,
-                    &body.call.name,
+                let fingerprint = flower_engine::retention::request_fingerprint_with_entity(
+                    &body.module,
+                    &body.name,
                     &args,
-                    body.expected_revision,
+                    expected_revision,
+                    expected_entity_version.as_ref(),
                 )
                 .map_err(|failure| ApiError::BadRequest(failure.message))?;
                 let retry = flower_engine::engine::RetryIdentity {
@@ -1203,24 +1377,39 @@ async fn post_mutate(
         call,
         retry,
         idempotency_key,
-        expected_revision: body.expected_revision,
+        expected_revision,
+        expected_entity_version,
     };
     let response = state
         .node
         .mutate(
-            body.call.db.as_bytes(),
-            &body.call.module,
-            &body.call.name,
+            body.db.as_bytes(),
+            &body.module,
+            &body.name,
             &args,
             &options,
         )
         .await
-        .map_err(ApiError::node)?;
+        .map_err(|error| ApiError::mutation(error, options.expected_entity_version.is_some()))?;
     let mut result = response_from(&response)?;
+    if options.expected_entity_version.is_some() {
+        if let Some(refused) = result.code.as_deref().and_then(entity_refusal) {
+            return Err(refused);
+        }
+        if result.code.as_deref() == Some("stale_entity") {
+            result.revision = None;
+            result.position = None;
+            result.revisions = None;
+            result.positions = None;
+            result.details = None;
+            result.message = Some("the edit is stale".into());
+            return Ok(result);
+        }
+    }
     result.read_token = state
         .node
         .read_token(
-            body.call.db.as_bytes(),
+            body.db.as_bytes(),
             response.revision,
             if response.duplicate {
                 0
@@ -1234,7 +1423,9 @@ async fn post_mutate(
 }
 
 /// A multi-database transaction request.
-type TransactionRequest = flower_protocol::request::TransactionRequest;
+type TransactionRequest = flower_protocol::request::TransactionRequest<
+    Vec<flower_protocol::request::TransactionStep<HttpArgs>>,
+>;
 
 /// Run a multi-database transaction through consensus.
 #[tracing::instrument(skip(state, headers, body), fields(steps = %body.steps.len()))]
@@ -1243,26 +1434,27 @@ async fn post_transaction(
     headers: HeaderMap,
     TimedJson(body): TimedJson<TransactionRequest>,
 ) -> Result<CallResponse, ApiError> {
-    let mut steps = Vec::with_capacity(body.steps.len());
-    for step in &body.steps {
-        let args = args_from_json(&step.args)?.unwrap_or(Value::Null);
-        steps.push(flower_engine::engine::MultiStep {
-            db: step.db.as_bytes().to_vec(),
-            module: step.module.clone(),
-            method: step.method.clone(),
-            args,
-        });
-    }
-    let call = state.trust(&headers).call_options(
+    let mut call = state.trust(&headers).call_options(
         body.principal.as_ref(),
         body.timestamp_ms,
         body.credentials.as_ref(),
     )?;
+    let mut steps = Vec::with_capacity(body.steps.len());
+    for step in body.steps {
+        let args = step.args.for_call(&step.db, &mut call);
+        steps.push(flower_engine::engine::MultiStep {
+            db: step.db.into_bytes(),
+            module: step.module,
+            method: step.method,
+            args,
+        });
+    }
     let options = MutationOptions {
         call,
         retry: None,
         idempotency_key: body.idempotency_key.map(String::into_bytes),
         expected_revision: None,
+        expected_entity_version: None,
     };
     // On a host, steps in several groups commit by two-phase commit
     // from this, the first step's group (see `flower_cluster::txn`).
@@ -1369,15 +1561,11 @@ type SyncEntryDto = flower_protocol::SyncEntry<serde_json::Value>;
 type SyncSnapshotDto = flower_protocol::SyncSnapshot;
 type SyncDto = flower_protocol::SyncBatch<serde_json::Value>;
 
-/// A watch: a query's call fields, plus whether the client applies
-/// `patch` events.
-type WatchRequest = flower_protocol::request::WatchRequest;
-
 /// Stream query snapshots as server-sent events: one `snapshot`
 /// immediately, then one per change to the result, plus keepalive
 /// comments. The body is a query's (`{db, module, name, args,
-/// credentials?, principal?}`) plus `deltas`. Every value carries an
-/// `id`; with `deltas: true` a change may arrive as a `patch` event
+/// credentials?, principal?}`) plus an optional `deltas` boolean. Every value
+/// carries an `id`. When enabled a change may arrive as a `patch` event
 /// instead, an RFC 6902 patch to the value whose `id` it names as
 /// `base`. A failed refresh sends one `error` event (`{code, message,
 /// details?}`, the details of a call's own failure as a query answers
@@ -1387,97 +1575,205 @@ async fn post_watch(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<WatchRequest>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
-{
-    let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let options = body.call.call_options(&state.trust(&headers))?;
-    let call = &body.call;
-    let (initial, rx) = state
+) -> Result<Response, ApiError> {
+    watch_response(state, headers, body, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct WatchPageFields {
+    #[serde(flatten)]
+    watch: WatchFields,
+    #[serde(flatten)]
+    page: flower_protocol::pagination::PageFields,
+}
+
+async fn post_watch_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<HttpCall<WatchPageFields>>,
+) -> Result<Response, ApiError> {
+    let window = pagination::Window::from_fields(&body.extra.page)?;
+    let call = HttpCall {
+        db: body.db,
+        module: body.module,
+        name: body.name,
+        args: body.args,
+        principal: body.principal,
+        credentials: body.credentials,
+        timestamp_ms: body.timestamp_ms,
+        extra: body.extra.watch,
+    };
+    watch_response(state, headers, call, Some(window)).await
+}
+
+async fn watch_response(
+    state: AppState,
+    headers: HeaderMap,
+    body: WatchRequest,
+    page: Option<pagination::Window>,
+) -> Result<Response, ApiError> {
+    let mut options = state.trust(&headers).options(&body)?;
+    let args = body.args.for_call(&body.db, &mut options);
+    let opened = state
         .hub
-        .subscribe_with(
-            call.db.as_bytes(),
-            &call.module,
-            &call.name,
+        .subscribe_view(
+            body.db.as_bytes(),
+            &body.module,
+            &body.name,
             &args,
             &options,
-            body.deltas,
+            body.extra.deltas,
+            page,
         )
-        .await
-        .map_err(ApiError::node)?;
-    let history = state
-        .node
-        .read_token(call.db.as_bytes(), initial.revision, 0)
-        .await
-        .map_err(ApiError::node)?
-        .map(|token| flower_protocol::WatchHistory {
-            group: token.group,
-            incarnation: token.incarnation,
-        });
-    let first = tokio_stream::once(Ok::<_, std::convert::Infallible>(snapshot_event(
-        &initial,
-        history.as_ref(),
-    )));
+        .await;
+    let (initial, rx) = match opened {
+        Ok(stream) => stream,
+        Err(error) if page.is_some() => return pagination::page_error(&state.node, error),
+        Err(ref error @ NodeError::Call { ref code, .. })
+            if crate::groups::placement_status(code).is_none() =>
+        {
+            return watch_problem(error, crate::watch::error::HTTP_LIMIT, None);
+        }
+        Err(error) => return Err(ApiError::node(error)),
+    };
+    let group = state.node.group().to_string();
     // Counted as a live watch from its first snapshot until the stream
     // drops, however it ends.
     let watched = state
         .activity
-        .watch(&call.db, &call.module, &call.name, initial.revision);
-    let rest = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |message| {
-        if let HubMessage::Snapshot(event) = &message {
-            watched.update(event.revision);
+        .watch(&body.db, &body.module, &body.name, initial.revision);
+    let initial_id = initial.id;
+    let stream = rx.with_initial(initial).map(move |message| {
+        match &message {
+            HubMessage::Snapshot(event) if event.id != initial_id => watched.update(event.revision),
+            HubMessage::Delta(delta) => watched.update(delta.revision),
+            HubMessage::Snapshot(_) | HubMessage::Error { .. } => {}
         }
-        hub_event(message, history.as_ref())
+        hub_event(message, &group)
     });
-    Ok(Sse::new(first.chain(rest)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("watching"),
-    ))
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("watching"),
+        )
+        .into_response();
+    if page.is_some() {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    if body.extra.watch_envelope == Some(2) {
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream; flower-envelope=2"),
+        );
+    }
+    Ok(response)
+}
+
+fn watch_problem(
+    error: &NodeError,
+    limit: usize,
+    page_node: Option<&Node>,
+) -> Result<Response, ApiError> {
+    let HubMessage::Error {
+        status,
+        origin,
+        code,
+        message,
+        details,
+    } = HubMessage::problem(error, limit, page_node.is_some())
+    else {
+        unreachable!()
+    };
+    let json = crate::watch::error::with_origin(
+        status,
+        &code,
+        &message,
+        details.as_deref(),
+        limit,
+        origin,
+    );
+    let status = StatusCode::from_u16(status).expect("valid watch status");
+    let headers = [(axum::http::header::CONTENT_TYPE, "application/json")];
+    let mut response = if let Some(node) = page_node {
+        let bytes = pagination::page_output(node.admission(), status, json.into_bytes())
+            .map_err(ApiError::node)?;
+        let mut response = (status, headers, bytes).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        response
+    } else {
+        (status, headers, json).into_response()
+    };
+    response
+        .extensions_mut()
+        .insert(crate::watch::error::EncodedProblem);
+    Ok(response)
+}
+
+/// Write directly into axum's SSE buffer, without an intermediate copy of
+/// the complete value or patch for each subscriber.
+fn value_event(kind: &str, data: std::fmt::Arguments<'_>) -> Event {
+    use std::fmt::Write as _;
+
+    let mut writer = Event::default().event(kind).into_data_writer();
+    writer.write_fmt(data).expect("SSE buffer is infallible");
+    writer.into_event()
 }
 
 /// Render a hub event as a snapshot SSE event.
-fn snapshot_event(
-    event: &crate::watch::HubEvent,
-    history: Option<&flower_protocol::WatchHistory>,
-) -> Event {
-    let data = format!(
-        "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
-        event.revision,
-        event.id,
-        serde_json::to_string(&history).expect("history serializes"),
-        String::from_utf8_lossy(&event.value)
-    );
-    Event::default().event("snapshot").data(data)
+fn snapshot_event(event: &crate::watch::HubEvent, group: &str) -> Event {
+    let history = (event.incarnation != 0).then(|| flower_protocol::WatchHistory {
+        group: group.to_owned(),
+        incarnation: flower_protocol::Incarnation(event.incarnation),
+    });
+    value_event(
+        "snapshot",
+        format_args!(
+            "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
+            event.revision,
+            event.id,
+            serde_json::to_string(&history).expect("history serializes"),
+            String::from_utf8_lossy(&event.value)
+        ),
+    )
 }
 
 /// Map a hub message into an infallible SSE result.
-fn hub_event(
+pub(super) fn hub_event(
     message: HubMessage,
-    history: Option<&flower_protocol::WatchHistory>,
+    group: &str,
 ) -> Result<Event, std::convert::Infallible> {
     Ok(match message {
-        HubMessage::Snapshot(event) => snapshot_event(&event, history),
-        HubMessage::Delta(delta) => Event::default().event("patch").data(format!(
-            "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
-            delta.revision, delta.id, delta.base, delta.patch
-        )),
+        HubMessage::Snapshot(event) => snapshot_event(&event, group),
+        HubMessage::Delta(delta) => value_event(
+            "patch",
+            format_args!(
+                "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
+                delta.revision, delta.id, delta.base, delta.patch
+            ),
+        ),
         HubMessage::Error {
             status,
+            origin,
             code,
             message,
             details,
         } => {
-            let mut body = serde_json::json!({"ok": false, "code": code, "message": message});
-            if let Some(details) = details.and_then(|json| serde_json::from_str(&json).ok()) {
-                body["details"] = details;
-            }
-            let problem = flower_protocol::Problem::from_body(
+            let json = crate::watch::error::with_origin(
                 status,
-                &serde_json::to_vec(&body).expect("error serializes"),
-                None,
+                &code,
+                &message,
+                details.as_deref(),
+                crate::watch::error::SSE_LIMIT,
+                origin,
             );
-            body["problem"] = serde_json::to_value(problem).expect("problem serializes");
-            Event::default().event("error").data(body.to_string())
+            Event::default().event("error").data(json)
         }
     })
 }
@@ -1504,7 +1800,7 @@ async fn get_sync(
         bytes_b64: base64::prelude::BASE64_STANDARD.encode(&snapshot.bytes),
     });
     Ok(Json(SyncDto {
-        version: flower_protocol::VERSION,
+        version: u32::from(flower_protocol::VALUE_FORMAT),
         since: batch.since,
         entries,
         current: batch.current,
@@ -1849,6 +2145,7 @@ fn queries_json(state: &AppState) -> serde_json::Value {
             "budget_bytes": flights.budget,
         },
         "watch_evaluations": state.hub.evaluations(),
+        "watch_reserved_bytes": state.hub.reserved_bytes(),
     })
 }
 
@@ -2140,6 +2437,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protected_admission_redacts_failures_before_decoding_details() {
+        for code in [codes::ACCESS_DENIED, UNAUTHORIZED, "identity_conflict"] {
+            for error in [
+                NodeError::Failure {
+                    code: code.into(),
+                    message: "private parcel A".into(),
+                },
+                NodeError::Call {
+                    code: code.into(),
+                    message: "private parcel A".into(),
+                    details: vec![0xff],
+                },
+            ] {
+                match (code, ApiError::mutation(error, true)) {
+                    ("identity_conflict", ApiError::Refused { code, message }) => {
+                        assert_eq!(code, "identity_conflict");
+                        assert_eq!(
+                            message,
+                            "the scoped identity belongs to a different command"
+                        );
+                    }
+                    (_, ApiError::Forbidden(message)) => assert_eq!(message, "access denied"),
+                    _ => panic!("guarded error lost its admission status"),
+                }
+            }
+        }
+        let ordinary = NodeError::Failure {
+            code: "APP_ERROR".into(),
+            message: "own explanation".into(),
+        };
+        assert_eq!(
+            ApiError::mutation(ordinary, false).describe(),
+            "APP_ERROR: own explanation"
+        );
+    }
+
+    #[test]
+    fn delta_watch_keeps_original_numeric_arguments_for_validation() {
+        let wire = br#"{"db":"routes","module":"app","name":"by_key","deltas":true,"args":{"key":1.999999999999999999}}"#;
+        let watch: WatchRequest = serde_json::from_slice(wire).unwrap();
+        assert!(watch.extra.deltas);
+        let mut options = CallOptions::default();
+        let value = watch.args.for_call(&watch.db, &mut options);
+        assert_eq!(value.canonical_json().unwrap(), r#"{"key":2}"#);
+        assert_eq!(
+            &*options.numeric_inputs[b"routes".as_slice()],
+            r#"{"key":1.999999999999999999}"#
+        );
+    }
+
+    #[test]
+    fn transaction_steps_keep_only_the_numeric_source_needed_by_their_database() {
+        let wire = br#"{"steps":[
+            {"db":"first","module":"m","method":"put","args":{"key":[-0,1.9999999999999996170]}},
+            {"db":"second","module":"m","method":"put","args":{"key":1.999999999999999999}},
+            {"db":"third","module":"m","method":"clear"}
+        ]}"#;
+        let request: TransactionRequest = serde_json::from_slice(wire).unwrap();
+        let mut options = CallOptions::default();
+        let args: Vec<_> = request
+            .steps
+            .into_iter()
+            .map(|step| step.args.for_call(&step.db, &mut options))
+            .collect();
+        assert_eq!(
+            args[0].canonical_json().unwrap(),
+            r#"{"key":[-0,1.9999999999999996]}"#
+        );
+        assert_eq!(args[1].canonical_json().unwrap(), r#"{"key":2}"#);
+        assert_eq!(args[2], Value::Null);
+        assert_eq!(options.numeric_inputs.len(), 1);
+        assert_eq!(
+            &*options.numeric_inputs[b"second".as_slice()],
+            r#"{"key":1.999999999999999999}"#
+        );
+    }
+
+    #[test]
     fn identities_decode_hex_and_reject_non_ascii_without_panicking() {
         assert_eq!(decode_identity_hex(&"ab".repeat(32)).unwrap(), [0xab; 32]);
         assert_eq!(decode_identity_hex(&"AB".repeat(32)).unwrap(), [0xab; 32]);
@@ -2242,16 +2617,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recorded_guest_refusals_retain_their_receipt_across_code_collisions() {
+        use flower_cluster::types::WriteResponse;
+        for code in [
+            "partition_moving",
+            "partition_moved",
+            "partition_retired",
+            "transaction_too_large",
+            "overloaded",
+        ] {
+            let failure = flower_sdk::fail(code, "decided by the guest");
+            let bytes =
+                flower_engine::json::render(&flower_sdk::abi::encode_err(&failure)).unwrap();
+            let mut response = WriteResponse::failure(bytes, 4, 17);
+            for replay in [false, true] {
+                response.receipt_recorded = !replay;
+                response.duplicate = replay;
+                let call = response_from(&response)
+                    .ok()
+                    .expect("a decided business refusal");
+                assert_eq!(call.code.as_deref(), Some(code));
+                assert_eq!(call.position, Some(17));
+                assert_eq!(call.revision, Some(4));
+                assert!(call.receipt_recorded);
+                assert_eq!(call.duplicate, replay);
+                let body = serde_json::to_vec(&call).unwrap();
+                let status = call.into_response().status();
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                let problem = flower_protocol::Problem::from_body(status.as_u16(), &body, None);
+                assert_eq!(problem.origin, flower_protocol::Origin::Application);
+                assert_eq!(problem.execution, flower_protocol::Execution::Decided);
+            }
+            response.duplicate = false;
+            if crate::groups::placement_status(code).is_some() {
+                assert!(matches!(
+                    response_from(&response),
+                    Err(ApiError::Failure { .. })
+                ));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn watch_application_failures_preserve_their_origin_and_details() {
         let event = hub_event(
             HubMessage::Error {
+                origin: None,
                 status: 422,
                 code: "task_locked".into(),
                 message: "task is locked".into(),
                 details: Some(r#"{"owner":"ada"}"#.into()),
             },
-            None,
+            "root",
         );
         let response = Sse::new(tokio_stream::once(event)).into_response();
         let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)

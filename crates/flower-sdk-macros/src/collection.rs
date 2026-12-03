@@ -42,6 +42,7 @@ pub(crate) struct AttributeArgs {
 
 #[derive(Debug)]
 struct Index {
+    ranked: bool,
     name: String,
     fields: Vec<String>,
     /// Field types for the typed handle, in field order.
@@ -206,9 +207,11 @@ fn parse_index(meta: &Meta) -> syn::Result<Index> {
     let mut name = None;
     let mut fields = None;
     let mut types = None;
+    let mut ranked = false;
     for inner in attrs::nested_metas(meta)? {
-        let key = attrs::key_path(&inner).and_then(|path| path.get_ident());
+        let key = inner.path().get_ident();
         match key.map(|ident| ident.to_string()).as_deref() {
+            Some("ranked") if matches!(inner, Meta::Path(_)) && !ranked => ranked = true,
             Some("name") => {
                 if name.is_some() {
                     return Err(syn::Error::new_spanned(&inner, "duplicate index `name`"));
@@ -262,6 +265,7 @@ fn parse_index(meta: &Meta) -> syn::Result<Index> {
         ));
     }
     Ok(Index {
+        ranked,
         name,
         fields,
         types,
@@ -535,8 +539,9 @@ pub(crate) fn expand(
     for index in &args.indexes {
         let index_name = &index.name;
         let fields = &index.fields;
+        let rank = index.ranked.then(|| quote!(.ranked()));
         index_defs.push(quote! {
-            ::flower_sdk::IndexDef::new(#index_name, &[#(#fields),*])
+            ::flower_sdk::IndexDef::new(#index_name, &[#(#fields),*]) #rank
         });
         // Typed handles for identifier-safe names; untyped fields compare
         // as plain values.
@@ -639,6 +644,23 @@ pub(crate) fn expand(
                 __key: &#key_ty,
             ) -> ::flower_sdk::Result<::core::option::Option<#value_ty>> {
                 Self::SOURCE.get(__ctx, __key)
+            }
+
+            /// Read the authorized row and its opaque version in a single snapshot.
+            pub fn get_versioned(
+                __ctx: &mut ::flower_sdk::QueryCtx<'_, '_>,
+                __key: &#key_ty,
+            ) -> ::flower_sdk::Result<::core::option::Option<::flower_sdk::Versioned<#value_ty>>> {
+                Self::SOURCE.get_versioned(__ctx, __key)
+            }
+
+            /// Bind the outer mutation to this row before staging writes.
+            /// A Rust helper may use the same mutation context.
+            pub fn require_version(
+                __ctx: &mut ::flower_sdk::MutationCtx<'_, '_>,
+                __key: &#key_ty,
+            ) -> ::flower_sdk::Result<()> {
+                Self::SOURCE.require_version(__ctx, __key)
             }
 
             /// Upsert one row under its key.

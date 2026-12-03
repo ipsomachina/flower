@@ -203,7 +203,8 @@ fn changes_catalog(entry: &openraft::Entry<TypeConfig>) -> bool {
             ClusterWrite::Deploy { .. }
             | ClusterWrite::Remove { .. }
             | ClusterWrite::Keys { .. }
-            | ClusterWrite::Incarnation { .. } => true,
+            | ClusterWrite::Incarnation { .. }
+            | ClusterWrite::SaltedIncarnation { .. } => true,
         },
     }
 }
@@ -443,7 +444,24 @@ impl StateMachine {
                 ClusterWrite::Incarnation {
                     incarnation,
                     proposed_ms,
-                } => Self::apply_incarnation(engine, &entry.log_id, *incarnation, *proposed_ms)?,
+                } => Self::apply_incarnation(
+                    engine,
+                    &entry.log_id,
+                    *incarnation,
+                    None,
+                    *proposed_ms,
+                )?,
+                ClusterWrite::SaltedIncarnation {
+                    incarnation,
+                    salt,
+                    proposed_ms,
+                } => Self::apply_incarnation(
+                    engine,
+                    &entry.log_id,
+                    *incarnation,
+                    Some(salt),
+                    *proposed_ms,
+                )?,
                 ClusterWrite::Batch {
                     items,
                     follows,
@@ -710,15 +728,10 @@ impl StateMachine {
             outcome.revision,
             checked.records(outcome.revision),
         )];
-        if let Some(rejected) = &checked.rejected {
-            let response = WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                outcome.revision,
-                id.index,
-            );
-            return Ok((response, changes));
-        }
-        Ok((response_from(outcome, id.index)?, changes))
+        Ok((
+            response_from(outcome, checked.rejected.as_ref(), id.index)?,
+            changes,
+        ))
     }
 
     /// Apply a multi-database entry: check every participant, then
@@ -753,17 +766,10 @@ impl StateMachine {
             .zip(checked.records(&outcome.revisions))
             .map(|((db, revision), records)| (db, revision, records))
             .collect();
-        if let Some(rejected) = &checked.rejected {
-            let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-            let mut response = WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                revision,
-                id.index,
-            );
-            response.revisions = outcome.revisions;
-            return Ok((response, changes));
-        }
-        Ok((response_multi_from(outcome, id.index)?, changes))
+        Ok((
+            response_multi_from(outcome, checked.rejected.as_ref(), id.index)?,
+            changes,
+        ))
     }
 
     /// Apply a deployment entry: activate the staged bundle unless the
@@ -902,13 +908,14 @@ impl StateMachine {
         engine: &Engine,
         id: &LogId<NodeId>,
         incarnation: u64,
+        salt: Option<&[u8; 32]>,
         proposed_ms: u64,
     ) -> Result<WriteResponse, StorageError<NodeId>> {
         let write = engine.store().begin_write().map_err(fail_map)?;
         Head::Entry(id.index).record(&write).map_err(fail_map)?;
         advance_expiry_clock(&write, proposed_ms)?;
-        let applied =
-            flower_engine::replication::establish(&write, incarnation).map_err(fail_map)?;
+        let applied = flower_engine::replication::establish_history(&write, incarnation, salt)
+            .map_err(fail_map)?;
         record_applied(&write, id)?;
         write.commit().map_err(fail_map)?;
         // Hex text: canonical JSON numbers cannot carry every u64.
@@ -1083,6 +1090,36 @@ impl StateMachine {
         Self::reload_db(engine, runtimes, &fenced.db)
     }
 
+    /// Older restored members did not stamp their Raft file. Its recorded
+    /// snapshot checksum binds the log to an image containing the original
+    /// deployment/group digest. Read one database at a time for migration.
+    pub(crate) fn snapshot_restore_origin(
+        image: &crate::logstore::SnapshotImage,
+    ) -> Result<Option<Vec<u8>>, StorageError<NodeId>> {
+        let expected = Checksum::named_in(&image.meta.snapshot_id)
+            .ok_or_else(|| poison("restore snapshot lacks its checksum".into()))?;
+        let file = File::open(&image.path).map_err(read_err)?;
+        let mut reader = Checksummed::new(BufReader::with_capacity(IMAGE_BUFFER, file));
+        let mut origin = None;
+        let streamed = for_each_view(&mut reader, |view| {
+            if view.meta.db == CLUSTER_DB {
+                origin = flower_engine::snapshot::snapshot_meta_row(
+                    &view.payload,
+                    CLUSTER_DB,
+                    crate::group::RESTORE_ORIGIN,
+                )
+                .map_err(fail_map)?;
+            }
+            Ok(())
+        });
+        match streamed {
+            Err(ViewsError::Install(error)) => Err(error),
+            Err(ViewsError::Decode(error)) => Err(ser_read(error)),
+            Ok(()) if reader.checksum() == expected => Ok(origin),
+            Ok(()) => Err(poison("restore snapshot checksum mismatch".into())),
+        }
+    }
+
     /// Finish a snapshot install a crash interrupted, before Raft
     /// starts: the engine may hold some databases from the snapshot
     /// and others from before it. Returns whether one was pending.
@@ -1110,6 +1147,11 @@ impl StateMachine {
     /// reads its whole cut from one.
     pub fn group_applied_in(read: &ReadTxn) -> Result<Option<LogId<NodeId>>, Failure> {
         read_applied(read).map_err(|error| fail("corrupt", error.to_string()))
+    }
+
+    /// The membership applied at the same pinned cut as the database views.
+    pub fn membership_in(read: &ReadTxn) -> Result<StoredMembership<NodeId, BasicNode>, Failure> {
+        read_membership(read).map_err(|error| fail("corrupt", error.to_string()))
     }
 
     /// Read the expiry clock: the largest proposal stamp applied so
@@ -1201,6 +1243,9 @@ impl StateMachine {
                 .map_err(Failure::from)?;
             flower_engine::placement::forget_lineage(write, &db).map_err(Failure::from)?;
         }
+        write
+            .delete_meta(CLUSTER_DB, flower_engine::replication::HISTORY_SALT)
+            .map_err(Failure::from)?;
         write
             .delete_meta(CLUSTER_DB, meta::HISTORY_INCARNATION)
             .map_err(Failure::from)?;
@@ -1383,19 +1428,36 @@ fn read_membership(
 }
 
 /// Map an applied patch outcome to its client response.
-fn response_from(outcome: ApplyOutcome, index: u64) -> Result<WriteResponse, StorageError<NodeId>> {
+fn response_from(
+    outcome: ApplyOutcome,
+    checked_rejection: Option<&Failure>,
+    index: u64,
+) -> Result<WriteResponse, StorageError<NodeId>> {
     let ApplyOutcome {
         result,
         revision,
         replayed_position,
         duplicate,
+        receipt_recorded,
     } = outcome;
     // A duplicate answers where its original committed.
-    let position = replayed_position.unwrap_or(index);
+    let position = if duplicate {
+        replayed_position.unwrap_or(0)
+    } else {
+        index
+    };
     let mut response = match result {
         Ok(value) => {
             let bytes = render(&value).map_err(fail_map)?;
             WriteResponse::value(bytes, revision, position)
+        }
+        // A live receipt takes precedence over a stale precondition found at check.
+        Err(failure) if !duplicate && !receipt_recorded && checked_rejection == Some(&failure) => {
+            WriteResponse::error(
+                format!("{}: {}", failure.code, failure.message),
+                revision,
+                position,
+            )
         }
         Err(failure) => {
             let bytes = render(&encode_err(&failure)).map_err(fail_map)?;
@@ -1403,6 +1465,7 @@ fn response_from(outcome: ApplyOutcome, index: u64) -> Result<WriteResponse, Sto
         }
     };
     response.duplicate = duplicate;
+    response.receipt_recorded = receipt_recorded;
     Ok(response)
 }
 
@@ -1418,27 +1481,12 @@ pub(crate) fn is_stale_batch(response: &WriteResponse) -> bool {
 /// have answered.
 fn item_response(item: Applied, index: u64) -> Result<WriteResponse, StorageError<NodeId>> {
     match item {
-        Applied::Patch { checked, outcome } => match &checked.rejected {
-            Some(rejected) => Ok(WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                outcome.revision,
-                index,
-            )),
-            None => response_from(outcome, index),
-        },
-        Applied::Multi { checked, outcome } => match &checked.rejected {
-            Some(rejected) => {
-                let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-                let mut response = WriteResponse::error(
-                    format!("{}: {}", rejected.code, rejected.message),
-                    revision,
-                    index,
-                );
-                response.revisions = outcome.revisions;
-                Ok(response)
-            }
-            None => response_multi_from(outcome, index),
-        },
+        Applied::Patch { checked, outcome } => {
+            response_from(outcome, checked.rejected.as_ref(), index)
+        }
+        Applied::Multi { checked, outcome } => {
+            response_multi_from(outcome, checked.rejected.as_ref(), index)
+        }
         Applied::Retention {
             result, revision, ..
         }
@@ -1482,14 +1530,26 @@ fn item_response(item: Applied, index: u64) -> Result<WriteResponse, StorageErro
 /// the full per-participant revision list.
 fn response_multi_from(
     outcome: MultiApplyOutcome,
+    checked_rejection: Option<&Failure>,
     index: u64,
 ) -> Result<WriteResponse, StorageError<NodeId>> {
     let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-    let index = outcome.replayed_position.unwrap_or(index);
+    let index = if outcome.duplicate {
+        outcome.replayed_position.unwrap_or(0)
+    } else {
+        index
+    };
     let mut response = match outcome.combined() {
         Ok(value) => {
             let bytes = render(&value).map_err(fail_map)?;
             WriteResponse::value(bytes, revision, index)
+        }
+        Err(failure) if !outcome.duplicate && checked_rejection == Some(&failure) => {
+            WriteResponse::error(
+                format!("{}: {}", failure.code, failure.message),
+                revision,
+                index,
+            )
         }
         Err(failure) => {
             let bytes = render(&encode_err(&failure)).map_err(fail_map)?;
@@ -1681,7 +1741,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     EntryPayload::Membership(membership) => logs.applied_membership(membership),
                     // No revision moves; republish the (possibly first)
                     // incarnation for sync serving instead.
-                    EntryPayload::Normal(ClusterWrite::Incarnation { .. }) => {
+                    EntryPayload::Normal(
+                        ClusterWrite::Incarnation { .. } | ClusterWrite::SaltedIncarnation { .. },
+                    ) => {
                         published.store(applied_incarnation(engine)?, Ordering::Release);
                     }
                     // No revision moves; the member's key runtime takes
@@ -1702,6 +1764,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         for item in items {
                             if let BatchItem::Placement { db, .. } = item {
                                 keys.publish(db, Self::key_catalog(engine, db).map_err(fail_read)?);
+                                // Placement and managed keys can change without a database
+                                // revision. Watches must recheck the committed authority.
+                                let _ =
+                                    commits.send(CommitNotice::keys(db.clone(), response.position));
                             }
                         }
                     }
@@ -1720,6 +1786,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 for mut notice in notices {
                     changed += notice.puts + notice.deletes;
                     notice.batch = batch.clone();
+                    // Join a local apply to SDK/renderer observations by revision.
+                    tracing::trace!(target: "flower::commit_notice", revision = notice.revision,
+                        position = notice.position, "applied");
                     let _ = commits.send(notice);
                 }
                 Ok((response, changed))
@@ -2327,6 +2396,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn history_entropy_is_replicated_and_only_the_first_proposal_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
+        for (file, first) in [
+            ("leader", Some([4; 32])),
+            ("replica", Some([4; 32])),
+            ("legacy", None),
+        ] {
+            let mut member = engine(&dir, file);
+            for (position, salt) in [(1, first), (2, Some([5; 32])), (3, None)] {
+                let mut entry = incarnation_entry(position, 71, 100 + position);
+                if let Some(salt) = salt {
+                    entry.payload = EntryPayload::Normal(ClusterWrite::SaltedIncarnation {
+                        incarnation: 71,
+                        salt,
+                        proposed_ms: 100 + position,
+                    });
+                }
+                StateMachine::apply_entry(&mut member, &runtimes, &entry).unwrap();
+                let read = member.store().begin_read().unwrap();
+                assert_eq!(StateMachine::incarnation_in(&read).unwrap(), 71);
+                assert_eq!(
+                    flower_engine::replication::history_salt(&read).unwrap(),
+                    first
+                );
+            }
+            let w = member.store().begin_write().unwrap();
+            StateMachine::end_history(&w).unwrap();
+            w.commit().unwrap();
+            let read = member.store().begin_read().unwrap();
+            assert!(
+                flower_engine::replication::history_salt(&read)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     /// A guest-free patch writing `value` under string key `key` of
     /// collection 1 in `db`.
     fn record_patch(db: &[u8], key: &str, value: &str) -> BatchItem {
@@ -2346,6 +2454,7 @@ mod tests {
             receipts: Vec::new(),
             result: b"null".to_vec(),
             expected_revision: None,
+            entity: Default::default(),
             base_revision: 0,
         })
         .unwrap();
@@ -2388,6 +2497,7 @@ mod tests {
             intent: key.as_bytes().to_vec(),
         };
         let receipt = Receipt {
+            entity_target: None,
             result: Some(Outcome::Value(b"null".to_vec())),
             fingerprint: [0; 32],
             floor: 0,
@@ -2439,12 +2549,19 @@ mod tests {
                 .all(|item| matches!(item.outcome, ResponseOutcome::Value(_))),
             "{applied:?}"
         );
+        let BatchItem::Patch { db, patch } = scoped_patch(b"a", "new", "2", 1) else {
+            unreachable!();
+        };
+        let mut guarded = flower_engine::patch::decode_patch(&patch).unwrap();
+        guarded.expected_revision = Some(0);
+        let patch = flower_engine::patch::encode_patch(&guarded).unwrap();
+        let item = BatchItem::Patch {
+            db: db.clone(),
+            patch: patch.clone(),
+        };
         let writes = batch_entry(
             2,
-            vec![
-                scoped_patch(b"a", "old", "1", 0),
-                scoped_patch(b"a", "new", "2", 1),
-            ],
+            vec![scoped_patch(b"a", "old", "1", 0), item.clone()],
             Head::Batch { writer: 7, seq: 1 },
             2,
         );
@@ -2474,6 +2591,31 @@ mod tests {
         ));
         assert_eq!(value_at(&engine, b"a", "old"), None);
         assert_eq!(value_at(&engine, b"a", "new").as_deref(), Some("2"));
+        assert!(!applied.items[0].receipt_recorded);
+        assert!(applied.items[1].receipt_recorded);
+
+        // Both Raft encodings must replay the receipt even after the precondition changes.
+        let direct = openraft::Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 3),
+            payload: EntryPayload::Normal(ClusterWrite::Patch {
+                db,
+                patch,
+                proposed_ms: 103,
+            }),
+        };
+        let direct = StateMachine::apply_entry(&mut engine, &runtimes, &direct)
+            .unwrap()
+            .0;
+        let batch = batch_entry(4, vec![item], Head::Entry(3), 3);
+        let batch = StateMachine::apply_entry(&mut engine, &runtimes, &batch)
+            .unwrap()
+            .0;
+        for replay in [&direct, &batch.items[0]] {
+            assert!(replay.duplicate, "{replay:?}");
+            assert_eq!(replay.position, applied.items[1].position);
+            assert_eq!(replay.revision, applied.items[1].revision);
+            assert_eq!(replay.outcome, applied.items[1].outcome);
+        }
     }
 
     fn value_at(engine: &Engine, db: &[u8], key: &str) -> Option<String> {

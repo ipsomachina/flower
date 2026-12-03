@@ -24,10 +24,15 @@ rand = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 zstd = "0.13"
 tracing = "0.1"
 tempfile = "3"
+
+# Atomic directory publication that cannot replace even an empty foreign
+# directory created concurrently with restore.
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 s3s = "0.17"

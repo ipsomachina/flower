@@ -3,7 +3,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, json_schema, k, obj, s, str_schema};
+use fixtures::{arr, hc, json_schema, obj, s, str_schema};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -55,6 +55,16 @@ fn manifest() -> Value {
             "definitions",
             arr(vec![
                 obj(vec![
+                    ("name", s("open_edit")),
+                    ("kind", s("query")),
+                    ("args", json_schema()),
+                ]),
+                obj(vec![
+                    ("name", s("save_edit")),
+                    ("kind", s("mutation")),
+                    ("args", json_schema()),
+                ]),
+                obj(vec![
                     ("name", s("put")),
                     ("kind", s("mutation")),
                     ("args", json_schema()),
@@ -87,7 +97,17 @@ fn handler(
         _ => return Err(fail("TYPE_MISMATCH", "args need a key")),
     };
     match (kind, name) {
-        (CallKind::Mutation, "put") => {
+        (CallKind::Query, "open_edit") => {
+            hc(host, HostOp::GetVersioned, vec![s(""), s("tasks"), s(&key)])
+        }
+        (CallKind::Mutation, "put" | "save_edit") => {
+            if name == "save_edit" {
+                hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("tasks"), s(&key)],
+                )?;
+            }
             let title = map.get("title").cloned().unwrap_or(Value::Null);
             hc(
                 host,
@@ -142,11 +162,11 @@ async fn wait_leader(node: &Node) -> u64 {
 }
 
 fn put_args(key: &str, title: &str) -> Value {
-    obj(vec![("key", s(&k(key))), ("title", s(title))])
+    obj(vec![("key", s(key)), ("title", s(title))])
 }
 
 fn get_args(key: &str) -> Value {
-    obj(vec![("key", s(&k(key)))])
+    obj(vec![("key", s(key))])
 }
 
 /// Open and initialize a single voting member with this suite's runtime.
@@ -253,6 +273,22 @@ async fn pitr_recovers_new_cluster_to_target() {
         .await
         .unwrap();
 
+    let open = async |node: &Node, key: &str| {
+        use flower_sdk::{FlowerType, Versioned};
+        let shown = node
+            .query(
+                b"db",
+                "app",
+                "open_edit",
+                &get_args(key),
+                &CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        Versioned::<Value>::decode(shown).unwrap().version
+    };
+    let cut_away = open(&node, "c").await;
+    let retained = open(&node, "a").await;
     // Full archive of the log: the incarnation, two deploys, three
     // patches and one multi-database entry.
     let archive = driver.archive_now().await.unwrap();
@@ -301,6 +337,11 @@ async fn pitr_recovers_new_cluster_to_target() {
     let recovered = node.establish_incarnation().await.unwrap();
     assert_ne!(recovered, 0);
     assert_ne!(recovered, incarnation);
+    assert_ne!(
+        open(&node, "a").await,
+        retained,
+        "restored live rows change history"
+    );
     let got = node
         .query(b"db", "app", "get", &get_args("b"), &CallOptions::default())
         .await
@@ -332,12 +373,36 @@ async fn pitr_recovers_new_cluster_to_target() {
             b"db",
             "app",
             "put",
-            &put_args("d", "fourth"),
+            &put_args("c", "third"),
             &MutationOptions::default(),
         )
         .await
         .unwrap();
     assert_eq!(put.revision, 4);
+    assert_eq!(third.revision, put.revision);
+    assert_ne!(open(&node, "c").await, cut_away);
+    let stale = node
+        .mutate(
+            b"db",
+            "app",
+            "save_edit",
+            &put_args("c", "overwrite"),
+            &MutationOptions {
+                expected_entity_version: Some(cut_away),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ResponseOutcome::Failure(bytes) = stale.outcome else {
+        panic!("expected entity conflict")
+    };
+    assert_eq!(
+        decode_envelope(flower_engine::json::parse_value(&bytes).unwrap())
+            .unwrap_err()
+            .code,
+        "stale_entity"
+    );
     node.shutdown().await.unwrap();
 }
 

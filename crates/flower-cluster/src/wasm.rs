@@ -77,7 +77,7 @@ impl RuntimeFactory for WasmFactory {
 mod tests {
     use super::*;
 
-    /// A minimal guest: imports `flower.host_call`, exports the ABI over
+    /// A minimal guest: imports `flower.host_call_v2`, exports the ABI over
     /// one page of memory, and answers nothing.
     fn one_page_guest() -> Vec<u8> {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
@@ -86,11 +86,11 @@ mod tests {
             0x01, 0x11, 0x03, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7e, 0x60, 0x01, 0x7f, 0x01,
             0x7f, 0x60, 0x00, 0x01, 0x7e,
         ]);
-        // Import 0: flower.host_call.
-        wasm.extend([0x02, 0x14, 0x01, 0x06]);
+        // Import 0: flower.host_call_v2.
+        wasm.extend([0x02, 0x17, 0x01, 0x06]);
         wasm.extend(b"flower");
-        wasm.push(0x09);
-        wasm.extend(b"host_call");
+        wasm.push(0x0c);
+        wasm.extend(b"host_call_v2");
         wasm.extend([0x00, 0x00]);
         // Functions 1 alloc, 2 invoke, 3 manifest; one page of memory.
         wasm.extend([0x03, 0x04, 0x03, 0x01, 0x00, 0x02]);

@@ -1,0 +1,156 @@
+{
+  "size": 2000,
+  "rowsPerPage": 25,
+  "result": [
+    {
+      "mode": "numbered",
+      "page": 1,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.699,
+        "p95": 1.778,
+        "p99": 1.816
+      },
+      "jsonBytes": 1542,
+      "producedBytes": 1242,
+      "details": {
+        "candidates_examined": 25,
+        "exact_numbered": true,
+        "node_bytes_read": 2522,
+        "nodes_read": 12,
+        "plan": "ranked_index"
+      }
+    },
+    {
+      "mode": "moving",
+      "page": 1,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.629,
+        "p95": 1.757,
+        "p99": 1.758
+      },
+      "jsonBytes": 2225,
+      "producedBytes": 1242,
+      "details": {
+        "candidates_examined": 25,
+        "exact_numbered": true,
+        "node_bytes_read": 2438,
+        "nodes_read": 11,
+        "plan": "ranked_index"
+      }
+    },
+    {
+      "mode": "scan",
+      "page": 1,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.803,
+        "p95": 1.974,
+        "p99": 2.363
+      },
+      "jsonBytes": 106586,
+      "producedBytes": 1242
+    },
+    {
+      "mode": "numbered",
+      "page": 40,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.702,
+        "p95": 1.853,
+        "p99": 1.899
+      },
+      "jsonBytes": 1627,
+      "producedBytes": 1327,
+      "details": {
+        "candidates_examined": 25,
+        "exact_numbered": true,
+        "node_bytes_read": 2774,
+        "nodes_read": 13,
+        "plan": "ranked_index"
+      }
+    },
+    {
+      "mode": "moving",
+      "page": 40,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.631,
+        "p95": 1.83,
+        "p99": 1.962
+      },
+      "jsonBytes": 2314,
+      "producedBytes": 1327,
+      "details": {
+        "candidates_examined": 25,
+        "exact_numbered": true,
+        "node_bytes_read": 2690,
+        "nodes_read": 12,
+        "plan": "ranked_index"
+      }
+    },
+    {
+      "mode": "scan",
+      "page": 40,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.818,
+        "p95": 2.101,
+        "p99": 2.239
+      },
+      "jsonBytes": 106586,
+      "producedBytes": 1327
+    },
+    {
+      "mode": "numbered",
+      "page": 80,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.617,
+        "p95": 1.924,
+        "p99": 2.002
+      },
+      "jsonBytes": 1652,
+      "producedBytes": 1351,
+      "details": {
+        "candidates_examined": 25,
+        "exact_numbered": true,
+        "node_bytes_read": 2873,
+        "nodes_read": 13,
+        "plan": "ranked_index"
+      }
+    },
+    {
+      "mode": "moving",
+      "page": 80,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.601,
+        "p95": 1.744,
+        "p99": 1.75
+      },
+      "jsonBytes": 1587,
+      "producedBytes": 1351,
+      "details": {
+        "candidates_examined": 25,
+        "exact_numbered": true,
+        "node_bytes_read": 2789,
+        "nodes_read": 12,
+        "plan": "ranked_index"
+      }
+    },
+    {
+      "mode": "scan",
+      "page": 80,
+      "samples": 30,
+      "latencyMs": {
+        "p50": 1.806,
+        "p95": 2.179,
+        "p99": 2.211
+      },
+      "jsonBytes": 106586,
+      "producedBytes": 1351
+    }
+  ]
+}

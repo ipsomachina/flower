@@ -89,6 +89,8 @@ use crate::storage::keys::{HASH_LEN, Reader, push_count, push_sized, push_u32, p
 const TAG_VALUE: u8 = 0x01;
 /// Patch tag: business failure with a receipt and no revision bump.
 const TAG_FAILURE: u8 = 0x02;
+/// Successful guest patch. Its live record writes always carry their commit stamp.
+const TAG_STAMPED: u8 = 0x04;
 
 /// One record write: upsert (`Some`) or delete (`None`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,9 +159,53 @@ pub struct Patch {
     /// Committed revision of the snapshot the patch was prepared
     /// against: its derived outcomes install only at this revision.
     pub base_revision: u64,
+    /// Activation and conditional apply metadata, absent in legacy patches.
+    pub entity: crate::entity::EntityPatch,
 }
 
 impl Patch {
+    pub(crate) fn revision_refusal(&self, current: u64) -> Option<flower_sdk::Failure> {
+        self.expected_revision
+            .filter(|expected| *expected != current)
+            .map(|expected| {
+                flower_sdk::fail(
+                    "stale_revision",
+                    format!("expected revision {expected} but the database is at {current}"),
+                )
+            })
+    }
+
+    /// Replace a stale proposal by its receipt-only terminal decision before
+    /// installing any effects. The normal stamping and retention path applies.
+    pub(crate) fn entity_conflict(&self) -> Result<Self> {
+        use crate::retry::{FailureData, Outcome, Receipt};
+        let failure = crate::entity::conflict();
+        let mut receipts = Vec::with_capacity(self.receipts.len());
+        for (identity, bytes) in &self.receipts {
+            let mut receipt = Receipt::decode(bytes)?;
+            receipt.result = Some(Outcome::Failure(FailureData {
+                code: failure.code.clone(),
+                message: failure.message.clone(),
+                details: None,
+            }));
+            receipts.push((identity.clone(), receipt.encode()?));
+        }
+        Ok(Self {
+            failed: true,
+            db: self.db.clone(),
+            versions: Vec::new(),
+            records: Vec::new(),
+            indexes: Vec::new(),
+            derived: Vec::new(),
+            drops: Vec::new(),
+            receipts,
+            result: encode_failure(&failure)?,
+            expected_revision: None,
+            base_revision: self.base_revision,
+            entity: Default::default(),
+        })
+    }
+
     /// The stored records its journal puts and deletes: every record
     /// write, queue and timer rows included; index entries and derived
     /// outcomes are maintained from them and not counted.
@@ -176,7 +222,13 @@ impl Patch {
 /// Encode a patch: tag, database, versions, journal, receipt, result.
 pub fn encode_patch(patch: &Patch) -> Result<Vec<u8>> {
     let mut encoded = Vec::new();
-    encoded.push(if patch.failed { TAG_FAILURE } else { TAG_VALUE });
+    encoded.push(if patch.failed {
+        TAG_FAILURE
+    } else if patch.entity.stamped {
+        TAG_STAMPED
+    } else {
+        TAG_VALUE
+    });
     push_sized(&mut encoded, &patch.db)?;
     push_count(&mut encoded, patch.versions.len())?;
     for (module, identity) in &patch.versions {
@@ -240,14 +292,16 @@ pub fn encode_patch(patch: &Patch) -> Result<Vec<u8>> {
         None => encoded.push(0),
     }
     push_u64(&mut encoded, patch.base_revision);
+    patch.entity.encode(&mut encoded)?;
     Ok(encoded)
 }
 
 /// Decode a patch, rejecting unknown tags and trailing bytes.
 pub fn decode_patch(bytes: &[u8]) -> Result<Patch> {
     let mut reader = Reader::new(bytes);
-    let failed = match reader.byte()? {
-        TAG_VALUE => false,
+    let tag = reader.byte()?;
+    let failed = match tag {
+        TAG_VALUE | TAG_STAMPED => false,
         TAG_FAILURE => true,
         _ => return Err(Error::corrupt("unknown patch tag".to_string())),
     };
@@ -322,6 +376,7 @@ pub fn decode_patch(bytes: &[u8]) -> Result<Patch> {
         _ => return Err(Error::corrupt("bad patch revision flag".to_string())),
     };
     let base_revision = reader.u64()?;
+    let entity = crate::entity::EntityPatch::decode(&mut reader, tag == TAG_STAMPED)?;
     if reader.pos() != bytes.len() {
         return Err(Error::corrupt("trailing patch bytes".to_string()));
     }
@@ -337,6 +392,7 @@ pub fn decode_patch(bytes: &[u8]) -> Result<Patch> {
         result,
         expected_revision,
         base_revision,
+        entity,
     })
 }
 
@@ -365,6 +421,7 @@ pub(crate) fn apply_records(write: &WriteTxn, db: &[u8], records: &[RecordWrite]
             record.collection,
             &record.key,
             record.value.as_deref(),
+            None,
         )?;
     }
     Ok(())
@@ -377,10 +434,11 @@ pub(crate) fn apply_record(
     collection: u32,
     key: &[u8],
     value: Option<&[u8]>,
+    stamp: Option<u64>,
 ) -> Result<()> {
     match value {
-        Some(json) => write.put_record(db, collection, key, json),
-        None => write.delete_record(db, collection, key).map(drop),
+        Some(json) => write.put_record_at(db, collection, key, json, stamp),
+        None => write.remove_record(db, collection, key).map(drop),
     }
 }
 
@@ -393,6 +451,9 @@ pub(crate) fn apply_index(
     primary: &[u8],
     present: bool,
 ) -> Result<()> {
+    if components.first().map(Vec::as_slice) == Some(crate::pagination::MARKER) {
+        return write.update_rank(db, index, components, primary, present);
+    }
     let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
     if present {
         write.put_index_entry(db, index, &refs, primary)
@@ -426,13 +487,23 @@ pub(crate) fn install_derived(
 /// `fresh` (the database still sits at the patch's base revision) and
 /// otherwise drop, keeping pins. Receipts, revisions and positions are
 /// the caller's.
-pub(crate) fn apply_journal(write: &WriteTxn, patch: &Patch, fresh: bool) -> Result<()> {
+pub(crate) fn apply_journal(
+    write: &WriteTxn,
+    patch: &Patch,
+    fresh: bool,
+    revision: u64,
+) -> Result<()> {
     let db = patch.db.as_slice();
+    let stamp = if patch.failed {
+        None
+    } else {
+        patch.entity.enable(write, db)?.then_some(revision)
+    };
     let staged = crate::staging::StagedIndexes::load(write, db)?;
     for record in &patch.records {
         let value = record.value.as_deref();
         staged.maintain(write, db, record.collection, &record.key, value)?;
-        apply_record(write, db, record.collection, &record.key, value)?;
+        apply_record(write, db, record.collection, &record.key, value, stamp)?;
     }
     for entry in &patch.indexes {
         apply_index(
@@ -551,6 +622,11 @@ pub fn decode_multi_patch(bytes: &[u8]) -> Result<Vec<Patch>> {
     }
     let mut seen: Vec<&[u8]> = Vec::with_capacity(patches.len());
     for patch in &patches {
+        if patch.entity.guard.is_some() {
+            return Err(Error::corrupt(
+                "multi-database patches cannot carry a caller entity guard",
+            ));
+        }
         if seen.contains(&patch.db.as_slice()) {
             return Err(Error::corrupt("multi-patch repeats a database".to_string()));
         }
@@ -631,6 +707,7 @@ mod tests {
             receipts: vec![(b"id".to_vec(), b"receipt".to_vec())],
             result: b"1".to_vec(),
             expected_revision: Some(41),
+            entity: Default::default(),
             base_revision: 40,
         }
     }

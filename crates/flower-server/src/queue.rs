@@ -185,7 +185,7 @@ async fn post_poll(
 
 /// Identity plus claim token shared by report operations, with the
 /// optional lease or delay some of them take.
-#[derive(serde::Deserialize, Clone, Debug)]
+#[derive(serde::Deserialize, Debug)]
 struct ReportRequest {
     /// Database name (UTF-8).
     db: String,
@@ -203,7 +203,7 @@ struct ReportRequest {
     /// (checked against the queue's declared result contracts) instead
     /// of deleting it.
     #[serde(default)]
-    result: Option<serde_json::Value>,
+    result: Option<Box<serde_json::value::RawValue>>,
     /// For complete, fail and kill: claim the reporter's next items
     /// over the state the report leaves, in the same commit, answered
     /// as a poll's (chained claims).
@@ -212,7 +212,7 @@ struct ReportRequest {
 }
 
 /// The claim a chained report makes: a poll's parameters.
-#[derive(serde::Deserialize, Clone, Debug)]
+#[derive(serde::Deserialize, Debug)]
 struct NextRequest {
     /// Most items to claim (default 10).
     limit: Option<usize>,
@@ -233,15 +233,27 @@ struct NextRequest {
 async fn report(
     state: &AppState,
     body: ReportRequest,
-    alone: QueueOp,
     settle: Settle,
 ) -> Result<Json<Outcome>, ApiError> {
+    let (id, token) = (body.id, body.token);
     let Some(next) = body.next else {
-        return run(state, &body.db, &body.queue, alone, serde_json::json!({})).await;
+        let op = match settle {
+            Settle::Complete {
+                result: Some(result),
+            } => QueueOp::CompleteWith { id, token, result },
+            Settle::Complete { result: None } => QueueOp::Complete { id, token },
+            Settle::Fail { delay_ms } => QueueOp::Fail {
+                id,
+                token,
+                delay_ms,
+            },
+            Settle::Kill => QueueOp::Kill { id, token },
+        };
+        return run(state, &body.db, &body.queue, op, serde_json::json!({})).await;
     };
     let op = QueueOp::Chained {
-        id: body.id,
-        token: body.token,
+        id,
+        token,
         report: settle,
         next: NextClaim {
             scope: next.scope,
@@ -275,21 +287,13 @@ async fn post_heartbeat(
 
 async fn post_complete(
     State(state): State<AppState>,
-    Json(body): Json<ReportRequest>,
+    Json(mut body): Json<ReportRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
-    // A result keeps the item as completed with it; none deletes it.
-    let result = match &body.result {
-        Some(result) => {
-            Some(serde_json::to_vec(result).map_err(|error| ApiError::Fatal(error.to_string()))?)
-        }
-        None => None,
-    };
-    let (id, token) = (body.id.clone(), body.token.clone());
-    let op = match result.clone() {
-        Some(result) => QueueOp::CompleteWith { id, token, result },
-        None => QueueOp::Complete { id, token },
-    };
-    report(&state, body, op, Settle::Complete { result }).await
+    let result = body.result.take().map(|value| {
+        let raw: Box<str> = value.into();
+        raw.into_string().into_bytes()
+    });
+    report(&state, body, Settle::Complete { result }).await
 }
 
 async fn post_fail(
@@ -297,23 +301,14 @@ async fn post_fail(
     Json(body): Json<ReportRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
     let delay_ms = body.delay_ms.unwrap_or(0);
-    let op = QueueOp::Fail {
-        id: body.id.clone(),
-        token: body.token.clone(),
-        delay_ms,
-    };
-    report(&state, body, op, Settle::Fail { delay_ms }).await
+    report(&state, body, Settle::Fail { delay_ms }).await
 }
 
 async fn post_kill(
     State(state): State<AppState>,
     Json(body): Json<ReportRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
-    let op = QueueOp::Kill {
-        id: body.id.clone(),
-        token: body.token.clone(),
-    };
-    report(&state, body, op, Settle::Kill).await
+    report(&state, body, Settle::Kill).await
 }
 
 async fn post_release(

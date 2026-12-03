@@ -143,7 +143,7 @@ async fn wait_leader(nodes: &[Node]) -> u64 {
 }
 
 async fn put(node: &Node, key: &str) -> Result<u64, NodeError> {
-    let args = obj(vec![("key", s(&format!("\"{key}\""))), ("value", s(key))]);
+    let args = obj(vec![("key", s(key)), ("value", s(key))]);
     let response = node
         .mutate(b"db", "app", "put", &args, &MutationOptions::default())
         .await?;

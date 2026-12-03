@@ -5,9 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::client::{FlowerClient, RequestOptions};
+use crate::client::{FlowerClient, Method, RequestOptions, decode_ok};
 use crate::error::FlowerError;
-use crate::work::post;
 
 /// One transaction step: a mutation against one database.
 pub use flower_protocol::request::TransactionStep;
@@ -60,6 +59,15 @@ impl FlowerClient {
         steps: &[TransactionStep],
         options: &TransactionOptions,
     ) -> Result<TransactionResult, FlowerError> {
+        self.transaction_with_args(steps, options).await
+    }
+
+    /// Submit steps with serializable arguments, including borrowed raw JSON.
+    pub async fn transaction_with_args<A: serde::Serialize>(
+        &self,
+        steps: &[TransactionStep<A>],
+        options: &TransactionOptions,
+    ) -> Result<TransactionResult, FlowerError> {
         crate::options::require_command_options(&options.base)?;
         if steps.is_empty()
             || steps
@@ -75,16 +83,25 @@ impl FlowerClient {
             .request_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let body = serde_json::to_value(flower_protocol::request::TransactionRequest {
-            steps: steps.to_vec(),
+        let body = serde_json::to_vec(&flower_protocol::request::TransactionRequest {
+            steps,
             idempotency_key: Some(request_id.clone()),
             principal: None,
             timestamp_ms: None,
             credentials: None,
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response: TransactionResponse =
-            post(self, "/v1/transaction", &body, &options.base).await?;
+        let reply = self
+            .send_encoded(
+                Method::Post,
+                "/v1/transaction",
+                &body,
+                Some(&steps[0].db),
+                &[],
+                &options.base,
+            )
+            .await?;
+        let response: TransactionResponse = decode_ok(&reply.body)?;
         response.validate(true).map_err(FlowerError::Decode)?;
         let values = match response.value {
             Some(serde_json::Value::Array(values)) if values.len() == steps.len() => values,
@@ -118,7 +135,7 @@ impl FlowerClient {
 #[serde(bound = "", deny_unknown_fields)]
 pub struct TypedTransaction<R = (), Errors = ()> {
     version: u32,
-    steps: Vec<TransactionStep>,
+    steps: Vec<TransactionStep<Box<serde_json::value::RawValue>>>,
     contracts: Vec<crate::CommandContract>,
     #[serde(skip)]
     argument_checks: Vec<ArgumentCheck>,
@@ -127,7 +144,7 @@ pub struct TypedTransaction<R = (), Errors = ()> {
     results: TransactionTypes<R, Errors>,
 }
 type TransactionTypes<R, E> = std::marker::PhantomData<fn() -> (R, E)>;
-type ArgumentCheck = fn(flower_sdk::Value) -> Result<(), FlowerError>;
+type ArgumentCheck = fn(&serde_json::value::RawValue) -> Result<(), FlowerError>;
 /// The result and error tuples after appending a typed mutation.
 pub type AppendedTransaction<R, Errors, T, E> =
     TypedTransaction<<R as Append<T>>::Output, <Errors as Append<E>>::Output>;
@@ -139,7 +156,7 @@ impl Default for TypedTransaction<()> {
 impl TypedTransaction<()> {
     pub fn new() -> Self {
         Self {
-            version: 2,
+            version: crate::contract::COMMAND_VERSION,
             steps: Vec::new(),
             contracts: Vec::new(),
             argument_checks: Vec::new(),
@@ -178,13 +195,13 @@ impl<R, Errors> TypedTransaction<R, Errors> {
             db: db.into(),
             module: module.into(),
             method: op.name.into(),
-            args: crate::typed::value_json(
-                &args.encode().map_err(|e| FlowerError::Decode(e.message))?,
-            )?,
+            args: crate::typed::argument_json(args)?,
         });
         self.contracts
             .push(crate::CommandContract::of::<A, T, E>()?);
-        self.argument_checks.push(|value| {
+        self.argument_checks.push(|raw| {
+            let value = flower_protocol::json::parse_typed(raw.get().as_bytes(), A::SCHEMA)
+                .map_err(FlowerError::Decode)?;
             A::SCHEMA
                 .parse(&value)
                 .map_err(|e| FlowerError::Decode(format!("{}: {}", e.path, e.message)))?;
@@ -248,7 +265,7 @@ impl<R: TransactionValues, Errors: TransactionErrors> TypedTransaction<R, Errors
     pub fn restore(&self, bytes: &[u8]) -> Result<Self, FlowerError> {
         let mut stored: Self =
             serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
-        if stored.version != 2
+        if stored.version != crate::contract::COMMAND_VERSION
             || stored.request_id.is_empty()
             || stored.contracts != self.contracts
             || stored.steps.len() != self.steps.len()
@@ -266,7 +283,7 @@ impl<R: TransactionValues, Errors: TransactionErrors> TypedTransaction<R, Errors
             ));
         }
         for (step, check) in stored.steps.iter().zip(&self.argument_checks) {
-            check(crate::typed::json_value(&step.args)?)?;
+            check(&step.args)?;
         }
         stored.argument_checks = self.argument_checks.clone();
         Ok(stored)
@@ -278,7 +295,7 @@ impl<R: TransactionValues, Errors: TransactionErrors> TypedTransaction<R, Errors
     ) -> Result<TypedTransactionResult<R>, TransactionError<Errors::Declared>> {
         let mut execution = flower_protocol::Execution::NotStarted;
         let result = async {
-            if self.version != 2
+            if self.version != crate::contract::COMMAND_VERSION
                 || self.request_id.is_empty()
                 || self.steps.len() != R::COUNT
                 || Errors::COUNT.is_some_and(|count| count != self.steps.len())
@@ -307,7 +324,7 @@ impl<R: TransactionValues, Errors: TransactionErrors> TypedTransaction<R, Errors
                 ));
             }
             let commit = client
-                .transaction(
+                .transaction_with_args(
                     &self.steps,
                     &TransactionOptions {
                         request_id: Some(self.request_id.clone()),

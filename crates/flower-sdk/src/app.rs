@@ -687,6 +687,11 @@ pub trait Component: Sync {
         None
     }
 
+    /// A named mutation-only SQL plan, bound against local collections.
+    fn sql_write(&self) -> Option<&crate::sql::SqlWriteDef> {
+        None
+    }
+
     /// The collection this component declares, if any.
     fn collection(&self) -> Option<&Collection> {
         None
@@ -972,6 +977,8 @@ impl Component for Import {
 /// Index descriptor: name plus indexed wire-field names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexDef {
+    /// Also maintain a counted SQL order for the last field and string primary key.
+    pub ranked: bool,
     /// Index name.
     pub name: &'static str,
     /// Indexed fields.
@@ -981,7 +988,17 @@ pub struct IndexDef {
 impl IndexDef {
     /// Declare an index over wire fields.
     pub const fn new(name: &'static str, fields: &'static [&'static str]) -> Self {
-        IndexDef { name, fields }
+        IndexDef {
+            name,
+            fields,
+            ranked: false,
+        }
+    }
+
+    /// Build a counted SQL index alongside the native index.
+    pub const fn ranked(mut self) -> Self {
+        self.ranked = true;
+        self
     }
 }
 

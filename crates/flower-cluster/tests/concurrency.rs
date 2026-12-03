@@ -73,7 +73,7 @@ fn manifest() -> Value {
 
 /// The one row the tests read and write.
 fn get_a(host: &mut dyn HostCall) -> Result<Value, Failure> {
-    hc(host, HostOp::Get, vec![s(""), s("tasks"), s("\"a\"")])
+    hc(host, HostOp::Get, vec![s(""), s("tasks"), s("a")])
 }
 
 /// A latch guests park on until the test opens it.
@@ -182,7 +182,7 @@ impl RuntimeFactory for Factory {
                             vec![
                                 s(""),
                                 s("tasks"),
-                                s("\"a\""),
+                                s("a"),
                                 obj(vec![("title", args.clone())]),
                             ],
                         )?;

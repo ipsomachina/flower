@@ -187,6 +187,16 @@ pub struct Committed {
     pub position: u64,
 }
 
+/// Authorization scope retained for a conditional command's result, so even
+/// an in-memory replay checks the current visibility of the original target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityTarget {
+    pub(crate) collection: u32,
+    pub(crate) key: Vec<u8>,
+    pub(crate) request: [u8; HASH_LEN],
+    pub(crate) redaction: Option<[u8; HASH_LEN]>,
+}
+
 /// A stored receipt: committed result, intent fingerprint and floor
 /// metadata, and where the result committed. A `None` result is a
 /// released receipt: the floor stays so the identity can neither replay
@@ -209,9 +219,40 @@ pub struct Receipt {
     /// before stamping existed, which replay with the database's
     /// current revision and no position.
     pub committed: Option<Committed>,
+    /// Effective entity target when conditional.
+    pub entity_target: Option<Box<EntityTarget>>,
 }
 
 impl Receipt {
+    /// Match the guarded request after the caller received an authorized acknowledgement.
+    pub fn matches_entity_request(&self, fingerprint: &[u8; HASH_LEN]) -> bool {
+        self.entity_target.as_ref().is_some_and(|target| {
+            target.request == crate::entity::outer_request_proof(*fingerprint)
+        })
+    }
+
+    /// Content proof of the receipt as prepared, and its separately assigned commit stamp.
+    /// The digest binds the encoded outcome, ownership/intent fingerprint and retention fields.
+    pub fn replay_evidence(mut self) -> Result<([u8; HASH_LEN], Option<Committed>)> {
+        use sha2::{Digest, Sha256};
+        let stamp = self.committed.take();
+        Ok((Sha256::digest(self.encode()?).into(), stamp))
+    }
+
+    /// The original decoded value or business failure. A released receipt has no outcome.
+    pub fn decoded_outcome(&self) -> Result<Option<crate::error::HostResult<flower_sdk::Value>>> {
+        use crate::json::parse_value;
+        Ok(match self.result.as_ref() {
+            None => None,
+            Some(Outcome::Value(json)) => Some(Ok(parse_value(json)?)),
+            Some(Outcome::Failure(data)) => {
+                let mut failure = flower_sdk::fail(data.code.clone(), data.message.clone());
+                failure.details = data.details.as_deref().map(parse_value).transpose()?;
+                Some(Err(failure))
+            }
+        })
+    }
+
     /// Encode the receipt value: result blob (or the released tag),
     /// fingerprint, floor, expiry, then, once stamped, the committed
     /// trailer (tag, revision, position).
@@ -227,6 +268,15 @@ impl Receipt {
             encoded.push(TRAILER_COMMITTED);
             encoded.extend_from_slice(&committed.revision.to_be_bytes());
             encoded.extend_from_slice(&committed.position.to_be_bytes());
+        }
+        if let Some(target) = &self.entity_target {
+            encoded.push(if target.redaction.is_some() { 3 } else { 2 });
+            encoded.extend_from_slice(&target.collection.to_be_bytes());
+            push_sized(&mut encoded, &target.key)?;
+            encoded.extend_from_slice(&target.request);
+            if let Some(redaction) = target.redaction {
+                encoded.extend_from_slice(&redaction);
+            }
         }
         Ok(encoded)
     }
@@ -253,28 +303,41 @@ impl Receipt {
         };
         // Receipts written before stamping end at the expiry.
         let rest = bytes.get(pos..).unwrap_or(&[]);
-        let stamped = HASH_LEN + 16 + 1 + 16;
-        if rest.len() != HASH_LEN + 16 && rest.len() != stamped {
+        if rest.len() < HASH_LEN + 16 {
             return Err(Error::corrupt("bad receipt tail"));
         }
         let mut fingerprint = [0u8; HASH_LEN];
         fingerprint.copy_from_slice(&rest[..HASH_LEN]);
         let mut tail = Reader::new(&rest[HASH_LEN..]);
-        let floor = read_u64(&mut tail)?;
-        let expires_at = read_u64(&mut tail)?;
-        let committed = if rest.len() == stamped {
-            if rest[HASH_LEN + 16] != TRAILER_COMMITTED {
-                return Err(Error::corrupt("unknown receipt trailer"));
+        let floor = tail.u64()?;
+        let expires_at = tail.u64()?;
+        let mut committed = None;
+        let mut entity_target = None;
+        while tail.remaining() != 0 {
+            match tail.byte()? {
+                TRAILER_COMMITTED if committed.is_none() && entity_target.is_none() => {
+                    committed = Some(Committed {
+                        revision: tail.u64()?,
+                        position: tail.u64()?,
+                    });
+                }
+                tag @ (2 | 3) if entity_target.is_none() => {
+                    entity_target = Some(Box::new(EntityTarget {
+                        collection: tail.u32()?,
+                        key: tail.sized()?,
+                        request: tail.bytes(32)?.try_into().expect("32 request bytes"),
+                        redaction: if tag == 3 {
+                            Some(tail.bytes(32)?.try_into().expect("32 digest bytes"))
+                        } else {
+                            None
+                        },
+                    }));
+                }
+                _ => return Err(Error::corrupt("unknown receipt trailer")),
             }
-            let mut trailer = Reader::new(&rest[HASH_LEN + 17..]);
-            Some(Committed {
-                revision: read_u64(&mut trailer)?,
-                position: read_u64(&mut trailer)?,
-            })
-        } else {
-            None
-        };
+        }
         Ok(Receipt {
+            entity_target,
             result,
             fingerprint,
             floor,
@@ -446,6 +509,7 @@ mod tests {
             fingerprint: [9u8; HASH_LEN],
             floor: 40,
             expires_at: 0,
+            entity_target: None,
             committed: None,
         }
     }

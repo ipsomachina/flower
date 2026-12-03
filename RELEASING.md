@@ -22,8 +22,8 @@ be run manually. It checks:
   fixtures, native documentation examples and Wasm examples.
 - Packaging and compilation of all 14 publishable crate archives, without
   uploading them. This catches failures hidden by local path dependencies.
-- A Linux amd64 container build, startup as an unprivileged user, readiness,
-  graceful shutdown and restart using persistent storage.
+- Native Linux amd64 and arm64 container builds, startup as an unprivileged
+  user, readiness, graceful shutdown and restart using persistent storage.
 
 CI uses Rust 1.99.1, with `wasm32-unknown-unknown` for execution tests. The
 crate MSRV remains 1.96; this workflow tests the pinned release toolchain.
@@ -73,8 +73,17 @@ workflow at that commit. Only after all checks pass does it publish crates
 in dependency order. After the crates succeed, it publishes the image to
 `ghcr.io/ipsomachina/flower:0.0.20261105` and `:latest`. Pre-release tags such as
 `v0.2.0-rc.1` publish an exact version image without moving `latest`.
-The image includes provenance and an SBOM. The initial image platform is
-`linux/amd64`.
+The image includes provenance and an SBOM. Each version tag selects a native
+`linux/amd64` or `linux/arm64` image.
+
+The docs CI job builds the tasks example for Wasm and packages its source
+and browser UI once. Both image jobs test that tarball with Compose and two
+Chromium pages. Download the `tasks-demo` Actions artifact to inspect a candidate.
+After the release image is available, fresh runners test the same tarball on
+both architectures using its public image reference. Once both checks pass,
+the release workflow attaches the tarball to the tag's GitHub Release:
+`https://github.com/ipsomachina/flower/releases/download/<tag>/flower-tasks-demo.tar.gz`.
+The image must be publicly pullable for this last check.
 
 To resume a failed release, rerun its failed jobs or dispatch Release against
 the same tag. The publisher queries crates.io and skips existing, non-yanked

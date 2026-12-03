@@ -5,7 +5,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, index, k, n, obj, s};
+use fixtures::{arr, hc, index, n, obj, s};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -143,26 +143,24 @@ fn text(value: &Value) -> String {
 
 fn bounds(
     prefix: Vec<&str>,
-    gte: Option<&str>,
-    lte: Option<&str>,
+    gte: Option<Value>,
+    lte: Option<Value>,
     limit: u32,
     after: Option<String>,
     reverse: bool,
 ) -> Value {
-    let bound = |item: Option<&str>| item.map(s).unwrap_or(Value::Null);
-    obj(vec![
+    let mut fields = vec![
         ("prefix", arr(prefix.into_iter().map(s).collect())),
-        ("gt", Value::Null),
-        ("gte", bound(gte)),
-        ("lt", Value::Null),
-        ("lte", bound(lte)),
         ("limit", n(limit as f64)),
         (
             "after",
             after.map(|cursor| s(&cursor)).unwrap_or(Value::Null),
         ),
         ("reverse", Value::Bool(reverse)),
-    ])
+    ];
+    fields.extend(gte.map(|value| ("gte", value)));
+    fields.extend(lte.map(|value| ("lte", value)));
+    obj(fields)
 }
 
 fn timed(timestamp_ms: u64) -> MutationOptions {
@@ -211,25 +209,25 @@ fn tasks_module() -> (Value, Box<dyn Runtime>) {
     );
     let runtime = runtime(|kind, _module, name, args, host| match (kind, name) {
         (CallKind::Mutation, "put") => {
-            set(host, "tasks", &k(&text(args)), obj(vec![("v", n(1.0))]))?;
+            set(host, "tasks", &text(args), obj(vec![("v", n(1.0))]))?;
             Ok(Value::Null)
         }
         (CallKind::Derived, "count") => scan_count(host, "tasks"),
         (CallKind::Query, "read_count") => get_derived(host, "", "count"),
         (CallKind::Mutation, "count_then_put") => {
             let before = get_derived(host, "", "count")?;
-            set(host, "tasks", &k(&text(args)), obj(vec![("v", n(1.0))]))?;
+            set(host, "tasks", &text(args), obj(vec![("v", n(1.0))]))?;
             Ok(before)
         }
         (CallKind::Mutation, "count_put_settle_count") => {
             get_derived(host, "", "count")?;
-            set(host, "tasks", &k(&text(args)), obj(vec![("v", n(1.0))]))?;
+            set(host, "tasks", &text(args), obj(vec![("v", n(1.0))]))?;
             hc(host, HostOp::Settle, vec![])?;
             get_derived(host, "", "count")
         }
         (CallKind::Mutation, "note") => {
             let seen = get_derived(host, "", "count")?;
-            set(host, "log", &k("seen"), seen.clone())?;
+            set(host, "log", "seen", seen.clone())?;
             Ok(seen)
         }
         _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
@@ -364,7 +362,7 @@ fn tagged_module(version: &'static str) -> (Value, Box<dyn Runtime>) {
     let runtime = runtime(move |kind, _module, name, args, host| match (kind, name) {
         (CallKind::Query, "version") => Ok(s(version)),
         (CallKind::Mutation, "put") => {
-            set(host, "tasks", &k(&text(args)), obj(vec![("tag", s("x"))]))?;
+            set(host, "tasks", &text(args), obj(vec![("tag", s("x"))]))?;
             Ok(Value::Null)
         }
         (CallKind::Query, "tagged") => {
@@ -375,7 +373,7 @@ fn tagged_module(version: &'static str) -> (Value, Box<dyn Runtime>) {
                     s(""),
                     s("tasks"),
                     s("by_tag"),
-                    bounds(vec!["\"x\""], None, None, 100, None, false),
+                    bounds(vec!["x"], None, None, 100, None, false),
                 ],
             )?;
             Ok(n(page_rows(&page).0.len() as f64))
@@ -496,7 +494,7 @@ fn ranked_engine(test: &str) -> (Engine, std::path::PathBuf) {
                 set(
                     host,
                     "tasks",
-                    &k(&key),
+                    &key,
                     obj(vec![("owner", s("a")), ("rank", n(rank))]),
                 )?;
             }
@@ -557,12 +555,12 @@ fn range_bounds_page_through_the_storage_scan() {
         )
         .unwrap();
     let forward = range_all(&engine, "by_owner", |after| {
-        bounds(vec!["\"a\""], Some("\"t15\""), None, 2, after, false)
+        bounds(vec!["a"], Some(s("t15")), None, 2, after, false)
     });
     let expected: Vec<String> = (15..30).map(|i| format!("t{i}")).collect();
     assert_eq!(forward, expected);
     let backward = range_all(&engine, "by_owner", |after| {
-        bounds(vec!["\"a\""], None, Some("\"t14\""), 2, after, true)
+        bounds(vec!["a"], None, Some(s("t14")), 2, after, true)
     });
     let expected: Vec<String> = (10..15).rev().map(|i| format!("t{i}")).collect();
     assert_eq!(backward, expected);
@@ -578,7 +576,7 @@ fn range_bounds_page_through_the_storage_scan() {
         )
         .unwrap();
     let ranked = range_all(&engine, "by_rank", |after| {
-        bounds(vec![], Some("25"), None, 2, after, false)
+        bounds(vec![], Some(n(25.0)), None, 2, after, false)
     });
     assert_eq!(ranked, vec!["t25", "t26", "t27", "t28", "t29", "t100"]);
     teardown(engine, path);
@@ -670,12 +668,7 @@ fn titled_module(version: &'static str) -> (Value, Box<dyn Runtime>) {
     );
     let runtime = runtime(|kind, _module, name, args, host| match (kind, name) {
         (CallKind::Mutation, "add") => {
-            set(
-                host,
-                "tasks",
-                &k(&text(args)),
-                obj(vec![("title", s("same"))]),
-            )?;
+            set(host, "tasks", &text(args), obj(vec![("title", s("same"))]))?;
             Ok(Value::Null)
         }
         (CallKind::Query, "titled") => {
@@ -686,7 +679,7 @@ fn titled_module(version: &'static str) -> (Value, Box<dyn Runtime>) {
                     s(""),
                     s("tasks"),
                     s("by_title"),
-                    bounds(vec!["\"same\""], None, None, 100, None, false),
+                    bounds(vec!["same"], None, None, 100, None, false),
                 ],
             )?;
             Ok(arr(page_rows(&page)
@@ -718,7 +711,7 @@ fn cross_module_writes_dual_write_during_staging() {
         if name != "write_both" {
             return Err(fail("UNKNOWN_METHOD", name.to_string()));
         }
-        set(host, "notes", &k("n1"), obj(vec![]))?;
+        set(host, "notes", "n1", obj(vec![]))?;
         hc(
             host,
             HostOp::Call,
@@ -782,13 +775,13 @@ fn owned_module(indexed: bool) -> (Value, Box<dyn Runtime>) {
             set(
                 host,
                 "tasks",
-                &k(&text(&pair[0])),
+                &text(&pair[0]),
                 obj(vec![("owner", pair[1].clone())]),
             )?;
             Ok(Value::Null)
         }
         (CallKind::Query, "owned") => {
-            let prefix = format!("\"{}\"", text(args));
+            let prefix = text(args);
             let page = hc(
                 host,
                 HostOp::Range,
@@ -1185,38 +1178,35 @@ fn call_nesting_is_capped() {
     assert_eq!(deepest, 33);
 }
 
-// Finding 17: integer keys beyond the safe range reject instead of
-// collapsing onto their neighbours' keys.
+// Guest operands already carry their type. A string that looks like a
+// number must not become an integer key.
 #[test]
-fn unsafe_integer_keys_reject() {
+fn integer_keys_require_a_typed_integral_guest_operand() {
     let manifest = manifest(
-        vec![collection("cells", "number", vec![], vec![])],
+        vec![collection("cells", "int", vec![], vec![])],
         vec![definition("put", "mutation")],
     );
     let runtime = runtime(|_kind, _module, _name, args, host| {
-        set(host, "cells", &text(args), obj(vec![]))?;
+        hc(
+            host,
+            HostOp::Set,
+            vec![s(""), s("cells"), args.clone(), obj(vec![])],
+        )?;
         Ok(Value::Null)
     });
-    let (store, path) = temp_store("unsafe-keys");
+    let (store, path) = temp_store("exact-integer-keys");
     let mut engine = Engine::new(store);
     engine
         .deploy(b"db", "app", [7u8; 32], b"", &manifest, runtime)
         .unwrap();
-    let put = |engine: &mut Engine, key: &str| {
-        engine.invoke_mutation(b"db", "app", "put", &s(key), &MutationOptions::default())
+    let put = |engine: &mut Engine, key: Value| {
+        engine.invoke_mutation(b"db", "app", "put", &key, &MutationOptions::default())
     };
-    put(&mut engine, "9007199254740991").unwrap();
-    for key in [
-        "9007199254740992",
-        "9007199254740993",
-        "-9007199254740993",
-        "1e300",
-    ] {
-        assert_eq!(
-            put(&mut engine, key).unwrap_err().code,
-            "INVALID_VALUE",
-            "{key}"
-        );
+    for key in [n(2.0), n(9_007_199_254_740_992.0)] {
+        put(&mut engine, key).unwrap();
+    }
+    for key in [s("2"), s("9007199254740993"), n(2.0f64.next_down())] {
+        assert_eq!(put(&mut engine, key).unwrap_err().code, "SCHEMA_MISMATCH");
     }
     teardown(engine, path);
 }
@@ -1247,7 +1237,11 @@ fn key_prefix_references_cascade_exactly() {
             let Value::Array(pair) = args else {
                 return Err(fail("TYPE_MISMATCH", "write takes [collection, key]"));
             };
-            set(host, &text(&pair[0]), &text(&pair[1]), obj(vec![]))?;
+            hc(
+                host,
+                HostOp::Set,
+                vec![s(""), pair[0].clone(), pair[1].clone(), obj(vec![])],
+            )?;
             Ok(Value::Null)
         }
         (CallKind::Mutation, "drop") => {
@@ -1277,47 +1271,37 @@ fn key_prefix_references_cascade_exactly() {
     engine
         .deploy(b"db", "app", [7u8; 32], b"", &manifest, runtime)
         .unwrap();
-    let write = |engine: &mut Engine, collection: &str, key: &str| {
+    let write = |engine: &mut Engine, collection: &str, key: Value| {
         engine.invoke_mutation(
             b"db",
             "app",
             "write",
-            &arr(vec![s(collection), s(key)]),
+            &arr(vec![s(collection), key]),
             &MutationOptions::default(),
         )
     };
-    for group in ["\"a\"", "\"ab\""] {
-        write(&mut engine, "groups", group).unwrap();
+    for group in ["a", "ab"] {
+        write(&mut engine, "groups", s(group)).unwrap();
     }
     for member in [
-        "[\"a\",1]",
-        "[\"a\",10]",
-        "[\"ab\",1]",
-        "\"a\"",
-        "[[\"a\"],1]",
+        arr(vec![s("a"), n(1.0)]),
+        arr(vec![s("a"), n(10.0)]),
+        arr(vec![s("ab"), n(1.0)]),
+        s("a"),
     ] {
-        let outcome = write(&mut engine, "members", member);
-        if member == "[[\"a\"],1]" {
-            // A nested array never matches a scalar target key.
-            assert_eq!(outcome.unwrap_err().code, "foreign_key_violation");
-        } else {
-            outcome.unwrap();
-        }
+        write(&mut engine, "members", member).unwrap();
     }
-    assert_eq!(
-        write(&mut engine, "members", "[\"zz\",1]")
-            .unwrap_err()
-            .code,
-        "foreign_key_violation"
-    );
+    // A nested array never matches a scalar target key.
+    for missing in [arr(vec![s("a")]), s("zz")] {
+        assert_eq!(
+            write(&mut engine, "members", arr(vec![missing, n(1.0)]))
+                .unwrap_err()
+                .code,
+            "foreign_key_violation"
+        );
+    }
     engine
-        .invoke_mutation(
-            b"db",
-            "app",
-            "drop",
-            &s("\"a\""),
-            &MutationOptions::default(),
-        )
+        .invoke_mutation(b"db", "app", "drop", &s("a"), &MutationOptions::default())
         .unwrap();
     let members = engine
         .invoke_query(
@@ -1450,6 +1434,7 @@ fn planned_patch(
         receipts: Vec::new(),
         result: b"null".to_vec(),
         expected_revision: guard,
+        entity: Default::default(),
         base_revision: base,
     })
     .unwrap()

@@ -19,7 +19,9 @@ use flower_sdk::{Failure, Value};
 use super::{
     DEFAULT_FUEL, Engine, GcProgress, STAGING_PAGE, abandon_staging, purge_readded, put_staging,
 };
-use crate::descriptors::{DefKind, MaterializePolicy, ModuleDef, load_module};
+use crate::descriptors::{
+    DefKind, MaterializePolicy, ModuleDef, load_deployment_module, load_module,
+};
 use crate::error::{Error, HostResult};
 use crate::host::{Env, Host, index_components};
 use crate::json::{parse_value, render};
@@ -87,6 +89,7 @@ pub(crate) fn drain_in(
     db: &[u8],
     state: &mut StagingState,
     budget: usize,
+    replay_inclusive_cursor: bool,
 ) -> Result<usize, Error> {
     let mut scanned = 0usize;
     let mut remaining = budget;
@@ -95,39 +98,46 @@ pub(crate) fn drain_in(
             let collection = &state.plan[state.plan_pos];
             (collection.id, collection.added.clone())
         };
-        let resume = !state.key_cursor.is_empty();
-        let lower = if resume {
-            Some(encode_record_key(db, collection_id, &state.key_cursor)?)
-        } else {
+        let lower = if state.key_cursor.is_empty() {
             None
+        } else {
+            let mut key = encode_record_key(db, collection_id, &state.key_cursor)?;
+            if !replay_inclusive_cursor {
+                // In byte order this is the least key strictly after the cursor,
+                // whether the record at the cursor still exists or not.
+                key.push(0);
+            }
+            Some(key)
         };
-        let take = remaining.min(STAGING_PAGE) + usize::from(resume);
-        let mut page =
+        // Old replicated Advance entries included one resume slot. Replaying
+        // their exact boundary preserves the durable cursor and phase.
+        let inclusive = replay_inclusive_cursor && lower.is_some();
+        let take = remaining.min(STAGING_PAGE) + usize::from(inclusive);
+        let rows =
             write.scan_records(db, collection_id, lower.as_deref(), None, Some(take), false)?;
-        // The lower bound is inclusive: skip the cursor row itself,
-        // unless it vanished since the page that recorded it.
-        let mut skipped = false;
-        if resume
-            && let Some(first) = page.first()
-            && first.0 == state.key_cursor
-        {
-            page.remove(0);
-            skipped = true;
-        }
-        for (key, json) in &page {
+        let skipped = inclusive
+            && rows
+                .first()
+                .is_some_and(|(key, _)| key == &state.key_cursor);
+        let page = &rows[usize::from(skipped)..];
+        for (key, json) in page {
             for index in &added {
                 if let Some(components) = index_components(json, &index.fields)? {
-                    let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-                    write.put_index_entry(db, index.id, &refs, key)?;
+                    crate::patch::apply_index(write, db, index.id, &components, key, true)?;
                 }
             }
-            state.key_cursor = key.clone();
+        }
+        if let Some((last, _)) = page.last() {
+            state.key_cursor.clone_from(last);
         }
         scanned += page.len();
-        // The resume slot can fetch one row past the budget when the
-        // cursor row vanished; saturating ends the drain on schedule.
         remaining = remaining.saturating_sub(page.len());
-        if page.len() + usize::from(skipped) < take {
+        if rows.len() < take {
+            for index in &added {
+                if index.name.starts_with(crate::pagination::INTERNAL) {
+                    write.finish_rank(db, index.id)?;
+                }
+            }
             state.plan_pos += 1;
             state.key_cursor.clear();
         }
@@ -166,7 +176,7 @@ pub(crate) fn gc_in(
     let after = (!next.cursor.is_empty()).then(|| next.cursor.clone());
     let (deleted, resume) = match next.kind {
         RetiredKind::Collection => {
-            write.delete_record_prefix(db, next.id, after.as_deref(), budget)?
+            write.purge_record_prefix(db, next.id, after.as_deref(), budget)?
         }
         RetiredKind::Index => write.delete_index_prefix(db, next.id, after.as_deref(), budget)?,
         RetiredKind::Derived => {
@@ -307,7 +317,7 @@ impl Engine {
         if module.is_empty() || module.contains('\0') || module.starts_with('$') {
             return Err(Error::Manifest("invalid module identity".to_string()).into());
         }
-        let target = load_module(manifest).map_err(Failure::from)?;
+        let target = load_deployment_module(manifest).map_err(Failure::from)?;
         Self::check_triggers(&target)?;
         crate::contracts::check_links(&self.modules(db).descriptors, module, &target)?;
         let read = self.snapshot().map_err(Failure::from)?;
@@ -567,6 +577,9 @@ impl Engine {
             ),
             StagingCommand::Advance {
                 identity, records, ..
+            }
+            | StagingCommand::AdvanceBounded {
+                identity, records, ..
             } => {
                 let Some(mut state) = row.filter(|state| {
                     state.replicated
@@ -578,8 +591,14 @@ impl Engine {
                 if state.phase != StagingPhase::Building {
                     return Ok(Ok(answer(Some(&state), &[("scanned", 0.0)], None)));
                 }
-                let scanned =
-                    drain_in(write, db, &mut state, *records as usize).map_err(Failure::from)?;
+                let scanned = drain_in(
+                    write,
+                    db,
+                    &mut state,
+                    *records as usize,
+                    matches!(command, StagingCommand::Advance { .. }),
+                )
+                .map_err(Failure::from)?;
                 put_staging(write, db, module, Some(&state)).map_err(Failure::from)?;
                 Ok(Ok(answer(
                     Some(&state),

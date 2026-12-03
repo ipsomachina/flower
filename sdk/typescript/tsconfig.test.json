@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "paths": {
+      "@flower-local/browser": ["./src/index.ts"],
+      "@flower-local/browser/actions": ["./src/actions.ts"],
+      "@flower-local/browser/examples/mark-delivered": [
+        "./src/mark-delivered.ts"
+      ]
+    }
+  },
+  "include": ["src/**/*.ts", "test/*.ts"]
+}

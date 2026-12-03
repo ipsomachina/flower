@@ -417,8 +417,7 @@ impl CollectionPolicy {
     }
 
     /// Whether some field's read rule can hide it.
-    #[cfg(test)]
-    fn redacts(&self) -> bool {
+    pub(crate) fn redacts(&self) -> bool {
         self.fields.iter().any(|field| {
             field
                 .read
@@ -540,6 +539,12 @@ impl Op {
 /// Where rules find the rows `stored` and `readable` name: a guarded
 /// host's view of its module, its own writes included.
 pub(crate) trait Rows {
+    /// A metered lookup can reject a composite address before copying its
+    /// operands. Ordinary policy reads use the existing value limits.
+    fn check_key_parts(&mut self, _parts: &[std::borrow::Cow<'_, Value>]) -> OpResult<()> {
+        Ok(())
+    }
+
     /// The row of the module's `collection` at `key`, counted and
     /// recorded as read.
     fn row(&mut self, collection: &str, key: &Value) -> OpResult<Option<Value>>;
@@ -646,27 +651,29 @@ impl Term {
 
     /// The key a lookup names: a present value, or the array of a list's
     /// present parts.
-    fn key(&self, at: At<'_>, timed: &mut bool) -> Option<Value> {
+    fn key<'a>(
+        &'a self,
+        at: At<'a>,
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<Resolved<'a>> {
         match self {
             Term::List(parts) => {
                 let mut values = Vec::with_capacity(parts.len());
                 for part in parts {
-                    let resolved = part.resolve(at, timed);
-                    if !present(&resolved) {
-                        return None;
-                    }
-                    values.push(resolved?.into_owned());
+                    let Some(resolved) = part.resolve(at, timed).filter(|v| !v.is_null()) else {
+                        return Ok(None);
+                    };
+                    values.push(resolved);
                 }
-                Some(Value::Array(values))
+                rows.check_key_parts(&values)?;
+                let values = values
+                    .into_iter()
+                    .map(std::borrow::Cow::into_owned)
+                    .collect();
+                Ok(Some(std::borrow::Cow::Owned(Value::Array(values))))
             }
-            _ => {
-                let resolved = self.resolve(at, timed);
-                if present(&resolved) {
-                    resolved.map(std::borrow::Cow::into_owned)
-                } else {
-                    None
-                }
-            }
+            _ => Ok(self.resolve(at, timed).filter(|v| !v.is_null())),
         }
     }
 }
@@ -793,7 +800,7 @@ impl Check {
                 op.holds(&left, &right)
             }
             Check::Exists(term) => present(&term.resolve(at, timed)),
-            Check::Stored { collection, key } => match key.key(at, timed) {
+            Check::Stored { collection, key } => match key.key(at, rows, timed)? {
                 None => false,
                 Some(key) => rows.row(collection, &key)?.is_some(),
             },
@@ -802,7 +809,7 @@ impl Check {
                 read,
                 key,
             } => {
-                let Some(key) = key.key(at, timed) else {
+                let Some(key) = key.key(at, rows, timed)? else {
                     return Ok(false);
                 };
                 match rows.row(collection, &key)? {
@@ -893,6 +900,69 @@ impl Folded {
         }
     }
 
+    /// Whether this physical partition is wholly visible. A pure row filter
+    /// can still drive keyset traversal. Clocks, lookups and masks need a
+    /// separate whole-result order and validity proof.
+    pub(crate) fn rank_visibility(
+        &self,
+        fields: &[String],
+        values: &[&Value],
+        sort: &str,
+    ) -> Option<bool> {
+        fn term(t: &Term) -> bool {
+            matches!(t, Term::Value(_) | Term::Ref(Root::Row | Root::Key, _))
+        }
+        fn pure(c: &Check) -> bool {
+            match c {
+                Check::Const(_) => true,
+                Check::All(cs) | Check::Any(cs) => cs.iter().all(pure),
+                Check::Not(c) => pure(c),
+                Check::Compare(_, a, b) => term(a) && term(b),
+                Check::Exists(a) => term(a),
+                _ => false,
+            }
+        }
+        fn implies(c: &Check, fields: &[String], values: &[&Value]) -> bool {
+            match c {
+                Check::Const(b) => *b,
+                Check::All(cs) => cs.iter().all(|c| implies(c, fields, values)),
+                Check::Any(cs) => cs.iter().any(|c| implies(c, fields, values)),
+                Check::Compare(Op::Eq, Term::Ref(Root::Row, path), Term::Value(v))
+                | Check::Compare(Op::Eq, Term::Value(v), Term::Ref(Root::Row, path)) => {
+                    path.len() == 1
+                        && *v != Value::Null
+                        && fields
+                            .iter()
+                            .zip(values)
+                            .any(|(f, w)| f == &path[0] && v == *w)
+                }
+                _ => false,
+            }
+        }
+        if !pure(&self.read) {
+            return None;
+        }
+        let mut exact = implies(&self.read, fields, values);
+        for field in &self.fields {
+            let Some(rule) = &field.read else {
+                continue;
+            };
+            if !pure(rule) {
+                return None;
+            }
+            if implies(rule, fields, values) {
+                continue;
+            }
+            if field.name == sort {
+                return None;
+            }
+            if fields.contains(&field.name) {
+                exact = false;
+            }
+        }
+        Some(exact)
+    }
+
     fn field(&self, name: &str) -> Option<&FieldCheck> {
         self.fields.iter().find(|field| field.name == name)
     }
@@ -945,6 +1015,22 @@ impl Folded {
             }
         }
         Ok(true)
+    }
+
+    /// Apply row visibility and field masking, flagging clock reads for the caller.
+    pub(crate) fn shown(
+        &self,
+        key: &Value,
+        row: Value,
+        fields: &[String],
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<Option<Value>> {
+        if self.visible(key, &row, fields, rows, timed)? {
+            self.redact(key, row, rows, timed).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// The row without the fields the caller can't read.
@@ -1056,10 +1142,35 @@ impl Folded {
                 }
             }
         }
+        self.authorize_put(
+            collection,
+            key,
+            previous,
+            &next,
+            |name| cleared_hidden.contains(&name),
+            rows,
+            timed,
+        )?;
+        Ok(next)
+    }
+
+    /// Check row and field rules on the post-image. Forced fields require
+    /// write access even when their values match the stored row.
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_put(
+        &self,
+        collection: &str,
+        key: &Value,
+        previous: Option<&Value>,
+        next: &Value,
+        forced: impl Fn(&str) -> bool,
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<()> {
         let at = At {
             key: Some(key),
             row: previous,
-            next: Some(&next),
+            next: Some(next),
             args: None,
         };
         let row_rule = if previous.is_some() {
@@ -1072,9 +1183,8 @@ impl Folded {
         }
         for field in &self.fields {
             let before = previous.and_then(|row| lookup(row, std::slice::from_ref(&field.name)));
-            let after = lookup(&next, std::slice::from_ref(&field.name));
-            let forced = cleared_hidden.contains(&field.name.as_str());
-            if before == after && !forced {
+            let after = lookup(next, std::slice::from_ref(&field.name));
+            if before == after && !forced(&field.name) {
                 continue;
             }
             let allowed = match (&field.write, &field.read) {
@@ -1082,7 +1192,7 @@ impl Folded {
                 // Change only what you can read: in the stored row, or in
                 // the new one for an insert.
                 (None, Some(_)) => {
-                    Folded::field_readable(field, key, previous.unwrap_or(&next), rows, timed)?
+                    Folded::field_readable(field, key, previous.unwrap_or(next), rows, timed)?
                 }
                 (None, None) => true,
             };
@@ -1090,7 +1200,7 @@ impl Folded {
                 return Err(denied(collection));
             }
         }
-        Ok(next)
+        Ok(())
     }
 
     /// When every row the caller may read holds one string in one
@@ -1230,10 +1340,7 @@ impl<'a> Host<'a> {
         fields: &[String],
     ) -> OpResult<Option<Value>> {
         self.checking(module, |rows, timed| {
-            if !policy.visible(key, &row, fields, rows, timed)? {
-                return Ok(None);
-            }
-            policy.redact(key, row, rows, timed).map(Some)
+            policy.shown(key, row, fields, rows, timed)
         })
     }
 
@@ -1253,6 +1360,36 @@ impl<'a> Host<'a> {
         Ok(admitted != Admitted::Skip)
     }
 
+    /// Reauthorize disclosure of a stored conditional result. Check all
+    /// declared field rules, including optional fields absent from today's
+    /// row that may have appeared in the original result. Store only a digest
+    /// of hidden field names. No field value becomes receipt metadata.
+    pub(crate) fn entity_redaction(
+        &mut self,
+        module: &str,
+        policy: &Folded,
+        key: &Value,
+        row: &Value,
+    ) -> OpResult<Option<[u8; 32]>> {
+        use sha2::{Digest, Sha256};
+        self.checking(module, |rows, timed| {
+            if !policy.visible(key, row, &[], rows, timed)? {
+                return Err(fail(codes::ACCESS_DENIED, "entity edit is not authorized").into());
+            }
+            let mut hidden = None;
+            if policy.redacts {
+                for field in &policy.fields {
+                    if !Folded::field_readable(field, key, row, rows, timed)? {
+                        let digest = hidden.get_or_insert_with(Sha256::new);
+                        digest.update((field.name.len() as u64).to_be_bytes());
+                        digest.update(field.name.as_bytes());
+                    }
+                }
+            }
+            Ok(hidden.map(|digest| digest.finalize().into()))
+        })
+    }
+
     /// Admit a caller's write of `next` over `previous`, returning the
     /// value to store (see [`Folded::admit_put`]).
     #[allow(clippy::too_many_arguments)]
@@ -1268,6 +1405,32 @@ impl<'a> Host<'a> {
     ) -> OpResult<Value> {
         self.checking(module, |rows, timed| {
             policy.admit_put(collection, key, previous, next, clear, rows, timed)
+        })
+    }
+
+    /// UPDATE retains unassigned fields. Check every named assignment so
+    /// guessing a hidden value cannot bypass its write rule.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_assignments(
+        &mut self,
+        module: &str,
+        collection: &str,
+        policy: &Folded,
+        key: &Value,
+        previous: &Value,
+        next: &Value,
+        assignments: &[(&str, &Value)],
+    ) -> OpResult<()> {
+        self.checking(module, |rows, timed| {
+            policy.authorize_put(
+                collection,
+                key,
+                Some(previous),
+                next,
+                |field| assignments.iter().any(|(name, _)| *name == field),
+                rows,
+                timed,
+            )
         })
     }
 

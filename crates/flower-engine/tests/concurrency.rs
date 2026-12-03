@@ -4,7 +4,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, obj, s};
+use fixtures::{arr, hc, obj, s};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -67,7 +67,7 @@ fn manifest() -> Value {
 }
 
 fn get(host: &mut dyn HostCall, key: &str) -> Result<Value, Failure> {
-    hc(host, HostOp::Get, vec![s(""), s("tasks"), s(&k(key))])
+    hc(host, HostOp::Get, vec![s(""), s("tasks"), s(key)])
 }
 
 fn title_of_a(host: &mut dyn HostCall) -> Result<Value, Failure> {
@@ -169,12 +169,7 @@ fn runtime(probe: Arc<Probe>, version: &'static str) -> Box<dyn Runtime> {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![
-                            s(""),
-                            s("tasks"),
-                            s(&k("a")),
-                            obj(vec![("title", s(title))]),
-                        ],
+                        vec![s(""), s("tasks"), s("a"), obj(vec![("title", s(title))])],
                     )?;
                     Ok(Value::Null)
                 }

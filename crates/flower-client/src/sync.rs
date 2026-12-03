@@ -45,7 +45,9 @@
 //! intents whose receipts arrived are marked committed (at the
 //! revision of the entry that delivered them) or failed with the
 //! recorded outcome, so acknowledged intents keep previewing until
-//! their effects are present locally.
+//! their effects are present locally. A guarded intent must first receive an
+//! authorized server acknowledgement. Sync cannot establish its original
+//! outcome after a lost response.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,8 +93,7 @@ const CLUSTER_DB: &[u8] = b"$cluster";
 /// The expiry clock meta row inside [`CLUSTER_DB`]. Mirrors
 /// `GROUP_EXPIRY_CLOCK` in the same file.
 const GROUP_EXPIRY_CLOCK: &[u8] = b"group_expiry_clock";
-/// Snapshot file wire version the client installs.
-const SNAPSHOT_VERSION: u32 = 1;
+use flower_protocol::SYNC_SNAPSHOT_VERSION as SNAPSHOT_VERSION;
 /// Default timeout for one sync pull, snapshots included.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -182,6 +183,15 @@ pub enum WireWrite {
         db: Vec<u8>,
         /// Leader proposal stamp in ms.
         #[serde(default)]
+        proposed_ms: u64,
+    },
+    /// New histories carry entropy independent of the public numeric incarnation.
+    SaltedIncarnation {
+        /// Public history identifier.
+        incarnation: u64,
+        /// Entity-validator history salt agreed by the group.
+        salt: [u8; 32],
+        /// Leader proposal time in ms.
         proposed_ms: u64,
     },
 }
@@ -335,10 +345,11 @@ impl SyncClient {
             current: position,
             snapshot: false,
         };
-        if batch.version != flower_protocol::VERSION {
+        if batch.version != u32::from(flower_protocol::VALUE_FORMAT) {
             return Err(FlowerError::Unsupported(format!(
-                "sync version {}",
-                batch.version
+                "sync value format {}, expected {}",
+                batch.version,
+                flower_protocol::VALUE_FORMAT
             )));
         }
         if let Some(snapshot) = &batch.snapshot {
@@ -565,22 +576,14 @@ impl SyncClient {
                 incarnation,
                 proposed_ms,
             } => {
-                let write = engine.store().begin_write().map_err(engine_err)?;
-                flower_engine::replication::establish(&write, *incarnation).map_err(engine_err)?;
-                advance_expiry_clock(&write, *proposed_ms)?;
-                Head::Entry(index).record(&write).map_err(engine_err)?;
-                record_position(&write, index, adopt)?;
-                // First wins, as on the server: a replica following no
-                // incarnation yet joins the group's when it arrives.
-                let followed = write
-                    .meta_u64(SYNC_DB, SYNC_INCARNATION)
-                    .map_err(engine_err)?;
-                if followed == 0 && *incarnation != 0 {
-                    write
-                        .set_meta_u64(SYNC_DB, SYNC_INCARNATION, *incarnation)
-                        .map_err(engine_err)?;
-                }
-                write.commit().map_err(engine_err)?;
+                Self::apply_history(engine, index, adopt, *incarnation, None, *proposed_ms)?;
+            }
+            WireWrite::SaltedIncarnation {
+                incarnation,
+                salt,
+                proposed_ms,
+            } => {
+                Self::apply_history(engine, index, adopt, *incarnation, Some(salt), *proposed_ms)?;
             }
             WireWrite::Batch {
                 items,
@@ -675,6 +678,34 @@ impl SyncClient {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn apply_history(
+        engine: &Engine,
+        index: u64,
+        adopt: &mut Option<u64>,
+        incarnation: u64,
+        salt: Option<&[u8; 32]>,
+        proposed_ms: u64,
+    ) -> Result<(), FlowerError> {
+        let write = engine.store().begin_write().map_err(engine_err)?;
+        flower_engine::replication::establish_history(&write, incarnation, salt)
+            .map_err(engine_err)?;
+        advance_expiry_clock(&write, proposed_ms)?;
+        Head::Entry(index).record(&write).map_err(engine_err)?;
+        record_position(&write, index, adopt)?;
+        // First wins, as on the server: a replica following no
+        // incarnation yet joins the group's when it arrives.
+        let followed = write
+            .meta_u64(SYNC_DB, SYNC_INCARNATION)
+            .map_err(engine_err)?;
+        if followed == 0 && incarnation != 0 {
+            write
+                .set_meta_u64(SYNC_DB, SYNC_INCARNATION, incarnation)
+                .map_err(engine_err)?;
+        }
+        write.commit().map_err(engine_err)?;
         Ok(())
     }
 
@@ -900,6 +931,9 @@ fn decode_snapshot_file(bytes: &[u8]) -> Result<WireSnapshotFile, FlowerError> {
             file.version
         )));
     }
+    for db in &file.dbs {
+        flower_engine::snapshot::check_snapshot_source(&db.payload).map_err(engine_err)?;
+    }
     Ok(file)
 }
 
@@ -924,6 +958,12 @@ fn reconcile_intents(engine: &mut Engine, arrived: &ArrivedReceipts) -> Result<(
         ) {
             continue;
         }
+        let guarded = intent.expected_entity_version.is_some();
+        if guarded && intent.status == IntentStatus::Submitted {
+            // Sync has operator scope. Only an authorized mutation replay can
+            // recover a lost guarded acknowledgement for this application.
+            continue;
+        }
         let identity = receipt_identity(&intent.identity)?;
         let read = engine.store().begin_read().map_err(engine_err)?;
         let Some(bytes) = read
@@ -939,7 +979,17 @@ fn reconcile_intents(engine: &mut Engine, arrived: &ArrivedReceipts) -> Result<(
                 .map_err(engine_err)?,
         };
         drop(read);
-        let next = match Receipt::decode(&bytes) {
+        let receipt = Receipt::decode(&bytes);
+        if guarded
+            && !receipt.as_ref().is_ok_and(|receipt| {
+                receipt.matches_entity_request(&intent.fingerprint)
+                    && matches!(receipt.result, Some(Outcome::Value(_)))
+            })
+        {
+            // A released, mismatched or damaged row cannot locate the confirmed save.
+            continue;
+        }
+        let next = match receipt {
             Ok(Receipt {
                 result: Some(Outcome::Failure(data)),
                 ..

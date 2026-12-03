@@ -176,6 +176,8 @@ pub struct MutationOptions {
     pub request_id: Option<String>,
     /// Revision the submission was written against.
     pub expected_revision: Option<u64>,
+    /// Opaque version returned by the authorized entity query.
+    pub expected_entity_version: Option<flower_protocol::EntityVersion>,
     /// Base call options.
     pub base: RequestOptions,
 }
@@ -209,6 +211,12 @@ impl MutationOptions {
     /// Set the expected revision.
     pub fn expected_revision(mut self, revision: u64) -> Self {
         self.expected_revision = Some(revision);
+        self
+    }
+
+    /// Protect the entity selected inside the mutation handler.
+    pub fn expected_entity_version(mut self, version: flower_protocol::EntityVersion) -> Self {
+        self.expected_entity_version = Some(version);
         self
     }
 
@@ -285,6 +293,7 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
             message: problem.message,
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: problem.details,
         };
     }
@@ -295,6 +304,15 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
 fn call_envelope(body: &[u8]) -> bool {
     serde_json::from_slice::<Envelope>(body)
         .is_ok_and(|envelope| !envelope.ok && envelope.code.is_some())
+}
+
+// Before the receipt marker, the mutation endpoint chose HTTP 413 by code,
+// including for a guest refusal recovered by replaying the same request.
+fn legacy_limit_replay(path: &str, body: &[u8]) -> bool {
+    path == "/v1/mutate"
+        && serde_json::from_slice::<CallResponse>(body).is_ok_and(|call| {
+            !call.ok && call.duplicate && call.code.as_deref() == Some("transaction_too_large")
+        })
 }
 
 /// Decode a 200 body whose envelope reports `ok`: business failures
@@ -313,6 +331,7 @@ pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerErr
             message: envelope.message.unwrap_or_default(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: envelope.details,
         });
     }
@@ -336,8 +355,10 @@ pub(crate) struct Call<'a> {
     pub(crate) db: Option<&'a str>,
 }
 
-/// A 200 reply: its body plus its `x-flower-*` headers.
+/// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
+    prior_uncertainty: bool,
+    pub(crate) status: u16,
     /// Response body.
     pub(crate) body: Vec<u8>,
     /// Response headers the transport reported.
@@ -449,6 +470,8 @@ impl LeaderRouting {
     }
 }
 
+pub(crate) type AttemptCheck<'a> = &'a (dyn Fn() -> Result<(), FlowerError> + Sync);
+
 /// What bounds one call's retry loop besides its policy.
 pub(crate) struct Bounds<'a> {
     /// Timeout of each attempt, before the deadline cuts it.
@@ -457,6 +480,8 @@ pub(crate) struct Bounds<'a> {
     pub(crate) deadline: Option<Instant>,
     /// Caller cancellation, if any.
     pub(crate) cancel: Option<&'a CancellationToken>,
+    /// Recheck a captured credential context immediately before each dispatch.
+    before_attempt: Option<AttemptCheck<'a>>,
     /// Counts replies refusing a request for load, if given.
     pub(crate) overloads: Option<&'a AtomicU64>,
 }
@@ -470,6 +495,7 @@ impl Bounds<'_> {
             attempt_timeout,
             deadline: None,
             cancel: None,
+            before_attempt: None,
             overloads: None,
         }
     }
@@ -583,6 +609,9 @@ pub(crate) async fn send_call(
             .as_ref()
             .map_or(main, |(_, transport)| transport.as_ref());
         let request = async {
+            if let Some(check) = bounds.before_attempt {
+                check()?;
+            }
             match call.method {
                 Method::Post => {
                     transport
@@ -611,65 +640,68 @@ pub(crate) async fn send_call(
                 // (a proxy's, a framework's) is the server's failure.
                 200 => {
                     return Ok(Reply {
+                        prior_uncertainty: uncertain,
+                        status: response.status,
                         body: response.body,
                         headers,
                     });
                 }
-                422 if call_envelope(&response.body) => {
+                422 | 413
+                    if (response.status == 422 && call_envelope(&response.body))
+                        || (response.status == 413
+                            && legacy_limit_replay(call.path, &response.body)) =>
+                {
                     return Ok(Reply {
+                        prior_uncertainty: uncertain,
+                        status: response.status,
                         body: response.body,
                         headers,
                     });
                 }
-                429 | 502 | 504 => (
-                    FlowerError::Http(Box::new(flower_protocol::Problem::from_body(
+                429 | 502 | 503 | 504 => {
+                    let problem = flower_protocol::Problem::from_body(
                         response.status,
                         &response.body,
                         response.retry_after_ms,
-                    ))),
-                    response.retry_after_ms,
-                    response.status != 429,
-                    response.status == 429,
-                ),
-                503 => {
-                    // Forwards name a leader and never retry on one
-                    // URL; other 503s (quorum, overload) retry.
-                    let envelope: Envelope =
-                        serde_json::from_slice(&response.body).unwrap_or_default();
-                    if envelope.code.as_deref() == Some("forward") {
+                    );
+                    if !problem.retryable {
+                        return Err(preserve_entity_uncertainty(
+                            FlowerError::Http(Box::new(problem)),
+                            uncertain && call.path == flower_protocol::ENTITY_MUTATION_PATH,
+                        ));
+                    }
+                    if response.status == 503
+                        && problem.origin == flower_protocol::Origin::Host
+                        && problem.code == "forward"
+                    {
+                        let envelope: Envelope =
+                            serde_json::from_slice(&response.body).unwrap_or_default();
                         let forward = FlowerError::Forward {
                             leader: envelope.leader,
                         };
                         if routed.is_none() {
                             return Err(forward);
                         }
-                        // The routed leader stopped leading: the next
-                        // attempt goes through the main URL.
                         (forward, None, true, false)
                     } else {
-                        let overloaded = envelope.code.as_deref() == Some("overloaded");
-                        // The refusal says why (`KEYS_LOCKED`, say): the
-                        // error ending the retries keeps it.
-                        let problem = flower_protocol::Problem::from_body(
-                            503,
-                            &response.body,
-                            response.retry_after_ms,
-                        );
-                        if !problem.retryable {
-                            return Err(FlowerError::Http(Box::new(problem)));
-                        }
+                        let overloaded = response.status == 429
+                            || (problem.origin == flower_protocol::Origin::Admission
+                                && problem.code == "overloaded");
+                        let retry_after_ms = problem.retry_after_ms;
                         (
                             FlowerError::Http(Box::new(problem)),
-                            response.retry_after_ms,
+                            retry_after_ms,
                             !overloaded,
                             overloaded,
                         )
                     }
                 }
-                401 | 403 => {
-                    return Err(status_error(response.status, &response.body));
+                status => {
+                    return Err(preserve_entity_uncertainty(
+                        status_error(status, &response.body),
+                        uncertain && call.path == flower_protocol::ENTITY_MUTATION_PATH,
+                    ));
                 }
-                status => return Err(status_error(status, &response.body)),
             },
         };
         if overloaded && let Some(overloads) = bounds.overloads {
@@ -801,11 +833,20 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &RequestOptions,
     ) -> Result<QueryResult<serde_json::Value>, FlowerError> {
-        let body = serde_json::to_value(flower_protocol::request::QueryRequest::new(
-            db,
-            module,
-            name,
-            args.clone(),
+        self.query_with_args(db, module, name, args, options).await
+    }
+
+    /// A query with serializable arguments, including borrowed raw JSON.
+    pub async fn query_with_args(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &(impl Serialize + ?Sized),
+        options: &RequestOptions,
+    ) -> Result<QueryResult<serde_json::Value>, FlowerError> {
+        let body = serde_json::to_vec(&flower_protocol::request::QueryRequest::with_args(
+            db, module, name, args,
         ))
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
         let mut headers: Vec<(&'static str, String)> = options
@@ -813,21 +854,29 @@ impl FlowerClient {
             .map(|bound| (MAX_STALENESS_HEADER, bound.as_millis().to_string()))
             .into_iter()
             .collect();
-        if let Some(token) = &options.at_least {
+        let bound = if let Some(token) = &options.at_least {
             if token.database != db {
                 return Err(FlowerError::Decode(
                     "read token belongs to another database".into(),
                 ));
             }
-            headers.push((
-                flower_protocol::AT_LEAST_HEADER,
-                token.encode().map_err(FlowerError::Decode)?,
-            ));
-        }
+            let header = token.encode().map_err(FlowerError::Decode)?;
+            headers.push((flower_protocol::AT_LEAST_HEADER, header.clone()));
+            Some((token, header))
+        } else {
+            None
+        };
         let reply = self
-            .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
+            .send_encoded(
+                Method::Post,
+                "/v1/query",
+                &body,
+                Some(db),
+                &headers,
+                options,
+            )
             .await?;
-        let response = decode_call(&reply.body)?;
+        let response = decode_call(&reply, false)?;
         response.validate(false).map_err(FlowerError::Decode)?;
         let mut staleness = reply
             .headers
@@ -848,11 +897,23 @@ impl FlowerClient {
                 flower_protocol::ReadToken::decode(value).map_err(FlowerError::Decode)
             })
             .transpose()?;
-        if let Some(minimum) = &options.at_least {
+        if let Some((minimum, header)) = bound {
+            if !reply
+                .headers
+                .iter()
+                .any(|(name, value)| name == flower_protocol::AT_LEAST_HEADER && *value == header)
+            {
+                return Err(FlowerError::Unsupported(
+                    "peer did not acknowledge the requested causal bound".into(),
+                ));
+            }
             let observed = read_token.as_ref().ok_or_else(|| {
                 FlowerError::Unsupported("peer did not acknowledge a causal read".into())
             })?;
-            if observed.database != minimum.database || observed.revision < minimum.revision {
+            if observed.database != minimum.database
+                || observed.revision < minimum.revision
+                || (observed.group == minimum.group && observed.position < minimum.position)
+            {
                 return Err(FlowerError::Decode(
                     "peer violated causal read bound".into(),
                 ));
@@ -874,19 +935,82 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &MutationOptions,
     ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
+        self.mutate_with_args(db, module, name, args, options).await
+    }
+
+    /// A mutation with serializable arguments, including borrowed raw JSON.
+    pub async fn mutate_with_args(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &(impl Serialize + ?Sized),
+        options: &MutationOptions,
+    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
+        self.mutate_intent(db, module, name, args, options, false)
+            .await
+    }
+
+    pub(crate) async fn mutate_intent(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &(impl Serialize + ?Sized),
+        options: &MutationOptions,
+        previously_uncertain: bool,
+    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
         crate::options::require_command_options(&options.base)?;
         let request_id = options
             .request_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let body = serde_json::to_value(flower_protocol::request::MutationRequest {
-            call: flower_protocol::request::QueryRequest::new(db, module, name, args.clone()),
-            idempotency_key: Some(request_id.clone()),
-            expected_revision: options.expected_revision,
-        })
-        .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response = self.execute("/v1/mutate", &body, &options.base).await?;
-        response.validate(true).map_err(FlowerError::Decode)?;
+        let call = flower_protocol::request::QueryRequest::with_args(db, module, name, args);
+        let idempotency_key = Some(request_id.clone());
+        let (path, body) = if let Some(version) = &options.expected_entity_version {
+            if options.expected_revision.is_some() {
+                return Err(FlowerError::IncompatiblePreconditions);
+            }
+            if !version.is_valid() {
+                return Err(FlowerError::Unsupported(
+                    "entity version must be 1 to 256 UTF-8 bytes".into(),
+                ));
+            }
+            (
+                flower_protocol::ENTITY_MUTATION_PATH,
+                serde_json::to_vec(&flower_protocol::request::EntityMutationRequest {
+                    call,
+                    idempotency_key,
+                    expected_entity_version: version.clone(),
+                }),
+            )
+        } else {
+            (
+                "/v1/mutate",
+                serde_json::to_vec(&flower_protocol::request::MutationRequest {
+                    call,
+                    idempotency_key,
+                    expected_revision: options.expected_revision,
+                }),
+            )
+        };
+        let body = body.map_err(|why| FlowerError::Decode(why.to_string()))?;
+        let reply = self
+            .send_encoded(Method::Post, path, &body, Some(db), &[], &options.base)
+            .await
+            .map_err(|error| {
+                preserve_entity_uncertainty(
+                    error,
+                    previously_uncertain && options.expected_entity_version.is_some(),
+                )
+            })?;
+        let response = if options.expected_entity_version.is_some() {
+            decode_entity_reply(&reply, db, previously_uncertain)?
+        } else {
+            let response = decode_call(&reply, true)?;
+            response.validate(true).map_err(FlowerError::Decode)?;
+            response
+        };
         Ok(MutationResult {
             value: response.value.expect("validated value"),
             revision: response.revision.unwrap_or(0),
@@ -906,9 +1030,9 @@ impl FlowerClient {
         args: &A,
         options: &RequestOptions,
     ) -> Result<QueryResult<T>, FlowerError> {
-        let args =
-            serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
-        let result = self.query_value(db, module, name, &args, options).await?;
+        let result = self
+            .query_with_args(db, module, name, args, options)
+            .await?;
         let value = serde_json::from_value(result.value)
             .map_err(|error| FlowerError::Decode(error.to_string()))?;
         Ok(QueryResult {
@@ -927,9 +1051,9 @@ impl FlowerClient {
         args: &A,
         options: &MutationOptions,
     ) -> Result<MutationResult<T>, FlowerError> {
-        let args =
-            serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
-        let result = self.mutate_value(db, module, name, &args, options).await?;
+        let result = self
+            .mutate_with_args(db, module, name, args, options)
+            .await?;
         let value = serde_json::from_value(result.value)
             .map_err(|error| FlowerError::Decode(error.to_string()))?;
         Ok(MutationResult {
@@ -969,13 +1093,6 @@ impl FlowerClient {
         headers: &[(&'static str, String)],
         options: &RequestOptions,
     ) -> Result<Reply, FlowerError> {
-        let retry = options.retry.as_ref().unwrap_or(&self.retry);
-        let policy = retry.policy();
-        let timeout = options
-            .timeout
-            .or_else(|| retry.attempt_timeout())
-            .unwrap_or(self.timeout);
-        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let bytes = match body {
             Some(body) => {
                 serde_json::to_vec(body).map_err(|error| FlowerError::Decode(error.to_string()))?
@@ -989,24 +1106,54 @@ impl FlowerClient {
                 .or_else(|| body.get("steps")?.get(0)?.get("db"))?
                 .as_str()
         });
+        self.send_encoded(method, path, &bytes, db, headers, options)
+            .await
+    }
+
+    pub(crate) async fn send_encoded(
+        &self,
+        method: Method,
+        path: &str,
+        bytes: &[u8],
+        db: Option<&str>,
+        headers: &[(&'static str, String)],
+        options: &RequestOptions,
+    ) -> Result<Reply, FlowerError> {
+        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let call = Call {
             method,
             path,
-            body: &bytes,
+            body: bytes,
             headers,
             credentials,
             db,
         };
+        self.send_request(&call, options, None).await
+    }
+
+    pub(crate) async fn send_request(
+        &self,
+        call: &Call<'_>,
+        options: &RequestOptions,
+        before_attempt: Option<AttemptCheck<'_>>,
+    ) -> Result<Reply, FlowerError> {
+        let retry = options.retry.as_ref().unwrap_or(&self.retry);
+        let policy = retry.policy();
+        let timeout = options
+            .timeout
+            .or_else(|| retry.attempt_timeout())
+            .unwrap_or(self.timeout);
         let bounds = Bounds {
             attempt_timeout: timeout,
             deadline: options.deadline,
             cancel: options.cancel.as_ref(),
             overloads: Some(&self.overloads),
+            before_attempt,
         };
         send_call(
             self.transport.as_ref(),
             self.routing.as_deref(),
-            &call,
+            call,
             policy.as_ref(),
             &bounds,
         )
@@ -1021,17 +1168,203 @@ impl FlowerClient {
         body: &serde_json::Value,
         options: &RequestOptions,
     ) -> Result<CallResponse, FlowerError> {
-        let bytes = self.send(Method::Post, path, Some(body), options).await?;
-        decode_call(&bytes)
+        let reply = self
+            .send_with(Method::Post, path, Some(body), &[], options)
+            .await?;
+        decode_call(&reply, path == "/v1/mutate")
     }
+}
+
+fn preserve_entity_uncertainty(mut error: FlowerError, uncertain: bool) -> FlowerError {
+    if uncertain {
+        // Admission and authorization describe this delivery, not a prior attempt.
+        match &mut error {
+            FlowerError::Http(problem) => problem.execution = flower_protocol::Execution::Unknown,
+            FlowerError::RetryFailed { execution, .. } => {
+                *execution = flower_protocol::Execution::Unknown
+            }
+            _ => {}
+        }
+    }
+    error
+}
+
+fn decode_entity_reply(
+    reply: &Reply,
+    db: &str,
+    previously_uncertain: bool,
+) -> Result<CallResponse, FlowerError> {
+    let mut envelope: CallResponse =
+        serde_json::from_slice(&reply.body).map_err(|why| FlowerError::Decode(why.to_string()))?;
+    for (_, value) in reply
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(flower_protocol::TOKEN_HEADER))
+    {
+        let header = flower_protocol::ReadToken::decode(value).map_err(FlowerError::Decode)?;
+        if envelope
+            .read_token
+            .as_ref()
+            .is_some_and(|body| body != &header)
+        {
+            return Err(FlowerError::Decode(
+                "contradictory guarded read tokens".into(),
+            ));
+        }
+        envelope.read_token = Some(header);
+    }
+    if let Some(token) = &envelope.read_token
+        && (token.database != db
+            || envelope.revision != Some(token.revision.0)
+            || (envelope.position != Some(token.position.0)
+                && !(envelope.duplicate && token.position.0 == 0)))
+    {
+        return Err(FlowerError::Decode(
+            "read token disagrees with guarded receipt".into(),
+        ));
+    }
+    let stale = !envelope.ok && envelope.code.as_deref() == Some("stale_entity");
+    if envelope.ok
+        || stale
+        || envelope.duplicate
+        || envelope.receipt_recorded
+        || envelope.revision.is_some()
+        || envelope.position.is_some()
+    {
+        // HTTP admission can refuse a command before it has any write coordinates.
+        envelope.validate_entity().map_err(FlowerError::Decode)?;
+    }
+    let duplicate = envelope.duplicate;
+    let result = if stale {
+        if reply.status != 422 {
+            return Err(FlowerError::Decode(
+                "invalid entity conflict response".into(),
+            ));
+        }
+        let receipt_recorded = recorded_refusal(reply, &envelope, true, true)?;
+        Err(FlowerError::EntityConflict { receipt_recorded })
+    } else {
+        decode_envelope(reply, envelope, true)
+    };
+    if (reply.prior_uncertainty || previously_uncertain)
+        && let Err(
+            error @ (FlowerError::Business {
+                receipt_recorded, ..
+            }
+            | FlowerError::EntityConflict { receipt_recorded }),
+        ) = &result
+        && !(duplicate && *receipt_recorded)
+        && (*receipt_recorded
+            || !error
+                .code()
+                .is_some_and(flower_protocol::unresolved_outcome))
+    {
+        if error.is_transient() {
+            // Admission may clear while the original receipt is still recoverable.
+            let mut advice = flower_protocol::Problem::from_body(reply.status, &reply.body, None);
+            advice.execution = flower_protocol::Execution::Unknown;
+            advice.retryable = true;
+            return Err(FlowerError::Http(Box::new(advice)));
+        }
+        // Fresh guest refusals can share codes with retention admission failures.
+        return Err(FlowerError::UnconfirmedEntitySave);
+    }
+    result
 }
 
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
-fn decode_call(bytes: &[u8]) -> Result<CallResponse, FlowerError> {
-    let call: CallResponse = serde_json::from_slice(bytes)
+fn decode_call(reply: &Reply, mutation: bool) -> Result<CallResponse, FlowerError> {
+    let call: CallResponse = serde_json::from_slice(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
-    finish(call)
+    decode_envelope(reply, call, mutation)
+}
+
+fn decode_envelope(
+    reply: &Reply,
+    call: CallResponse,
+    mutation: bool,
+) -> Result<CallResponse, FlowerError> {
+    if call.ok {
+        Ok(call)
+    } else {
+        // Only recorded refusals require write coordinates. Earlier failures can omit them.
+        call.validate(mutation && call.receipt_recorded)
+            .map_err(FlowerError::Decode)?;
+        let receipt_recorded = recorded_refusal(reply, &call, mutation, false)?;
+        Err(FlowerError::Business {
+            code: call.code.unwrap_or_else(|| "business".to_string()),
+            message: call.message.unwrap_or_default(),
+            revision: call.revision,
+            position: call.position,
+            receipt_recorded,
+            details: call.details,
+        })
+    }
+}
+
+// Earlier nodes mapped some reserved guest codes to their admission problem
+// even when duplicate and the original coordinates proved the outcome.
+fn recorded_refusal(
+    reply: &Reply,
+    call: &CallResponse,
+    mutation: bool,
+    entity_conflict: bool,
+) -> Result<bool, FlowerError> {
+    use flower_protocol::{Execution, Origin};
+    let replay = mutation && call.duplicate && call.revision.is_some() && call.position.is_some();
+    let invalid = || FlowerError::Decode("contradictory recorded refusal".into());
+    if reply.status == 413 && (call.receipt_recorded || !replay) {
+        return Err(invalid());
+    }
+    if !call.receipt_recorded && !replay && !entity_conflict {
+        return Ok(false);
+    }
+    let body: serde_json::Value = serde_json::from_slice(&reply.body)
+        .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
+    if entity_conflict
+        && body.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "ok" | "code" | "message" | "duplicate" | "receipt_recorded" | "problem"
+                )
+            })
+        })
+    {
+        return Err(invalid());
+    }
+    if let Some(value) = body.get("problem") {
+        let p: flower_protocol::Problem =
+            serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        let old_mapping = !call.receipt_recorded
+            && p.execution == Execution::NotStarted
+            && matches!(
+                (p.status, p.code.as_str(), p.origin),
+                (200 | 422, "overloaded", Origin::Admission)
+                    | (200 | 422, "queue_purging", Origin::Host)
+                    | (413, "transaction_too_large", Origin::Protocol)
+            );
+        if (entity_conflict
+            && (p.retryable
+                || value.as_object().is_none_or(|fields| {
+                    fields.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "status" | "code" | "message" | "origin" | "execution" | "retryable"
+                        )
+                    })
+                })))
+            || p.status != reply.status
+            || Some(&p.code) != call.code.as_ref()
+            || Some(&p.message) != call.message.as_ref()
+            || !(old_mapping
+                || (p.origin == Origin::Application && p.execution == Execution::Decided))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(call.receipt_recorded || replay)
 }
 
 /// A server's status.
@@ -1156,22 +1489,6 @@ impl FlowerClient {
     ) -> Result<T, FlowerError> {
         let body = self.send(Method::Get, path, None, options).await?;
         serde_json::from_slice(&body).map_err(|error| FlowerError::Decode(error.to_string()))
-    }
-}
-
-/// Finish a 200 call envelope: success decodes, business failure errors.
-fn finish(call: CallResponse) -> Result<CallResponse, FlowerError> {
-    if call.ok {
-        Ok(call)
-    } else {
-        call.validate(false).map_err(FlowerError::Decode)?;
-        Err(FlowerError::Business {
-            code: call.code.unwrap_or_else(|| "business".to_string()),
-            message: call.message.unwrap_or_default(),
-            revision: call.revision,
-            position: call.position,
-            details: call.details,
-        })
     }
 }
 

@@ -69,7 +69,6 @@ fn handle(
         return Err(fail("TYPE_MISMATCH", "args take an object"));
     };
     let key = text(map, "key")?;
-    let stored = format!("\"{key}\"");
     let tasks = || Value::String("tasks".to_string());
     match (kind, name) {
         (CallKind::Mutation, "put") => {
@@ -89,7 +88,7 @@ fn handle(
                 vec![
                     Value::String(String::new()),
                     tasks(),
-                    Value::String(stored),
+                    Value::String(key),
                     Value::Object(task),
                 ],
             )?;
@@ -110,7 +109,7 @@ fn handle(
             hc(
                 host,
                 HostOp::Get,
-                vec![Value::String(String::new()), tasks(), Value::String(stored)],
+                vec![Value::String(String::new()), tasks(), Value::String(key)],
             )
         }
         _ => Err(fail("UNKNOWN_METHOD", "unknown definition")),
@@ -533,10 +532,70 @@ async fn typed_watches_and_subscriptions_decode_updates() {
 }
 
 #[tokio::test]
+async fn typed_watch_snapshot_preserves_finite_binary64_from_real_sse_tokens() {
+    let maximum = f64::MAX.to_string();
+    assert_eq!(maximum.len(), 309);
+    let base = u64::MAX - 1;
+    let last = u64::MAX;
+    let frame = format!(
+        "event: snapshot\ndata: {{\"revision\":{base},\"id\":{base},\"history\":{{\"group\":\"g\",\"incarnation\":\"1\"}},\"value\":[{maximum},1.9999999999999998,-0]}}\n\n\
+         event: patch\ndata: {{\"revision\":{last},\"id\":{last},\"base\":{base},\"patch\":[{{\"op\":\"replace\",\"path\":\"/0\",\"value\":-0}},{{\"op\":\"replace\",\"path\":\"/2\",\"value\":{maximum}}}]}}\n\n"
+    );
+    let (reply, _stream) = MockReply::event_stream(&frame);
+    let mock = MockTransport::scripted([reply]);
+    let mut watch = mock
+        .client()
+        .typed_watch::<_, Vec<f64>>("db", "app", "numbers", &(), &WatchOptions::default())
+        .await
+        .unwrap();
+    let max = 0x7fef_ffff_ffff_ffff;
+    let below_two = 0x3fff_ffff_ffff_ffff;
+    let minus_zero = 0x8000_0000_0000_0000;
+    for (revision, bits) in [
+        (base, [max, below_two, minus_zero]),
+        (last, [minus_zero, below_two, max]),
+    ] {
+        let result = watch.next().await.unwrap().unwrap();
+        assert_eq!(result.read_token.unwrap().revision.0, revision);
+        assert_eq!(
+            result
+                .value
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>(),
+            bits
+        );
+    }
+}
+
+#[tokio::test]
+async fn typed_subscription_treats_private_serde_names_as_object_members() {
+    let (reply, _stream) = MockReply::event_stream(concat!(
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":{\"$serde_json::private::Number\":\"4\"}}\n\n",
+        "event: patch\ndata: {\"revision\":2,\"id\":2,\"base\":1,\"patch\":[",
+        "{\"op\":\"replace\",\"path\":\"\",\"value\":{\"$serde_json::private::RawValue\":\"null\"}}]}\n\n",
+    ));
+    let mock = MockTransport::scripted([reply]);
+    let mut subscription = mock
+        .client()
+        .typed_subscribe::<_, Value>("db", "app", "object", &(), &SubscribeOptions::default())
+        .unwrap();
+    for (key, text) in [
+        ("$serde_json::private::Number", "4"),
+        ("$serde_json::private::RawValue", "null"),
+    ] {
+        assert_eq!(
+            subscription.next().await.unwrap().unwrap().value,
+            Value::Object([(key.to_owned(), Value::from(text))].into())
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_value_that_does_not_decode_ends_the_typed_watch() {
     let (reply, stream) = MockReply::event_stream(
-        "event: snapshot\ndata: {\"revision\":1,\"value\":{\"title\":\"a\"}}\n\n\
-         event: snapshot\ndata: {\"revision\":2,\"value\":7}\n\n",
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":{\"title\":\"a\"}}\n\n\
+         event: snapshot\ndata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":7}\n\n",
     );
     let mock = MockTransport::scripted([reply]);
     let client = mock.client();

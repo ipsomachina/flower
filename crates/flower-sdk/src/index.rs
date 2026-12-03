@@ -15,10 +15,9 @@
 //! ```
 //!
 //! A prefix covering every field takes no bounds: its next component is
-//! [`Full`], which no value has. Components render to canonical keys
-//! at the call, as raw ranges do; the host owns the
-//! order and the cursors, and checks that a cursor belongs to the range it
-//! continues. [`Source<K, V>`] pages a whole collection in host order: a
+//! [`Full`], which no value has. The host encodes the typed range components
+//! as canonical keys, orders them, and checks that each cursor belongs to
+//! the range it continues. [`Source<K, V>`] pages a whole collection in host order: a
 //! complete inventory, rows the caller may not read left out.
 //!
 //! Both handles address the calling module's collection, or another
@@ -313,6 +312,21 @@ impl<K: FlowerType, V: FlowerType> Source<K, V> {
             None => Ok(None),
             Some(value) => Ok(Some(V::decode(value)?)),
         }
+    }
+
+    /// Read the authorized value and version in one committed query snapshot.
+    pub fn get_versioned(
+        &self,
+        ctx: &mut crate::QueryCtx<'_, '_>,
+        key: &K,
+    ) -> Result<Option<crate::Versioned<V>>> {
+        ctx.get_versioned(self.reference(), &key.encode()?)
+    }
+
+    /// Bind the outer mutation to this row before staging writes. A Rust helper
+    /// may share its context. Use the same key for the subsequent edit.
+    pub fn require_version(&self, ctx: &mut crate::MutationCtx<'_, '_>, key: &K) -> Result<()> {
+        ctx.require_version(self.reference(), &key.encode()?)
     }
 
     /// One page of at most `limit` rows in host order, after `cursor`:

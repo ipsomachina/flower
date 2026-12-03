@@ -39,11 +39,14 @@ cargo flower status</code></pre>
 cargo flower contract diff --from OLD --to NEW
 cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
 
+<p>Inspect shows a ranked SQL index as <code>index by_route (ranked): org, driver, priority</code>. Diff reports rank capability changes on that public name. Deployment preflight, contract inspection and <code>sql-explain</code> enforce unique index names within a collection. Collection and index names reserve NUL as the storage namespace separator.</p>
+<p>For a browser example that imports the generated types, see <a href="../guides/browser-client.html#connect">Connect a typed client</a>.</p>
+
 <p><code>inspect</code> prints collections, indexes, references, definitions and triggers. <code>diff</code> marks lines <code>+</code> added, <code>-</code> removed, <code>~</code> changed and <code>!</code> incompatible; it always exits 0.</p>
-<p>Inspection and diff also include named SQL plans and scoped endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
+<p>Inspection and diff include named SQL read and write plans and scoped read endpoints. <code>typescript</code> generates deterministic <code>Queries</code> and <code>Mutations</code> wire-type maps for public aliases, including argument, result and error contracts. Decimal integers remain strings; optional and nullable fields remain distinct. These static types require server validation for bounds, patterns and authorization.</p>
 <h3 id="sql-explain">sql-explain</h3>
 <pre><code class="language-bash">cargo flower sql-explain --manifest M --plan PLAN</code></pre>
-<p>Explains a named SQL plan offline, including its access path and budgets. For dynamic SQL, call the module's explain query. See <a href="../guides/sql.html">SQL queries</a>.</p>
+<p>Explains a named SQL plan offline, including its access path and budgets. For a join it reports the driving access and the right primary-key lookup. For a write plan it also reports the operation and <code>max_targets</code>. For request-time reads, call the module's explain query. See <a href="../guides/sql.html">Bounded SQL</a>.</p>
 
 <h2 id="deploying">Deploying</h2>
 
@@ -62,7 +65,7 @@ cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
   <thead><tr><th>Subcommand</th><th>Flags</th><th></th></tr></thead>
   <tbody>
     <tr><td><code>stage</code></td><td><code>--wasm</code>, <code>--manifest</code> (both required), <code>--identity</code>, <code>--bind</code>, <code>--bindings</code></td><td>Stage without activating.</td></tr>
-    <tr><td><code>advance</code></td><td><code>--max-records N</code> (server default 4096)</td><td>Build more backfill, then derived roots.</td></tr>
+    <tr><td><code>advance</code></td><td><code>--max-records N</code> (server default 4096)</td><td>Bound the number of records or graph roots built. Zero reports the current staging without advancing it. The limit still holds if the last scanned record has been deleted.</td></tr>
     <tr><td><code>status</code></td><td></td><td>Print the staging.</td></tr>
     <tr><td><code>activate</code></td><td></td><td>Activate a ready staging.</td></tr>
     <tr><td><code>cancel</code></td><td></td><td>Abandon it.</td></tr>
@@ -130,6 +133,9 @@ cargo flower timer --db D [--admin-token T] &lt;subcommand&gt; …</code></pre>
     <tr><td><code>retention --db D [rotate|advance|collect|budget]</code></td><td>Retry retention: epoch length and count, receipt collection and byte budget.</td></tr>
     <tr><td><code>group</code>, <code>partition</code>, <code>transactions</code></td><td>Groups, partition placement and moves, cross-group transactions (see <a href="../guides/operations.html#groups-and-partitions">Operating a cluster</a>).</td></tr>
     <tr><td><code>backup --endpoint URL [status]</code></td><td>Take a full backup through a member now, or print its backup status.</td></tr>
+    <tr><td><code>recovery create</code>, <code>tick</code>, <code>watch</code></td><td>Publish a coordinated point, a certified increment, or run the collector at a configurable cadence.</td></tr>
+    <tr><td><code>recovery list</code>, <code>status</code>, <code>timeline</code>, <code>plan</code>, <code>verify</code></td><td>Inspect coverage and select a point, a civil instant, an exact token or the newest recoverable cut. See <a href="../guides/backups.html#distributed">coordinated recovery</a>.</td></tr>
+    <tr><td><code>recovery restore</code>, <code>resume</code>, <code>rotate</code>, <code>reseal</code>, <code>reclaim-key-uses</code></td><td>Install a sealed replacement plan, resume an interrupted member or maintain its escrowed archive keys. See <a href="../guides/operations.html#recover-deployment">recovery operations</a>.</td></tr>
     <tr><td><code>backup list</code>, <code>backup restore</code></td><td>Offline: list backups, restore a stopped node; see <a href="#backup">below</a>.</td></tr>
     <tr><td><code>metrics</code>, <code>raft</code>, <code>activity</code></td><td>Print a member's metrics, Raft metrics and recent activity as JSON.</td></tr>
   </tbody>
@@ -164,7 +170,7 @@ cargo flower keys --db shop bind --alias tickets --key tickets --usages sign,ver
 cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-file KEK --dir data \
   [--at-ms MS | --index N [--history H] | --manifest NAME]</code></pre>
 
-<p>Both run offline, against <code>--backup-url</code> (<code>s3://…</code> or <code>file:///…</code>, or <code>FLOWER_BACKUP_URL</code>) or <code>--backup-dir</code>, configured as for <a href="#serve-backup"><code>serve</code></a>. Without a target, <code>restore</code> restores the newest state the backups hold (the latest base, then the archive after it); <code>--manifest</code> restores one backup as it was taken. <code>restore</code> replaces a stopped node's group file and removes its Raft log; start the node with <code>--bootstrap</code> afterwards. For an existing cluster, stop every member and restore the same target on each. See <a href="../guides/backups.html#restore">Backups</a>.</p>
+<p>Both run offline, against <code>--backup-url</code> (<code>s3://…</code> or <code>file:///…</code>, or <code>FLOWER_BACKUP_URL</code>) or <code>--backup-dir</code>, configured as for <a href="#serve-backup"><code>serve</code></a>. Without a target, <code>restore</code> restores the newest state the backups hold (the latest base, then the archive after it); <code>--manifest</code> restores one backup as it was taken. <code>restore</code> replaces a stopped node's group file and removes its Raft log; start the node with <code>--bootstrap</code> afterwards. For an existing single-group cluster, stop its members and restore the same group target on each. To recover a root catalog and several groups together, use <a href="../guides/backups.html#distributed"><code>recovery plan</code> and <code>recovery restore</code></a>.</p>
 
 <h2 id="serve">serve</h2>
 
@@ -173,7 +179,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
 <pre><code class="language-bash">cargo flower serve --dir data --id 1 --bootstrap 1 --admin-token secret</code></pre>
 
 <div class="callout warning">
-<p><span class="callout-title">Upgrades across a compatibility contract</span> A member's files record the storage contract they were written under (how entries apply, how snapshots and values encode). A build whose contract differs refuses to open them at start (<code>incompatible_store</code>), naming both, and refuses peers of another contract. There is no in-place migration: across a contract change, take a backup, then restore it into a fresh directory under the new build. Builds that keep the contract roll one member at a time.</p>
+<p><span class="callout-title">Upgrades across a compatibility contract</span> Members check the storage contract when opening files and the peer contract before joining a group. Stop every old member before opening its files with state machine <code>0x5718</code> and value format 11. The precise source marker selects the upgrade path for ranked SQL indexes and guarded entity records. Other incompatible stores report <code>incompatible_store</code>. See the <a href="../guides/operations.html#upgrades">upgrade and restore procedure</a>.</p>
 </div>
 
 <h3 id="serve-node">Node, listeners and TLS</h3>
@@ -220,6 +226,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--guest-invocation-memory-bytes</code></td><td>1 GiB</td><td>Memory across an invocation's nested instances.</td></tr>
     <tr><td><code>--guest-table-elements</code></td><td>65536</td><td>Table elements per instance.</td></tr>
     <tr><td><code>--max-transaction-bytes</code></td><td>32 MiB</td><td>Largest encoded effects one mutation or transaction may commit; larger ones fail <code>transaction_too_large</code> (413) before anything is proposed. Four times it must fit <code>--raft-max-frame-bytes</code>, here and on every peer.</td></tr>
+    <tr><td><code>--sql-cursor-key-file FILE</code></td><td>Random key per process</td><td>Read 32 raw secret bytes for SQL continuations. Set the same key on compatible members for retries across restarts or members. The environment equivalent is <code>FLOWER_SQL_CURSOR_KEY_FILE</code>. Rotating it requires opening a new traversal.</td></tr>
     <tr><td><code>--deploy-max-bytes</code></td><td>64 MiB</td><td>Largest deployment request.</td></tr>
     <tr><td><code>--wasm-pool-slots</code></td><td>1000</td><td>Live guest instances, process-wide.</td></tr>
     <tr><td><code>--wasm-keep-resident-bytes</code></td><td>1 MiB</td><td>Guest memory a released slot keeps resident (Linux 6.7+).</td></tr>
@@ -295,6 +302,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
   <thead><tr><th>Flag</th><th>Default</th><th>Meaning</th></tr></thead>
   <tbody>
     <tr><td><code>--backup-url</code> · <code>FLOWER_BACKUP_URL</code></td><td></td><td>Where backups go: <code>s3://BUCKET/PREFIX</code> or <code>file:///PATH</code>. Turns on continuous backup; give every member the same one.</td></tr>
+    <tr><td><code>--multi-group-recovery</code></td><td>off</td><td>Enable group capture, bound incremental archives and capability attestation. Configure the backup location, keystore and KEK on every replica first.</td></tr>
     <tr><td><code>--backup-dir</code> · <code>FLOWER_BACKUP_DIR</code></td><td></td><td>A local directory instead of <code>--backup-url</code>.</td></tr>
     <tr><td><code>--keystore</code>, <code>--kek-file</code> · <code>FLOWER_BACKUP_KEYSTORE</code>, <code>FLOWER_BACKUP_KEK_FILE</code></td><td></td><td>The backup keystore and its 32-byte key-encryption key; required with either destination.</td></tr>
     <tr><td><code>--backup-retention-ms</code></td><td>30 days</td><td>How far back restores reach: every point of this window stays restorable, and older bases thin to one per <code>--backup-base-ms</code>.</td></tr>

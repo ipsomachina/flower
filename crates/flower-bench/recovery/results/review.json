@@ -1,0 +1,1134 @@
+{
+  "reviewed_runtime": "4717d098ac891cd168b720bb5cade5c81385c284",
+  "binary_target": "aarch64-apple-darwin",
+  "release_binary_sha256": "39e41663a37229f3f3d922c792b4ba5d1e5f2bced4e9529b23be53f6c5faa3e3",
+  "source_loss_on_reviewed_release": {
+    "store": "signed S3 on loopback",
+    "members_per_replacement": 3,
+    "checks": {
+      "--before": {
+        "selector": "--before",
+        "deletion_index": 13,
+        "positions": {
+          "g0": 12,
+          "g1": 8,
+          "root": 12
+        },
+        "version_1_slice": {
+          "verified": true,
+          "positions": {
+            "g0": 12,
+            "g1": 8,
+            "root": 12
+          }
+        },
+        "present": true,
+        "retry": [
+          83,
+          17
+        ],
+        "next": [
+          81,
+          19
+        ],
+        "document": {
+          "args": "document",
+          "input": {
+            "text": "original"
+          },
+          "key": "[\"document\",{\"text\":\"original\"}]"
+        },
+        "audit": {
+          "args": "audit",
+          "input": {
+            "text": "legitimate"
+          },
+          "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+        },
+        "balances_before_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_fresh": {
+          "bank0": 81,
+          "bank1": 19
+        },
+        "source_payment": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": false
+        },
+        "retry_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              83,
+              17
+            ],
+            "revision": 3,
+            "position": 11,
+            "revisions": {
+              "bank0": 3,
+              "bank1": 1
+            },
+            "positions": {
+              "g0": 11,
+              "g1": 7
+            },
+            "duplicate": true
+          }
+        },
+        "fresh_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              81,
+              19
+            ],
+            "revision": 4,
+            "position": 6,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 3
+            },
+            "positions": {
+              "g0": 6,
+              "g1": 4
+            },
+            "duplicate": false
+          }
+        }
+      },
+      "--through": {
+        "selector": "--through",
+        "deletion_index": 13,
+        "positions": {
+          "g0": 13,
+          "g1": 8,
+          "root": 12
+        },
+        "present": false,
+        "retry": [
+          83,
+          17
+        ],
+        "next": [
+          81,
+          19
+        ],
+        "document": null,
+        "audit": {
+          "args": "audit",
+          "input": {
+            "text": "legitimate"
+          },
+          "key": "[\"audit\",{\"text\":\"legitimate\"}]"
+        },
+        "balances_before_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_retry": {
+          "bank0": 83,
+          "bank1": 17
+        },
+        "balances_after_fresh": {
+          "bank0": 81,
+          "bank1": 19
+        },
+        "source_payment": {
+          "ok": true,
+          "value": [
+            83,
+            17
+          ],
+          "revision": 3,
+          "position": 11,
+          "revisions": {
+            "bank0": 3,
+            "bank1": 1
+          },
+          "positions": {
+            "g0": 11,
+            "g1": 7
+          },
+          "duplicate": false
+        },
+        "retry_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              83,
+              17
+            ],
+            "revision": 3,
+            "position": 11,
+            "revisions": {
+              "bank0": 3,
+              "bank1": 1
+            },
+            "positions": {
+              "g0": 11,
+              "g1": 7
+            },
+            "duplicate": true
+          }
+        },
+        "fresh_response": {
+          "http_status": 200,
+          "body": {
+            "ok": true,
+            "value": [
+              81,
+              19
+            ],
+            "revision": 5,
+            "position": 6,
+            "revisions": {
+              "bank0": 5,
+              "bank1": 3
+            },
+            "positions": {
+              "g0": 6,
+              "g1": 4
+            },
+            "duplicate": false
+          }
+        }
+      }
+    }
+  },
+  "targeted_checks_during_review": {
+    "mixed_raft_archive_range": {
+      "change": "f566675ebf118c7c8aa887743726819c830bf81b",
+      "joined_range_identical_to_fully_retained_control": true
+    },
+    "immutable_segment_retry": {
+      "change": "1ee0b0f87f17442bdec2183a92e5c9c8a17a8fc5",
+      "single_put_and_multipart": true,
+      "signed_s3_conditional_promotion": true
+    },
+    "key_retirement": {
+      "change": "7287c420484ab6cc4d9f9a4cd59a6fec87d6a2e8",
+      "delayed_historical_view_and_manifest": true,
+      "delayed_global_publication": true,
+      "separate_stale_escrow_and_cancelled_write": true,
+      "offline_reclamation": {
+        "rotate": {
+          "current": 2,
+          "group": "root",
+          "previous": 1
+        },
+        "reclaim": {
+          "group": "root",
+          "reclaimed_key_uses": 1,
+          "version": 1
+        },
+        "repeat": {
+          "group": "root",
+          "reclaimed_key_uses": 0,
+          "version": 1
+        },
+        "missing_acknowledgement": "refused",
+        "nonempty_object": "preserved",
+        "other_group_and_version": "preserved",
+        "unrelated_archive": "preserved"
+      }
+    },
+    "journal_origin": {
+      "change": "404acf26cc65fd0abb16f4c713775d0f85357e06",
+      "refused_foreign_operation_and_voter": true,
+      "verified_snapshot_upgrade": true
+    },
+    "founder_restart": {
+      "change": "5ae141d5839acf07e024454064bd7d07d91f13d0",
+      "founder_killed_after_genesis": true,
+      "replacement_quorum_resumed": true
+    },
+    "target_selection": {
+      "change": "c337f2b6e24dc5819744e19d743901edba61f9fe",
+      "native_applied_timeline": true,
+      "clock_rollback_diagnostic": true,
+      "bounds_and_group_validation": true,
+      "surviving_routes": {
+        "changed_old_view_blocks_tick": true,
+        "missing_old_view_blocks_tick": true,
+        "latest_via_previous_base": 3,
+        "sealed_routes_did_not_switch": true,
+        "named_retry_survived_primary_loss": true,
+        "timeline_reported_shorter_route": true,
+        "both_routes_damaged_fallback": 2,
+        "missing_publication": 2,
+        "independent_points_available": [
+          1,
+          3
+        ]
+      },
+      "prior_sealed_plan": {
+        "v1_and_v2_vectors_match": true,
+        "v2_route": "previous_base",
+        "positions": {
+          "g0": 12,
+          "g1": 9,
+          "root": 13
+        }
+      },
+      "decision_and_cutover": {
+        "before-decision": {
+          "positions": {
+            "g0": 8,
+            "g1": 6,
+            "root": 12
+          },
+          "balances": [
+            100,
+            0
+          ],
+          "owner": [
+            "g1",
+            1
+          ]
+        },
+        "after-decision": {
+          "positions": {
+            "g0": 9,
+            "g1": 6,
+            "root": 12
+          },
+          "balances": [
+            83,
+            17
+          ],
+          "owner": [
+            "g1",
+            1
+          ]
+        },
+        "before-cutover": {
+          "positions": {
+            "g0": 17,
+            "g1": 8,
+            "root": 15
+          },
+          "balances": [
+            83,
+            17
+          ],
+          "owner": [
+            "g1",
+            1
+          ]
+        },
+        "after-cutover": {
+          "positions": {
+            "g0": 17,
+            "g1": 8,
+            "root": 16
+          },
+          "balances": [
+            83,
+            17
+          ],
+          "owner": [
+            "g0",
+            2
+          ]
+        }
+      }
+    },
+    "placement_and_receipts": [
+      {
+        "original_route": "local",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": false,
+        "live_retry_after_move": true,
+        "original_revision": 1,
+        "original_position": 13,
+        "recovered_revision": 1,
+        "recovered_position": 13
+      },
+      {
+        "original_route": "distributed",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": false,
+        "live_retry_after_move": true,
+        "original_revision": 1,
+        "original_position": 9,
+        "recovered_revision": 1,
+        "recovered_position": 9,
+        "replacement_move": {
+          "confirmed_after_restore": {
+            "ok": true,
+            "value": [
+              -14,
+              14
+            ],
+            "revision": 4,
+            "position": 13,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 4
+            },
+            "positions": {
+              "g0": 9,
+              "g1": 13
+            },
+            "duplicate": false
+          },
+          "replay": {
+            "ok": true,
+            "value": [
+              -14,
+              14
+            ],
+            "revision": 4,
+            "position": 13,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 4
+            },
+            "positions": {
+              "g0": 9,
+              "g1": 13
+            },
+            "duplicate": true
+          },
+          "old_quorum_unavailable": "/v1/transaction on member 1: 503 b'{\"code\":\"quorum\",\"message\":\"not enough for a quorum, cluster: {voters:[{2:BasicNode { addr: \\\\\"127.0.0.1:31920\\\\\" },3:BasicNode { addr: \\\\\"127.0.0.1:29878\\\\\" }}], learners:[]}, got: {2}\",\"ok\":false,\"problem\":{\"code\":\"quorum\",\"execution\":\"unknown\",\"message\":\"not enough for a quorum, cluster: {voters:[{2:BasicNode { addr: \\\\\"127.0.0.1:31920\\\\\" },3:BasicNode { addr: \\\\\"127.0.0.1:29878\\\\\" }}], learners:[]}, got: {2}\",\"origin\":\"host\",\"retryable\":true,\"status\":503}}'",
+          "unaffected_at_restore": [
+            -1,
+            1
+          ],
+          "balances_while_quorum_unavailable": [
+            -14,
+            14
+          ],
+          "fresh_transfer": {
+            "ok": true,
+            "value": [
+              -16,
+              16
+            ],
+            "revision": 6,
+            "position": 18,
+            "revisions": {
+              "bank0": 6,
+              "bank1": 5
+            },
+            "duplicate": false
+          }
+        }
+      },
+      {
+        "original_route": "local",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": true,
+        "live_retry_after_move": false,
+        "original_revision": 1,
+        "original_position": 13,
+        "recovered_revision": 1,
+        "recovered_position": 13,
+        "upgrade": {
+          "legacy_second_value": [
+            -14,
+            14
+          ],
+          "refusal": "cargo-flower: caller key identifies retained local and distributed outcomes for the same database",
+          "prior_token": "1b7c47e28d39b6a48e93985e936644d3.00000000000000000001.31dc717aa7e1af09229fd7030a0d5584"
+        }
+      },
+      {
+        "original_route": "distributed",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": true,
+        "live_retry_after_move": false,
+        "original_revision": 1,
+        "original_position": 9,
+        "recovered_revision": 1,
+        "recovered_position": 9,
+        "upgrade": {
+          "legacy_second_value": [
+            -14,
+            14
+          ],
+          "refusal": "cargo-flower: caller key identifies retained local and distributed outcomes for the same database",
+          "prior_token": "11838a0a1d4706cb8a92b06a92867727.00000000000000000001.a2f12778a3876f7f231b2161d2c70b28"
+        }
+      }
+    ],
+    "mixed_fleet": {
+      "mixed_rollout": {
+        "old_voter": 3,
+        "refused_generation": true,
+        "legacy_backup": true,
+        "upgraded_generation": true
+      },
+      "v1_rollout": {
+        "old_voter": 3,
+        "refused_generation": true,
+        "legacy_backup": true,
+        "upgraded_generation": true,
+        "v1_leader_refused": true,
+        "v1_voter_refused_increment": true,
+        "v1_record_readable": true,
+        "v1_learner_refused_before_log": true,
+        "first_upgraded_increment": {
+          "root": 9
+        },
+        "v1_positions": {
+          "root": 5
+        }
+      }
+    },
+    "group_retirement": {
+      "retained_group": "active",
+      "refused": "group_receipts_retained",
+      "removed": "empty",
+      "proof": {
+        "op": "retire-empty",
+        "revision": "0000000000000026",
+        "terminal": 13,
+        "uid": "f86d364b0e5f8207"
+      },
+      "restored_duplicate": [
+        -7,
+        7
+      ],
+      "retained_unkeyed_commit": true,
+      "fresh_balances": [
+        -13,
+        13
+      ]
+    },
+    "group_retirement_fault_cases": [
+      "receipt_drain_replays_the_old_refusal_and_fences_delayed_starts",
+      "receipt_drain_intermediate_cut_reopens_and_completed_proof_survives"
+    ],
+    "group_retirement_rolling_upgrade": {
+      "v1_leader_refusal": "receipt_drain",
+      "v1_voter_refusal": "membership",
+      "after_complete_upgrade": {
+        "op": "r",
+        "revision": "0000000000000004",
+        "terminal": 3,
+        "uid": "a81194f599a55bce"
+      }
+    }
+  },
+  "last_benchmarked_runtime": "4717d098ac891cd168b720bb5cade5c81385c284",
+  "previous_full_acceptance_runtime": "348cc242bc710e19e677590ba3d0b05e37e13f44",
+  "previous_reviewed_runtime": "6ff202894eab01fa4ff4e5b4dd6f86358af74a6e",
+  "local_sql_integration": {
+    "named_token": "8c6d8fd9fd3fd16e1c6fe05021105790.00000000000000000001.de5e035e06aa0c17c1734bd60bb3f3d5",
+    "named_positions": {
+      "g0": 6,
+      "g1": 6,
+      "root": 12
+    },
+    "restored_token": "8c6d8fd9fd3fd16e1c6fe05021105790.00000000000000000002.ec2b4a3a5d2eab74021adae27ee9d370",
+    "pitr_positions": {
+      "g0": 11,
+      "g1": 8,
+      "root": 12
+    },
+    "restored_join": [
+      [
+        {
+          "child": "a",
+          "name": "renamed",
+          "parent": "p1"
+        },
+        {
+          "child": "b",
+          "name": "renamed",
+          "parent": "p1"
+        },
+        {
+          "child": "c",
+          "name": "renamed",
+          "parent": "p2"
+        },
+        {
+          "child": "d",
+          "name": "p3",
+          "parent": "p3"
+        }
+      ],
+      [
+        {
+          "child": "a",
+          "name": null,
+          "parent": null
+        },
+        {
+          "child": "b",
+          "name": null,
+          "parent": null
+        },
+        {
+          "child": "c",
+          "name": null,
+          "parent": null
+        },
+        {
+          "child": "d",
+          "name": "p3",
+          "parent": "p3"
+        }
+      ]
+    ],
+    "source_batch": [
+      2,
+      2
+    ],
+    "retry_batch": [
+      2,
+      2
+    ],
+    "duplicate_after_restore": true,
+    "new_deletes": 2,
+    "reconnected_watches": 2,
+    "c4": "0969d9d25b4c7e41ecb42eef01a65731f17b8507",
+    "c5": "2aae52507972f83371b0f27974300c9dc09ebf4d",
+    "sql_integration": "418bbb9a1f7e8bf6636dec7cd209d5b12193f64a",
+    "c6": "4717d098ac891cd168b720bb5cade5c81385c284",
+    "combined": "7246761c98284d1d3e89f8fffb4e42b4461835c1",
+    "rust_test": "joins_publish_complete_set_writes_and_stay_silent_on_rollback",
+    "rust_passed": 1,
+    "package_sha256": "f9b88a5cf168c992d15fc5bea5241157d638ea329d01304bc194c00264df31fb",
+    "bundle_sha256": "9d23e5ca72a5f463222b01969e79c19fd53bc9ee19cc9f8300299b47ba6858e5",
+    "package_verification": "Six member checksums, empty-repository bundle verification, detached checkout, ancestry of all three inputs, full Git object check"
+  },
+  "follow_up_checks": {
+    "release_key_rotation_and_resume": {
+      "selected_utc": "2026-12-02T06:02:01.151+00:00",
+      "positions": {
+        "root": 6
+      },
+      "rotation": {
+        "current": 2,
+        "group": "root",
+        "previous": 1
+      },
+      "reseal_passes": 3,
+      "resumed_member": 1,
+      "rpo_alarm": true
+    },
+    "operator_input_before_fix": {
+      "future_position": 6,
+      "beyond_archive_accepted": true,
+      "has_locator": true,
+      "reason": "",
+      "rpo_exit": 0,
+      "reported_age": 2615,
+      "age_error": null,
+      "occupied_exit": 1,
+      "existing_contents": "existing plan",
+      "unreferenced_objects": 1,
+      "object_dirs": [
+        "flower-recovery/v1/plan/2e1f02abfc13183f924d356fec3830e1"
+      ]
+    },
+    "operator_input_after_fix": {
+      "future_position": 6,
+      "beyond_archive_accepted": false,
+      "has_locator": false,
+      "reason": "cargo-flower: root: entry 6 is beyond the archived target 5",
+      "rpo_exit": 1,
+      "reported_age": null,
+      "age_error": "collector supplied no UTC clock error bound",
+      "occupied_exit": 1,
+      "existing_contents": "existing plan",
+      "unreferenced_objects": 0,
+      "object_dirs": []
+    },
+    "named_points_and_publication": {
+      "binding_survived_reseal": true,
+      "bound_name_refused_missing_corrupt_or_reused_tip": true,
+      "corrupt_name_binding_refused": true,
+      "unknown_name_refused_across_missing_tail": true,
+      "legacy_named_create_and_plan_backfilled_across_gap": true,
+      "concurrent_offline_backfills_returned_same_point": true,
+      "unknown_name_refused_across_interior_gap": true,
+      "named_retry_across_unreadable_publication": true,
+      "unknown_utc_bound_refused": true,
+      "future_entry_refused": true,
+      "single_publication_for_shared_locator": true,
+      "changed_old_view_blocks_tick": true,
+      "missing_old_view_blocks_tick": true,
+      "latest_via_previous_base": 3,
+      "sealed_routes_did_not_switch": true,
+      "named_retry_survived_primary_loss": true,
+      "timeline_reported_shorter_route": true,
+      "both_routes_damaged_fallback": 2,
+      "missing_publication": 2,
+      "independent_points_available": [
+        1,
+        3
+      ],
+      "warm_collector": {
+        "blocked": true,
+        "resumed_same_process": true,
+        "interrupted_binding_backfilled": true,
+        "announced_base_has_binding": true
+      }
+    },
+    "limited_transaction_witness": [
+      "recovery::capture::tests::a_full_survey_can_finish_tracking_an_existing_transaction",
+      "recovery::capture::tests::bounded_phase_tracking_matches_pairwise_dependencies"
+    ],
+    "clock_and_peer_validation": [
+      "recovery::select::tests::recovery_age_alarm_accounts_for_uncertainty_and_clock_rollback",
+      "recovery::select::tests::exact_civil_time",
+      "recovery::select::tests::unchanged_prefix_bounds_a_quiet_interval_only_across_consecutive_slots",
+      "recovery::select::tests::uncertain_equal_and_regressing_observations_require_an_exact_token",
+      "recovery::select::tests::later_observation_start_cannot_precede_the_previous_finish_beyond_uncertainty",
+      "recovery::select::tests::operator_documents_are_bounded_regular_files",
+      "recovery::select::tests::peer_map_requires_one_address_per_logical_member",
+      "recovery::select::tests::a_legacy_component_certificate_cannot_skip_receipt_validation"
+    ],
+    "offline_deployment": [
+      "deployment::finalize::tests::simultaneous_publication_cannot_replace_a_foreign_empty_directory",
+      "deployment::finalize::tests::pending_move_checks_both_group_uids_and_the_provisional_copy",
+      "deployment::tests::install_child",
+      "deployment::finalize::tests::receipt_drain_replays_the_old_refusal_and_fences_delayed_starts",
+      "deployment::finalize::tests::refused_if_participant_has_applied_a_commit_outside_the_coordinator_cut",
+      "deployment::finalize::tests::an_unrelated_root_clock_cannot_expire_the_east_coordinators_only_receipt",
+      "deployment::finalize::tests::restored_aborting_move_accepts_the_source_thaw_before_root_acknowledges_it",
+      "deployment::tests::install_resumes_only_its_own_staging_and_keeps_voter_subsets",
+      "deployment::tests::retries_do_not_publish_a_damaged_staging_image_or_confirm_a_missing_root",
+      "deployment::finalize::tests::retry_receipt_survives_tombstone_collection_and_a_second_restore",
+      "deployment::finalize::tests::expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key",
+      "deployment::tests::resumed_install_never_writes_through_links_in_its_staging_tree",
+      "deployment::finalize::tests::undecided_or_decided_with_one_participant_pending",
+      "deployment::tests::killed_install_resumes_at_every_publication_boundary",
+      "deployment::finalize::tests::catalog_cutover_selects_source_or_destination_and_exact_epoch",
+      "deployment::finalize::tests::receipt_drain_intermediate_cut_reopens_and_completed_proof_survives"
+    ],
+    "replacement_bootstrap": [
+      "restarted_deployment_verifies_local_images_before_starting_any_duty",
+      "restore_resumes_a_founder_that_persisted_only_genesis",
+      "replacement_deployment_quorums_exclude_other_restores_then_serve_after_a_member_returns"
+    ],
+    "maintenance_and_retention": [
+      "retired_key_fences_a_stale_escrow_copy_and_cancelled_writes_remain_pinned",
+      "empty_historical_base_reseals_its_manifest",
+      "retention_cannot_expire_a_manifest_while_it_is_being_resealed",
+      "retention_keeps_what_its_window_reaches",
+      "overlapping_reseals_preserve_all_advertised_views",
+      "rotation_reencrypt_retire",
+      "reencrypt_failure_keeps_latest_restorable"
+    ],
+    "maintenance_over_s3": [
+      "s3_retention_uses_listing",
+      "s3_large_objects_go_up_in_parts"
+    ],
+    "keystore": [
+      "keystore_failed_save_keeps_live_file",
+      "keystore_lifecycle",
+      "stale_wrapping_keys_cannot_rotate_or_retire_escrow_material",
+      "keystore_concurrent_handles_never_fork_versions"
+    ],
+    "retry_after_clock_rollback": [
+      "a_restored_router_cannot_resurrect_a_collected_native_key_after_clock_rollback"
+    ],
+    "origin_reconstruction_model": [
+      "certified=624 deferred=1056",
+      "certified concurrent transaction schedules=2952"
+    ]
+  },
+  "historical_benchmark_runtime": "e70f046796badfc498dcca7f7ec4f1f138c167cc",
+  "follow_up_checks_runtime": "6ff202894eab01fa4ff4e5b4dd6f86358af74a6e",
+  "prior_findings_source": "targeted_checks_during_review and follow_up_checks retain their original test revisions",
+  "release_regressions": {
+    "runtime": "4717d098ac891cd168b720bb5cade5c81385c284",
+    "slow_live_probe_and_key_rotation": {
+      "selected_utc": "2026-12-02T06:42:54.020+00:00",
+      "positions": {
+        "root": 6
+      },
+      "rotation": {
+        "current": 2,
+        "group": "root",
+        "previous": 1
+      },
+      "reseal_passes": 3,
+      "resumed_member": 1,
+      "rpo_alarm": true
+    },
+    "data_group_volume_rollback": {
+      "archived": {
+        "g0": 23,
+        "root": 10
+      },
+      "refusal": "cargo-flower: g0#2fa708dc21a7455f: applied index regressed from 23 to 11",
+      "latest_preserved": true
+    },
+    "placement_and_receipts": [
+      {
+        "original_route": "local",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": false,
+        "live_retry_after_move": true,
+        "original_revision": 1,
+        "original_position": 13,
+        "recovered_revision": 1,
+        "recovered_position": 13
+      },
+      {
+        "original_route": "distributed",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": false,
+        "live_retry_after_move": true,
+        "original_revision": 1,
+        "original_position": 9,
+        "recovered_revision": 1,
+        "recovered_position": 9,
+        "replacement_move": {
+          "confirmed_after_restore": {
+            "ok": true,
+            "value": [
+              -14,
+              14
+            ],
+            "revision": 4,
+            "position": 13,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 4
+            },
+            "positions": {
+              "g0": 9,
+              "g1": 13
+            },
+            "duplicate": false
+          },
+          "replay": {
+            "ok": true,
+            "value": [
+              -14,
+              14
+            ],
+            "revision": 4,
+            "position": 13,
+            "revisions": {
+              "bank0": 4,
+              "bank1": 4
+            },
+            "positions": {
+              "g0": 9,
+              "g1": 13
+            },
+            "duplicate": true
+          },
+          "old_quorum_unavailable": "/v1/transaction on member 1: 503 b'{\"code\":\"quorum\",\"message\":\"not enough for a quorum, cluster: {voters:[{2:BasicNode { addr: \\\\\"127.0.0.1:28800\\\\\" },3:BasicNode { addr: \\\\\"127.0.0.1:23610\\\\\" }}], learners:[]}, got: {2}\",\"ok\":false,\"problem\":{\"code\":\"quorum\",\"execution\":\"unknown\",\"message\":\"not enough for a quorum, cluster: {voters:[{2:BasicNode { addr: \\\\\"127.0.0.1:28800\\\\\" },3:BasicNode { addr: \\\\\"127.0.0.1:23610\\\\\" }}], learners:[]}, got: {2}\",\"origin\":\"host\",\"retryable\":true,\"status\":503}}'",
+          "unaffected_at_restore": [
+            -1,
+            1
+          ],
+          "balances_while_quorum_unavailable": [
+            -14,
+            14
+          ],
+          "fresh_transfer": {
+            "ok": true,
+            "value": [
+              -16,
+              16
+            ],
+            "revision": 6,
+            "position": 18,
+            "revisions": {
+              "bank0": 6,
+              "bank1": 5
+            },
+            "duplicate": false
+          }
+        }
+      },
+      {
+        "original_route": "local",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": true,
+        "live_retry_after_move": false,
+        "original_revision": 1,
+        "original_position": 13,
+        "recovered_revision": 1,
+        "recovered_position": 13,
+        "upgrade": {
+          "legacy_second_value": [
+            -14,
+            14
+          ],
+          "refusal": "cargo-flower: caller key identifies retained local and distributed outcomes for the same database",
+          "prior_token": "16a2447eaea85a6019084e582b2b07b2.00000000000000000001.13f5c1049cc53f09b544d1081cf6a6ea"
+        }
+      },
+      {
+        "original_route": "distributed",
+        "recovered": [
+          -7,
+          7
+        ],
+        "duplicate": true,
+        "fresh": [
+          -11,
+          11
+        ],
+        "ambiguous_increment_refused": true,
+        "live_retry_after_move": false,
+        "original_revision": 1,
+        "original_position": 9,
+        "recovered_revision": 1,
+        "recovered_position": 9,
+        "upgrade": {
+          "legacy_second_value": [
+            -14,
+            14
+          ],
+          "refusal": "cargo-flower: caller key identifies retained local and distributed outcomes for the same database",
+          "prior_token": "6c3543ceb8ef0071f90b6d81109acb0a.00000000000000000001.bd90033e404f377b2f3964e47ae97f6f"
+        }
+      }
+    ],
+    "decision_and_cutover": {
+      "before-decision": {
+        "positions": {
+          "g0": 8,
+          "g1": 6,
+          "root": 12
+        },
+        "balances": [
+          100,
+          0
+        ],
+        "owner": [
+          "g1",
+          1
+        ]
+      },
+      "after-decision": {
+        "positions": {
+          "g0": 9,
+          "g1": 6,
+          "root": 12
+        },
+        "balances": [
+          83,
+          17
+        ],
+        "owner": [
+          "g1",
+          1
+        ]
+      },
+      "before-cutover": {
+        "positions": {
+          "g0": 17,
+          "g1": 8,
+          "root": 15
+        },
+        "balances": [
+          83,
+          17
+        ],
+        "owner": [
+          "g1",
+          1
+        ]
+      },
+      "after-cutover": {
+        "positions": {
+          "g0": 17,
+          "g1": 8,
+          "root": 16
+        },
+        "balances": [
+          83,
+          17
+        ],
+        "owner": [
+          "g0",
+          2
+        ]
+      }
+    },
+    "group_retirement": {
+      "retained_group": "active",
+      "refused": "group_receipts_retained",
+      "removed": "empty",
+      "proof": {
+        "op": "retire-empty",
+        "revision": "0000000000000026",
+        "terminal": 13,
+        "uid": "d23d9fa5a5c5b687"
+      },
+      "restored_duplicate": [
+        -7,
+        7
+      ],
+      "retained_unkeyed_commit": true,
+      "fresh_balances": [
+        -13,
+        13
+      ]
+    },
+    "rust_tests": {
+      "overlapping_history": [
+        "a_stopping_leader_archives_what_it_applied_since_its_last_tick",
+        "archive_resumes_past_entries_another_member_archived",
+        "pitr_keeps_the_existing_group_and_log_when_the_archive_fails_authentication",
+        "retirement_without_superseded_keys_skips_the_archive_inventory",
+        "a_new_leader_takes_a_base_once_the_archive_outgrows_the_newest",
+        "archive_stops_at_the_applied_index",
+        "archive_reads_entries_the_hold_keeps_below_the_purge_point",
+        "archive_resumes_in_a_new_history_after_restore",
+        "a_refused_deployment_in_an_authenticated_archive_preserves_the_restore_target",
+        "recovery_range_joins_archived_prefix_and_retained_tail",
+        "the_leader_takes_a_base_once_its_archive_outgrows_the_newest",
+        "archive_reruns_are_idempotent_and_restore_chains_overlap",
+        "distributed_capture_preserves_control_and_replays_bound_archive_after_purge",
+        "wider_legacy_archive_preserves_an_authenticated_range_after_compaction"
+      ],
+      "offline_finalization": [
+        "deployment::finalize::tests::pending_move_checks_both_group_uids_and_the_provisional_copy",
+        "deployment::finalize::tests::receipt_drain_replays_the_old_refusal_and_fences_delayed_starts",
+        "deployment::finalize::tests::simultaneous_publication_cannot_replace_a_foreign_empty_directory",
+        "deployment::finalize::tests::refused_if_participant_has_applied_a_commit_outside_the_coordinator_cut",
+        "deployment::finalize::tests::an_orphan_abort_tombstone_survives_without_a_coordinator",
+        "deployment::finalize::tests::an_unrelated_root_clock_cannot_expire_the_east_coordinators_only_receipt",
+        "deployment::finalize::tests::restored_aborting_move_accepts_the_source_thaw_before_root_acknowledges_it",
+        "deployment::finalize::tests::a_new_local_reply_supersedes_a_collected_distributed_reply_on_second_restore",
+        "deployment::finalize::tests::expired_inherited_receipt_does_not_remove_a_new_outcome_for_the_same_key",
+        "deployment::finalize::tests::retry_receipt_survives_tombstone_collection_and_a_second_restore",
+        "deployment::finalize::tests::catalog_cutover_selects_source_or_destination_and_exact_epoch",
+        "deployment::finalize::tests::receipt_drain_intermediate_cut_reopens_and_completed_proof_survives",
+        "deployment::finalize::tests::undecided_or_decided_with_one_participant_pending"
+      ],
+      "utc_selection": [
+        "recovery::select::tests::recovery_age_alarm_accounts_for_uncertainty_and_clock_rollback",
+        "recovery::select::tests::unchanged_prefix_bounds_a_quiet_interval_only_across_consecutive_slots",
+        "recovery::select::tests::uncertain_equal_and_regressing_observations_require_an_exact_token",
+        "recovery::select::tests::exact_civil_time",
+        "recovery::select::tests::later_observation_start_cannot_precede_the_previous_finish_beyond_uncertainty",
+        "recovery::select::tests::ambiguous_utc_diagnostics_use_certified_clock_bounds",
+        "recovery::select::tests::operator_documents_are_bounded_regular_files",
+        "recovery::select::tests::peer_map_requires_one_address_per_logical_member",
+        "recovery::select::tests::a_legacy_component_certificate_cannot_skip_receipt_validation"
+      ],
+      "orphan_collection": [
+        "gc_collects_orphans",
+        "orphan_collection_preserves_uploaded_views_until_manifest_publication"
+      ],
+      "concurrent_reseal": [
+        "empty_historical_base_reseals_its_manifest",
+        "retention_cannot_expire_a_manifest_while_it_is_being_resealed",
+        "overlapping_reseals_preserve_all_advertised_views"
+      ],
+      "idle_key_retirement": [
+        "retirement_without_superseded_keys_skips_the_archive_inventory"
+      ],
+      "signed_s3": [
+        "s3_conditional_segment_copy_keeps_the_published_payload",
+        "s3_urls_configure_from_the_environment",
+        "s3_backup_restore_roundtrip",
+        "s3_retention_uses_listing",
+        "s3_distributed_point_survives_source_loss_and_wrong_key",
+        "s3_large_objects_go_up_in_parts"
+      ],
+      "bootstrap": [
+        "restarted_deployment_verifies_local_images_before_starting_any_duty",
+        "restore_resumes_a_founder_that_persisted_only_genesis",
+        "finalized_images_obey_member_installation_and_quorum_requirements"
+      ],
+      "catalog_pitr": [
+        "point_in_time_recovery_replays_catalog_changes",
+        "point_in_time_recovery_drops_derived_values_with_key_changes"
+      ],
+      "value_format": [
+        "restore_checks_the_sealed_value_format_and_preserves_unmarked_history",
+        "distributed_bases_bind_the_index_value_format_and_accept_unmarked_history"
+      ],
+      "native_retry": [
+        "routed_transaction_receipt_checks_owner_expiry_and_placement"
+      ]
+    },
+    "release_benchmark_report": "benchmark-review.md",
+    "release_benchmark_observations": "benchmark-review.jsonl"
+  }
+}

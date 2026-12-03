@@ -13,3 +13,6 @@ pub mod modules;
 pub mod queues;
 pub mod sql;
 pub mod time;
+
+#[cfg(target_arch = "wasm32")]
+flower_sdk::export!(collections::APP);

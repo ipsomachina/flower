@@ -4,7 +4,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, obj, s};
+use fixtures::{arr, hc, obj, s};
 
 use flower_engine::engine::{
     CallOptions, Engine, MultiStep, MutationOptions, PrepareOutcome, RetryIdentity,
@@ -44,6 +44,7 @@ fn manifest() -> Value {
                 definition("put", "mutation"),
                 definition("boom", "mutation"),
                 definition("read", "query"),
+                definition("open", "query"),
             ]),
         ),
         ("triggers", arr(vec![])),
@@ -66,7 +67,7 @@ fn runtime() -> Box<dyn Runtime> {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("log"), s(&k(&key)), arg("value")],
+                        vec![s(""), s("log"), s(&key), arg("value")],
                     )?;
                     Ok(arg("value"))
                 }
@@ -74,15 +75,20 @@ fn runtime() -> Box<dyn Runtime> {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("log"), s(&k("staged")), s("nope")],
+                        vec![s(""), s("log"), s("staged"), s("nope")],
                     )?;
                     Err(fail("BOOM", "step failure"))
                 }
+                (CallKind::Query, "open") => hc(
+                    host,
+                    HostOp::GetVersioned,
+                    vec![s(""), s("log"), arg("key")],
+                ),
                 (CallKind::Query, "read") => {
                     let Value::String(key) = arg("key") else {
                         return Err(fail("BAD_KEY", "key must be a string"));
                     };
-                    hc(host, HostOp::Get, vec![s(""), s("log"), s(&k(&key))])
+                    hc(host, HostOp::Get, vec![s(""), s("log"), s(&key)])
                 }
                 _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
             }
@@ -114,6 +120,7 @@ fn options() -> MutationOptions {
         call: CallOptions::default(),
         retry: None,
         idempotency_key: None,
+        expected_entity_version: None,
         expected_revision: None,
     }
 }
@@ -149,6 +156,20 @@ fn read_row(engine: &Engine, db: &[u8], key: &str) -> Value {
         .unwrap()
 }
 
+fn version(engine: &Engine, db: &[u8], key: &str) -> flower_sdk::EntityVersion {
+    use flower_sdk::{FlowerType, Versioned};
+    let row = engine
+        .invoke_query(
+            db,
+            "app",
+            "open",
+            &obj(vec![("key", s(key))]),
+            &CallOptions::default(),
+        )
+        .unwrap();
+    Versioned::<Value>::decode(row).unwrap().version
+}
+
 #[test]
 fn multi_invoke_commits_both_databases() {
     let (mut engine, path) = setup("invoke");
@@ -163,6 +184,27 @@ fn multi_invoke_commits_both_databases() {
     assert_eq!(read_row(&engine, b"dbb", "b"), s("2"));
     assert_eq!(revision(&engine, b"dba"), 1);
     assert_eq!(revision(&engine, b"dbb"), 1);
+    let first = version(&engine, b"dba", "a");
+    let second = version(&engine, b"dbb", "b");
+    let steps = [put_step(b"dba", "a", s("1")), put_step(b"dbb", "b", s("2"))];
+    let mut rolled_back = steps.clone();
+    rolled_back[1].method = "boom".into();
+    assert!(
+        engine
+            .invoke_transaction_multi(&rolled_back, &options())
+            .is_err()
+    );
+    assert_eq!(version(&engine, b"dba", "a"), first);
+    assert_eq!(version(&engine, b"dbb", "b"), second);
+    let PrepareOutcome::Patch(rewrite) = engine
+        .prepare_transaction_multi(&steps, &options())
+        .unwrap()
+    else {
+        panic!("expected participant patches")
+    };
+    engine.apply_multi_patch(&rewrite.patch, 1).unwrap();
+    assert_ne!(version(&engine, b"dba", "a"), first);
+    assert_ne!(version(&engine, b"dbb", "b"), second);
     teardown(engine, path);
 }
 
@@ -235,6 +277,7 @@ fn multi_rejects_bad_steps_and_options() {
         call: CallOptions::default(),
         retry: None,
         idempotency_key: None,
+        expected_entity_version: None,
         expected_revision: Some(0),
     };
     let failure = engine
@@ -373,6 +416,7 @@ fn multi_codec_roundtrip_and_rejects_duplicates() {
         receipts: vec![],
         result: b"null".to_vec(),
         expected_revision: None,
+        entity: Default::default(),
         base_revision: 0,
     };
     let bytes = encode_multi_patch(&[entry(b"dba"), entry(b"dbb")]).unwrap();

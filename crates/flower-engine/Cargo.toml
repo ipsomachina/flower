@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "Single-node engine core for Flower: storage, execution and local evaluation"
 
+# These workspace-only release drivers share the server's allocation probe.
+exclude = ["tests/entity_edit_bench.rs", "tests/entity_guard_bench.rs", "tests/entity_bench/workload.rs"]
+
 [dependencies]
 flower-sql = { version = "0.0.20261105", path = "../flower-sql" }
 flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
@@ -20,7 +23,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk", features = ["native-host"] }
 # Canonical-JSON text parsing (engine side only; the guest stays parser-free).
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 # Queue item IDs and claim tokens.
 rand = "0.9"
 # Guest execution. Only the runtime, the Cranelift compiler with its
@@ -35,6 +38,7 @@ wasm-encoder = { version = "0.258", default-features = false, features = ["std"]
 # Receipt owners: unscoped idempotency receipts record SHA-256 over the
 # principal's subject and tenant (the same crate flower-crypto uses).
 sha2 = "0.10"
+ring = "0.17"
 
 [dev-dependencies]
 flower-crypto = { path = "../flower-crypto" }

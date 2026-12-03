@@ -47,6 +47,10 @@ pub struct ManifestObject {
 pub struct BackupManifest {
     /// Wire version, always [`MANIFEST_VERSION`].
     pub version: u32,
+    /// Stored value and index encoding used by the source member. Older
+    /// v1 manifests leave it unknown, including after re-encryption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_format: Option<u32>,
     /// Opaque backup ID.
     pub backup_id: String,
     /// Creation time in ms since epoch.
@@ -62,6 +66,9 @@ pub struct BackupManifest {
     /// segments.
     #[serde(default)]
     pub incarnation: u64,
+    /// Entropy of the source history, for replay before the restore forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_salt: Option<[u8; 32]>,
     /// The group head at the cut (see [`flower_engine::batch`]): replay
     /// starts from it, so archived batches apply or go stale exactly as
     /// they did live. Absent in manifests from before batch entries.
@@ -71,6 +78,22 @@ pub struct BackupManifest {
     pub supersedes: Option<String>,
     /// One entry per database view.
     pub objects: Vec<ManifestObject>,
+}
+
+impl BackupManifest {
+    /// Check the numeric identity contract before opening or installing any views.
+    pub(crate) fn check_value_format(&self) -> Result<(), crate::BackupError> {
+        let local = flower_cluster::compat::compatibility().value_format;
+        match self.value_format {
+            Some(source) if flower_engine::snapshot::supports_value_format(source) => Ok(()),
+            Some(source) => Err(crate::BackupError::Refused(format!(
+                "backup value format {source} does not match local value format {local}"
+            ))),
+            None => Err(crate::BackupError::Refused(format!(
+                "backup has no value format marker (local value format {local})"
+            ))),
+        }
+    }
 }
 
 /// One entry inside a log segment.

@@ -1,5 +1,5 @@
 //! Scoped typed handles and durable commands. Persist before execution; never re-key a retry.
-use crate::typed::{json_value, value_json};
+use crate::typed::{argument_json, json_value};
 use crate::{
     FlowerClient, FlowerError, MutationOptions, MutationResult, QueryResult, RemoteError,
     RetryIdentity,
@@ -9,6 +9,10 @@ use std::{
     future::{Future, IntoFuture},
     marker::PhantomData,
     pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone)]
@@ -47,30 +51,36 @@ impl DatabaseClient {
 
 /// Serialized intent, including its original retry identity and precondition.
 /// Request options and credentials are supplied on execution, not persisted.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
 pub struct PreparedCommand<T, E = flower_sdk::Failure> {
-    version: u32,
+    pub(crate) version: u32,
     pub(crate) database: String,
     pub(crate) module: String,
     pub(crate) method: String,
-    pub(crate) args: serde_json::Value,
+    pub(crate) args: Box<serde_json::value::RawValue>,
     pub(crate) request_id: String,
     pub(crate) expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_entity_version: Option<flower_protocol::EntityVersion>,
     pub(crate) contract: crate::CommandContract,
+    // Only the live handle knows which attempt has reached transport. A saved
+    // command omits delivery state; its outbox owns the durable lifecycle.
+    #[serde(skip)]
+    delivery: Option<Arc<PreparedDelivery>>,
     #[serde(skip)]
     types: PhantomData<fn() -> (T, E)>,
 }
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyCommand {
-    version: u32,
-    database: String,
-    module: String,
-    method: String,
-    args: serde_json::Value,
-    request_id: String,
-    expected_revision: Option<u64>,
+#[derive(Debug, Default)]
+struct PreparedDelivery {
+    direct: tokio::sync::Mutex<bool>,
+    first_journal: OnceLock<uuid::Uuid>,
+    multiple_journals: AtomicBool,
+}
+impl PreparedDelivery {
+    fn possibly_sent_directly(&self) -> bool {
+        self.direct.try_lock().map_or(true, |submitted| *submitted)
+    }
 }
 impl<T, E> PreparedCommand<T, E> {
     pub fn if_unchanged(self, token: &flower_protocol::ReadToken) -> Result<Self, FlowerError> {
@@ -82,8 +92,33 @@ impl<T, E> PreparedCommand<T, E> {
         }
         Ok(self.expected_revision(token.revision))
     }
+    /// Save against the displayed version. The handler chooses the storage key.
+    pub fn if_entity_unchanged(mut self, version: flower_protocol::EntityVersion) -> Self {
+        self.expected_entity_version = Some(version);
+        self
+    }
     pub fn request_id(&self) -> &str {
         &self.request_id
+    }
+    pub(crate) fn possibly_delivered(&self) -> bool {
+        self.expected_entity_version.is_some()
+            && self.delivery.as_ref().is_none_or(|state| {
+                state.first_journal.get().is_some() || state.possibly_sent_directly()
+            })
+    }
+    /// The first journal may establish a first send. Additional owners cannot
+    /// observe one another's delivery state and must recover this identity.
+    pub(crate) fn claim_journal(&self, journal: uuid::Uuid) -> bool {
+        if self.expected_entity_version.is_none() {
+            return false;
+        }
+        let Some(state) = &self.delivery else {
+            return true;
+        };
+        if *state.first_journal.get_or_init(|| journal) != journal {
+            state.multiple_journals.store(true, Ordering::Release);
+        }
+        state.multiple_journals.load(Ordering::Acquire) || state.possibly_sent_directly()
     }
     pub fn database(&self) -> &str {
         &self.database
@@ -100,10 +135,17 @@ impl<T, E> PreparedCommand<T, E> {
         T: FlowerType,
         E: BusinessError,
     {
+        if self.expected_entity_version.is_some() && self.expected_revision.is_some() {
+            return Err(FlowerError::IncompatiblePreconditions);
+        }
         if self.version != crate::contract::COMMAND_VERSION
             || self.database.is_empty()
             || self.module.is_empty()
             || self.method.is_empty()
+            || self
+                .expected_entity_version
+                .as_ref()
+                .is_some_and(|version| !version.is_valid())
             || !self.request_id.starts_with("f1:")
         {
             return Err(FlowerError::Decode(
@@ -205,38 +247,6 @@ impl ModuleClient {
         &self.module
     }
 
-    /// Explicitly migrate a format-one snapshot using its original contract.
-    /// The caller must supply that contract: an old snapshot cannot prove its
-    /// result/error schema. Identity, arguments and precondition are never changed.
-    pub fn migrate_legacy<A: FlowerType, T: FlowerType, E: BusinessError>(
-        &self,
-        original: &MutationOp<A, T, E>,
-        bytes: &[u8],
-    ) -> Result<PreparedCommand<T, E>, FlowerError> {
-        let legacy: LegacyCommand =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
-        if legacy.version != 1 {
-            return Err(FlowerError::Unsupported(
-                "only format-one snapshots can be explicitly migrated".into(),
-            ));
-        }
-        let command: PreparedCommand<T, E> = PreparedCommand {
-            version: crate::contract::COMMAND_VERSION,
-            database: legacy.database,
-            module: legacy.module,
-            method: legacy.method,
-            args: legacy.args,
-            request_id: legacy.request_id,
-            expected_revision: legacy.expected_revision,
-            contract: crate::CommandContract::of::<A, T, E>()?,
-            types: PhantomData,
-        };
-        self.restore(
-            original,
-            &serde_json::to_vec(&command).map_err(|e| FlowerError::Decode(e.to_string()))?,
-        )
-    }
-
     /// Restore against the current complete contract, retaining the original identity.
     pub fn restore<A: FlowerType, T: FlowerType, E: BusinessError>(
         &self,
@@ -251,9 +261,12 @@ impl ModuleClient {
             || command.method != op.name
             || command.contract != crate::CommandContract::of::<A, T, E>()?
         {
-            return Err(FlowerError::Unsupported("persisted command scope or argument contract changed; explicit migration is required".into()));
+            return Err(FlowerError::Unsupported(
+                "persisted command scope or argument contract changed".into(),
+            ));
         }
-        let args = json_value(&command.args)?;
+        let args = flower_protocol::json::parse_typed(command.args.get().as_bytes(), A::SCHEMA)
+            .map_err(FlowerError::Decode)?;
         A::SCHEMA.parse(&args).map_err(|e| {
             FlowerError::Decode(format!(
                 "stored arguments violate the contract at {}: {}",
@@ -309,7 +322,7 @@ impl ModuleClient {
                 "a live, initialized retry identity is required before preparing commands".into(),
             ));
         }
-        let args = value_json(&args.encode().map_err(|e| FlowerError::Decode(e.message))?)?;
+        let args = argument_json(args)?;
         let request_id = identity.request_id(uuid::Uuid::new_v4().as_bytes());
         let command = PreparedCommand {
             version: crate::contract::COMMAND_VERSION,
@@ -319,7 +332,9 @@ impl ModuleClient {
             args,
             request_id,
             expected_revision: None,
+            expected_entity_version: None,
             contract: crate::CommandContract::of::<A, T, E>()?,
+            delivery: Some(Arc::default()),
             types: PhantomData,
         };
         command.validate()?;
@@ -330,7 +345,62 @@ impl ModuleClient {
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
     ) -> Result<CommandResult<T>, CommandError<E>> {
-        let result = self.execute_raw(command, options).await?;
+        self.execute_typed(command, options, false).await
+    }
+    /// Replay the same prepared command after a lost response or abandoned send.
+    /// A new guarded refusal cannot decide the earlier delivery.
+    pub async fn retry_uncertain<T: FlowerType, E: BusinessError>(
+        &self,
+        command: &PreparedCommand<T, E>,
+        options: &crate::CommandOptions,
+    ) -> Result<CommandResult<T>, CommandError<E>> {
+        self.execute_typed(command, options, true).await
+    }
+    async fn execute_typed<T: FlowerType, E: BusinessError>(
+        &self,
+        command: &PreparedCommand<T, E>,
+        options: &crate::CommandOptions,
+        previously_uncertain: bool,
+    ) -> Result<CommandResult<T>, CommandError<E>> {
+        // Clones share a delivery fence only when the command is guarded.
+        // Leave the fence raised if dropping this future interrupts transport.
+        let tracking = command
+            .expected_entity_version
+            .as_ref()
+            .and(command.delivery.as_deref());
+        let mut delivery = match tracking {
+            Some(state) => Some(match state.direct.try_lock() {
+                Ok(held) => held,
+                Err(_) => crate::session::acquire(&state.direct, &options.0)
+                    .await
+                    .map_err(|error| CommandError {
+                        request_id: command.request_id.clone(),
+                        execution: flower_protocol::Execution::Unknown,
+                        source: crate::typed::declared(error),
+                    })?,
+            }),
+            None => None,
+        };
+        let recovering = command.expected_entity_version.is_some()
+            && (previously_uncertain
+                || tracking.is_some_and(|state| state.first_journal.get().is_some())
+                || delivery.as_ref().is_none_or(|held| **held));
+        if let Some(held) = delivery.as_mut() {
+            **held = true;
+        }
+        let result = self
+            .execute_raw(command, options, recovering)
+            .await
+            .map_err(|mut error| {
+                if error.execution == flower_protocol::Execution::NotStarted {
+                    if recovering {
+                        error.execution = flower_protocol::Execution::Unknown;
+                    } else if let Some(held) = delivery.as_mut() {
+                        **held = false;
+                    }
+                }
+                error
+            })?;
         let value = json_value(&result.value)
             .and_then(|value| T::decode(value).map_err(|e| FlowerError::Decode(e.message)))
             .map_err(|error| CommandError {
@@ -351,6 +421,7 @@ impl ModuleClient {
         &self,
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
+        previously_uncertain: bool,
     ) -> Result<CommandResult<serde_json::Value>, CommandError<E>> {
         let mut execution = flower_protocol::Execution::NotStarted;
         let result = async {
@@ -382,16 +453,18 @@ impl ModuleClient {
             let options = MutationOptions {
                 request_id: Some(command.request_id.clone()),
                 expected_revision: command.expected_revision,
+                expected_entity_version: command.expected_entity_version.clone(),
                 base: options.0.clone(),
             };
             let result = self
                 .client
-                .mutate_value(
+                .mutate_intent(
                     &command.database,
                     &command.module,
                     &command.method,
                     &command.args,
                     &options,
+                    previously_uncertain,
                 )
                 .await
                 .inspect_err(|error| {

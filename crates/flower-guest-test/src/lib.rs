@@ -35,6 +35,17 @@ pub fn put(
     Ok(String::from("put-ok"))
 }
 
+/// Echoes an explicitly floating argument after the host checks both numeric contracts.
+#[query]
+pub fn numeric_echo(
+    ctx: &mut QueryCtx<'_, '_>,
+    whole: i32,
+    number: f64,
+) -> flower_sdk::Result<(i32, f64)> {
+    let _ = ctx;
+    Ok((whole, number))
+}
+
 #[mutation]
 pub fn sign_message(
     ctx: &mut MutationCtx<'_, '_>,
@@ -197,9 +208,10 @@ static TIDY: flower_sdk::Task = <Tidy as flower_sdk::features::TypedTask>::TASK;
 static EMAIL: flower_sdk::queue::QueueDef = flower_sdk::queue::QueueDef::new("email");
 
 #[cfg(not(feature = "limits"))]
-static PARTS: [&dyn Component; 11] = [
+static PARTS: [&dyn Component; 12] = [
     &Tasks,
     &TIDY,
+    &NUMERIC_ECHO,
     &EMAIL,
     &GET,
     &PUT,

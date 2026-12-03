@@ -29,6 +29,7 @@ use flower_client::client::{FlowerClient, MutationOptions, MutationResult, Reque
 use flower_client::error::FlowerError;
 use flower_client::partitions::PartitionInfo;
 use flower_client::retry::Retry;
+use flower_client::testing::conformance::tls;
 use flower_client::transaction::{TransactionOptions, TransactionResult, TransactionStep};
 use flower_client::transport::{Credentials, HttpTransport, Transport, TransportOptions};
 use serde_json::{Value, json};
@@ -140,12 +141,23 @@ async fn a_data_group_keeps_serving_during_a_catalog_quorum_outage() {
     cluster.kill(0).await.unwrap();
     cluster.kill(1).await.unwrap();
     // Node 3 still owns a one-member data group but root lacks a quorum.
-    assert!(
-        client(&cluster, 2)
+    // A leader can still answer briefly from its already-established lease.
+    // Wait for that lease to lapse before asserting behavior during the outage.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client(&cluster, 2)
             .groups(&RequestOptions::new().timeout(Duration::from_secs(2)))
             .await
             .is_err()
-    );
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "root still reads without a quorum"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let result = client(&cluster, 2)
         .mutate_value(
             "independent",
@@ -1285,23 +1297,6 @@ async fn a_transaction_across_groups_stays_whole_through_a_frozen_participant_an
     cluster.shutdown().await;
 }
 
-/// The peer-protocol test certificate (`flower-cluster`'s fixtures):
-/// `DNS:localhost` and `IP:127.0.0.1`, signed by its test root.
-fn fixtures() -> TlsFiles {
-    let dir = artifacts::workspace_root()
-        .unwrap()
-        .join("crates")
-        .join("flower-cluster")
-        .join("tests")
-        .join("fixtures")
-        .join("tls");
-    TlsFiles {
-        cert: dir.join("node.crt"),
-        key: dir.join("node.key"),
-        ca: dir.join("ca.crt"),
-    }
-}
-
 /// Write task `key` through member `index` alone, which forwards it to
 /// the leader over the Raft port.
 async fn put_through(cluster: &Cluster, index: usize, key: &str, title: &str) {
@@ -1396,7 +1391,13 @@ async fn raft_answer(addr: SocketAddr, ca: Option<&Path>, hello: &[u8]) -> Optio
 #[tokio::test(flavor = "multi_thread")]
 async fn members_speak_tls_on_both_ports_through_forwarding_and_a_leader_kill() {
     let _turn = TURN.lock().await;
-    let cluster = start_with("tls", Some(fixtures())).await;
+    let dir = tls::localhost().unwrap();
+    let files = TlsFiles {
+        cert: dir.path().join("node.crt"),
+        key: dir.path().join("node.key"),
+        ca: dir.path().join("ca.crt"),
+    };
+    let cluster = start_with("tls", Some(files)).await;
     let leader = agreed_leader(&cluster, &ALL, None).await;
     let follower = ALL.into_iter().find(|&index| index != leader).unwrap();
     // A follower takes writes and forwards them over the Raft port; every

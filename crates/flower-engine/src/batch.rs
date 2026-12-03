@@ -350,6 +350,10 @@ impl Applied {
     }
 }
 
+/// A group that has applied a v2-only entry can replay it to a new learner.
+/// Keep its minimum peer protocol across snapshots and capture configuration changes.
+pub const RECOVERY_PROTOCOL_FLOOR: &[u8] = b"recovery_protocol_floor";
+
 impl Engine {
     /// Commit a batch's items in order into `staged` without committing
     /// it: each is checked against what the items before it staged,
@@ -406,6 +410,16 @@ impl Engine {
                     });
                 }
                 BatchItem::Catalog { change } => {
+                    if matches!(
+                        change,
+                        crate::catalog::CatalogChange::ReserveReceiptDrain { .. }
+                            | crate::catalog::CatalogChange::FinishReceiptDrain { .. }
+                    ) {
+                        staged
+                            .write()
+                            .set_meta_u64(crate::txn::TXN_DB, RECOVERY_PROTOCOL_FLOOR, 2)
+                            .map_err(Failure::from)?;
+                    }
                     let result = crate::catalog::apply(staged.write(), change, clock)
                         .map_err(Failure::from)?;
                     let revision = staged
@@ -415,6 +429,12 @@ impl Engine {
                     applied.push(Applied::Catalog { result, revision });
                 }
                 BatchItem::Txn { command } => {
+                    if matches!(command, crate::txn::TxnCommand::DrainReceipts { .. }) {
+                        staged
+                            .write()
+                            .set_meta_u64(crate::txn::TXN_DB, RECOVERY_PROTOCOL_FLOOR, 2)
+                            .map_err(Failure::from)?;
+                    }
                     let (result, finished) =
                         self.commit_txn(staged, command, position, clock, &mut |db: &[u8]| {
                             seen.insert(db.to_vec())
@@ -479,6 +499,44 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::storage::GroupStore;
+
+    #[test]
+    fn v2_only_entries_preserve_the_peer_floor_on_disk() {
+        let items = [
+            // Even a refused change is a v2-only Raft entry that could be replayed.
+            BatchItem::Catalog {
+                change: crate::catalog::CatalogChange::ReserveReceiptDrain {
+                    group: "missing".into(),
+                    op: "remove".into(),
+                },
+            },
+            BatchItem::Txn {
+                command: crate::txn::TxnCommand::DrainReceipts {
+                    uid: 3,
+                    revision: 1,
+                },
+            },
+        ];
+        for item in items {
+            let dir = tempfile_dir();
+            let path = dir.join("group.redb");
+            let engine = Engine::new(GroupStore::create(&path).unwrap());
+            let floor = |store: &GroupStore| {
+                store
+                    .begin_read()
+                    .unwrap()
+                    .meta_u64(crate::txn::TXN_DB, RECOVERY_PROTOCOL_FLOOR)
+                    .unwrap()
+            };
+            assert_eq!(floor(engine.store()), 0);
+            let staged = engine.store().begin_staged().unwrap();
+            engine.commit_batch(&staged, &[item], 1, 0).unwrap();
+            staged.commit().unwrap();
+            drop(engine);
+            assert_eq!(floor(&GroupStore::open(&path).unwrap()), 2);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn heads_round_trip_and_default_to_the_start() {

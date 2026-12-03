@@ -4,7 +4,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, obj, s};
+use fixtures::{arr, hc, obj, s};
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,7 +92,7 @@ fn setup(test: &str, runs: Arc<Mutex<u32>>) -> (Engine, std::path::PathBuf) {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("log"), s(&k(&key)), arg("value")],
+                            vec![s(""), s("log"), s(&key), arg("value")],
                         )?;
                         Ok(arg("value"))
                     }
@@ -101,7 +101,7 @@ fn setup(test: &str, runs: Arc<Mutex<u32>>) -> (Engine, std::path::PathBuf) {
                         let Value::String(key) = arg("key") else {
                             return Err(fail("BAD_KEY", "key must be a string"));
                         };
-                        hc(host, HostOp::Get, vec![s(""), s("log"), s(&k(&key))])
+                        hc(host, HostOp::Get, vec![s(""), s("log"), s(&key)])
                     }
                     _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
                 }
@@ -125,6 +125,7 @@ fn keyed(key: &str) -> MutationOptions {
         retry: None,
         idempotency_key: Some(key.as_bytes().to_vec()),
         expected_revision: None,
+        expected_entity_version: None,
     }
 }
 
@@ -137,6 +138,7 @@ fn keyed_at(key: &str, timestamp_ms: u64) -> MutationOptions {
         retry: None,
         idempotency_key: Some(key.as_bytes().to_vec()),
         expected_revision: None,
+        expected_entity_version: None,
     }
 }
 
@@ -240,6 +242,7 @@ fn purge_reclaims_expired_unscoped_only() {
         }),
         idempotency_key: None,
         expected_revision: None,
+        expected_entity_version: None,
     };
     engine
         .invoke_mutation(b"db", "app", "put", &put_args("c", s("3")), &scoped)
@@ -429,6 +432,7 @@ fn duplicate_scoped_patch_skips_at_apply() {
         }),
         idempotency_key: None,
         expected_revision: None,
+        expected_entity_version: None,
     };
     let first = match engine
         .prepare_mutation(b"db", "app", "put", &put_args("a", s("1")), &options)
@@ -474,6 +478,7 @@ fn a_scoped_identity_reused_for_other_content_conflicts_at_apply() {
         }),
         idempotency_key: None,
         expected_revision: None,
+        expected_entity_version: None,
     };
     let prepare = |engine: &mut Engine, value: &str, fingerprint: u8| match engine
         .prepare_mutation(
@@ -574,6 +579,108 @@ fn multi_transaction_replays_from_disk_after_eviction() {
     assert_eq!(replayed, arr(vec![s("1"), s("2")]));
     assert_eq!(revision(&engine, b"db"), 1026);
     assert_eq!(revision(&engine, b"dbb"), 1);
+    teardown(engine, path);
+}
+
+#[test]
+fn routed_transaction_receipt_checks_owner_expiry_and_placement() {
+    use flower_engine::placement::{self, PlacementCommand};
+    let (mut engine, path) = setup("routed-replay", Arc::default());
+    let step = MultiStep {
+        db: b"db".to_vec(),
+        module: "app".into(),
+        method: "put".into(),
+        args: put_args("item", s("saved")),
+    };
+    let now = now_ms();
+    let options = keyed_at("retry", now);
+    let value = engine
+        .invoke_transaction_multi(std::slice::from_ref(&step), &options)
+        .unwrap();
+    let reader = engine.reader();
+    let get = |call: &CallOptions| {
+        reader
+            .view()
+            .unwrap()
+            .transaction_receipt(&step, b"retry", call)
+    };
+    assert_eq!(get(&options.call).unwrap().unwrap().result.unwrap(), value);
+    let identity = [UNSCOPED_PREFIX, b"retry"].concat();
+    let bytes = engine
+        .store()
+        .begin_read()
+        .unwrap()
+        .get_receipt(&step.db, &identity)
+        .unwrap()
+        .unwrap();
+    let mut stored = Receipt::decode(&bytes).unwrap();
+    let put = |receipt: &Receipt| {
+        let write = engine.store().begin_write().unwrap();
+        write
+            .put_receipt(&step.db, &identity, &receipt.encode().unwrap())
+            .unwrap();
+        write.commit().unwrap();
+    };
+    stored.committed = Some(Committed {
+        revision: 17,
+        position: 42,
+    });
+    put(&stored);
+    assert_eq!(
+        get(&options.call).unwrap().unwrap().reply_coordinates(),
+        (17, 42)
+    );
+    stored.committed = None;
+    put(&stored);
+    let pinned = reader.view().unwrap();
+    let before = pinned.revision(&step.db).unwrap();
+    engine
+        .invoke_mutation(
+            &step.db,
+            "app",
+            "put",
+            &put_args("next", s("next")),
+            &MutationOptions::default(),
+        )
+        .unwrap();
+    let legacy = pinned
+        .transaction_receipt(&step, b"retry", &options.call)
+        .unwrap()
+        .unwrap();
+    assert!(legacy.committed.is_none());
+    assert_eq!(legacy.reply_coordinates(), (before, 0));
+    assert_eq!(
+        get(&options.call).unwrap().unwrap().reply_coordinates(),
+        (before + 1, 0)
+    );
+    let mut foreign = options.call.clone();
+    foreign.principal = Some(flower_sdk::Principal::new("other".into(), None, None).unwrap());
+    assert_eq!(get(&foreign).err().unwrap().code, "identity_conflict");
+    let expired = keyed_at("retry", now + IDEMPOTENCY_TTL_MS + 1);
+    assert!(get(&expired.call).unwrap().is_none());
+
+    let write = engine.store().begin_write().unwrap();
+    for cmd in [
+        PlacementCommand::Create {
+            epoch: 1,
+            op: "place".into(),
+        },
+        PlacementCommand::Freeze {
+            epoch: 1,
+            op: "move".into(),
+        },
+    ] {
+        placement::apply(&write, &step.db, &cmd, 2)
+            .unwrap()
+            .0
+            .unwrap();
+    }
+    write.commit().unwrap();
+    assert_eq!(
+        get(&options.call).err().unwrap().code,
+        placement::PARTITION_MOVING
+    );
+    drop(reader);
     teardown(engine, path);
 }
 

@@ -31,10 +31,6 @@ fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
-fn session_key(token: &str) -> String {
-    format!("\"{token}\"")
-}
-
 /// The hook: who a token's session row names, as `mode` says.
 fn hook(args: &Value, host: &mut dyn HostCall, subject_prefix: &str) -> Result<Value, Failure> {
     let method = field(args, "method").as_str().unwrap_or_default();
@@ -45,11 +41,7 @@ fn hook(args: &Value, host: &mut dyn HostCall, subject_prefix: &str) -> Result<V
     let Some(token) = field(credentials, "token").as_str() else {
         return Err(fail("UNAUTHENTICATED", "no token"));
     };
-    let session = hc(
-        host,
-        HostOp::Get,
-        vec![s(""), s("sessions"), s(&session_key(token))],
-    )?;
+    let session = hc(host, HostOp::Get, vec![s(""), s("sessions"), s(token)])?;
     if session.is_null() {
         return Err(fail("UNAUTHENTICATED", "unknown session"));
     }
@@ -101,7 +93,7 @@ impl Runtime for TestRuntime {
             (CallKind::Mutation, "bump") => hc(
                 host,
                 HostOp::Set,
-                vec![s(""), s("counters"), s("\"c\""), args.clone()],
+                vec![s(""), s("counters"), s("c"), args.clone()],
             )
             .map(|_| Value::Null),
             (CallKind::Mutation, "grant") => {
@@ -115,7 +107,7 @@ impl Runtime for TestRuntime {
                     vec![
                         s(""),
                         s("sessions"),
-                        s(&session_key(&token)),
+                        s(&token),
                         obj(vec![("subject", field(args, "subject").clone())]),
                     ],
                 )
@@ -126,12 +118,7 @@ impl Runtime for TestRuntime {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                hc(
-                    host,
-                    HostOp::Delete,
-                    vec![s(""), s("sessions"), s(&session_key(&token))],
-                )
-                .map(|_| Value::Null)
+                hc(host, HostOp::Delete, vec![s(""), s("sessions"), s(&token)]).map(|_| Value::Null)
             }
             _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
         };

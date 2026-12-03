@@ -6,9 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Bounded read-only SQL planning and evaluation for Flower"
+description = "Bounded SQL planning and evaluation for Flower"
 
 [dependencies]
+regex-automata = { version = "0.4.18", default-features = false, features = ["dfa-build", "syntax", "unicode"] }
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 
 [lints]

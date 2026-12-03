@@ -11,10 +11,16 @@ fn published_golden_cases_match_the_runtime_contracts() {
             "mutation_request" => {
                 serde_json::from_value::<request::MutationRequest>(payload).is_ok()
             }
+            "entity_mutation_request" => {
+                serde_json::from_value::<request::EntityMutationRequest>(payload).is_ok()
+            }
             "watch_request" => serde_json::from_value::<request::WatchRequest>(payload).is_ok(),
             "transaction_request" => {
                 serde_json::from_value::<request::TransactionRequest>(payload).is_ok()
             }
+            "entity_mutation" => serde_json::from_value::<CallEnvelope>(payload)
+                .ok()
+                .is_some_and(|value| value.validate_entity().is_ok()),
             "call" | "mutation" => serde_json::from_value::<CallEnvelope>(payload)
                 .ok()
                 .is_some_and(|value| value.validate(case["kind"] == "mutation").is_ok()),
@@ -53,6 +59,31 @@ fn discovery_and_typed_capabilities_share_the_advertised_vocabulary() {
         assert_eq!(
             serde_json::to_value(capability).unwrap(),
             capability.as_str()
+        );
+    }
+}
+
+#[test]
+fn watches_default_to_snapshots_and_use_one_delta_flag() {
+    let call = request::QueryRequest::new("db", "app", "list", Value::Null);
+    let bare = serde_json::to_value(&call).unwrap();
+    let default: request::WatchRequest = serde_json::from_value(bare).unwrap();
+    assert!(!default.deltas);
+    assert_eq!(default.watch_envelope, None);
+    for deltas in [false, true] {
+        let wire = serde_json::to_value(request::WatchRequest {
+            call: call.clone(),
+            deltas,
+            watch_envelope: Some(2),
+        })
+        .unwrap();
+        assert_eq!(wire["deltas"], deltas);
+        assert_eq!(wire["watch_envelope"], 2);
+        assert_eq!(
+            serde_json::from_value::<request::WatchRequest>(wire)
+                .unwrap()
+                .deltas,
+            deltas
         );
     }
 }

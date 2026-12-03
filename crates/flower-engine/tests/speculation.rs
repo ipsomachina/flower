@@ -6,7 +6,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, n, obj, s};
+use fixtures::{arr, hc, n, obj, s};
 
 use std::sync::Arc;
 
@@ -93,7 +93,7 @@ fn arg(args: &Value, name: &str) -> Result<String, Failure> {
 }
 
 fn title(host: &mut dyn HostCall, key: &str) -> Result<String, Failure> {
-    match hc(host, HostOp::Get, vec![s(""), s("tasks"), s(&k(key))])? {
+    match hc(host, HostOp::Get, vec![s(""), s("tasks"), s(key)])? {
         Value::Object(map) => match map.get("title") {
             Some(Value::String(title)) => Ok(title.clone()),
             _ => Ok(String::new()),
@@ -119,7 +119,7 @@ fn write(host: &mut dyn HostCall, key: &str, title: &str, owner: &str) -> Result
         vec![
             s(""),
             s("tasks"),
-            s(&k(key)),
+            s(key),
             obj(vec![("title", s(title)), ("owner", s(owner))]),
         ],
     )?;
@@ -149,11 +149,7 @@ fn runtime() -> Box<dyn flower_engine::runtime::Runtime> {
                 }
                 (CallKind::Mutation, "owned") => {
                     let bounds = obj(vec![
-                        ("prefix", arr(vec![s(&k(&arg(args, "owner")?))])),
-                        ("gt", Value::Null),
-                        ("gte", Value::Null),
-                        ("lt", Value::Null),
-                        ("lte", Value::Null),
+                        ("prefix", arr(vec![s(&arg(args, "owner")?)])),
                         ("limit", n(100.0)),
                         ("after", Value::Null),
                         ("reverse", Value::Bool(false)),

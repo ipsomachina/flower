@@ -9,7 +9,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, n, obj, s};
+use fixtures::{arr, hc, n, obj, s};
 
 use flower_engine::batch::BatchItem;
 use flower_engine::engine::{CallOptions, Engine, FirePrepare, MutationOptions};
@@ -159,12 +159,12 @@ fn runtime() -> Box<dyn flower_engine::runtime::Runtime> {
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("rows"), s(&k(&format!("r{i}"))), row],
+                        vec![s(""), s("rows"), s(&format!("r{i}")), row],
                     )?;
                     hc(
                         host,
                         HostOp::Set,
-                        vec![s(""), s("plain"), s(&k(&format!("p{i}"))), n(i as f64)],
+                        vec![s(""), s("plain"), s(&format!("p{i}")), n(i as f64)],
                     )?;
                     hc(
                         host,
@@ -199,11 +199,7 @@ fn runtime() -> Box<dyn flower_engine::runtime::Runtime> {
                 }
             }
             (CallKind::Mutation, "put") => {
-                hc(
-                    host,
-                    HostOp::Set,
-                    vec![s(""), s("kept"), s(&k("a")), n(1.0)],
-                )?;
+                hc(host, HostOp::Set, vec![s(""), s("kept"), s("a"), n(1.0)])?;
                 hc(
                     host,
                     HostOp::Set,
@@ -698,8 +694,8 @@ fn a_page_applies_only_where_its_purge_stands_and_only_to_its_module() {
     let kept = read.intern_id(DB, b"app\0kept").unwrap().unwrap();
     drop(read);
     let mut theirs = kept.to_be_bytes().to_vec();
-    theirs.extend_from_slice(&(k("a").len() as u32).to_be_bytes());
-    theirs.extend_from_slice(k("a").as_bytes());
+    theirs.extend_from_slice(&(br#""a""#.len() as u32).to_be_bytes());
+    theirs.extend_from_slice(br#""a""#);
     let forged = PurgePage {
         module: "bulk".to_string(),
         from: progress.cursor.clone(),
@@ -972,6 +968,7 @@ fn a_queue_under_purge_takes_no_operation_until_its_purge_ends() {
         receipts: Vec::new(),
         result: b"null".to_vec(),
         expected_revision: None,
+        entity: Default::default(),
         base_revision: late.revision,
     })
     .unwrap();

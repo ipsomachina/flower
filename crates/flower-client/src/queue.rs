@@ -66,6 +66,7 @@ pub(crate) fn receipt_identity(identity: &[u8]) -> Result<Vec<u8>, FlowerError> 
 pub struct IntentQueue {
     client: FlowerClient,
     engine: Arc<tokio::sync::Mutex<Engine>>,
+    owner: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -86,26 +87,19 @@ impl IntentQueue {
         command: &crate::PreparedCommand<T, E>,
     ) -> Result<IntentHandle, FlowerError> {
         command.validate()?;
-        let args = crate::typed::json_value(&command.args)?;
-        let fingerprint = flower_engine::retention::request_fingerprint(
-            &command.module,
-            &command.method,
-            &args,
-            command.expected_revision,
-        )
-        .map_err(engine_err)?;
-        let alias = format!("{}/{}", command.module, command.method);
         let sequence = self
             .engine
             .lock()
             .await
-            .enqueue_intent(
+            .enqueue_command_with_delivery(
                 command.database.as_bytes(),
-                &alias,
-                &args,
+                &command.module,
+                &command.method,
+                command.args.get(),
                 command.request_id.as_bytes(),
-                &fingerprint,
                 command.expected_revision,
+                command.expected_entity_version.as_ref(),
+                command.claim_journal(self.owner),
                 INTENT_BOUND,
             )
             .map_err(engine_err)?;
@@ -157,7 +151,11 @@ impl IntentQueue {
 
     /// Queue through a client into a device engine.
     pub fn new(client: FlowerClient, engine: Arc<tokio::sync::Mutex<Engine>>) -> Self {
-        IntentQueue { client, engine }
+        IntentQueue {
+            client,
+            engine,
+            owner: uuid::Uuid::new_v4(),
+        }
     }
 
     /// Enqueue an intent, returning its sequence. Duplicate
@@ -290,6 +288,22 @@ impl IntentQueue {
                 .await?;
                 break;
             }
+            if intent.expected_entity_version.is_some() && intent.expected_revision.is_some() {
+                let failure = fail(
+                    "incompatible_preconditions",
+                    "Database and entity preconditions cannot be combined",
+                );
+                if intent.status == IntentStatus::Submitted {
+                    // This historical row already reached a sender. Preserve its unknown outcome.
+                    self.mark(&intent.identity, IntentStatus::Unresolved { failure })
+                        .await?;
+                    break;
+                }
+                self.mark(&intent.identity, IntentStatus::Failed { failure })
+                    .await?;
+                failed_business += 1;
+                continue;
+            }
             if intent.status == IntentStatus::Queued {
                 self.mark(&intent.identity, IntentStatus::Submitted).await?;
             }
@@ -306,16 +320,32 @@ impl IntentQueue {
             };
             let db = String::from_utf8(intent.db.clone())
                 .map_err(|_| FlowerError::Decode("intent database is not UTF-8".to_string()))?;
-            let rendered = render(&intent.args).map_err(engine_err)?;
-            let args: serde_json::Value = serde_json::from_slice(&rendered)
-                .map_err(|error| FlowerError::Decode(error.to_string()))?;
+            // Retain original decimal tokens if a different schema on the
+            // cloud could change admission. Other intents need only their value.
+            let encoded;
+            let args = if let Some(raw) = intent.numeric_source.as_deref() {
+                serde_json::from_str::<&serde_json::value::RawValue>(raw)
+                    .map_err(|why| FlowerError::Decode(why.to_string()))?
+            } else {
+                encoded = flower_protocol::json::argument_json(&intent.args, None)
+                    .map_err(FlowerError::Decode)?;
+                &encoded
+            };
             let mut options = MutationOptions::new().request_id(request_id(&intent.identity));
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
+            options.expected_entity_version = intent.expected_entity_version.clone();
             match self
                 .client
-                .mutate_value(&db, module, name, &args, &options)
+                .mutate_intent(
+                    &db,
+                    module,
+                    name,
+                    args,
+                    &options,
+                    intent.status == IntentStatus::Submitted,
+                )
                 .await
             {
                 Ok(_) => {
@@ -326,15 +356,53 @@ impl IntentQueue {
                         .await?;
                     submitted += 1;
                 }
+                Err(error) if error.is_transient() => {
+                    // Retain the original key and preserve delivery order.
+                    break;
+                }
+                Err(
+                    FlowerError::UnconfirmedEntitySave
+                    | FlowerError::EntityConflict {
+                        receipt_recorded: false,
+                    },
+                ) => {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "outcome_unavailable",
+                                "Original save outcome unavailable",
+                            ),
+                        },
+                    )
+                    .await?;
+                    break;
+                }
+                Err(FlowerError::EntityConflict {
+                    receipt_recorded: true,
+                }) => {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Failed {
+                            failure: fail("stale_entity", "Entity version changed"),
+                        },
+                    )
+                    .await?;
+                    failed_business += 1;
+                }
                 Err(FlowerError::Business {
                     code,
                     message,
                     details,
+                    receipt_recorded,
                     ..
                 }) => {
                     let mut failure = fail(&code, &message);
                     failure.details = details.as_ref().map(crate::typed::json_value).transpose()?;
-                    if flower_protocol::unresolved_outcome(&code) {
+                    if !receipt_recorded
+                        && (intent.expected_entity_version.is_some()
+                            || flower_protocol::unresolved_outcome(&code))
+                    {
                         self.mark(&intent.identity, IntentStatus::Unresolved { failure })
                             .await?;
                         break;
@@ -343,9 +411,20 @@ impl IntentQueue {
                         .await?;
                     failed_business += 1;
                 }
-                Err(error) if error.is_transient() => {
-                    // Unknown outcome: this intent stays pending and
-                    // the run stops, preserving queue order.
+                Err(error)
+                    if intent.expected_entity_version.is_some()
+                        && error.code() == Some("identity_conflict") =>
+                {
+                    self.mark(
+                        &intent.identity,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "identity_conflict",
+                                "The scoped identity belongs to another command",
+                            ),
+                        },
+                    )
+                    .await?;
                     break;
                 }
                 Err(error) => return Err(error),

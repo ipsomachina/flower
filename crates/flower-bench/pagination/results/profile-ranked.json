@@ -1,0 +1,19 @@
+{
+  "variant": "ranked",
+  "durationSeconds": 4,
+  "intervalMs": 1,
+  "calls": 2016,
+  "sqlSymbolLines": 18,
+  "rankedSymbolLines": 9,
+  "workload": "four numbered pages per projected-field update",
+  "representativeSqlFrames": [
+    "+             :                                                           1 _RNvMs_NtNtCsbhYklCBtpxf_13flower_engine4host3sqlNtB6_4Host6op_sql",
+    "+             :                                                             1 _RNvMNtNtNtCsbhYklCBtpxf_13flower_engine4host3sql4pageNtB6_4Host12execute_page",
+    "+             :                                                               1 _RNCNvMNtNtNtCsbhYklCBtpxf_13flower_engine4host3sql4pageNtB8_4Host12execute_pages2_0Ba_",
+    "+             :                                                                 1 _RNvMs0_CsiPaEwmPV12w_10flower_sqlNtB5_9Evaluator4push",
+    "+             :                                                                   1 _RNvXNtNtCs8Hh7wWMBHrQ_5alloc3vec14spec_from_iterINtB4_3VecNtNtCseSidYIvks7O_10flower_sdk5value5ValueEINtB2_12SpecFromIterBU_INtNtNtNtCs3bJEMBXHbwl_4core4iter8adapters3map3MapINtNtNtB27_5slice4iter4IterTNtNtCsiPaEwmPV12w_10flower_sql5parse4ExprbEENCNvMs2_B3i_NtB3i_9Evaluator7project0EE9from_iterB3i_",
+    "+             :                                                                       1 _RNvCsiPaEwmPV12w_10flower_sql4eval",
+    "+             :                                                           1 _RNvMs_NtNtCsbhYklCBtpxf_13flower_engine4host3sqlNtB6_4Host6op_sql",
+    "+             :                                                             1 _RNvMNtNtNtCsbhYklCBtpxf_13flower_engine4host3sql4pageNtB6_4Host12execute_page"
+  ]
+}

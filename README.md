@@ -8,10 +8,32 @@ devices follow as synced replicas with offline intent queues.
 
 See `spec.md` for the architecture and API specification.
 
-Bounded read-only SQL is available through typed named plans and scoped SDK
-endpoints accepting SQL text through ordinary module queries.
+Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
+a declared foreign key to a local collection's primary key. Scoped SDK
+endpoints accept single-collection SQL through ordinary module queries.
+Mutations can execute a deployment-bound indexed UPDATE or DELETE with a
+`SqlWrite` handle.
 See [SQL semantics and limits](SQL.md) and the
-[working example](examples/sql-queries/src/lib.rs).
+[read example](examples/sql-queries/src/lib.rs) and [task mutations](web/docs/examples/snippets/src/collections.rs).
+
+Declared SQL queries with an indexed total order support moving cursors, live
+numbered pages with exact authorized totals, and streaming exports validated
+against their opening result. The dispatch and inventory examples exercise all
+three APIs on a real node. [Run both examples](examples/sql-pagination/README.md)
+· [Pagination contract](SQL.md#page-a-declared-select)
+
+A Rust or browser client can save a draft with the version of the row it opened.
+An edit to another parcel leaves the draft valid. The parcel example keeps a
+conflicting draft for explicit reload and can recover a lost reply using its
+original offline command. [Run the editor and Rust client](ENTITY-PRECONDITIONS.md#author-application-and-transport-contract)
+· [Storage and upgrade contract](ENTITY-PRECONDITIONS.md#storage-and-cutover)
+
+A deployment with multiple Raft groups can recover from a named point, an
+exact position between full backups, or the latest certified cut after losing
+all source members. Enable `serve --multi-group-recovery` on the source
+replicas and use `cargo flower recovery` to archive, plan, verify and install
+the replacement cluster. See the [recovery specification](spec.md#coordinated-multi-group-recovery)
+and the [operator drill](crates/flower-bench/recovery/README.md).
 
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
@@ -23,8 +45,9 @@ Bundled third-party components retain their own licenses, including the
   descriptors, contexts, modules and policies. No runtime dependencies.
 - `crates/flower-sdk-macros` — derive/attribute macros expanding on the
   compiler host.
-- `crates/flower-sql` — read-only SQL parser, schema binder, logical ordering,
-  budgeted evaluator and explain output. Guests use the SDK's `SqlQuery` handle.
+- `crates/flower-sql` — SQL parser, schema binder, logical ordering and explain
+  output for bounded reads, reactive foreign-key joins and indexed set writes.
+  Guests use the SDK's `SqlQuery` and `SqlWrite` handles.
 - `crates/flower-protocol` — shared wire contracts, version/capability
   negotiation, structured problems, ordering tokens and sync coverage validation.
 - `crates/flower-engine` — engine core: wasmtime execution, evaluator,
@@ -36,7 +59,7 @@ Bundled third-party components retain their own licenses, including the
 - `crates/flower-crypto` — host crypto lane: hashing, content identity,
   versioned AEAD envelopes and the deployment keystore.
 - `crates/flower-backup` — encrypted backup, archive segments, retention,
-  re-encryption and point-in-time recovery over object storage.
+  re-encryption, certified multi-group archive components and offline finalization.
 - `crates/flower-server` — HTTP API over a cluster node: calls,
   transactions, sync, status, metrics, work-queue and timer endpoints,
   admin endpoints and the embedded admin dashboard at `/admin`.
@@ -51,6 +74,9 @@ Bundled third-party components retain their own licenses, including the
   sync-down and offline intents. Scoped typed handles, persisted commands,
   typed transactions and lease handles are described in its
   [API and migration guide](crates/flower-client/README.md).
+- `sdk/typescript` — the browser SDK calls typed queries and mutations, watches
+  for changes, saves personal views in IndexedDB and retries queued mutations
+  across reloads. [Browser SDK guide](sdk/typescript/README.md)
 - `crates/flower-worker` — native queue workers with fixed or adaptive
   concurrency and concurrent claimers over a `QueueClient` trait, the
   `reconcile` worker for external values, and an in-memory queue
@@ -58,7 +84,7 @@ Bundled third-party components retain their own licenses, including the
 - `crates/cargo-flower` — operator CLI: `build` (guest to inspected
   Wasm plus manifest), `plan` (offline deployment preflight), contract
   inspect/diff, deploy, call, transaction, status, membership, backup,
-  queue and timer operations and `serve` (with the timer sweep).
+  coordinated recovery, queue and timer operations and `serve` (with the timer sweep).
 - `crates/flower-bench` — the Goblin Pizza stress benchmark and live
   demo: real server processes, leader-kill chaos, an end-of-run business
   audit, JSON and HTML reports and a live view. `cargo run --release -p
@@ -116,7 +142,10 @@ them, or `bun run --cwd web build` to generate the static site in `web/_site/`.
   The SQL example demonstrates this style. Existing `App::new` assembly remains
   available for custom initialization and composition.
 - `cargo flower call --args-file request.json` reads arguments from a file;
-  `--args-file -` reads standard input. It is exclusive with inline `--args`.
+  `--args-file -` reads standard input. It is exclusive with inline `--args`. Inline, file and
+  transaction step arguments retain the original JSON numeric tokens for schema
+  validation. Integer fields reject fractional input even when it rounds to an
+  integer in binary64. Number fields round once to binary64.
 
 - Toolchain: Rust 1.96 or newer, edition 2024, plus the
   `wasm32-unknown-unknown` target (`rustup target add

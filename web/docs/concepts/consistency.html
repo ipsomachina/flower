@@ -6,6 +6,8 @@
 <p>A <strong>revision</strong> is a per-database counter that moves each time a mutation, transaction step, timer firing, task run or queue operation commits a change to that database. It identifies a state of one database; revisions of different databases are unrelated. A few things do <em>not</em> move it: deployments, business failures (which only record their outcome) and caches the engine fills while reading.</p>
 
 <p>A <strong>position</strong> is the index of the log entry a change committed in, in the log of the group that owns the database. Positions are what operators see in backups and Raft metrics; revisions are what applications usually care about.</p>
+<p>For a multi-group restore, one token records an inclusive position in each live group. A transaction’s durable coordinator decision and root’s partition cutover determine which effects and owner are visible after recovery. Keep the group alongside the position when recording a destructive mutation. See the <a href="../guides/recovery-contract.html">recovery contract</a> for exact prefixes and the guarantees of UTC selection.</p>
+
 
 <p>Where you see them:</p>
 
@@ -26,6 +28,12 @@
 <pre><code class="language-json">{"ok":false,"revision":1,"position":10,"code":"stale_revision","message":"expected revision 0 but the database is at 1","duplicate":false}</code></pre>
 
 <p> The check is database-wide: any change to the database moves its revision. Learn a revision from a previous mutation answer or a watch event. Most applications do not need this — a mutation's reads are validated at commit anyway — but it is useful for "save only if nobody changed anything since I looked" flows across several requests.</p>
+
+<h2 id="entity-edits">Editing one entity</h2>
+
+<p>Declare a query that calls <code>Parcels::get_versioned(ctx, &amp;key)</code>. Its result is <code>Option&lt;Versioned&lt;Parcel&gt;&gt;</code>. Bind the returned value and version to the same draft. The save handler calls <code>Parcels::require_version(ctx, &amp;key)?</code> before staging any write and uses that same key to edit the parcel. Each caller authenticates and satisfies the current access policy. Additional effects of the same mutation commit atomically.</p>
+<p>The token covers one stored record. An accepted write to any field of that record invalidates the draft, including a write that leaves the value identical. Changes to other keys leave the token valid. A joined display can change when a related row changes. Recheck cross-row invariants inside the mutation or choose a separate method with a database-wide precondition. Watch updates can signal that a draft is stale. Keep its original token until the user explicitly reloads.</p>
+<p>On a confirmed conflict, reload from the authorized query and let the user choose a new edit. On an uncertain save, replay the identical persisted command and identity. The authenticated receipt can confirm an earlier save after a disconnect. If its retention window has closed, show an unknown outcome and reconcile the effect before the user chooses another action.</p>
 
 <h2 id="query-consistency">Query consistency</h2>
 
