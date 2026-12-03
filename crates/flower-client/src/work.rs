@@ -300,17 +300,36 @@ impl FlowerClient {
         queue: &str,
         id: &str,
         token: &str,
-        result: &serde_json::Value,
+        result: &(impl serde::Serialize + ?Sized),
         options: &RequestOptions,
     ) -> Result<(), FlowerError> {
-        let body = serde_json::json!({
-            "db": db,
-            "queue": queue,
-            "id": id,
-            "token": token,
-            "result": result,
-        });
-        let _: Envelope = post(self, "/v1/queue/complete", &body, options).await?;
+        #[derive(serde::Serialize)]
+        struct Completion<'a, R: ?Sized> {
+            db: &'a str,
+            queue: &'a str,
+            id: &'a str,
+            token: &'a str,
+            result: &'a R,
+        }
+        let bytes = serde_json::to_vec(&Completion {
+            db,
+            queue,
+            id,
+            token,
+            result,
+        })
+        .map_err(|why| FlowerError::Decode(why.to_string()))?;
+        let reply = self
+            .send_encoded(
+                Method::Post,
+                "/v1/queue/complete",
+                &bytes,
+                Some(db),
+                &[],
+                options,
+            )
+            .await?;
+        let _: Envelope = decode_ok(&reply.body)?;
         Ok(())
     }
 

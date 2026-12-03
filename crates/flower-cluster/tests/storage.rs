@@ -233,7 +233,7 @@ async fn ready(node: &Node) {
 }
 
 async fn put(node: &Node, key: &str) -> Result<(), NodeError> {
-    let args = obj(vec![("key", s(&format!("\"{key}\""))), ("title", s(key))]);
+    let args = obj(vec![("key", s(key)), ("title", s(key))]);
     let response = tokio::time::timeout(
         Duration::from_secs(20),
         node.mutate(b"db", "app", "put", &args, &MutationOptions::default()),
@@ -247,7 +247,7 @@ async fn put(node: &Node, key: &str) -> Result<(), NodeError> {
 }
 
 async fn get(node: &Node, key: &str) -> Result<Value, NodeError> {
-    let args = obj(vec![("key", s(&format!("\"{key}\"")))]);
+    let args = obj(vec![("key", s(key))]);
     node.query(b"db", "app", "get", &args, &CallOptions::default())
         .await
 }

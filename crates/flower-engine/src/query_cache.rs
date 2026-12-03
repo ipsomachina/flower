@@ -105,11 +105,7 @@ impl PartialEq for CodeVersion {
     }
 }
 
-/// A query result as the HTTP API writes values: the compact JSON
-/// `serde_json` prints for the value its canonical rendering reads as,
-/// as every answer of the API prints them (`1e+21`, `1e-7`), so a query
-/// answers a value with the same bytes a mutation does. Shared with the
-/// cache entry that holds it.
+/// A cached query result encoded with the public JSON codec used by mutations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoded(Arc<[u8]>);
 
@@ -118,9 +114,7 @@ impl Encoded {
     /// [`RENDER_FAILED`], as the HTTP API answers one.
     pub fn render(value: &Value) -> Result<Self, Failure> {
         let failed = |message: String| fail(RENDER_FAILED, message);
-        let canonical = render(value).map_err(|error| failed(Failure::from(error).message))?;
-        let json: serde_json::Value =
-            serde_json::from_slice(&canonical).map_err(|error| failed(error.to_string()))?;
+        let json = flower_protocol::json::to_json(value).map_err(failed)?;
         serde_json::to_vec(&json)
             .map(|bytes| Encoded(bytes.into()))
             .map_err(|error| failed(error.to_string()))

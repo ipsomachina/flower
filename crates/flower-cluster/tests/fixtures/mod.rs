@@ -38,10 +38,6 @@ pub fn json_schema() -> Value {
     obj(vec![("type", s("json"))])
 }
 
-pub fn k(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 pub fn index(name: &str, fields: Vec<&str>) -> Value {
     obj(vec![
         ("name", s(name)),

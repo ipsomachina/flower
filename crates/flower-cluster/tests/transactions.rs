@@ -8,8 +8,6 @@ mod hosts;
 use std::time::{Duration, Instant};
 
 use counters::{key, obj, s, value};
-use flower_cluster::group::GroupId;
-use flower_cluster::node::NodeError;
 use flower_cluster::txn::{CallWire, PrepareRequest, StepWire};
 use flower_engine::engine::{CallOptions, MultiStep, MutationOptions};
 use flower_engine::txn::{
@@ -144,9 +142,90 @@ async fn a_transaction_across_groups_commits_everywhere_or_nowhere() {
 /// principal it asserts, though the coordinator's own hook admits it; one
 /// every hook admits commits everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinator_receipt_checks_numeric_tokens_at_the_participant() {
+    use flower_sdk::schema::{Schema, v};
+    const ARGS: Schema = v::object(&[
+        v::field("key", v::string().build()),
+        v::field("amount", v::int().build()),
+    ]);
+
+    let hosts = two_groups().await;
+    // Only the east participant knows that its argument promises an integer.
+    let mut manifest = flower_protocol::json::to_json(&counters::manifest()).unwrap();
+    let incr = manifest["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|def| def["name"] == "incr")
+        .unwrap();
+    incr["args"] = flower_protocol::json::to_json(&ARGS.to_value().unwrap()).unwrap();
+    hosts
+        .deploy_with(
+            "b",
+            [8; 32],
+            &flower_protocol::json::from_json(&manifest).unwrap(),
+        )
+        .await;
+    let host = hosts.host(1);
+    let mut steps = [step("a", "incr"), step("b", "incr")];
+    steps[1].args = obj(vec![("key", s("k")), ("amount", Value::Number(2.0))]);
+    let keyed = MutationOptions {
+        idempotency_key: Some(b"integer-step".to_vec()),
+        ..MutationOptions::default()
+    };
+    let first = host.distributed_transaction(&steps, &keyed).await.unwrap();
+    assert_eq!(
+        value(&first.outcome),
+        Value::Array(vec![Value::Number(1.0); 2])
+    );
+
+    // The binary arguments are identical. The retry's original decimal was
+    // fractional. Verify it against b's schema before answering the receipt.
+    let mut ambiguous = keyed.clone();
+    ambiguous.call.numeric_inputs.insert(
+        b"b".to_vec(),
+        r#"{"key":"k","amount":1.999999999999999999}"#.into(),
+    );
+    let refused = host
+        .distributed_transaction(&steps, &ambiguous)
+        .await
+        .unwrap_err();
+    let failure = refused
+        .call_failure()
+        .expect("participant must return argument details");
+    assert_eq!(failure.code, "INVALID_ARGUMENT");
+    let details = failure.details.unwrap();
+    assert_eq!(
+        details.as_object().unwrap()["path"],
+        Value::Array(vec![s("amount")])
+    );
+    assert!(
+        host.distributed_transaction(&steps, &keyed)
+            .await
+            .unwrap()
+            .duplicate
+    );
+
+    // A fresh prepare with the same fractional argument aborts the whole
+    // transaction, including the first group's staged increment.
+    ambiguous.idempotency_key = None;
+    let fresh = host
+        .distributed_transaction(&steps, &ambiguous)
+        .await
+        .unwrap();
+    assert_eq!(failure_code(&fresh).as_deref(), Some(TXN_ABORTED));
+    assert_eq!(read(&hosts.owner("a").await, "a").await, 1.0);
+    assert_eq!(read(&hosts.owner("b").await, "b").await, 1.0);
+    drop(host);
+    hosts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_participant_authenticates_the_caller_itself() {
     let hosts = two_groups().await;
-    let authorized = counters::manifest_authorized();
+    let mut authorized = flower_protocol::json::to_json(&counters::manifest_authorized()).unwrap();
+    authorized["http"] = serde_json::json!([{"alias": "change", "definition": "incr"}]);
+    let authorized = flower_protocol::json::from_json(&authorized).unwrap();
     for db in ["a", "b"] {
         hosts.deploy_with(db, [8; 32], &authorized).await;
     }
@@ -169,6 +248,7 @@ async fn every_participant_authenticates_the_caller_itself() {
     }
     let presenting = |token: &str, asserted: Option<&str>| MutationOptions {
         call: CallOptions {
+            external: true,
             credentials: Some(obj(vec![("token", s(token))])),
             principal: asserted.map(|subject| Principal::new(subject.into(), None, None).unwrap()),
             ..CallOptions::default()
@@ -176,7 +256,8 @@ async fn every_participant_authenticates_the_caller_itself() {
         ..MutationOptions::default()
     };
     let host = hosts.host(1);
-    let steps = [step("a", "incr"), step("b", "incr")];
+    let mut steps = [step("a", "change"), step("b", "change")];
+    steps[0].args = obj(vec![("key", s("k")), ("amount", Value::Number(2.0))]);
     for asserted in [None, Some("alice")] {
         let response = host
             .distributed_transaction(&steps, &presenting("mallory", asserted))
@@ -190,13 +271,38 @@ async fn every_participant_authenticates_the_caller_itself() {
     }
     assert_eq!(read(&hosts.owner("a").await, "a").await, 0.0);
     assert_eq!(read(&hosts.owner("b").await, "b").await, 0.0);
+    let mut allowed = presenting("alice", None);
+    allowed.idempotency_key = Some(b"retained".to_vec());
     let response = host
-        .distributed_transaction(&steps, &presenting("alice", None))
+        .distributed_transaction(&steps, &allowed)
         .await
         .unwrap();
     assert_eq!(
         value(&response.outcome),
         Value::Array(vec![Value::Number(1.0), Value::Number(1.0)])
+    );
+    let mut denied = presenting("mallory", None);
+    denied.idempotency_key = allowed.idempotency_key.clone();
+    for raw in [None, Some(r#"{"key":"k","amount":1.9999999999999999999}"#)] {
+        if let Some(raw) = raw {
+            denied.call.numeric_inputs.insert(b"a".to_vec(), raw.into());
+        }
+        let refusal = host
+            .distributed_transaction(&steps, &denied)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains(flower_engine::auth::UNAUTHORIZED),
+            "{refusal}"
+        );
+    }
+    assert!(
+        host.distributed_transaction(&steps, &allowed)
+            .await
+            .unwrap()
+            .duplicate
     );
     drop(host);
     hosts.stop().await;
@@ -214,6 +320,7 @@ fn prepare_request(id: &str, db: &str, index: usize) -> PrepareRequest {
             steps: vec![index],
         }],
         steps: vec![StepWire {
+            check_integer_input: false,
             index,
             db: db.into(),
             module: "app".into(),
@@ -550,8 +657,6 @@ async fn a_prepare_at_a_stale_epoch_is_refused() {
     assert_eq!(refused.code, flower_engine::txn::TXN_PLACEMENT);
     // And nothing was locked.
     assert_eq!(incr(&east, "b").await.unwrap(), 1.0);
-    let _ = GroupId::root();
-    let _: Option<NodeError> = None;
     hosts.stop().await;
 }
 
@@ -677,5 +782,222 @@ async fn a_transaction_its_caller_abandoned_is_still_resolved() {
         1.0
     );
     hosts.registry.heal();
+    hosts.stop().await;
+}
+
+mod archived;
+
+/// Capture both participants after prepare. Only root learns of the commit;
+/// its second participant never receives a notification in the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archived_decision_finishes_every_participant_after_leader_and_source_loss() {
+    use archived::Archived;
+    let hosts = two_groups().await;
+    // Keep protocol transport and Raft running but stop the background
+    // resolver at a deterministic boundary, as when notifications are lost.
+    for h in hosts.hosts.iter().flatten() {
+        h.stop_following().await;
+    }
+    let current = hosts.leader_of("root").await;
+    if current.id() != 1 {
+        current.transfer_leadership(1).await.unwrap();
+    }
+    drop(current);
+    let root = hosts.host(1).root();
+    let east = hosts.leader_of("east").await;
+    let id = "cafe";
+    let mut begin = begun(id, east.group().uid);
+    if let TxnCommand::Begin { record } = &mut begin {
+        record.key = Some("abcdef".into());
+    }
+    root.txn_command(begin).await.unwrap().unwrap();
+    root.prepare_txn(prepare_request(id, "a", 0))
+        .await
+        .unwrap()
+        .unwrap();
+    east.prepare_txn(prepare_request(id, "b", 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let escrow = tempfile::tempdir().unwrap();
+    let mut a = Archived::take(escrow.path(), &root).await;
+    let mut b = Archived::take(escrow.path(), &east).await;
+    let undecided = a.base.probe.index;
+    let prepared = b.base.probe.index;
+    root.txn_command(TxnCommand::Decide {
+        id: id.into(),
+        decision: Decision::Commit,
+        results: vec!["1".into(), "1".into()],
+        reason: None,
+        details: None,
+        code: None,
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let decided = a.archive(&root).await;
+    root.finish_txn(id, Decision::Commit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&root, "a").await, 1.0);
+    assert_eq!(read(&east, "b").await, 0.0);
+
+    // Cut the former coordinator off from *both* quorum peers. The two
+    // healthy nodes elect a new leader; once it confirms a prefix, the old
+    // leader cannot authorize another linearizable capture.
+    for peer in [2, 3] {
+        hosts.registry.block(1, peer);
+        hosts.registry.block(peer, 1);
+    }
+    let elected = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            for id in [2, 3] {
+                let node = hosts.host(id).root();
+                if node.status().leader == Some(id) && node.ensure_leader().await.is_ok() {
+                    return node;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after_finish = a.archive(&elected).await;
+    assert!(after_finish > decided);
+    let fenced = tokio::time::timeout(Duration::from_secs(3), root.ensure_leader()).await;
+    assert!(!matches!(fenced, Ok(Ok(()))));
+    let silent = b.archive(&east).await;
+    assert_eq!(silent, prepared);
+    hosts.registry.heal();
+    drop((root, elected, east));
+    hosts.stop().await;
+
+    for (name, target, expected) in [
+        ("before", undecided, 0.0),
+        ("decision", decided, 1.0),
+        ("one-delivered", after_finish, 1.0),
+    ] {
+        let dir = escrow.path().join(name);
+        Archived::restore_all(&dir, &[(&a, target), (&b, prepared)]).await;
+        let root = a.engine(&dir, b"a");
+        let east = b.engine(&dir, b"b");
+        assert_eq!(Archived::count(&root, b"a"), Value::Number(expected));
+        assert_eq!(Archived::count(&east, b"b"), Value::Number(expected));
+        for (node, db) in [(&root, b"a"), (&east, b"b")] {
+            let read = node.store().begin_read().unwrap();
+            assert!(
+                flower_engine::txn::read_lock_holder(&read, db)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let read = root.store().begin_read().unwrap();
+        let receipt = flower_engine::txn::by_key(&read, "abcdef")
+            .unwrap()
+            .unwrap();
+        assert!(receipt.complete);
+        if expected == 1.0 {
+            assert_eq!(receipt.decision, Some(Decision::Commit));
+            assert_eq!(receipt.results, ["1", "1"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_router_cannot_resurrect_a_collected_native_key_after_clock_rollback() {
+    use flower_cluster::txn::{restored_receipt_key, restored_until};
+    use flower_engine::txn::{RESTORED_UNTIL, TXN_DB};
+
+    let mut hosts = Hosts::start(1).await;
+    hosts.group("east", vec![1]).await;
+    hosts.deploy("a").await;
+    hosts.partition("b", "east").await;
+    let steps = [step("a", "incr"), step("b", "incr")];
+    let key = b"lost";
+    let options = MutationOptions {
+        idempotency_key: Some(key.to_vec()),
+        ..Default::default()
+    };
+    let original = hosts
+        .host(1)
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&original.outcome),
+        Value::Array(vec![Value::Number(1.0); 2])
+    );
+    {
+        let root = hosts.host(1).root();
+        let receipt = root
+            .coordinator_by_key(&flower_engine::hex::encode(key))
+            .await
+            .unwrap()
+            .unwrap();
+        let image = root.reader().store().begin_write().unwrap();
+        image
+            .set_meta(
+                TXN_DB,
+                &restored_receipt_key(b"a", key),
+                &serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        image
+            .set_meta_u64(TXN_DB, RESTORED_UNTIL, restored_until(&receipt))
+            .unwrap();
+        image.commit().unwrap();
+        // Advance the replicated collector past the first receipt. The next
+        // leader will see a wall clock still inside its original window.
+        root.txn_command(TxnCommand::Collect {
+            records_before_ms: u64::MAX,
+            tombstones_before_ms: u64::MAX,
+            limit: 128,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let second = hosts
+        .host(1)
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(!second.duplicate);
+    assert_eq!(
+        value(&second.outcome),
+        Value::Array(vec![Value::Number(2.0); 2])
+    );
+    hosts.crash(1).await;
+    hosts.restart_with_index(1, true).await;
+    let host = hosts.host(1);
+    hosts.owner("a").await;
+    let retried = host
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(retried.duplicate);
+    assert_eq!(value(&retried.outcome), value(&second.outcome));
+    assert_eq!(read(&hosts.owner("a").await, "a").await, 2.0);
+    assert_eq!(read(&hosts.owner("b").await, "b").await, 2.0);
+    host.root()
+        .txn_command(TxnCommand::Collect {
+            records_before_ms: u64::MAX,
+            tombstones_before_ms: u64::MAX,
+            limit: 128,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let reused = host
+        .distributed_transaction(&steps, &options)
+        .await
+        .unwrap();
+    assert!(!reused.duplicate);
+    assert_eq!(
+        value(&reused.outcome),
+        Value::Array(vec![Value::Number(3.0); 2])
+    );
+    drop(host);
     hosts.stop().await;
 }

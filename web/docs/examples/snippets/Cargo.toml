@@ -17,3 +17,4 @@ flower-sdk = { path = "../../../../crates/flower-sdk" }
 [dev-dependencies]
 flower-engine = { path = "../../../../crates/flower-engine" }
 flower-sdk = { path = "../../../../crates/flower-sdk", features = ["native-host"] }
+tempfile = "3"

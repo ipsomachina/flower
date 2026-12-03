@@ -87,14 +87,13 @@ impl RuntimeFactory for Bench {
                 let Some(Value::String(key)) = map.get("key") else {
                     return Err(fail("TYPE_MISMATCH", "args need a key"));
                 };
-                let key = format!("\"{key}\"");
                 match (kind, name) {
                     (CallKind::Mutation, "bump") => {
-                        let count =
-                            match hc(host, HostOp::Get, vec![s(""), s("counters"), s(&key)])? {
-                                Value::Number(count) => count,
-                                _ => 0.0,
-                            };
+                        let count = match hc(host, HostOp::Get, vec![s(""), s("counters"), s(key)])?
+                        {
+                            Value::Number(count) => count,
+                            _ => 0.0,
+                        };
                         let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ count.to_bits();
                         for _ in 0..work {
                             state ^= state << 13;
@@ -106,7 +105,7 @@ impl RuntimeFactory for Bench {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("counters"), s(&key), Value::Number(count + 1.0)],
+                            vec![s(""), s("counters"), s(key), Value::Number(count + 1.0)],
                         )?;
                         Ok(Value::Number(count + 1.0))
                     }

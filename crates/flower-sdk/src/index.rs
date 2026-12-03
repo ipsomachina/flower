@@ -15,10 +15,9 @@
 //! ```
 //!
 //! A prefix covering every field takes no bounds: its next component is
-//! [`Full`], which no value has. Components render to canonical keys
-//! at the call, as raw ranges do; the host owns the
-//! order and the cursors, and checks that a cursor belongs to the range it
-//! continues. [`Source<K, V>`] pages a whole collection in host order: a
+//! [`Full`], which no value has. The host encodes the typed range components
+//! as canonical keys, orders them, and checks that each cursor belongs to
+//! the range it continues. [`Source<K, V>`] pages a whole collection in host order: a
 //! complete inventory, rows the caller may not read left out.
 //!
 //! Both handles address the calling module's collection, or another

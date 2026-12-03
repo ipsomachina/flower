@@ -11,7 +11,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, k, n, obj, s};
+use fixtures::{arr, hc, n, obj, s};
 
 use flower_engine::engine::{CallOptions, Engine, FirePrepare, MutationOptions};
 use flower_engine::history::{HistoryProvider, Version};
@@ -78,10 +78,6 @@ fn app(
         (CallKind::Query, "range") => {
             let bounds = obj(vec![
                 ("prefix", arr(vec![])),
-                ("gt", Value::Null),
-                ("gte", Value::Null),
-                ("lt", Value::Null),
-                ("lte", Value::Null),
                 ("limit", field(args, "limit").clone()),
                 ("after", field(args, "after").clone()),
                 ("reverse", Value::Bool(false)),
@@ -156,12 +152,7 @@ fn app(
         (CallKind::Mutation, "audit") => hc(
             host,
             HostOp::Set,
-            vec![
-                s(""),
-                s("audits"),
-                s(&k("last")),
-                field(args, "key").clone(),
-            ],
+            vec![s(""), s("audits"), s("last"), field(args, "key").clone()],
         ),
         // Trigger on log: definer code calling into another module.
         (CallKind::Mutation, "relay") => hc(
@@ -172,7 +163,7 @@ fn app(
         (CallKind::Mutation, "stash") if module == "vault" => hc(
             host,
             HostOp::Set,
-            vec![s(""), s("secrets"), s(&k("x")), s("stashed")],
+            vec![s(""), s("secrets"), s("x"), s("stashed")],
         ),
         (CallKind::Mutation, "remind") => hc(
             host,
@@ -182,7 +173,7 @@ fn app(
         (CallKind::Mutation, "stamp") => hc(
             host,
             HostOp::Set,
-            vec![s(""), s("audits"), s(&k("timer")), s("fired")],
+            vec![s(""), s("audits"), s("timer"), s("fired")],
         ),
         _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
     }
@@ -431,13 +422,17 @@ impl Fixture {
         &mut self,
         who: &CallOptions,
         coll: &str,
-        key: &str,
+        key: impl Into<Value>,
         value: Value,
     ) -> Result<Value, Failure> {
         self.mutate(
             who,
             "put",
-            obj(vec![("coll", s(coll)), ("key", s(key)), ("value", value)]),
+            obj(vec![
+                ("coll", s(coll)),
+                ("key", key.into()),
+                ("value", value),
+            ]),
         )
     }
 
@@ -454,13 +449,14 @@ impl Fixture {
             } else {
                 "bob"
             };
-            let key = k(&format!("d{index:02}"));
+            let key = format!("d{index:02}");
             let doc = obj(vec![
                 ("owner", s(owner)),
                 ("title", s(&format!("t{index:02}"))),
                 ("secret", s(&format!("s{index:02}"))),
             ]);
-            self.put(&as_(owner, "user"), "docs", &key, doc).unwrap();
+            self.put(&as_(owner, "user"), "docs", key.as_str(), doc)
+                .unwrap();
         }
     }
 }
@@ -470,8 +466,8 @@ fn hidden_rows_read_as_absent_and_drop_out_of_pages() {
     let mut fixture = fixture("pages");
     fixture.seed();
     let ada = as_("ada", "user");
-    assert_eq!(fixture.get(&ada, "docs", &k("d01")), Value::Null);
-    assert_eq!(text(&fixture.get(&ada, "docs", &k("d00")), "owner"), "ada");
+    assert_eq!(fixture.get(&ada, "docs", "d01"), Value::Null);
+    assert_eq!(text(&fixture.get(&ada, "docs", "d00"), "owner"), "ada");
     // Pages fill with visible rows however many hidden rows sit between.
     let scan = |cursor: Value| {
         fixture
@@ -506,7 +502,7 @@ fn hidden_rows_read_as_absent_and_drop_out_of_pages() {
     assert_eq!(field(&range, "keys"), &arr(vec![s("d00"), s("d15")]));
     // Anonymous callers match no owner rule: they see nothing.
     assert_eq!(
-        fixture.get(&CallOptions::default(), "docs", &k("d00")),
+        fixture.get(&CallOptions::default(), "docs", "d00"),
         Value::Null
     );
     // Admins see every row.
@@ -535,27 +531,32 @@ fn hidden_fields_are_redacted_and_survive_writes() {
         ("team", s("core")),
         ("secret", s("s1")),
     ]);
-    fixture.put(&ada, "docs", &k("d1"), doc).unwrap();
+    fixture.put(&ada, "docs", "d1", doc).unwrap();
     fixture
-        .put(&ada, "members", r#"["core","carol"]"#, Value::Bool(true))
+        .put(
+            &ada,
+            "members",
+            arr(vec![s("core"), s("carol")]),
+            Value::Bool(true),
+        )
         .unwrap();
     // Carol reads the row through her team, without the owner's field.
-    let seen = fixture.get(&carol, "docs", &k("d1"));
+    let seen = fixture.get(&carol, "docs", "d1");
     assert_eq!(text(&seen, "title"), "plan");
     assert!(
         seen.as_object().unwrap().get("secret").is_none(),
         "{seen:?}"
     );
-    assert_eq!(text(&fixture.get(&ada, "docs", &k("d1")), "secret"), "s1");
+    assert_eq!(text(&fixture.get(&ada, "docs", "d1"), "secret"), "s1");
     // An editor's read-modify-write keeps the field it could not see.
     fixture
         .mutate(
             &carol,
             "retitle",
-            obj(vec![("key", s(&k("d1"))), ("title", s("plan b"))]),
+            obj(vec![("key", s("d1")), ("title", s("plan b"))]),
         )
         .unwrap();
-    let stored = fixture.get(&ada, "docs", &k("d1"));
+    let stored = fixture.get(&ada, "docs", "d1");
     assert_eq!(text(&stored, "title"), "plan b");
     assert_eq!(text(&stored, "secret"), "s1");
     // Changing a field she cannot read is denied.
@@ -563,9 +564,7 @@ fn hidden_fields_are_redacted_and_survive_writes() {
     if let Value::Object(map) = &mut overwrite {
         map.insert("secret".to_string(), s("mine"));
     }
-    let denied = fixture
-        .put(&carol, "docs", &k("d1"), overwrite)
-        .unwrap_err();
+    let denied = fixture.put(&carol, "docs", "d1", overwrite).unwrap_err();
     assert_eq!(denied.code, "ACCESS_DENIED");
     // Rows found through a field the caller can't read stay hidden.
     let by_secret = |who: &CallOptions| {
@@ -597,41 +596,37 @@ fn denied_writes_fail_and_unseen_deletes_skip() {
         ("team", s("core")),
         ("secret", s("s1")),
     ]);
-    fixture.put(&ada, "docs", &k("d1"), doc.clone()).unwrap();
+    fixture.put(&ada, "docs", "d1", doc.clone()).unwrap();
     fixture
-        .put(&ada, "members", r#"["core","carol"]"#, Value::Bool(true))
+        .put(
+            &ada,
+            "members",
+            arr(vec![s("core"), s("carol")]),
+            Value::Bool(true),
+        )
         .unwrap();
     // Inserting someone else's row is denied; so is taking a row over.
     let forged = obj(vec![("owner", s("ada")), ("title", s("x"))]);
     assert_eq!(
-        fixture
-            .put(&bob, "docs", &k("d2"), forged)
-            .unwrap_err()
-            .code,
+        fixture.put(&bob, "docs", "d2", forged).unwrap_err().code,
         "ACCESS_DENIED"
     );
     let stolen = obj(vec![("owner", s("bob")), ("title", s("plan"))]);
     assert_eq!(
-        fixture
-            .put(&ada, "docs", &k("d1"), stolen)
-            .unwrap_err()
-            .code,
+        fixture.put(&ada, "docs", "d1", stolen).unwrap_err().code,
         "ACCESS_DENIED"
     );
     // Bob can't see the row: his delete acts on a missing key.
     let del = |key: &str| obj(vec![("coll", s("docs")), ("key", s(key))]);
-    fixture.mutate(&bob, "del", del(&k("d1"))).unwrap();
-    assert_eq!(text(&fixture.get(&ada, "docs", &k("d1")), "owner"), "ada");
+    fixture.mutate(&bob, "del", del("d1")).unwrap();
+    assert_eq!(text(&fixture.get(&ada, "docs", "d1"), "owner"), "ada");
     // Carol sees it but may not delete it.
     assert_eq!(
-        fixture
-            .mutate(&carol, "del", del(&k("d1")))
-            .unwrap_err()
-            .code,
+        fixture.mutate(&carol, "del", del("d1")).unwrap_err().code,
         "ACCESS_DENIED"
     );
     // Conditional deletes compare against the row the caller may see.
-    let cas = |expected: Value| obj(vec![("key", s(&k("d1"))), ("expected", expected)]);
+    let cas = |expected: Value| obj(vec![("key", s("d1")), ("expected", expected)]);
     assert_eq!(
         fixture.mutate(&bob, "cas", cas(doc.clone())).unwrap(),
         Value::Bool(false)
@@ -640,7 +635,7 @@ fn denied_writes_fail_and_unseen_deletes_skip() {
         fixture.mutate(&ada, "cas", cas(doc)).unwrap(),
         Value::Bool(true)
     );
-    assert_eq!(fixture.get(&ada, "docs", &k("d1")), Value::Null);
+    assert_eq!(fixture.get(&ada, "docs", "d1"), Value::Null);
 }
 
 #[test]
@@ -653,17 +648,22 @@ fn readable_follows_another_collections_read_rule() {
         ("title", s("plan")),
         ("team", s("core")),
     ]);
-    fixture.put(&ada, "docs", &k("d1"), doc).unwrap();
+    fixture.put(&ada, "docs", "d1", doc).unwrap();
     fixture
-        .put(&ada, "notes", &k("n1"), obj(vec![("doc", s("d1"))]))
+        .put(&ada, "notes", "n1", obj(vec![("doc", s("d1"))]))
         .unwrap();
-    assert_eq!(text(&fixture.get(&ada, "notes", &k("n1")), "doc"), "d1");
-    assert_eq!(fixture.get(&bob, "notes", &k("n1")), Value::Null);
+    assert_eq!(text(&fixture.get(&ada, "notes", "n1"), "doc"), "d1");
+    assert_eq!(fixture.get(&bob, "notes", "n1"), Value::Null);
     // Membership is a row like any other: adding Bob shows him the note.
     fixture
-        .put(&ada, "members", r#"["core","bob"]"#, Value::Bool(true))
+        .put(
+            &ada,
+            "members",
+            arr(vec![s("core"), s("bob")]),
+            Value::Bool(true),
+        )
         .unwrap();
-    assert_eq!(text(&fixture.get(&bob, "notes", &k("n1")), "doc"), "d1");
+    assert_eq!(text(&fixture.get(&bob, "notes", "n1"), "doc"), "d1");
 }
 
 #[test]
@@ -683,7 +683,7 @@ fn derived_values_have_their_own_rules_and_definer_rights() {
         n(30.0)
     );
     assert_eq!(
-        fixture.get(&as_("eve", "auditor"), "docs", &k("d00")),
+        fixture.get(&as_("eve", "auditor"), "docs", "d00"),
         Value::Null
     );
 }
@@ -695,12 +695,12 @@ fn triggers_and_timers_write_past_policies() {
     // The docs trigger writes the deny-all audits collection: had it run
     // as Ada, the whole mutation would fail.
     fixture
-        .put(&ada, "docs", &k("d1"), obj(vec![("owner", s("ada"))]))
+        .put(&ada, "docs", "d1", obj(vec![("owner", s("ada"))]))
         .unwrap();
     // Callers still can't write it themselves.
     assert_eq!(
         fixture
-            .put(&ada, "audits", &k("x"), s("forged"))
+            .put(&ada, "audits", "x", s("forged"))
             .unwrap_err()
             .code,
         "ACCESS_DENIED"
@@ -725,7 +725,7 @@ fn definer_rights_stay_in_their_module() {
     // The log trigger calls the vault, whose deny-all policy now guards
     // an anonymous caller: the trigger fails, and the write with it.
     let failure = fixture
-        .put(&as_("ada", "admin"), "log", &k("l1"), s("entry"))
+        .put(&as_("ada", "admin"), "log", "l1", s("entry"))
         .unwrap_err();
     assert_eq!(failure.code, "ACCESS_DENIED");
 }
@@ -735,11 +735,11 @@ fn history_shows_only_what_the_read_rule_shows() {
     let mut fixture = fixture("history");
     let ada = as_("ada", "user");
     fixture
-        .put(&ada, "docs", &k("d1"), obj(vec![("owner", s("ada"))]))
+        .put(&ada, "docs", "d1", obj(vec![("owner", s("ada"))]))
         .unwrap();
     let revisions = |who: &CallOptions| -> Vec<(f64, Value)> {
         let versions = fixture
-            .query(who, "history", obj(vec![("key", s(&k("d1")))]))
+            .query(who, "history", obj(vec![("key", s("d1"))]))
             .unwrap();
         versions
             .as_array()

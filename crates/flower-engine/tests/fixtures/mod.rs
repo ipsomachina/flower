@@ -28,10 +28,6 @@ pub fn n(num: f64) -> Value {
     Value::Number(num)
 }
 
-pub fn k(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 pub fn hc(host: &mut dyn HostCall, op: HostOp, args: Vec<Value>) -> Result<Value, Failure> {
     let input = Value::Array(args).encode_binary().unwrap();
     let output = host.op(op as u32 as u8, &input);

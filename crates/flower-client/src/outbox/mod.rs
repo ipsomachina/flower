@@ -9,7 +9,9 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
 };
-pub use store::{CommandStore, FileCommandStore, MemoryCommandStore, StoreError};
+pub use store::{
+    CommandStore, FileCommandStore, LegacyJournalRecord, MemoryCommandStore, StoreError,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,18 +37,37 @@ pub struct CommandRecord {
     pub version: u32,
     pub generation: u64,
     pub attempts: u64,
-    pub command: serde_json::Value,
+    /// An immutable command with its complete argument JSON and contract.
+    pub command: PreparedCommand<flower_sdk::Value>,
     pub status: CommandStatus,
     pub outcome: Option<CommandResult<serde_json::Value>>,
     pub failure: Option<StoredFailure>,
     pub evidence: Option<String>,
 }
+// Compare metadata at its declared integer widths. The argument comparison
+// keeps binary64 identity and the integer validity of each source token.
+fn same_command<T, E>(
+    a: &PreparedCommand<flower_sdk::Value>,
+    b: &PreparedCommand<T, E>,
+) -> Result<bool, StoreError> {
+    Ok(a.version == b.version
+        && a.database == b.database
+        && a.module == b.module
+        && a.method == b.method
+        && a.request_id == b.request_id
+        && a.expected_revision == b.expected_revision
+        && a.contract == b.contract
+        && flower_protocol::json::same_arguments(a.args.get(), b.args.get())
+            .map_err(StoreError::message)?)
+}
+
 impl CommandRecord {
     pub fn request_id(&self) -> Result<&str, StoreError> {
-        self.command["request_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| StoreError::message("stored command has no identity"))
+        let id = self.command.request_id();
+        if id.is_empty() {
+            return Err(StoreError::message("stored command has no identity"));
+        }
+        Ok(id)
     }
     pub fn validate(&self) -> Result<(), StoreError> {
         self.request_id()?;
@@ -138,15 +159,15 @@ impl CommandOutbox {
         op: &MutationOp<A, T, E>,
         command: &PreparedCommand<T, E>,
     ) -> Result<CommandHandle<T, E>, OutboxError<E>> {
-        let bytes = serde_json::to_vec(command).map_err(StoreError::from)?;
+        let raw = serde_json::value::to_raw_value(command).map_err(StoreError::from)?;
         let command = scope
-            .restore(op, &bytes)
+            .restore(op, raw.get().as_bytes())
             .map_err(|error| local_error(command.request_id(), Execution::NotStarted, error))?;
         let record = CommandRecord {
             version: 1,
             generation: 0,
             attempts: 0,
-            command: serde_json::from_slice(&bytes).map_err(StoreError::from)?,
+            command: serde_json::from_str(raw.get()).map_err(StoreError::from)?,
             status: CommandStatus::Pending,
             outcome: None,
             failure: None,
@@ -175,9 +196,11 @@ impl CommandOutbox {
             .get(id)
             .await?
             .ok_or_else(|| StoreError::message("command not found"))?;
-        let bytes = serde_json::to_vec(&record.command).map_err(StoreError::from)?;
         let command = scope
-            .restore(op, &bytes)
+            .restore(
+                op,
+                &serde_json::to_vec(&record.command).map_err(StoreError::from)?,
+            )
             .map_err(|error| local_error(id, Execution::NotStarted, error))?;
         if command.request_id() != id {
             return Err(StoreError::message("store returned another command identity").into());
@@ -235,7 +258,7 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
     }
     fn check_record(&self, record: &CommandRecord) -> Result<(), StoreError> {
         record.validate()?;
-        if record.command != serde_json::to_value(&self.command)? {
+        if !same_command(&record.command, &self.command)? {
             return Err(StoreError::message("store changed the immutable command"));
         }
         Ok(())
@@ -344,9 +367,10 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
             }
             Err(error) => {
                 let source = error.source.source().clone();
-                sent.status = if source
-                    .code()
-                    .is_some_and(flower_protocol::unresolved_outcome)
+                sent.status = if error.execution == Execution::Unknown
+                    && source
+                        .code()
+                        .is_some_and(flower_protocol::unresolved_outcome)
                 {
                     CommandStatus::Unresolved
                 } else {

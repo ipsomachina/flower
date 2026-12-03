@@ -5,7 +5,7 @@
 mod fixtures;
 
 use fixtures::{
-    Guest, arr, field, hc, index, json_schema, k, n, num_schema, obj, object_schema, s, str_schema,
+    Guest, arr, field, hc, index, json_schema, n, num_schema, obj, object_schema, s, str_schema,
 };
 
 use std::sync::{Arc, Mutex};
@@ -344,10 +344,10 @@ fn mutation_set_get_roundtrip() {
             kind, name,
         ) {
             (CallKind::Mutation, "put") => {
-                set(host, "tasks", &k("t1"), args.clone())?;
-                Ok(get(host, "tasks", &k("t1"))?.unwrap())
+                set(host, "tasks", "t1", args.clone())?;
+                Ok(get(host, "tasks", "t1")?.unwrap())
             }
-            (CallKind::Query, "read") => Ok(get(host, "tasks", &k("t1"))?.unwrap_or(Value::Null)),
+            (CallKind::Query, "read") => Ok(get(host, "tasks", "t1")?.unwrap_or(Value::Null)),
             _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
         },
     );
@@ -381,7 +381,7 @@ fn savepoint_call_recovers() {
             kind, name,
         ) {
             (CallKind::Mutation, "outer") => {
-                set(host, "tasks", &k("kept"), obj(vec![("title", s("kept"))]))?;
+                set(host, "tasks", "kept", obj(vec![("title", s("kept"))]))?;
                 match call(host, "", "inner_fail", Value::Null, true) {
                     Err(failure) if failure.recovered => {}
                     _ => panic!("inner call should recover"),
@@ -389,12 +389,7 @@ fn savepoint_call_recovers() {
                 Ok(s("outer-ok"))
             }
             (CallKind::Mutation, "inner_fail") => {
-                set(
-                    host,
-                    "tasks",
-                    &k("rolled"),
-                    obj(vec![("title", s("rolled"))]),
-                )?;
+                set(host, "tasks", "rolled", obj(vec![("title", s("rolled"))]))?;
                 Err(fail("INNER_BOOM", "inner failed"))
             }
             (CallKind::Query, "read") => {
@@ -459,7 +454,7 @@ fn fatal_nested_call_poisons() {
         |kind: CallKind, _module: &str, name: &str, _args: &Value, host: &mut dyn HostCall| {
             match (kind, name) {
                 (CallKind::Mutation, "outer") => {
-                    set(host, "tasks", &k("t1"), obj(vec![("title", s("t1"))]))?;
+                    set(host, "tasks", "t1", obj(vec![("title", s("t1"))]))?;
                     // The trap poisons even though the closure propagates it
                     // as an ordinary error.
                     let _ = call(host, "boom", "explode", Value::Null, false);
@@ -546,7 +541,7 @@ fn query_cannot_write() {
     );
     let runtime = ClosureRuntime::new(
         |_kind: CallKind, _module: &str, _name: &str, _args: &Value, host: &mut dyn HostCall| {
-            set(host, "tasks", &k("t1"), obj(vec![("title", s("t1"))]))?;
+            set(host, "tasks", "t1", obj(vec![("title", s("t1"))]))?;
             Ok(Value::Null)
         },
     );
@@ -576,7 +571,7 @@ fn mutation_rejects_bad_schema() {
             kind, name,
         ) {
             (CallKind::Mutation, "put") => {
-                set(host, "tasks", &k("t1"), args.clone())?;
+                set(host, "tasks", "t1", args.clone())?;
                 Ok(Value::Null)
             }
             (CallKind::Query, "read") => {
@@ -624,30 +619,30 @@ fn fk_runtime() -> ClosureRuntime<impl Guest> {
         |kind: CallKind, _module: &str, name: &str, args: &Value, host: &mut dyn HostCall| {
             match (kind, name) {
                 (CallKind::Mutation, "seed") => {
-                    set(host, "posts", &k("p1"), obj(vec![("title", s("post"))]))?;
+                    set(host, "posts", "p1", obj(vec![("title", s("post"))]))?;
                     // The owner field holds the plain string: its canonical
                     // bytes equal the target key bytes.
                     set(
                         host,
                         "tasks",
-                        &k("t1"),
+                        "t1",
                         obj(vec![("title", s("task")), ("owner", s("p1"))]),
                     )?;
                     Ok(Value::Null)
                 }
                 (CallKind::Mutation, "drop_post") => {
-                    del(host, "posts", &k("p1"))?;
+                    del(host, "posts", "p1")?;
                     Ok(Value::Null)
                 }
                 (CallKind::Mutation, "put_task") => {
-                    set(host, "tasks", &k("t2"), args.clone())?;
+                    set(host, "tasks", "t2", args.clone())?;
                     Ok(Value::Null)
                 }
                 (CallKind::Query, "read_task") => {
-                    Ok(get(host, "tasks", &k("t1"))?.unwrap_or(Value::Null))
+                    Ok(get(host, "tasks", "t1")?.unwrap_or(Value::Null))
                 }
                 (CallKind::Query, "read_post") => {
-                    Ok(get(host, "posts", &k("p1"))?.unwrap_or(Value::Null))
+                    Ok(get(host, "posts", "p1")?.unwrap_or(Value::Null))
                 }
                 _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
             }
@@ -774,12 +769,12 @@ fn poly_fixture(test: &str, on_delete: &str, nullable: bool) -> (Engine, std::pa
             kind, name,
         ) {
             (CallKind::Mutation, "seed") => {
-                set(host, "posts", &k("p1"), obj(vec![("title", s("post"))]))?;
-                set(host, "photos", &k("f1"), obj(vec![("title", s("photo"))]))?;
+                set(host, "posts", "p1", obj(vec![("title", s("post"))]))?;
+                set(host, "photos", "f1", obj(vec![("title", s("photo"))]))?;
                 set(
                     host,
                     "comments",
-                    &k("c1"),
+                    "c1",
                     obj(vec![
                         ("body", s("nice")),
                         ("target_type", s("posts")),
@@ -789,19 +784,17 @@ fn poly_fixture(test: &str, on_delete: &str, nullable: bool) -> (Engine, std::pa
                 Ok(Value::Null)
             }
             (CallKind::Mutation, "put_comment") => {
-                set(host, "comments", &k("c2"), args.clone())?;
+                set(host, "comments", "c2", args.clone())?;
                 Ok(Value::Null)
             }
             (CallKind::Mutation, "drop_post") => {
-                del(host, "posts", &k("p1"))?;
+                del(host, "posts", "p1")?;
                 Ok(Value::Null)
             }
             (CallKind::Query, "read_comment") => {
-                Ok(get(host, "comments", &k("c1"))?.unwrap_or(Value::Null))
+                Ok(get(host, "comments", "c1")?.unwrap_or(Value::Null))
             }
-            (CallKind::Query, "read_post") => {
-                Ok(get(host, "posts", &k("p1"))?.unwrap_or(Value::Null))
-            }
+            (CallKind::Query, "read_post") => Ok(get(host, "posts", "p1")?.unwrap_or(Value::Null)),
             _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
         },
     );
@@ -921,7 +914,7 @@ fn trigger_runtime(fail_trigger: bool) -> ClosureRuntime<impl Guest> {
         move |kind: CallKind, _module: &str, name: &str, args: &Value, host: &mut dyn HostCall| {
             match (kind, name) {
                 (CallKind::Mutation, "add") | (CallKind::Mutation, "add_settled") => {
-                    set(host, "tasks", &k("t1"), obj(vec![("title", s("t1"))]))?;
+                    set(host, "tasks", "t1", obj(vec![("title", s("t1"))]))?;
                     if name == "add_settled" {
                         settle(host)?;
                     }
@@ -940,7 +933,7 @@ fn trigger_runtime(fail_trigger: bool) -> ClosureRuntime<impl Guest> {
                         Some(Value::String(key)) => key.clone(),
                         _ => return Err(fail("TYPE_MISMATCH", "change key is not a string")),
                     };
-                    set(host, "log", &k(&format!("saw-{key}")), args.clone())?;
+                    set(host, "log", &format!("saw-{key}"), args.clone())?;
                     Ok(Value::Null)
                 }
                 (CallKind::Query, "read_log") => {
@@ -1021,7 +1014,7 @@ fn trigger_failure_aborts_commit() {
             kind, name,
         ) {
             (CallKind::Mutation, "add") => {
-                set(host, "tasks", &k("t1"), obj(vec![("title", s("t1"))]))?;
+                set(host, "tasks", "t1", obj(vec![("title", s("t1"))]))?;
                 Ok(Value::Null)
             }
             (CallKind::Mutation, "on_task") => Err(fail("TRIGGER_BOOM", "trigger failed")),
@@ -1124,13 +1117,7 @@ fn derived_caches_and_invalidates() {
     assert_eq!(read_count(&engine), 0.0);
     assert_eq!(*evals.lock().unwrap(), 1);
     engine
-        .invoke_mutation(
-            b"db",
-            "app",
-            "add_settled",
-            &s(&k("t1")),
-            &default_mutation(),
-        )
+        .invoke_mutation(b"db", "app", "add_settled", &s("t1"), &default_mutation())
         .unwrap();
     assert_eq!(read_count(&engine), 1.0);
     assert_eq!(*evals.lock().unwrap(), 2);
@@ -1147,7 +1134,7 @@ fn pinned_derived_refreshes_at_commit() {
     assert_eq!(*evals.lock().unwrap(), 1);
     // No settle: the commit still re-evaluates the dropped pinned root.
     engine
-        .invoke_mutation(b"db", "app", "add", &s(&k("t1")), &default_mutation())
+        .invoke_mutation(b"db", "app", "add", &s("t1"), &default_mutation())
         .unwrap();
     assert_eq!(read_count(&engine), 1.0);
     assert_eq!(*evals.lock().unwrap(), 2);
@@ -1244,7 +1231,7 @@ fn transaction_fixture(test: &str, second: Value) -> (Engine, std::path::PathBuf
         planned(
             "app",
             "put",
-            obj(vec![("key", s(&k("a"))), ("title", s("a"))]),
+            obj(vec![("key", s("a")), ("title", s("a"))]),
             false,
         ),
         planned("app", "put", second, false),
@@ -1307,7 +1294,7 @@ impl Runtime for Budgeted {
             _ => Value::Null,
         };
         let key = key.as_str().unwrap_or("x").to_string();
-        set(host, "tasks", &k(&key), obj(vec![("title", s("t"))])).map_err(|failure| {
+        set(host, "tasks", &key, obj(vec![("title", s("t"))])).map_err(|failure| {
             flower_sdk::CallFailure {
                 failure,
                 recovered: false,
@@ -1423,8 +1410,44 @@ fn planned_calls_never_outlast_their_transaction() {
 }
 
 #[test]
+fn a_planned_call_cannot_replace_fatal_sql_fuel_with_a_business_receipt() {
+    let manifest = manifest(
+        vec![],
+        vec![
+            definition("batch", "transaction"),
+            definition("step", "mutation"),
+        ],
+        vec![],
+    );
+    let runtime = ScriptRuntime {
+        plan_out: arr(vec![planned("app", "step", Value::Null, false)]),
+        handler: Arc::new(
+            |_: CallKind, _: &str, _: &str, _: &Value, host: &mut dyn HostCall| {
+                let input = vec![0; flower_engine::engine::DEFAULT_FUEL as usize + 1];
+                let _ = host.op(HostOp::SqlWrite as u8, &input);
+                Err(fail("canceled", "guest tried to replace the fuel failure"))
+            },
+        ),
+    };
+    let (mut engine, path) = setup("sql-planned-fuel-receipt", manifest, Box::new(runtime));
+    let options = MutationOptions {
+        idempotency_key: Some(b"same".to_vec()),
+        ..default_mutation()
+    };
+    let local = engine
+        .invoke_transaction(b"db", "app", "batch", &Value::Null, &options)
+        .unwrap_err();
+    assert_eq!(local.code, "budget_exhausted");
+    let prepared = engine
+        .prepare_transaction(b"db", "app", "batch", &Value::Null, &options)
+        .unwrap_err();
+    assert_eq!(prepared.code, "budget_exhausted");
+    teardown(engine, path);
+}
+
+#[test]
 fn transaction_commits_atomically() {
-    let second = obj(vec![("key", s(&k("b"))), ("title", s("b"))]);
+    let second = obj(vec![("key", s("b")), ("title", s("b"))]);
     let (mut engine, path) = transaction_fixture("txn-ok", second);
     let out = engine
         .invoke_transaction(b"db", "app", "batch", &Value::Null, &default_mutation())
@@ -1447,7 +1470,7 @@ fn transaction_commits_atomically() {
 fn transaction_rolls_back_on_failure() {
     // The second write violates the schema (numeric title): the whole
     // batch aborts and neither row commits.
-    let second = obj(vec![("key", s(&k("b"))), ("title", n(1.0))]);
+    let second = obj(vec![("key", s("b")), ("title", n(1.0))]);
     let (mut engine, path) = transaction_fixture("txn-abort", second);
     let failure = engine
         .invoke_transaction(b"db", "app", "batch", &Value::Null, &default_mutation())
@@ -1587,7 +1610,7 @@ fn range_fixture(test: &str) -> (Engine, std::path::PathBuf) {
                         set(
                             host,
                             "tasks",
-                            &k(key),
+                            key,
                             obj(vec![("title", s(key)), ("owner", s(owner))]),
                         )?;
                     }
@@ -1616,22 +1639,23 @@ fn range_fixture(test: &str) -> (Engine, std::path::PathBuf) {
 /// and direction.
 fn bounds(
     prefix: Vec<&str>,
-    [gt, gte, lt, lte]: [Option<&str>; 4],
+    [gt, gte, lt, lte]: [Option<Value>; 4],
     limit: u32,
     after: Option<String>,
     reverse: bool,
 ) -> Value {
-    let text = |item: Option<&str>| item.map(s).unwrap_or(Value::Null);
-    obj(vec![
+    let mut fields = vec![
         ("prefix", arr(prefix.into_iter().map(s).collect())),
-        ("gt", text(gt)),
-        ("gte", text(gte)),
-        ("lt", text(lt)),
-        ("lte", text(lte)),
         ("limit", n(limit as f64)),
         ("after", after.map(|item| s(&item)).unwrap_or(Value::Null)),
         ("reverse", Value::Bool(reverse)),
-    ])
+    ];
+    for (name, bound) in [("gt", gt), ("gte", gte), ("lt", lt), ("lte", lte)] {
+        if let Some(value) = bound {
+            fields.push((name, value));
+        }
+    }
+    obj(fields)
 }
 
 fn row_keys(page: &Value) -> Vec<String> {
@@ -1655,10 +1679,23 @@ fn range_bounds_and_pagination() {
             .invoke_query(b"db", "app", "probe", &bounds, &CallOptions::default())
             .unwrap()
     };
+    // Each one-letter owner encodes in three bytes, below the four-byte
+    // null component in storage order. An explicit null lower bound is
+    // therefore empty, while an absent lower bound covers all rows.
+    let unbounded = bounds(vec![], [None, None, None, None], 10, None, false);
+    assert_eq!(row_keys(&probe(&engine, unbounded)).len(), 5);
+    let from_null = bounds(
+        vec![],
+        [None, Some(Value::Null), None, None],
+        10,
+        None,
+        false,
+    );
+    assert!(row_keys(&probe(&engine, from_null)).is_empty());
     // Prefix equality over the owner field.
     let page = probe(
         &engine,
-        bounds(vec!["\"a\""], [None, None, None, None], 10, None, false),
+        bounds(vec!["a"], [None, None, None, None], 10, None, false),
     );
     assert_eq!(row_keys(&page), vec!["t1".to_string(), "t2".to_string()]);
     // Prefix plus primary bounds: the prefix covers the arity, so bounds
@@ -1666,8 +1703,8 @@ fn range_bounds_and_pagination() {
     let page = probe(
         &engine,
         bounds(
-            vec!["\"b\""],
-            [None, Some("\"t4\""), None, None],
+            vec!["b"],
+            [None, Some(s("t4")), None, None],
             10,
             None,
             false,
@@ -1677,7 +1714,7 @@ fn range_bounds_and_pagination() {
     // Reverse order flips the row sequence.
     let page = probe(
         &engine,
-        bounds(vec!["\"a\""], [None, None, None, None], 10, None, true),
+        bounds(vec!["a"], [None, None, None, None], 10, None, true),
     );
     assert_eq!(row_keys(&page), vec!["t2".to_string(), "t1".to_string()]);
     // Pagination walks the full index two rows at a time.
@@ -1747,26 +1784,21 @@ fn delete_if_match_semantics() {
     let runtime = ClosureRuntime::new(
         |_kind: CallKind, _module: &str, _name: &str, _args: &Value, host: &mut dyn HostCall| {
             let row = obj(vec![("title", s("t1"))]);
-            set(host, "tasks", &k("t1"), row.clone())?;
+            set(host, "tasks", "t1", row.clone())?;
             let missed = hc(
                 host,
                 HostOp::DeleteIfMatch,
-                vec![
-                    s(""),
-                    s("tasks"),
-                    s(&k("t1")),
-                    obj(vec![("title", s("other"))]),
-                ],
+                vec![s(""), s("tasks"), s("t1"), obj(vec![("title", s("other"))])],
             )?;
             assert_eq!(missed, Value::Bool(false));
-            assert!(get(host, "tasks", &k("t1"))?.is_some());
+            assert!(get(host, "tasks", "t1")?.is_some());
             let hit = hc(
                 host,
                 HostOp::DeleteIfMatch,
-                vec![s(""), s("tasks"), s(&k("t1")), row],
+                vec![s(""), s("tasks"), s("t1"), row],
             )?;
             assert_eq!(hit, Value::Bool(true));
-            assert!(get(host, "tasks", &k("t1"))?.is_none());
+            assert!(get(host, "tasks", "t1")?.is_none());
             Ok(s("match-ok"))
         },
     );
@@ -1787,11 +1819,11 @@ fn history_is_empty_without_replication() {
     );
     let runtime = ClosureRuntime::new(
         |_kind: CallKind, _module: &str, _name: &str, _args: &Value, host: &mut dyn HostCall| {
-            set(host, "tasks", &k("t1"), obj(vec![("title", s("t1"))]))?;
+            set(host, "tasks", "t1", obj(vec![("title", s("t1"))]))?;
             let history = hc(
                 host,
                 HostOp::History,
-                vec![s(""), s("tasks"), s(&k("t1")), n(10.0)],
+                vec![s(""), s("tasks"), s("t1"), n(10.0)],
             )?;
             assert_eq!(history, arr(vec![]));
             Ok(s("history-ok"))
@@ -2028,11 +2060,11 @@ fn triggers_observe_before_and_after() {
             kind, name,
         ) {
             (CallKind::Mutation, "seed") => {
-                set(host, "tasks", &k("t1"), obj(vec![("title", s("v1"))]))?;
+                set(host, "tasks", "t1", obj(vec![("title", s("v1"))]))?;
                 Ok(Value::Null)
             }
             (CallKind::Mutation, "bump") => {
-                set(host, "tasks", &k("t1"), obj(vec![("title", s("v2"))]))?;
+                set(host, "tasks", "t1", obj(vec![("title", s("v2"))]))?;
                 Ok(Value::Null)
             }
             (CallKind::Mutation, "watch") => {
@@ -2047,7 +2079,7 @@ fn triggers_observe_before_and_after() {
                     (Value::Object(_), Value::Object(_)) => "update",
                     _ => "other",
                 };
-                set(host, "log", &k(&format!("saw-{tag}")), args.clone())?;
+                set(host, "log", &format!("saw-{tag}"), args.clone())?;
                 Ok(Value::Null)
             }
             (CallKind::Query, "read_log") => {
@@ -2114,7 +2146,7 @@ fn always_derived_pins_without_materialize() {
     // No settle and no explicit pin: Always retention re-evaluates the
     // dropped root eagerly at commit.
     engine
-        .invoke_mutation(b"db", "app", "add", &s(&k("t1")), &default_mutation())
+        .invoke_mutation(b"db", "app", "add", &s("t1"), &default_mutation())
         .unwrap();
     assert_eq!(read_count(&engine), 1.0);
     teardown(engine, path);
@@ -2136,7 +2168,7 @@ fn commit_cascade_bound() {
         move |kind: CallKind, _module: &str, name: &str, _args: &Value, host: &mut dyn HostCall| {
             match (kind, name) {
                 (CallKind::Mutation, "seed") => {
-                    set(host, "cells", &k("c0"), obj(vec![("v", n(0.0))]))?;
+                    set(host, "cells", "c0", obj(vec![("v", n(0.0))]))?;
                     Ok(Value::Null)
                 }
                 (CallKind::Mutation, "spread") => {
@@ -2149,7 +2181,7 @@ fn commit_cascade_bound() {
                     set(
                         host,
                         "cells",
-                        &k(&format!("c{next}")),
+                        &format!("c{next}"),
                         obj(vec![("v", n(next as f64))]),
                     )?;
                     Ok(Value::Null)

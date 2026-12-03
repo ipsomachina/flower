@@ -22,30 +22,9 @@ use flower_engine::engine::Engine;
 use flower_engine::storage::GroupStore;
 use flower_engine::storage::meta;
 use futures::TryStreamExt;
-use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-
-/// Open and initialize a single voting member with this suite's runtime.
-async fn single_node(
-    dir: &std::path::Path,
-    registry: &flower_cluster::network::Registry,
-) -> flower_cluster::node::Node {
-    use flower_cluster::network::InProcessFactory;
-    use flower_cluster::node::Node;
-    let node = Node::open(
-        1,
-        &dir.join("n1"),
-        Arc::new(openraft::Config::default()),
-        InProcessFactory::new(registry.clone()),
-        Arc::new(TestFactory),
-    )
-    .await
-    .unwrap();
-    registry.register(1, node.raft().clone());
-    node.initialize(BTreeSet::from([1])).await.unwrap();
-    node
-}
+use object_store::{ObjectStore, ObjectStoreExt};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_restore_roundtrip() {
@@ -122,6 +101,82 @@ async fn backup_restore_roundtrip() {
     );
     // Reload runtimes through a second restore handle is covered by
     // the PITR suite; here the stored rows prove the install.
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_requires_a_matching_sealed_value_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Driver::local_store(dir.path()).unwrap();
+    let keystore = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+        LogStore::open(&dir.path().join("source-raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let backup = driver.backup_now().await.unwrap();
+    let key = BackupKey::open(&keystore, kek()).unwrap();
+    let read = |name: &str| -> serde_json::Value {
+        let sealed = std::fs::read(dir.path().join(name)).unwrap();
+        serde_json::from_slice(&key.open_sealed(&sealed).unwrap()).unwrap()
+    };
+    let write = |manifest: &serde_json::Value| {
+        let (_, sealed) = key
+            .seal_current(&serde_json::to_vec(manifest).unwrap())
+            .unwrap();
+        std::fs::write(dir.path().join(&backup.manifest), sealed).unwrap();
+    };
+    let local = flower_cluster::compat::compatibility().value_format;
+    let other = 6;
+    let mut manifest = read(&backup.manifest);
+    assert_eq!(manifest["value_format"], local);
+    manifest["value_format"] = other.into();
+    write(&manifest);
+
+    // A format mismatch must win even when the first view cannot be read.
+    let view = dir
+        .path()
+        .join(manifest["objects"][0]["name"].as_str().unwrap());
+    let held = dir.path().join("withheld-view");
+    std::fs::rename(&view, &held).unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let group = target_dir.path().join("group.redb");
+    let raft = target_dir.path().join("raft.redb");
+    std::fs::write(&group, b"previous group").unwrap();
+    std::fs::write(&raft, b"previous raft").unwrap();
+    let error = driver
+        .restore_backup(&group, &backup.manifest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, BackupError::Refused(message) if message.contains(&format!("value format {other}")))
+    );
+    assert_eq!(std::fs::read(&group).unwrap(), b"previous group");
+    assert_eq!(std::fs::read(&raft).unwrap(), b"previous raft");
+
+    std::fs::rename(held, view).unwrap();
+    manifest.as_object_mut().unwrap().remove("value_format");
+    write(&manifest);
+    let error = driver
+        .restore_backup(&group, &backup.manifest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, BackupError::Refused(message) if message.contains("no value format marker"))
+    );
+    assert_eq!(std::fs::read(&group).unwrap(), b"previous group");
+    manifest["value_format"] = local.into();
+    write(&manifest);
+
+    key.rotate().unwrap();
+    let offline = Driver::offline(store, &keystore, kek(), builder()).unwrap();
+    assert_eq!(offline.reencrypt(1).await.unwrap().manifests, 1);
+    let restored = offline.restore_latest(&group).await.unwrap();
+    assert_ne!(restored.manifest, backup.manifest);
+    assert_eq!(read(&restored.manifest)["value_format"], local);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -387,14 +442,20 @@ struct Hooked {
     fail_puts: std::sync::Mutex<Vec<String>>,
     /// A name prefix whose next put waits for `resume`.
     pause_put: std::sync::Mutex<Option<String>>,
+    /// One object read paused before opening, until maintenance finishes.
+    pause_get: std::sync::Mutex<Option<String>>,
     /// Signalled when the paused put is reached.
     paused: tokio::sync::Notify,
     /// Lets the paused put proceed.
     resume: tokio::sync::Notify,
+    /// Simulate a backend that cannot identify object versions on HEAD.
+    omit_identity: AtomicBool,
     /// Whether every delete fails, as without delete permission.
     fail_deletes: AtomicBool,
     /// Whether multipart uploads never finish a part after their first.
     stall_parts: AtomicBool,
+    /// Number of archive inventory requests.
+    listings: AtomicUsize,
     /// Multipart uploads aborted.
     aborted: Arc<AtomicUsize>,
 }
@@ -429,6 +490,23 @@ impl object_store::MultipartUpload for HookedUpload {
 }
 
 impl Hooked {
+    async fn pause_publication(&self, name: &str) {
+        let pause = {
+            let mut pause = self.pause_put.lock().unwrap();
+            let hit = pause
+                .as_deref()
+                .is_some_and(|prefix| name.starts_with(prefix));
+            if hit {
+                *pause = None;
+            }
+            hit
+        };
+        if pause {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
     fn fail_next_put(&self, prefix: &str) {
         self.fail_puts.lock().unwrap().push(prefix.to_string());
     }
@@ -472,20 +550,7 @@ impl object_store::ObjectStore for Hooked {
                 source: format!("injected failure writing {name}").into(),
             });
         }
-        let pause = {
-            let mut pause = self.pause_put.lock().unwrap();
-            let hit = pause
-                .as_deref()
-                .is_some_and(|prefix| name.starts_with(prefix));
-            if hit {
-                *pause = None;
-            }
-            hit
-        };
-        if pause {
-            self.paused.notify_one();
-            self.resume.notified().await;
-        }
+        self.pause_publication(&name).await;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -508,7 +573,23 @@ impl object_store::ObjectStore for Hooked {
         location: &ObjPath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        self.inner.get_opts(location, options).await
+        let pause = self
+            .pause_get
+            .lock()
+            .unwrap()
+            .take_if(|prefix| location.as_ref().starts_with(prefix.as_str()))
+            .is_some();
+        if pause {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+        let omit = options.head && self.omit_identity.load(SeqCst);
+        let mut result = self.inner.get_opts(location, options).await?;
+        if omit {
+            result.meta.e_tag = None;
+            result.meta.version = None;
+        }
+        Ok(result)
     }
 
     fn delete_stream(
@@ -534,6 +615,7 @@ impl object_store::ObjectStore for Hooked {
         &self,
         prefix: Option<&ObjPath>,
     ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.listings.fetch_add(1, SeqCst);
         self.inner.list(prefix)
     }
 
@@ -550,6 +632,7 @@ impl object_store::ObjectStore for Hooked {
         to: &ObjPath,
         options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
+        self.pause_publication(to.as_ref()).await;
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -583,6 +666,18 @@ async fn reencrypt_failure_keeps_latest_restorable() {
             .await
             .unwrap_or_else(|error| panic!("after failing {failing}: {error}"));
 
+        if failing.contains("manifest") {
+            // An error before the server acknowledges the successor is ambiguous.
+            assert!(
+                offline
+                    .reencrypt(1)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reseal in progress")
+            );
+            assert_eq!(offline.reclaim_recovery_key_uses(1).await.unwrap(), 1);
+        }
         // A rerun plus collection converges on one live manifest under
         // the new version, and the old version retires.
         offline.reencrypt(100).await.unwrap();
@@ -633,10 +728,10 @@ async fn gc_spares_views_of_a_backup_in_progress() {
     let summary = running.await.unwrap().unwrap();
 
     let restored = collector
-        .restore_latest(&restore_target(dir.path(), "r"))
+        .restore_backup(&restore_target(dir.path(), "r"), &summary.manifest)
         .await
         .unwrap();
-    assert_eq!(restored.manifest, summary.manifest);
+    assert_eq!(restored.objects, summary.objects);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -670,20 +765,6 @@ async fn run_continuous_stops_when_shutdown_sender_drops() {
         .expect("run_continuous kept looping after its shutdown sender dropped")
         .unwrap()
         .unwrap();
-}
-
-struct TestFactory;
-
-impl flower_cluster::statemachine::RuntimeFactory for TestFactory {
-    fn build(
-        &self,
-        _db: &[u8],
-        _module: &str,
-        _wasm: &[u8],
-        _manifest: &flower_sdk::Value,
-    ) -> Result<Box<dyn flower_engine::runtime::Runtime>, String> {
-        Ok(runtime())
-    }
 }
 
 /// One node's Raft log plus copies of its group file taken as the
@@ -741,7 +822,7 @@ impl History {
                     b"db",
                     "app",
                     "put",
-                    &obj(vec![("key", s(&k(key))), ("title", s(title))]),
+                    &obj(vec![("key", s(key)), ("title", s(title))]),
                     &flower_engine::engine::MutationOptions::default(),
                 )
                 .await
@@ -825,6 +906,131 @@ async fn segments(store: &InMemory) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pitr_keeps_the_existing_group_and_log_when_the_archive_fails_authentication() {
+    let history = History::record(&[&[("a", "base")], &[("b", "archived")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    history.driver(0, &store, &logs).backup_now().await.unwrap();
+    history
+        .driver(1, &store, &logs)
+        .archive_now()
+        .await
+        .unwrap();
+    let segment = ObjPath::from(segments(&store).await.pop().unwrap());
+    let mut bytes = store
+        .get(&segment)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    store.put(&segment, bytes.into()).await.unwrap();
+
+    let target = history.target("restore");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&raft, b"existing log").unwrap();
+    let offline = Driver::offline(store, &history.keystore(), kek(), builder()).unwrap();
+    assert!(matches!(
+        offline.pitr(&target, now_ms()).await,
+        Err(BackupError::Crypto(_))
+    ));
+    assert!(std::fs::read(&target).unwrap() == b"existing group");
+    assert_eq!(std::fs::read(raft).unwrap(), b"existing log");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_deployment_in_an_authenticated_archive_preserves_the_restore_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("a leader", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    let store = Driver::memory_store();
+    let keystore = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        node.engine().clone(),
+        node.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    node.deploy(b"db", "app", [9u8; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let through = driver.archive_now().await.unwrap().to;
+    let offline = Driver::offline(
+        store,
+        &keystore,
+        kek(),
+        Arc::new(|_, _, _, _| Err("runtime cannot load this guest".to_string())),
+    )
+    .unwrap();
+    let target = restore_target(dir.path(), "restore");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&raft, b"existing log").unwrap();
+    let preserved = |error: BackupError| {
+        assert!(
+            matches!(error, BackupError::Engine(message) if message == "runtime cannot load this guest")
+        );
+        assert!(std::fs::read(&target).unwrap() == b"existing group");
+        assert_eq!(std::fs::read(&raft).unwrap(), b"existing log");
+    };
+    preserved(offline.restore_newest(&target).await.unwrap_err());
+    preserved(
+        offline
+            .restore_to_index(&target, through, None)
+            .await
+            .unwrap_err(),
+    );
+    // The same guest in a later base can also be rejected during runtime reload.
+    let late = driver.backup_now().await.unwrap();
+    preserved(
+        offline
+            .restore_backup(&target, &late.manifest)
+            .await
+            .unwrap_err(),
+    );
+    driver
+        .restore_backup(&target, &late.manifest)
+        .await
+        .unwrap();
+    assert!(!raft.exists());
+    GroupStore::open(&target).unwrap();
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_group_publication_puts_the_old_raft_log_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Driver::memory(
+        &dir.path().join("keystore.json"),
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+        LogStore::open(&dir.path().join("source-raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let backup = driver.backup_now().await.unwrap();
+    let target = restore_target(dir.path(), "restore");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(&raft, b"existing log").unwrap();
+    assert!(matches!(
+        driver.restore_backup(&target, &backup.manifest).await,
+        Err(BackupError::Io(_))
+    ));
+    assert!(target.is_dir());
+    assert_eq!(std::fs::read(&raft).unwrap(), b"existing log");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -941,6 +1147,149 @@ async fn stored_manifests(
             (name, manifest)
         })
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_historical_base_reseals_its_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(InMemory::new());
+    let keys = dir.path().join("archive.keys");
+    let engine = Engine::new(GroupStore::create(dir.path().join("group.redb")).unwrap());
+    let driver = Driver::new(
+        store.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let old = driver.backup_now().await.unwrap();
+    assert_eq!(old.objects, 0);
+    BackupKey::open(&keys, kek()).unwrap().rotate().unwrap();
+    let summary = driver.reencrypt(1).await.unwrap();
+    assert_eq!(summary.manifests, 1);
+    assert_eq!(driver.retire_versions().await.unwrap(), [1]);
+    let restored = driver
+        .restore_latest(&dir.path().join("new.redb"))
+        .await
+        .unwrap();
+    assert_ne!(restored.manifest, old.manifest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_reseals_preserve_all_advertised_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = fixture(dir.path());
+    engine
+        .deploy(b"db2", "app", [7; 32], b"", &manifest(), runtime())
+        .unwrap();
+    StateMachine::register_database(engine.store(), b"db2").unwrap();
+    let store = Arc::new(Hooked::default());
+    let keystore = dir.path().join("archive.keys");
+    let source = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    assert_eq!(source.backup_now().await.unwrap().objects, 2);
+    let key = BackupKey::open(&keystore, kek()).unwrap();
+    key.rotate().unwrap();
+    let partial = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    let complete = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    store.pause_next_put("flower-backup/v1/manifest/");
+    let (a, b) = tokio::join!(partial.reencrypt(1), async {
+        store.paused.notified().await;
+        let result = complete.reencrypt(2).await;
+        // Interrupt cleanup immediately after the chosen successor is published.
+        store.fail_deletes.store(true, SeqCst);
+        store.resume.notify_one();
+        result
+    });
+    assert!(a.unwrap_err().to_string().contains("failure deleting"));
+    assert!(b.unwrap_err().to_string().contains("reseal in progress"));
+    store.fail_deletes.store(false, SeqCst);
+    assert_eq!(complete.list_backups().await.unwrap().len(), 1);
+    complete
+        .restore_latest(&dir.path().join("after-interruption.redb"))
+        .await
+        .unwrap();
+    assert_eq!(complete.reencrypt(2).await.unwrap().moved_objects, 1);
+    assert!(complete.retire_versions().await.unwrap().is_empty());
+    assert_eq!(complete.reclaim_recovery_key_uses(1).await.unwrap(), 1);
+    assert_eq!(complete.retire_versions().await.unwrap(), [1]);
+    let manifests = stored_manifests(&*store, &key).await;
+    assert_eq!(manifests.len(), 1);
+    for (name, manifest) in manifests {
+        assert_eq!(manifest.objects.len(), 2);
+        complete
+            .restore_backup(
+                &dir.path().join(format!(
+                    "{}.redb",
+                    manifest.objects[0].name.rsplit('/').next().unwrap()
+                )),
+                &name,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_cannot_expire_a_manifest_while_it_is_being_resealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = fixture(dir.path());
+    engine
+        .deploy(b"db2", "app", [7; 32], b"", &manifest(), runtime())
+        .unwrap();
+    StateMachine::register_database(engine.store(), b"db2").unwrap();
+    let store = Arc::new(Hooked::default());
+    let keys = dir.path().join("archive.keys");
+    let driver = Driver::new(
+        store.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let first = driver.backup_now().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    BackupKey::open(&keys, kek()).unwrap().rotate().unwrap();
+    driver.backup_now().await.unwrap();
+    store.pause_next_put("flower-backup/v1/manifest/");
+    let (a, b) = tokio::join!(driver.reencrypt(1), async {
+        store.paused.notified().await;
+        let result = driver
+            .enforce_retention(Duration::ZERO, Duration::ZERO)
+            .await;
+        store.resume.notify_one();
+        result
+    });
+    a.unwrap();
+    let retained = driver.list_backups().await.unwrap();
+    let copy = retained
+        .iter()
+        .find(|m| m.backup_id == first.backup_id)
+        .unwrap();
+    driver
+        .restore_backup(&dir.path().join("retained.redb"), &copy.manifest)
+        .await
+        .unwrap();
+    assert!(b.unwrap_err().to_string().contains("reseal in progress"));
+    assert_eq!(
+        driver
+            .enforce_retention(Duration::ZERO, Duration::ZERO)
+            .await
+            .unwrap()
+            .kept,
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1066,7 +1415,7 @@ async fn archive_resumes_in_a_new_history_after_restore() {
         b"db",
         "app",
         "put",
-        &obj(vec![("key", s(&k("f"))), ("title", s("6"))]),
+        &obj(vec![("key", s("f")), ("title", s("6"))]),
         &flower_engine::engine::MutationOptions::default(),
     )
     .await
@@ -1101,7 +1450,7 @@ async fn archive_resumes_in_a_new_history_after_restore() {
         b"db",
         "app",
         "put",
-        &obj(vec![("key", s(&k("g"))), ("title", s("7"))]),
+        &obj(vec![("key", s("g")), ("title", s("7"))]),
         &flower_engine::engine::MutationOptions::default(),
     )
     .await
@@ -1420,7 +1769,7 @@ async fn continuous_backup_holds_the_log_and_only_the_leader_backs_up() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -1521,7 +1870,7 @@ async fn a_stopping_leader_archives_what_it_applied_since_its_last_tick() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -1935,7 +2284,7 @@ async fn the_leader_takes_a_base_once_its_archive_outgrows_the_newest() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(&title))]),
+                &obj(vec![("key", s(key)), ("title", s(&title))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -2015,7 +2364,7 @@ async fn a_base_is_one_cut_while_writes_land_during_its_upload() {
                 db,
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &MutationOptions::default(),
             )
             .unwrap();
@@ -2088,7 +2437,7 @@ async fn retention_keeps_the_window_however_often_bases_come() {
         b"db",
         "app",
         "put",
-        &obj(vec![("key", s(&k("a"))), ("title", s("a"))]),
+        &obj(vec![("key", s("a")), ("title", s("a"))]),
         &flower_engine::engine::MutationOptions::default(),
     )
     .await
@@ -2381,7 +2730,7 @@ async fn an_upload_dropped_midway_aborts() {
             b"db",
             "app",
             "put",
-            &obj(vec![("key", s(&k("big"))), ("title", s(&noise(20_000, 7)))]),
+            &obj(vec![("key", s("big")), ("title", s(&noise(20_000, 7)))]),
             &MutationOptions::default(),
         )
         .unwrap();
@@ -2425,7 +2774,7 @@ async fn a_stalled_store_never_holds_a_stopping_leader_past_its_bound() {
                 b"db",
                 "app",
                 "put",
-                &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+                &obj(vec![("key", s(key)), ("title", s(key))]),
                 &flower_engine::engine::MutationOptions::default(),
             )
             .await
@@ -2492,4 +2841,877 @@ async fn a_stalled_store_never_holds_a_stopping_leader_past_its_bound() {
     stopping(stop, running).await;
     assert!(read_position(&store.inner, &keystore, incarnation).await >= c);
     node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_capture_preserves_control_and_replays_bound_archive_after_purge() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::statemachine::CLUSTER_DB;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[&[("a", "source")], &[("b", "second"), ("c", "third")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    let root = GroupId::root();
+    {
+        let captured = GroupStore::open(&history.phases[0].0).unwrap();
+        let write = captured.begin_write().unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"txn_key\0ordinary", b"keyed-transfer")
+            .unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"transient", b"discard-on-restore")
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let base = history
+        .driver(0, &store, &logs)
+        .capture_recovery_base(&root)
+        .await
+        .unwrap();
+    let last = history
+        .driver(1, &store, &logs)
+        .with_recovery_group(root.clone());
+    let first_uid = GroupId::new("reused", 10).unwrap();
+    let next_uid = GroupId::new("reused", 11).unwrap();
+    let stale = history
+        .driver(0, &store, &logs)
+        .with_recovery_group(first_uid);
+    assert!(
+        stale
+            .capture_recovery_base(&next_uid)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another group UID")
+    );
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: base.probe.index,
+        through: history.applied(1),
+    };
+    assert_eq!(base.probe.voters, vec![1]);
+    assert!(base.probe.learners.is_empty());
+    assert_eq!(base.probe.catalog, Some(Default::default()));
+    assert_eq!(
+        last.recovery_probe(&root).await.unwrap().index,
+        range.through
+    );
+    last.archive_now().await.unwrap();
+
+    // The distributed archive collector missed the live window; the normal
+    // archiver saved the evidence and released the log.
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    assert!(
+        logs.read_retained(range.after + 1, range.through + 1)
+            .unwrap()
+            .is_empty()
+    );
+    let refs = last.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(
+        refs,
+        last.capture_recovery_range(&root, &range).await.unwrap()
+    );
+    let mut foreign = range.clone();
+    foreign.incarnation = history.incarnation ^ 1;
+    assert!(last.capture_recovery_range(&root, &foreign).await.is_err());
+
+    // Reseal under a different frame length: encoded size may change,
+    // yet plans and content digests still refer to the same plaintext.
+    BackupKey::open(&history.keystore(), kek())
+        .unwrap()
+        .rotate()
+        .unwrap();
+    let offline = Driver::offline(store.clone(), &history.keystore(), kek(), builder())
+        .unwrap()
+        .with_part_bytes(64);
+    assert!(offline.retire_versions().await.unwrap().is_empty());
+    offline.reencrypt(1000).await.unwrap();
+    assert_eq!(offline.retire_versions().await.unwrap(), vec![1]);
+    offline
+        .enforce_retention(Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    offline.gc_orphans_older_than(Duration::ZERO).await.unwrap();
+    offline.verify_recovery_base(&base).await.unwrap();
+
+    let segment = offline.read_recovery_segment(&refs[0]).await.unwrap();
+    let puts: Vec<_> = segment
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.write,
+                flower_cluster::types::ClusterWrite::Patch { .. }
+                    | flower_cluster::types::ClusterWrite::Batch { .. }
+            )
+        })
+        .map(|e| e.index)
+        .collect();
+    assert_eq!(puts.len(), 2);
+    let path = history.target("pitr");
+    offline
+        .restore_recovery_group(&path, &base, &refs, puts[0])
+        .await
+        .unwrap();
+    let out = GroupStore::open(&path).unwrap();
+    let read = out.begin_read().unwrap();
+    assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);
+    assert_eq!(
+        read.meta(CLUSTER_DB, b"txn_key\0ordinary")
+            .unwrap()
+            .as_deref(),
+        Some(b"keyed-transfer".as_slice())
+    );
+    assert_eq!(read.meta(CLUSTER_DB, b"transient").unwrap(), None);
+    assert!(StateMachine::group_applied_in(&read).unwrap().is_none());
+    assert_eq!(
+        StateMachine::incarnation_in(&read).unwrap(),
+        history.incarnation
+    );
+    assert!(
+        offline
+            .restore_recovery_group(&path, &base, &refs, puts[1])
+            .await
+            .is_err()
+    );
+
+    // A clipped, unverifiable component cannot create a staging result.
+    store
+        .put(&ObjPath::from(refs[0].object.as_str()), vec![0; 7].into())
+        .await
+        .unwrap();
+    let path = history.target("damaged");
+    assert!(
+        offline
+            .restore_recovery_group(&path, &base, &refs, puts[1])
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_range_joins_archived_prefix_and_retained_tail() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use openraft::storage::RaftLogStorage;
+    let history =
+        History::record(&[&[("a", "base")], &[("b", "archived")], &[("c", "retained")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    let root = GroupId::root();
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: history.applied(0),
+        through: history.applied(2),
+    };
+    let driver = history
+        .driver(2, &store, &logs)
+        .with_recovery_group(root.clone());
+    let direct = driver.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(direct.len(), 1);
+    // Compare the reconstruction to direct Raft capture without leaving the
+    // exact-span cache available to the fallback.
+    store
+        .delete(&ObjPath::from(direct[0].object.as_str()))
+        .await
+        .unwrap();
+    let archived = history
+        .driver(1, &store, &logs)
+        .with_recovery_group(root.clone());
+    assert_eq!(archived.archive_now().await.unwrap().to, history.applied(1));
+    logs.purge(log_id_at(&logs, history.applied(1)))
+        .await
+        .unwrap();
+
+    let joined = driver.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(joined[0].sha256, direct[0].sha256);
+    driver.read_recovery_segment(&joined[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wider_legacy_archive_preserves_an_authenticated_range_after_compaction() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[
+        &[("a", "base")],
+        &[("b", "authenticated")],
+        &[("c", "later")],
+    ])
+    .await;
+    let mut logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let root = GroupId::root();
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: history.applied(0),
+        through: history.applied(1),
+    };
+    let collector = history
+        .driver_over(1, store.clone(), &logs)
+        .with_recovery_group(root.clone());
+    let direct = collector
+        .capture_recovery_range(&root, &range)
+        .await
+        .unwrap();
+    let captured = ObjPath::from(direct[0].object.as_str());
+    store.delete(&captured).await.unwrap();
+
+    store.fail_next_put("flower-backup/v1/archive-pos/");
+    assert!(
+        history
+            .driver_over(2, store.clone(), &logs)
+            .archive_now()
+            .await
+            .is_err()
+    );
+    collector.archive_now().await.unwrap();
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    for collect_orphans in [false, true] {
+        if collect_orphans {
+            collector.gc_orphans().await.unwrap();
+        }
+        let restored = collector
+            .capture_recovery_range(&root, &range)
+            .await
+            .unwrap();
+        assert_eq!(restored[0].sha256, direct[0].sha256);
+        store.delete(&captured).await.unwrap();
+    }
+    let wider = flower_backup::object::segment_name(history.incarnation, 1, history.applied(2));
+    store
+        .put(&ObjPath::from(wider), b"incomplete".as_slice().into())
+        .await
+        .unwrap();
+    let restored = collector
+        .capture_recovery_range(&root, &range)
+        .await
+        .unwrap();
+    assert_eq!(restored[0].sha256, direct[0].sha256);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orphan_collection_preserves_uploaded_views_until_manifest_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Hooked::default());
+    let keys = dir.path().join("archive.keys");
+    let online = Driver::new(
+        store.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+        LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    let offline = Driver::offline(store.clone(), &keys, kek(), builder()).unwrap();
+    store.pause_next_put("flower-backup/v1/manifest/");
+    let (published, collected) = tokio::join!(online.backup_now(), async {
+        store.paused.notified().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let result = offline
+            .gc_orphans_older_than(Duration::from_millis(1))
+            .await;
+        store.resume.notify_one();
+        result
+    });
+    let backup = published.unwrap();
+    let collected = collected.unwrap();
+    offline
+        .restore_backup(&restore_target(dir.path(), "reopened"), &backup.manifest)
+        .await
+        .unwrap();
+    assert_eq!(collected.deleted, 0);
+}
+
+#[tokio::test]
+async fn retirement_without_superseded_keys_skips_the_archive_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Hooked::default());
+    let keys = dir.path().join("archive.keys");
+    let manager = Driver::offline(store.clone(), &keys, kek(), builder()).unwrap();
+    BackupKey::open(&keys, kek())
+        .unwrap()
+        .seal_current(b"backup")
+        .unwrap();
+    assert!(manager.retire_versions().await.unwrap().is_empty());
+    assert_eq!(store.listings.load(SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retirement_waits_for_historical_views_and_their_unpublished_manifest() {
+    for pause in ["flower-backup/v1/obj/", "flower-backup/v1/manifest/"] {
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = dir.path().join("archive.keys");
+        let store = Arc::new(Hooked::default());
+        let keys = BackupKey::open(&keystore, kek()).unwrap();
+        let driver = Driver::new(
+            store.clone(),
+            &keystore,
+            kek(),
+            Arc::new(tokio::sync::Mutex::new(fixture(dir.path()))),
+            LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+            builder(),
+        )
+        .unwrap();
+        let manager = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+        store.pause_next_put(pause);
+        let (backup, ()) = tokio::join!(driver.backup_now(), async {
+            store.paused.notified().await;
+            let pending = ObjPath::from("flower-recovery-key-use/v1/pending/1");
+            assert_eq!(
+                store
+                    .list(Some(&pending))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            if pause.contains("manifest") {
+                let views = ObjPath::from("flower-backup/v1/obj");
+                assert_eq!(
+                    store
+                        .list(Some(&views))
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(manager.list_backups().await.unwrap().is_empty());
+            }
+            assert_eq!(keys.rotate().unwrap(), 2);
+            assert!(manager.retire_versions().await.unwrap().is_empty());
+            store.resume.notify_one();
+        });
+        assert_eq!(backup.unwrap().objects, 1);
+        assert!(manager.retire_versions().await.unwrap().is_empty());
+        manager
+            .restore_latest(&dir.path().join("restored.redb"))
+            .await
+            .unwrap();
+        manager.reencrypt(8).await.unwrap();
+        assert_eq!(manager.retire_versions().await.unwrap(), [1]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retirement_preserves_a_global_publication_in_flight_during_rotation() {
+    use flower_backup::recovery_store::RecoveryStore;
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = dir.path().join("archive.keys");
+    let store = Arc::new(Hooked::default());
+    let keys = BackupKey::open(&keystore, kek()).unwrap();
+    let archive = RecoveryStore::new(store.clone(), keys.clone(), &"a".repeat(32)).unwrap();
+    let manager = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    store.pause_next_put("flower-recovery/v1/global/");
+    let (published, retired) = tokio::join!(archive.append(1, &37u64), async {
+        store.paused.notified().await;
+        assert_eq!(keys.rotate().unwrap(), 2);
+        let retired = manager.retire_versions().await.unwrap();
+        store.resume.notify_one();
+        retired
+    });
+    assert!(published.unwrap());
+    assert_eq!(archive.read::<u64>(1).await.unwrap(), 37);
+    assert!(retired.is_empty(), "{retired:?}");
+    manager.reencrypt(1).await.unwrap();
+    assert_eq!(manager.retire_versions().await.unwrap(), [1]);
+    assert_eq!(archive.read::<u64>(1).await.unwrap(), 37);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retired_key_fences_a_stale_escrow_copy_and_cancelled_writes_remain_pinned() {
+    use flower_backup::recovery_store::RecoveryStore;
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = dir.path().join("archive.keys");
+    let stale = dir.path().join("other-member.keys");
+    let store = Arc::new(Hooked::default());
+    let keys = BackupKey::open(&keystore, kek()).unwrap();
+    keys.seal_current(b"initialize").unwrap();
+    std::fs::copy(&keystore, &stale).unwrap();
+    let generation = "c".repeat(32);
+    let source = RecoveryStore::new(
+        store.clone(),
+        BackupKey::open(&stale, kek()).unwrap(),
+        &generation,
+    )
+    .unwrap();
+    let manager = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    store.pause_next_put("flower-recovery/v1/global/");
+    let source = Arc::new(source);
+    let pending = {
+        let source = source.clone();
+        tokio::spawn(async move { source.append(1, &37u64).await })
+    };
+    store.paused.notified().await;
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert_eq!(keys.rotate().unwrap(), 2);
+    let wrong = Driver::offline(store.clone(), &keystore, [11; 32], builder()).unwrap();
+    assert!(matches!(
+        wrong.reclaim_recovery_key_uses(1).await,
+        Err(BackupError::Crypto(_))
+    ));
+    assert!(matches!(
+        wrong.retire_versions().await,
+        Err(BackupError::Crypto(_))
+    ));
+    assert!(matches!(
+        store
+            .head(&ObjPath::from("flower-recovery-key-use/v1/closed/1"))
+            .await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(manager.retire_versions().await.unwrap().is_empty());
+    manager.gc_orphans().await.unwrap();
+    assert!(manager.retire_versions().await.unwrap().is_empty());
+    // The test service has cancelled its only request. Quiescent recovery
+    // can now reclaim precisely the old version's indeterminate write.
+    let foreign = ObjPath::from(format!(
+        "flower-recovery-key-use/v1/pending/1/{}",
+        "f".repeat(32)
+    ));
+    store
+        .put(&foreign, "keep unrelated contents".into())
+        .await
+        .unwrap();
+    assert!(
+        manager
+            .reclaim_recovery_key_uses(1)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected key-use marker")
+    );
+    assert_eq!(
+        store
+            .get(&foreign)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"keep unrelated contents"
+    );
+    store.delete(&foreign).await.unwrap();
+    assert!(manager.reclaim_recovery_key_uses(2).await.is_err());
+    assert_eq!(manager.reclaim_recovery_key_uses(1).await.unwrap(), 1);
+    assert_eq!(manager.retire_versions().await.unwrap(), [1]);
+    let refusal = source.append(1, &37u64).await.unwrap_err();
+    assert!(
+        refusal.to_string().contains("closed for new publications"),
+        "{refusal}"
+    );
+    assert!(source.slots().await.unwrap().is_empty());
+    let updated = RecoveryStore::new(store, keys, &generation).unwrap();
+    assert!(updated.append(1, &38u64).await.unwrap());
+    assert_eq!(updated.read::<u64>(1).await.unwrap(), 38);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_recovery_range_preserves_the_first_sealed_object() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    let history = History::record(&[&[("a", "base")], &[("b", "next")]]).await;
+    let logs = history.logs();
+    for part_bytes in [usize::MAX, 64] {
+        let store = Arc::new(Hooked::default());
+        let root = GroupId::root();
+        let driver = history
+            .driver_over(1, store.clone(), &logs)
+            .with_recovery_group(root.clone())
+            .with_part_bytes(part_bytes);
+        let range = RecoveryRange {
+            group: root.clone(),
+            incarnation: history.incarnation,
+            after: history.applied(0),
+            through: history.applied(1),
+        };
+        store.pause_next_put("flower-recovery/v1/segment/");
+        let (late, (first, original)) =
+            tokio::join!(driver.capture_recovery_range(&root, &range), async {
+                store.paused.notified().await;
+                let first = driver.capture_recovery_range(&root, &range).await.unwrap();
+                let original = store
+                    .head(&ObjPath::from(first[0].object.as_str()))
+                    .await
+                    .unwrap();
+                store.resume.notify_one();
+                (first, original)
+            });
+        assert_eq!(late.unwrap(), first);
+        let path = ObjPath::from(first[0].object.as_str());
+        assert_eq!(store.head(&path).await.unwrap(), original);
+        assert_eq!(
+            driver.capture_recovery_range(&root, &range).await.unwrap(),
+            first
+        );
+        assert_eq!(store.head(&path).await.unwrap(), original);
+        let staging = ObjPath::from("flower-backup/v1/obj");
+        assert!(
+            store
+                .list(Some(&staging))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_segment_contents_remain_pinned_across_retries_and_earlier_formats() {
+    use flower_backup::driver::capture::{MAX_RANGE_INDEXES, RecoveryRange};
+    use flower_cluster::group::GroupId;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[&[("a", "base")], &[("b", "next")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    let root = GroupId::root();
+    let driver = history
+        .driver(1, &store, &logs)
+        .with_recovery_group(root.clone());
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: history.applied(0),
+        through: history.applied(1),
+    };
+    let oversized = RecoveryRange {
+        through: range.after + MAX_RANGE_INDEXES + 1,
+        ..range.clone()
+    };
+    assert!(
+        driver
+            .capture_recovery_range(&root, &oversized)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("one request covers at most")
+    );
+    let refs = driver.capture_recovery_range(&root, &range).await.unwrap();
+    let reference = &refs[0];
+    let (parent, name) = reference.object.rsplit_once('/').unwrap();
+    assert_eq!(name, flower_engine::hex::encode(&reference.sha256));
+    let published = ObjPath::from(reference.object.as_str());
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    let other = ObjPath::from(format!("{parent}/{}", "00".repeat(32)));
+    store.copy(&published, &other).await.unwrap();
+    assert!(
+        driver
+            .capture_recovery_range(&root, &range)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("multiple stored candidates")
+    );
+    driver.read_recovery_segment(reference).await.unwrap();
+    store.delete(&other).await.unwrap();
+    // Simulate the original v1 range name and its pinned plaintext.
+    let legacy = format!(
+        "flower-recovery/v1/segment/{:016x}/{:020}-{:020}",
+        reference.incarnation, reference.first, reference.last
+    );
+    store
+        .copy(&published, &ObjPath::from(legacy.as_str()))
+        .await
+        .unwrap();
+    store.delete(&published).await.unwrap();
+    let old = driver.capture_recovery_range(&root, &range).await.unwrap();
+    assert_eq!(old[0].object, legacy);
+    assert_eq!(old[0].sha256, reference.sha256);
+    driver.read_recovery_segment(&old[0]).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_fingerprints_recheck_old_views_controls_and_segments() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::statemachine::CLUSTER_DB;
+
+    let history = History::record(&[&[("a", "base")], &[("b", "next")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let root = GroupId::root();
+    {
+        let captured = GroupStore::open(&history.phases[0].0).unwrap();
+        let write = captured.begin_write().unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"txn_key\0receipt", b"old")
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let old_driver = history.driver_over(0, store.clone(), &logs);
+    let old = old_driver.capture_recovery_base(&root).await.unwrap();
+    let driver = history.driver_over(1, store.clone(), &logs);
+    let new = driver.capture_recovery_base(&root).await.unwrap();
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: old.probe.index,
+        through: new.probe.index,
+    };
+    let segments = driver.capture_recovery_range(&root, &range).await.unwrap();
+    let ids = driver.recovery_fingerprints(&old, &segments).await.unwrap();
+    assert_eq!(
+        ids,
+        driver.recovery_fingerprints(&old, &segments).await.unwrap()
+    );
+    assert!(ids.contains_key(&old.manifest));
+    let segment = &segments[0].object;
+    assert!(ids.contains_key(segment));
+    let view = ids.keys().find(|k| k.contains("/view/")).unwrap();
+    let control = ids.keys().find(|k| k.contains("/control/")).unwrap();
+    let path = ObjPath::from(view.as_str());
+    let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let clipped = bytes.slice(..bytes.len() - 1);
+    store.put(&path, clipped.into()).await.unwrap();
+    let changed = driver.recovery_fingerprints(&old, &segments).await.unwrap();
+    assert_ne!(ids[view], changed[view]);
+    assert!(driver.verify_recovery_base(&old).await.is_err());
+    store.put(&path, bytes.into()).await.unwrap();
+    for missing in [view, control, segment] {
+        let path = ObjPath::from(missing.as_str());
+        let saved = store.get(&path).await.unwrap().bytes().await.unwrap();
+        store.delete(&path).await.unwrap();
+        let err = driver
+            .recovery_fingerprints(&old, &segments)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(missing), "{err}");
+        driver.recovery_fingerprints(&new, &[]).await.unwrap();
+        store.put(&path, saved.into()).await.unwrap();
+    }
+    store.omit_identity.store(true, SeqCst);
+    assert!(
+        driver
+            .recovery_fingerprints(&old, &segments)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("full verification required")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_bases_require_a_matching_index_value_format() {
+    use flower_cluster::group::GroupId;
+    use flower_crypto::hash::sha256;
+
+    let history = History::record(&[&[("a", "source")]]).await;
+    let store = Arc::new(InMemory::new());
+    let driver = history.driver(0, &store, &history.logs());
+    let mut base = driver
+        .capture_recovery_base(&GroupId::root())
+        .await
+        .unwrap();
+    let object = ObjPath::from(base.manifest.as_str());
+    let sealed = store.get(&object).await.unwrap().bytes().await.unwrap();
+    let key = BackupKey::open(&history.keystore(), kek()).unwrap();
+    let mut image: serde_json::Value =
+        serde_json::from_slice(&key.open_sealed(&sealed).unwrap()).unwrap();
+    let local = flower_cluster::compat::compatibility().value_format;
+    assert_eq!(image["views"]["value_format"], local);
+    let other = 6;
+    let path = history.target("distributed-value-format");
+    for marker in [Some(other), None] {
+        let views = image["views"].as_object_mut().unwrap();
+        if let Some(format) = marker {
+            views.insert("value_format".into(), format.into());
+        } else {
+            views.remove("value_format");
+        }
+        let bytes = serde_json::to_vec(&image).unwrap();
+        base.sha256 = sha256(&bytes);
+        let (_, sealed) = key.seal_current(&bytes).unwrap();
+        store.put(&object, sealed.into()).await.unwrap();
+
+        let verified = driver.verify_recovery_base(&base).await;
+        let restored = driver
+            .restore_recovery_group(&path, &base, &[], base.probe.index)
+            .await;
+        for error in [verified.unwrap_err(), restored.unwrap_err()] {
+            assert!(
+                matches!(error, BackupError::Refused(message) if message.contains("value format"))
+            );
+        }
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_capture_faults_leave_prior_targets_and_refuse_unbound_legacy_segments() {
+    use flower_backup::driver::capture::RecoveryRange;
+    use flower_cluster::group::GroupId;
+    use flower_cluster::statemachine::CLUSTER_DB;
+    use openraft::storage::RaftLogStorage;
+    let history = History::record(&[&[("a", "first")], &[("b", "next")]]).await;
+    let mut logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let root = GroupId::root();
+    {
+        let captured = GroupStore::open(&history.phases[0].0).unwrap();
+        let write = captured.begin_write().unwrap();
+        write
+            .set_meta(CLUSTER_DB, b"txn_key\0receipt", b"id")
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let base = history.driver_over(0, store.clone(), &logs);
+    let sealed = base.capture_recovery_base(&root).await.unwrap();
+    for kind in ["control", "view", "base"] {
+        store.fail_next_put(&format!("flower-recovery/v1/{kind}/"));
+        assert!(base.capture_recovery_base(&root).await.is_err(), "{kind}");
+        base.verify_recovery_base(&sealed).await.unwrap();
+        let list: Vec<_> = store
+            .list(Some(&ObjPath::from("flower-recovery/v1/base")))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+    }
+    let driver = history.driver_over(1, store.clone(), &logs);
+    let range = RecoveryRange {
+        group: root.clone(),
+        incarnation: history.incarnation,
+        after: sealed.probe.index,
+        through: history.applied(1),
+    };
+    store.fail_next_put("flower-recovery/v1/segment/");
+    assert!(driver.capture_recovery_range(&root, &range).await.is_err());
+    // Simulate a down-level leader: the single-group archive is valid, but
+    // signs no group identity. Once Raft lets go of those entries, global
+    // reach stays at the last proved prefix until the next complete base.
+    driver.archive_now().await.unwrap();
+    logs.purge(log_id_at(&logs, range.through)).await.unwrap();
+    let err = driver
+        .capture_recovery_range(&root, &range)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("predates authenticated"), "{err}");
+    driver.verify_recovery_base(&sealed).await.unwrap();
+    let next = driver.capture_recovery_base(&root).await.unwrap();
+    assert_eq!(next.probe.index, range.through);
+    driver.verify_recovery_base(&next).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_base_upload_stall_does_not_suspend_new_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("leader elected", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [7; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let storage = Arc::new(Hooked::default());
+    let driver = Arc::new(
+        Driver::new(
+            storage.clone(),
+            &dir.path().join("escrow"),
+            [8; 32],
+            node.engine().clone(),
+            node.logs().clone(),
+            builder(),
+        )
+        .unwrap(),
+    );
+    storage.pause_next_put("flower-recovery/v1/view/");
+    let capture = tokio::spawn({
+        let driver = driver.clone();
+        async move {
+            driver
+                .capture_recovery_base(&flower_cluster::group::GroupId::root())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), storage.paused.notified())
+        .await
+        .unwrap();
+    let wrote = tokio::time::timeout(
+        Duration::from_secs(5),
+        node.mutate(
+            b"db",
+            "app",
+            "put",
+            &obj(vec![("key", s("after-pin")), ("title", s("arrived"))]),
+            &Default::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!capture.is_finished());
+    storage.resume.notify_one();
+    let base = capture.await.unwrap().unwrap();
+    assert!(base.probe.index < wrote.position);
+    assert!(base.pin_hold_ns > 0);
+    driver.verify_recovery_base(&base).await.unwrap();
+    drop(driver);
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_restore_survives_expiration_of_its_historical_cut() {
+    use flower_cluster::group::GroupId;
+    let history = History::record(&[&[("a", "first")], &[("b", "next")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(Hooked::default());
+    let first = history.driver_over(0, store.clone(), &logs);
+    let expired = first.backup_now().await.unwrap();
+    let base = first.capture_recovery_base(&GroupId::root()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    history
+        .driver_over(1, store.clone(), &logs)
+        .backup_now()
+        .await
+        .unwrap();
+
+    let offline =
+        Arc::new(Driver::offline(store.clone(), &history.keystore(), kek(), builder()).unwrap());
+    *store.pause_get.lock().unwrap() = Some("flower-recovery/v1/view/".into());
+    let path = history.target("pinned");
+    let restore = tokio::spawn({
+        let offline = offline.clone();
+        let path = path.clone();
+        async move {
+            offline
+                .restore_recovery_group(&path, &base, &[], base.probe.index)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), store.paused.notified())
+        .await
+        .unwrap();
+    let summary = offline
+        .enforce_retention(Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(summary.deleted_manifests, 1);
+    offline.gc_orphans_older_than(Duration::ZERO).await.unwrap();
+    assert!(matches!(
+        store.head(&ObjPath::from(expired.manifest)).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert!(!path.exists());
+    store.resume.notify_one();
+    restore.await.unwrap().unwrap();
+    let restored = GroupStore::open(&path).unwrap();
+    assert_eq!(
+        restored
+            .begin_read()
+            .unwrap()
+            .meta_u64(b"db", meta::REVISION)
+            .unwrap(),
+        1
+    );
 }

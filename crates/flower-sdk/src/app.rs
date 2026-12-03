@@ -687,6 +687,11 @@ pub trait Component: Sync {
         None
     }
 
+    /// A named mutation-only SQL plan, bound against local collections.
+    fn sql_write(&self) -> Option<&crate::sql::SqlWriteDef> {
+        None
+    }
+
     /// The collection this component declares, if any.
     fn collection(&self) -> Option<&Collection> {
         None

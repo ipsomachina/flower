@@ -33,6 +33,9 @@ pub enum FlowerError {
         revision: Option<u64>,
         /// Applied log position, when reported.
         position: Option<u64>,
+        /// The mutation response proves its own refusal was durably recorded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt_recorded: bool,
         /// Structured details, when the failure carries any (a declared
         /// error variant's payload).
         details: Option<serde_json::Value>,
@@ -141,7 +144,11 @@ impl FlowerError {
             Self::RetryFailed { last, .. } => last.is_transient(),
             FlowerError::Transport(_) | FlowerError::Timeout | FlowerError::Forward { .. } => true,
             FlowerError::RetryExhausted(_) => true,
-            FlowerError::Business { code, .. } => CLEARING_REFUSALS.contains(&code.as_str()),
+            FlowerError::Business {
+                code,
+                receipt_recorded,
+                ..
+            } => !receipt_recorded && CLEARING_REFUSALS.contains(&code.as_str()),
             FlowerError::Server { code, .. } => matches!(
                 code.as_str(),
                 "status 429" | "status 502" | "status 503" | "status 504"
@@ -164,6 +171,10 @@ impl FlowerError {
         match self {
             Self::Http(problem) => problem.execution,
             Self::RetryFailed { execution, .. } => *execution,
+            Self::Business {
+                receipt_recorded: true,
+                ..
+            } => Execution::Decided,
             Self::Business { code, .. } if flower_protocol::unresolved_outcome(code) => {
                 Execution::Unknown
             }
@@ -221,6 +232,7 @@ mod tests {
             message: String::new(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: None,
         }
     }

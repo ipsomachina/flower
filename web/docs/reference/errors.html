@@ -44,7 +44,7 @@
     <tr><td><code>unauthorized</code></td><td>403</td><td>The module's authorization component refused the caller; the message starts with its code: <code>UNAUTHENTICATED</code> (no or bad credentials), <code>FORBIDDEN</code> (an <code>Access::Check</code> said no), or your own.</td></tr>
     <tr><td><code>ACCESS_DENIED</code></td><td>422 (writes), 403 (queries)</td><td>An access policy refused a write, or a caller may not read a derived value.</td></tr>
     <tr><td><code>forbidden</code></td><td>403</td><td>A server endpoint's token is missing or wrong.</td></tr>
-    <tr><td><code>watch_scope_changed</code></td><td>SSE</td><td>A watcher's principal changed; reconnect.</td></tr>
+    <tr><td><code>watch_scope_changed</code></td><td>SSE</td><td>The server detected a change of principal. Reconnect under the current identity. For <code>watchOffline</code>, <a href="../guides/browser-client.html#sign-out">open the new principal’s scope</a>.</td></tr>
   </tbody>
 </table>
 
@@ -86,10 +86,10 @@
 
 <h2 id="sql">SQL failures</h2>
 <table><thead><tr><th>Code</th><th>HTTP</th><th>Meaning</th></tr></thead><tbody>
-<tr><td><code>SQL_INVALID</code></td><td>422</td><td>Invalid syntax, logical binding, plan name, limit or unsupported access path. Parser errors include zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code> offsets.</td></tr>
-<tr><td><code>SQL_BUDGET</code></td><td>422</td><td>A configured candidate, byte or work ceiling was exhausted. Evaluator failures identify the dimension in <code>details.budget</code>. No partial result is returned.</td></tr>
+<tr><td><code>SQL_INVALID</code></td><td>422</td><td>Invalid syntax, logical binding, plan name, limit or unsupported access path. When present, the parser span gives zero-based UTF-8 <code>start_byte</code> and exclusive <code>end_byte</code> offsets.</td></tr>
+<tr><td><code>SQL_BUDGET</code></td><td>422</td><td>The statement exceeded its candidate, byte, work or write-target ceiling. Evaluator failures identify the dimension in <code>details.budget</code>. No partial result is returned.</td></tr>
 </tbody></table>
-<p>Parameter contract mismatches use <code>INVALID_ARGUMENT</code>; reading a collection outside an endpoint's scope uses <code>ACCESS_DENIED</code>. SQL failures are separate from the invocation's host-fuel exhaustion. See <a href="../guides/sql.html#budgets">SQL budgets and limits</a>.</p>
+<p>Invalid named plans fail deployment with <code>invalid_manifest</code>. At execution, parameter contract mismatches use <code>INVALID_ARGUMENT</code> and reads outside an endpoint's scope use <code>ACCESS_DENIED</code>. A recoverable write failure rolls back the statement. Exhausting invocation fuel aborts the mutation. See <a href="../guides/sql.html#budgets">SQL budgets and limits</a>.</p>
 <h2 id="retries">Retries and receipts</h2>
 
 <p>Recorded outcomes of a write, answered 422: <code>identity_conflict</code>, <code>epoch_retired</code>, <code>epoch_not_admitted</code>, <code>wrong_history</code>, <code>receipt_released</code>, <code>receipt_budget_exceeded</code>, <code>retry_session_unknown</code>, <code>retry_session_mismatch</code>, <code>retry_session_closed</code>, <code>retry_session_forbidden</code>, <code>retention_not_initialized</code>, <code>already_acknowledged</code>, <code>retry_ack_gap</code>, <code>retry_ack_budget</code>, <code>retention_epoch_moved</code>. See <a href="../concepts/retries.html#refusals">Retries and receipts</a>.</p>
@@ -116,6 +116,33 @@
     <tr><td><code>unavailable</code></td><td>503</td><td>The server is not configured for this (backups, a group it does not host).</td><td>—</td></tr>
   </tbody>
 </table>
+
+<h2 id="group-capture-errors">Multi-group capture</h2>
+
+<p>For the three <a href="http.html#group-capture">group capture routes</a>, a server started without <code>--multi-group-recovery</code> returns 404. When enabled, a missing or incorrect admin bearer token returns <code>403 forbidden</code>. The usual leader forwarding and quorum errors apply.</p>
+
+<table>
+  <thead><tr><th>HTTP and code</th><th>Operator action</th></tr></thead>
+  <tbody>
+    <tr><td>503 <code>unavailable</code></td><td>Check the message for a missing group backup driver or a voter or learner that could not attest to its recovery capability. Verify the store, keystore, KEK and recovery flag on the named member. If membership changed during capture, wait for the new configuration to settle and retry.</td></tr>
+    <tr><td>500 <code>recovery_capture</code></td><td>The backup driver reports the cause in <code>message</code>. For an archive request with an out-of-range index, observe the group again and check its UID, incarnation and applied index. For a missing segment, inspect recoverable intervals with <code>cargo flower recovery status</code> before choosing a target.</td></tr>
+  </tbody>
+</table>
+
+<p>For example, requesting an index beyond root's applied position returns HTTP 500 with this body.</p>
+<pre><code class="language-json">{
+  "ok": false,
+  "code": "recovery_capture",
+  "message": "refused: root: range outside the applied history",
+  "problem": {
+    "code": "recovery_capture",
+    "execution": "unknown",
+    "message": "refused: root: range outside the applied history",
+    "origin": "host",
+    "retryable": false,
+    "status": 500
+  }
+}</code></pre>
 
 <h2 id="crypto">Cryptography</h2>
 
@@ -151,7 +178,7 @@
     <tr><td>Transaction steps</td><td>at least one, one per database</td><td></td></tr>
     <tr><td>Trigger and cascade rounds</td><td>16</td><td></td></tr>
     <tr><td>Watch dependencies before a broad certificate</td><td>4,096</td><td></td></tr>
-    <tr><td>Watch subscriber queue / held arguments and credentials</td><td>32 events / 64 MiB per member</td><td></td></tr>
+    <tr><td>Watch subscriber queue / held arguments and credentials</td><td>31 queued values + 1 terminal slot / 64 MiB per member</td><td></td></tr>
     <tr><td>Queue: claims per call / lease / delay</td><td>100 / 1 h / 30 days</td><td></td></tr>
     <tr><td>Queue: attempts / names, scopes, groups</td><td>1–100 (default 5) / 1,024 bytes</td><td></td></tr>
     <tr><td>Timer IDs / attempts</td><td>1–128 bytes of text without control characters / 1–100 (default 3)</td><td></td></tr>

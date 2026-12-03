@@ -63,17 +63,17 @@ options to retry-identity discovery. Low-level APIs retain `RequestOptions`;
 `CommandOptions::try_from(legacy)` refuses query constraints rather than dropping
 them. The original request ID and revision precondition remain in the command.
 
-New snapshots use command format 2 and structural fingerprints of the argument,
+New snapshots use command format 3 and structural fingerprints of the argument,
 result and declared-error schemas. `module.restore(&op, bytes)` checks the entire
 current contract and decodes the stored arguments before allowing delivery.
+Typed requests serialize an integer from its actual binary value, even when the
+shortest binary64 spelling denotes a different decimal integer. Prepared
+commands and transactions retain that JSON in the snapshot. Persist the bytes
+from `serde_json::to_vec` and pass those bytes to `restore`. Parsing the
+snapshot through a generic floating-point JSON DOM can discard integer tokens.
 Result/error fingerprints are also checked by direct execution. Fingerprints
-detect wire-contract changes, not changes to business semantics. Pre-fingerprint
-snapshots are refused; migrate with the original contract or reconcile their
-business outcome, preserving the original identity. Never prepare replacement
-work automatically when recovering an old intent.
-`migrate_legacy(&original_op, bytes)` explicitly imports format-one snapshots
-without changing identity, arguments or precondition. The caller must provide
-the original result/error contract, which such a snapshot cannot prove itself.
+detect wire-contract changes, not changes to business semantics. Earlier
+snapshot versions are rejected when loading a command or typed transaction.
 
 ## Durable command outbox
 
@@ -87,6 +87,20 @@ lifecycle; changing its arguments or precondition under the same identity fails.
 and the remote outcome before returning. Results, including explicit null, and
 structured failure causes survive restarts. A successful remote result is kept
 even if client-side result decoding fails; it is never resent for that reason.
+The native file journal uses format 2 and checksums the exact record bytes,
+including signed zeros and large integer arguments.
+
+For an unversioned journal from the previous client, use
+`FileCommandStore::export_legacy(path)?`. The export verifies each historical
+checksum and returns every complete transition in append order. Group by
+`request_id` and take its last transition to inspect the latest `generation`
+and `status`. Each `record` contains the original JSON, including the argument
+bytes, receipts, failures and reconciliation evidence. A transition marked
+`numeric_argument_precision_unknown` contains numbers whose original precision
+the old encoder could lose. Reconcile against independent business evidence
+under the original ID. The export only reads the file and ignores a torn final
+line. Use a separate format-2 journal for new work.
+
 Use `resume(&module, &mutation, request_id)` with current credentials and the
 current contract after restarting. Credentials and delivery settings are not
 part of the persisted command.
@@ -109,7 +123,7 @@ instances or processes. This is a state subscription, not a complete event log.
 must preserve the immutable command, increment generations exactly, and commit
 durably before acknowledging writes. Custom backends can coordinate persistence
 with the application's own database transaction. The built-in file store uses
-OS file locks, canonical checksums and synced append-only records; it repairs
+OS file locks, checksums over the exact record bytes and synced append-only records; it repairs
 an incomplete final line and refuses complete-entry corruption. It replays the
 journal per operation and limits each entry to 16 MiB. Use a database-backed
 store for large histories. `MemoryCommandStore` is an ephemeral test backend.
@@ -133,7 +147,9 @@ server's unscoped receipt retention and are not history fences.
 `client.protocol(options).await?.require(&["read_tokens"])` checks optional peer
 capabilities. `RequestOptions::at_least(token)` requires a query to include the
 committed database state in the token. The server proves a fresh read and checks
-the token's history and counters; wrong history is an explicit refusal. Tokens
+the token's history and counters. It echoes the validated bound in the response's
+`x-flower-at-least` header. Clients require both that acknowledgment and a read
+token meeting the requested revision and same-group position. Tokens
 encode full-width counters as decimal strings and carry their database, group
 and history. Missing freshness metadata means unknown staleness.
 
@@ -183,13 +199,12 @@ whether an application error is declared.
 
 ## Watches and transactions
 
-Typed transaction snapshots use local format 2 with per-step argument, result
+Typed transaction snapshots use local format 3 with per-step argument, result
 and declared-error fingerprints. Build a current typed transaction template with
 the same participant operations, then call `template.restore(bytes)` to check
 scope, contracts and argument decoding while preserving the saved request ID.
-Execution also checks result/error contracts. Format-one snapshots require
-reconciliation or explicit migration with their original contract; never prepare
-a replacement identity to recover uncertain work. These local checks do not
+Execution also checks result/error contracts. Restoration refuses other local formats.
+Recover uncertain work under its original identity. These local checks do not
 change the server's transaction receipt-retention guarantees.
 
 Scoped `watch` and `subscribe` accept query descriptors. Subscriptions deliver

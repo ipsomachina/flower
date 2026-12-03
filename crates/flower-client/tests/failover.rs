@@ -286,7 +286,7 @@ fn writer(
         let mut count = 0u64;
         while !stop.load(Ordering::Relaxed) {
             let started_call = Instant::now();
-            let args = serde_json::json!({"key": format!("\"{name}-{count}\""), "title": "x"});
+            let args = serde_json::json!({"key": format!("{name}-{count}"), "title": "x"});
             if let Ok(written) = client
                 .mutate_value(
                     db,

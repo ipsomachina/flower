@@ -333,7 +333,7 @@ pub fn unknown_method(name: &str) -> CallFailure {
 /// held it and restores a slot's memory to its image when the store drops
 /// ([`EngineSettings`]). A zero response or any trap is fatal.
 /// Guests importing `crypto_call` fail instantiation without a crypto
-/// manager. The backend links the guest's `host_call` import under
+/// manager. The backend links the guest's `host_call_v2` import under
 /// whatever module the guest declares it — normally `flower`.
 ///
 /// Every call runs under [`Limits`]: instruction fuel, a wall-clock
@@ -1448,7 +1448,7 @@ pub mod wasm {
         }
     }
 
-    /// Link a module's optional `host_call` and `crypto_call` imports
+    /// Link a module's optional `host_call_v2` and `crypto_call` imports
     /// once, for every instance after. Returns whether it imports
     /// `crypto_call`.
     fn link(
@@ -1459,7 +1459,7 @@ pub mod wasm {
         let mut host_module = None;
         let mut crypto_module = None;
         for import in module.imports() {
-            if import.name() == "host_call" {
+            if import.name() == "host_call_v2" {
                 host_module = Some(import.module().to_string());
             }
             if import.name() == "crypto_call" {
@@ -1467,12 +1467,12 @@ pub mod wasm {
             }
         }
         // A guest that never calls the host (a crypto-only module, a
-        // pure function) has no `host_call` import: nothing to link.
+        // pure function) has no `host_call_v2` import: nothing to link.
         if let Some(host_module) = &host_module {
             linker
                 .func_wrap(
                     host_module,
-                    "host_call",
+                    "host_call_v2",
                     |mut caller: wasmtime::Caller<'_, State>, op: u32, in_ptr: u32, in_len: u32| {
                         host_trampoline(&mut caller, op, in_ptr, in_len)
                     },
@@ -1581,21 +1581,25 @@ pub mod wasm {
         ))
     }
 
-    /// Enforce the import rules: `host_call` and `crypto_call` at most
-    /// once each (the linker drops a `host_call` the guest never uses).
+    /// Enforce the import rules: `host_call_v2` and `crypto_call` at most
+    /// once each (the linker drops a `host_call_v2` the guest never uses).
     fn check_imports(module: &wasmtime::Module) -> Result<(), Failure> {
         let mut host_calls = 0;
         let mut crypto_calls = 0;
         for import in module.imports() {
-            if import.name() == "host_call" {
-                host_calls += 1;
-            }
-            if import.name() == "crypto_call" {
-                crypto_calls += 1;
+            match import.name() {
+                "host_call_v2" => host_calls += 1,
+                "crypto_call" => crypto_calls += 1,
+                name => {
+                    return Err(trap(&format!(
+                        "unsupported guest import `{}.{name}`",
+                        import.module()
+                    )));
+                }
             }
         }
         if host_calls > 1 {
-            return Err(trap("guest must import host_call at most once"));
+            return Err(trap("guest must import host_call_v2 at most once"));
         }
         if crypto_calls > 1 {
             return Err(trap("guest must import crypto_call at most once"));
@@ -1974,24 +1978,30 @@ pub mod wasm {
         #[test]
         fn a_guest_needs_no_host_call_import() {
             let engine = shared_engine().unwrap().engine.clone();
-            let module = |imports: usize| {
+            let module = |imports: usize, name: &str| {
                 let mut module = wasm_encoder::Module::new();
                 let mut types = wasm_encoder::TypeSection::new();
                 types.ty().function([], []);
                 module.section(&types);
                 let mut section = wasm_encoder::ImportSection::new();
                 for _ in 0..imports {
-                    section.import("flower", "host_call", wasm_encoder::EntityType::Function(0));
+                    section.import("flower", name, wasm_encoder::EntityType::Function(0));
                 }
                 if imports > 0 {
                     module.section(&section);
                 }
                 wasmtime::Module::new(&engine, module.finish()).unwrap()
             };
-            // A crypto-only or pure guest imports no `host_call`.
-            assert!(check_imports(&module(0)).is_ok());
-            assert!(check_imports(&module(1)).is_ok());
-            assert!(check_imports(&module(2)).is_err());
+            // A crypto-only or pure guest imports no `host_call_v2`.
+            assert!(check_imports(&module(0, "host_call_v2")).is_ok());
+            assert!(check_imports(&module(1, "host_call_v2")).is_ok());
+            assert!(check_imports(&module(2, "host_call_v2")).is_err());
+            let error = check_imports(&module(1, "host_call")).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("unsupported guest import `flower.host_call`")
+            );
         }
 
         #[test]

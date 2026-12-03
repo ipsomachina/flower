@@ -8,6 +8,7 @@ use fixtures::{arr, obj, s};
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
 use flower_engine::json::parse_value;
@@ -25,34 +26,37 @@ fn cargo() -> String {
 /// Build the guest crate for `wasm32` in an isolated target dir —
 /// the outer `cargo test` owns the workspace lock — and return the
 /// artifact bytes. Incremental across runs.
-fn guest_wasm() -> Vec<u8> {
-    let root: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let target = root.join("target").join("wasm-guest");
-    let status = Command::new(cargo())
-        .args([
-            "build",
-            "--offline",
-            "--quiet",
-            "--target",
-            "wasm32-unknown-unknown",
-            "-p",
-            "flower-guest-test",
-        ])
-        .current_dir(&root)
-        .env("CARGO_TARGET_DIR", &target)
-        .status()
-        .unwrap();
-    assert!(status.success(), "guest build failed");
-    let wasm = target
-        .join("wasm32-unknown-unknown")
-        .join("debug")
-        .join("flower_guest_test.wasm");
-    std::fs::read(&wasm).unwrap()
+fn guest_wasm() -> &'static [u8] {
+    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    WASM.get_or_init(|| {
+        let root: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let target = root.join("target").join("wasm-guest");
+        let status = Command::new(cargo())
+            .args([
+                "build",
+                "--offline",
+                "--quiet",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-p",
+                "flower-guest-test",
+            ])
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "guest build failed");
+        let wasm = target
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("flower_guest_test.wasm");
+        std::fs::read(wasm).unwrap()
+    })
 }
 
 fn manifest() -> Value {
@@ -139,13 +143,13 @@ fn real_guest_put_get_roundtrip() {
     let host = std::sync::Arc::new(flower_crypto::host::CryptoHost::new());
     let mut backend = WasmBackend::new().unwrap();
     backend.set_crypto(host);
-    backend.register("app", &wasm).unwrap();
+    backend.register("app", wasm).unwrap();
     engine
         .deploy(
             b"db",
             "app",
             [7u8; 32],
-            &wasm,
+            wasm,
             &manifest(),
             Box::new(backend),
         )
@@ -188,7 +192,7 @@ fn real_guest_put_get_roundtrip() {
     // The guest describes itself through flower_manifest.
     let mut backend = WasmBackend::new().unwrap();
     backend.set_crypto(std::sync::Arc::new(flower_crypto::host::CryptoHost::new()));
-    backend.register("app", &wasm).unwrap();
+    backend.register("app", wasm).unwrap();
     let described = backend.manifest("app").unwrap();
     let definitions = match &described {
         Value::Object(map) => match map.get("definitions") {
@@ -209,6 +213,7 @@ fn real_guest_put_get_roundtrip() {
     assert_eq!(
         definitions,
         vec![
+            "numeric_echo".to_string(),
             "get".to_string(),
             "put".to_string(),
             "sign_message".to_string(),
@@ -239,17 +244,10 @@ fn real_guest_aggregates_by_deltas_and_runs_tasks() {
     let mut engine = Engine::new(GroupStore::create(&path).unwrap());
     let mut backend = WasmBackend::new().unwrap();
     backend.set_crypto(std::sync::Arc::new(flower_crypto::host::CryptoHost::new()));
-    backend.register("app", &wasm).unwrap();
+    backend.register("app", wasm).unwrap();
     let described = backend.manifest("app").unwrap();
     engine
-        .deploy(
-            b"db",
-            "app",
-            [8u8; 32],
-            &wasm,
-            &described,
-            Box::new(backend),
-        )
+        .deploy(b"db", "app", [8u8; 32], wasm, &described, Box::new(backend))
         .unwrap();
     let put = |engine: &mut Engine, key: &str, title: &str| {
         engine
@@ -374,13 +372,13 @@ fn real_guest_signs_through_managed_keys() {
         .unwrap();
     let mut backend = WasmBackend::new().unwrap();
     backend.set_crypto(Arc::new(host));
-    backend.register("app", &wasm).unwrap();
+    backend.register("app", wasm).unwrap();
     engine
         .deploy(
             b"db",
             "app",
             [7u8; 32],
-            &wasm,
+            wasm,
             &manifest(),
             Box::new(backend),
         )
@@ -482,13 +480,13 @@ fn real_guest_enqueue_pollable() {
     let mut engine = Engine::new(store);
     let mut backend = WasmBackend::new().unwrap();
     backend.set_crypto(std::sync::Arc::new(flower_crypto::host::CryptoHost::new()));
-    backend.register("app", &wasm).unwrap();
+    backend.register("app", wasm).unwrap();
     engine
         .deploy(
             b"db",
             "app",
             [7u8; 32],
-            &wasm,
+            wasm,
             &manifest(),
             Box::new(backend),
         )
@@ -540,13 +538,13 @@ fn real_guest_timer_fires_into_queue() {
     let mut engine = Engine::new(store);
     let mut backend = WasmBackend::new().unwrap();
     backend.set_crypto(std::sync::Arc::new(flower_crypto::host::CryptoHost::new()));
-    backend.register("app", &wasm).unwrap();
+    backend.register("app", wasm).unwrap();
     engine
         .deploy(
             b"db",
             "app",
             [7u8; 32],
-            &wasm,
+            wasm,
             &manifest(),
             Box::new(backend),
         )

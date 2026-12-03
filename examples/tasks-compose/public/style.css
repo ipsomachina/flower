@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+body { margin: 0; }
+main { margin: 10vh auto; max-width: 34rem; padding: 1.5rem; }
+header, form div, li label { display: flex; align-items: center; gap: .75rem; }
+header { justify-content: space-between; }
+h1 { font-family: Georgia, serif; }
+form label { display: block; margin-bottom: .35rem; }
+input, button { font: inherit; }
+#title { flex: 1; min-width: 0; padding: .45rem; }
+button { padding: .45rem 1rem; }
+ul { padding: 0; list-style: none; }
+li { padding: .65rem 0; border-top: 1px solid GrayText; overflow-wrap: anywhere; }
+#connection, #empty { color: GrayText; }
+#error:empty { display: none; }

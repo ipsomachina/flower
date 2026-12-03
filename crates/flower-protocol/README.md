@@ -25,6 +25,24 @@ these cases through the shared DTO validators. They include explicit null versus
 missing request fields, typed request parameters, mutation ordering metadata, maximum-width counters, unknown
 versions, malformed histories and empty sync batches.
 
+The optional boolean `deltas` defaults to false. With `deltas: true`, the server may
+send `add`, `remove` and `replace` operations against the last delivered frame.
+The browser and native SDKs request `watch_envelope: 2` on each open, including
+snapshot-only retries. A supporting server acknowledges version 2 with
+`Content-Type: text/event-stream; flower-envelope=2`. Each version 2 snapshot
+carries `revision`, `id`, `history` and `value`. An uninitialized database has
+a null history. Terminal errors carry `ok: false`, `code`, `message` and the
+originating `problem`. Patches inherit history from their snapshot.
+
+Without the acknowledgement, a snapshot-only browser watch accepts older v1
+frames with optional ID and history and a terminal code/message refusal. Delta
+requests retain their strict frame checks, including on earlier delta peers.
+
+The native watch reader decodes application values from their original JSON
+tokens, including both signs of zero and the 309-digit rendering of the largest
+finite binary64 value. Frame IDs and revisions retain their full unsigned
+64-bit range. The node reports `value_format: 7` for the numeric key format.
+
 The same files are served from the documentation site's `assets/protocol/`:
 
 ```text

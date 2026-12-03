@@ -9,42 +9,54 @@
   -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{}}'</code></pre>
 
 <pre><code class="language-sse">event: snapshot
-data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
+data: {"revision":3,"id":1,"history":{"group":"root","incarnation":"1"},"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":4,"id":3,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
+data: {"revision":4,"id":3,"history":{"group":"root","incarnation":"1"},"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
+data: {"revision":5,"id":4,"history":{"group":"root","incarnation":"1"},"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
 
 <ul>
   <li>The first event is always a <code>snapshot</code> of the current value. Then each change to the result produces one event carrying the <code>revision</code> it was computed at, and an <code>id</code> naming the value.</li>
-  <li>With <code>"deltas":true</code> in the body, a change may arrive as a <code>patch</code>: an RFC 6902 JSON Patch (<code>add</code>, <code>remove</code>, <code>replace</code>) against the value whose <code>id</code> is <code>base</code> — always the last one delivered. Patches are sent only when smaller than the whole value:
+  <li>With <code>"deltas":true</code> in the body, a change may arrive as a <code>patch</code>: an RFC 6902 JSON Patch (<code>add</code>, <code>remove</code>, <code>replace</code>) against the value whose <code>id</code> is <code>base</code>, always the last one delivered on this connection. The server chooses a patch only if the complete SSE frame is smaller. For example, an update after frame 1 in a longer list could be:
 <pre><code class="language-sse">event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
+data: {"revision":4,"id":3,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
 
 event: patch
 data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code></pre></li>
   <li>A watch that cannot start answers like the query would, with an ordinary error response: 404 <code>UNKNOWN_METHOD</code> for a name the module does not expose over HTTP, 403 when the authorization hook refuses, 422 when the query itself fails, 400 for a body that is not a query's (<code>args</code> is required; send <code>{}</code>).</li>
-  <li>Once streaming, an <code>error</code> event (<code>{"code","message"}</code>, plus <code>details</code> when the query's own failure carries them) ends the stream. Reconnect, unless the code says you should not (<code>unauthorized</code>).</li>
+  <li>An <code>error</code> event ends the stream. Its JSON envelope contains <code>ok: false</code>, <code>code</code>, <code>message</code> and a structured <code>problem</code>. Application failures can supply <code>details</code>. The error includes the complete details when they fit in the response budget of 2 MiB over HTTP or a 16 MiB SSE block. Use the problem’s origin, HTTP status and retry advice when deciding whether to reconnect. An authorization refusal ends the subscription and invalidates its view.</li>
   <li>An idle stream gets a <code>: watching</code> comment every 15 seconds, to keep proxies from closing it.</li>
   <li>Credentials go in the body's <code>credentials</code> member, as for a query, or in an <code>Authorization: Bearer</code> header, which reaches the hook as <code>{"bearer": token}</code>. The module's authorization hook runs before the first snapshot.</li>
   <li>The request's deadline (<code>x-flower-timeout-ms</code>) bounds the first snapshot only, and a trusted gateway's <code>timestamp_ms</code> likewise: later refreshes run on the serving member's clock, without a deadline from the request, and are shared with other subscribers.</li>
 </ul>
 
-<p>From Rust, <code>flower-client</code> wraps all of this in typed, reconnecting subscriptions; see <a href="../guides/rust-client.html#watches">Calling Flower from Rust</a>.</p>
+<p>Rust callers can use a <a href="../guides/rust-client.html#watches">typed, reconnecting subscription</a>. In the browser, <code>watch</code> follows a query while the page is open. Use <code>watchOffline</code> to reopen its last confirmed result after losing the network. See <a href="../guides/browser-client.html">Personal views in the browser</a>.</p>
 
 <h2 id="when-a-watch-wakes">When a watch wakes</h2>
 
 <p>Each evaluation of the query produces a <strong>dependency certificate</strong>: the records it read (present or absent), the scan and index ranges it covered (so an insertion into an empty range counts), and the derived values it read, expanded transitively. A commit wakes a watch only if it touched something in that certificate, or changed the module's code. Unrelated writes cost one check against the change journal.</p>
 
-<p>A woken watch re-evaluates its query and publishes only if the result's bytes changed. Values never go back in revision; several commits in quick succession may be coalesced into one event. Time also wakes watches: at an instant the query declared with <code>changes_at</code>, or every 250 ms for a query that read <code>now()</code>. See <a href="time.html">Time</a>.</p>
+<p>A woken watch re-evaluates its query and publishes only if the result's bytes changed. Revisions are ordered within one identified history. After a reset, a new history can start at a lower revision. Several commits in quick succession may be coalesced into one event. Time also wakes watches: at an instant the query declared with <code>changes_at</code>, or every 250 ms for a query that read <code>now()</code>. See <a href="time.html">Time</a>.</p>
 
 <p>Watches on the same query, arguments and principal share one evaluation per member, however many clients subscribe. Access is never shared: every subscriber is authorized separately.</p>
 
+<h2 id="live-deltas">Live deltas</h2>
+
+<p>The browser SDK accepts <code>deltas: true</code> on <code>watch</code> and <code>watchOffline</code>. The default is full snapshots. Each opted-in request sends <code>"deltas":true</code>. The Rust and browser SDKs apply the same three operations and deliver complete typed values to the application. A server may send full snapshots for the entire connection.</p>
+
+<p>The JSON envelope carries unsigned 64-bit <code>id</code>, <code>base</code> and <code>revision</code> numbers. The ID names a result on this live subscription. The transport leaves the SSE <code>id:</code> field unset and starts each new request from an authorized snapshot. It ignores <code>Last-Event-ID</code>. Frame IDs may skip, and distinct results can share a database revision. A patch inherits the preceding snapshot's history. The server reads the result and its database incarnation from the same authorized view. A change of incarnation starts a new baseline with a full snapshot, even at the same value or a lower revision. A full snapshot replaces the baseline, including its history. Each reconnect starts with a fresh authorized snapshot, marked as a reset by the browser. The browser also marks a change of history as a reset.</p>
+
+<p>Object paths follow JSON Pointer, with <code>~0</code> for a tilde and <code>~1</code> for a slash. Array paths use positions in the result after preceding operations. Null, a missing member and a removed array element have distinct meanings. On a gap or invalid operation the browser discards the connection's baseline and requests a fresh snapshot. A malformed SSE block during a negotiated stream also starts recovery. The browser bounds a patch result to 16 MiB of compact UTF-8 JSON and 128 levels. Three gaps without an intervening valid patch switch that subscription to snapshots. Cached offline views remain complete views and cannot seed a connection. After a reconnect to a lagging member, the first update that catches up to the stored revision supersedes pending confirmations from the previous stream.</p>
+
+<p>After reauthorization the server evaluates and renders the whole query. Subscribers with equivalent authorized results can share one diff. Current limits are 4 MiB per rendered input, 16 MiB of nested-container scans, 100,000 child entries, 256 operations, 16 KiB per pointer, 64 KiB of emitted pointers and 64 KiB of serialized operations. Traversal also has a 1 MiB pointer budget and a depth limit. Exceeding a limit falls back to the full result.</p>
+
 <h2 id="reauthorization">Reauthorization</h2>
 
-<p>Every delivery is authorized at the revision it shows. Before publishing a refresh, the server re-runs each subscriber's authorization against the same view it evaluates the query on. It also rechecks when a commit touches what the decision read, at the decision's declared expiry, when a managed key the decision used changes, and at least every 30 seconds. A subscriber who is no longer allowed gets an <code>error</code> event with code <code>unauthorized</code>, and the stream ends; one whose principal changed gets <code>watch_scope_changed</code> and should reconnect.</p>
+<p>Every delivery is authorized at the revision it shows. Before publishing a refresh, the server re-runs each subscriber's authorization against the same view it evaluates the query on. It also rechecks when a commit touches what the decision read, at the decision's declared expiry, when a managed key the decision used changes, and at least every 30 seconds. A subscriber who is no longer allowed gets an <code>error</code> event with code <code>unauthorized</code>, and the stream ends; one whose principal changed gets <code>watch_scope_changed</code> and should reconnect with the current credentials. Reopen a personal offline view under the new principal’s local <a href="../guides/browser-client.html#sign-out">account scope</a>.</p>
+
+<p>A new subscriber takes its own authorized first snapshot. Joining a shared query preserves the existing subscribers’ dependency checks and clock deadlines. A subscriber joining during reevaluation can receive its own snapshot immediately. A subsequent round decides its access before delivering another change. Host failures during an authorization check keep their query error classification, so a temporary storage or execution failure does not erase a confirmed offline view as a permission denial would.</p>
 
 <h2 id="consistency-and-failover">Consistency and failover</h2>
 
@@ -57,8 +69,8 @@ data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code
 <h2 id="limits">Limits</h2>
 
 <ul>
-  <li>Each subscriber has a 32-event queue. A subscriber that falls that far behind is dropped and its stream closes without an error event; reconnect.</li>
-  <li>A query that reads more than 4,096 dependencies gets a broad certificate: any change to its database wakes it. Keep watched queries focused.</li>
+  <li>Each subscriber has a 32-slot queue with room for 31 pending values and one terminal error. If the next value would fill the reserved slot, the server closes the slow subscription. Reconnecting obtains a fresh snapshot.</li>
+  <li>A query that reads more than 4,096 dependencies gets a broad certificate: any change to its database wakes it. Clock and managed-key dependencies still wake the watch. If a derived dependency cannot be expanded within the limit, the watch also polls the clock and responds to managed-key changes.</li>
   <li>Each watch is an HTTP/2 stream. The Rust client opens another connection per 100 watches.</li>
   <li>A member holds at most 64 MiB of watches' arguments and credentials. Past that, a new watch is refused as an overload (503, retryable) until others end.</li>
 </ul>

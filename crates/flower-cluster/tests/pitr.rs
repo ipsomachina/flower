@@ -3,7 +3,7 @@
 
 mod fixtures;
 
-use fixtures::{arr, hc, json_schema, k, obj, s, str_schema};
+use fixtures::{arr, hc, json_schema, obj, s, str_schema};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -142,11 +142,11 @@ async fn wait_leader(node: &Node) -> u64 {
 }
 
 fn put_args(key: &str, title: &str) -> Value {
-    obj(vec![("key", s(&k(key))), ("title", s(title))])
+    obj(vec![("key", s(key)), ("title", s(title))])
 }
 
 fn get_args(key: &str) -> Value {
-    obj(vec![("key", s(&k(key)))])
+    obj(vec![("key", s(key))])
 }
 
 /// Open and initialize a single voting member with this suite's runtime.

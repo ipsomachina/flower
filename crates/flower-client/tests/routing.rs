@@ -202,11 +202,11 @@ impl Cluster {
 }
 
 fn key(name: &str) -> serde_json::Value {
-    serde_json::json!({"key": format!("\"{name}\"")})
+    serde_json::json!({"key": name})
 }
 
 fn row(name: &str, title: &str) -> serde_json::Value {
-    serde_json::json!({"key": format!("\"{name}\""), "title": title})
+    serde_json::json!({"key": name, "title": title})
 }
 
 /// Ask through `client` until a reply named the leader.

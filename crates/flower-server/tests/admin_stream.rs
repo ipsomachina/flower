@@ -193,12 +193,9 @@ impl Cluster {
 
 async fn put(node: &Node, key: &str) {
     let args = Value::Object(
-        [
-            ("key".to_string(), s(&format!("\"{key}\""))),
-            ("title".to_string(), s("t")),
-        ]
-        .into_iter()
-        .collect(),
+        [("key".to_string(), s(key)), ("title".to_string(), s("t"))]
+            .into_iter()
+            .collect(),
     );
     node.mutate(b"db", "app", "put", &args, &MutationOptions::default())
         .await

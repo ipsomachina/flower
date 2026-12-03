@@ -51,9 +51,18 @@ pub const STALENESS: &str = "x-flower-staleness-ms";
 pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The request headers a forwarded request carries.
-const REQUEST_HEADERS: [&str; 4] = ["authorization", "content-type", "accept", MAX_STALENESS];
+const REQUEST_HEADERS: [&str; 5] = [
+    "authorization",
+    "content-type",
+    "accept",
+    MAX_STALENESS,
+    flower_protocol::AT_LEAST_HEADER,
+];
 /// The response headers relayed from the leader.
-const RESPONSE_HEADERS: [&str; 7] = [
+const RESPONSE_HEADERS: [&str; 10] = [
+    flower_protocol::AT_LEAST_HEADER,
+    flower_protocol::TOKEN_HEADER,
+    flower_protocol::CONSISTENCY_HEADER,
     "content-type",
     "retry-after",
     STALENESS,

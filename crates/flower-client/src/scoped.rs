@@ -1,5 +1,5 @@
 //! Scoped typed handles and durable commands. Persist before execution; never re-key a retry.
-use crate::typed::{json_value, value_json};
+use crate::typed::{argument_json, json_value};
 use crate::{
     FlowerClient, FlowerError, MutationOptions, MutationResult, QueryResult, RemoteError,
     RetryIdentity,
@@ -47,30 +47,19 @@ impl DatabaseClient {
 
 /// Serialized intent, including its original retry identity and precondition.
 /// Request options and credentials are supplied on execution, not persisted.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
 pub struct PreparedCommand<T, E = flower_sdk::Failure> {
-    version: u32,
+    pub(crate) version: u32,
     pub(crate) database: String,
     pub(crate) module: String,
     pub(crate) method: String,
-    pub(crate) args: serde_json::Value,
+    pub(crate) args: Box<serde_json::value::RawValue>,
     pub(crate) request_id: String,
     pub(crate) expected_revision: Option<u64>,
     pub(crate) contract: crate::CommandContract,
     #[serde(skip)]
     types: PhantomData<fn() -> (T, E)>,
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyCommand {
-    version: u32,
-    database: String,
-    module: String,
-    method: String,
-    args: serde_json::Value,
-    request_id: String,
-    expected_revision: Option<u64>,
 }
 impl<T, E> PreparedCommand<T, E> {
     pub fn if_unchanged(self, token: &flower_protocol::ReadToken) -> Result<Self, FlowerError> {
@@ -205,38 +194,6 @@ impl ModuleClient {
         &self.module
     }
 
-    /// Explicitly migrate a format-one snapshot using its original contract.
-    /// The caller must supply that contract: an old snapshot cannot prove its
-    /// result/error schema. Identity, arguments and precondition are never changed.
-    pub fn migrate_legacy<A: FlowerType, T: FlowerType, E: BusinessError>(
-        &self,
-        original: &MutationOp<A, T, E>,
-        bytes: &[u8],
-    ) -> Result<PreparedCommand<T, E>, FlowerError> {
-        let legacy: LegacyCommand =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
-        if legacy.version != 1 {
-            return Err(FlowerError::Unsupported(
-                "only format-one snapshots can be explicitly migrated".into(),
-            ));
-        }
-        let command: PreparedCommand<T, E> = PreparedCommand {
-            version: crate::contract::COMMAND_VERSION,
-            database: legacy.database,
-            module: legacy.module,
-            method: legacy.method,
-            args: legacy.args,
-            request_id: legacy.request_id,
-            expected_revision: legacy.expected_revision,
-            contract: crate::CommandContract::of::<A, T, E>()?,
-            types: PhantomData,
-        };
-        self.restore(
-            original,
-            &serde_json::to_vec(&command).map_err(|e| FlowerError::Decode(e.to_string()))?,
-        )
-    }
-
     /// Restore against the current complete contract, retaining the original identity.
     pub fn restore<A: FlowerType, T: FlowerType, E: BusinessError>(
         &self,
@@ -251,9 +208,12 @@ impl ModuleClient {
             || command.method != op.name
             || command.contract != crate::CommandContract::of::<A, T, E>()?
         {
-            return Err(FlowerError::Unsupported("persisted command scope or argument contract changed; explicit migration is required".into()));
+            return Err(FlowerError::Unsupported(
+                "persisted command scope or argument contract changed".into(),
+            ));
         }
-        let args = json_value(&command.args)?;
+        let args = flower_protocol::json::parse_typed(command.args.get().as_bytes(), A::SCHEMA)
+            .map_err(FlowerError::Decode)?;
         A::SCHEMA.parse(&args).map_err(|e| {
             FlowerError::Decode(format!(
                 "stored arguments violate the contract at {}: {}",
@@ -309,7 +269,7 @@ impl ModuleClient {
                 "a live, initialized retry identity is required before preparing commands".into(),
             ));
         }
-        let args = value_json(&args.encode().map_err(|e| FlowerError::Decode(e.message))?)?;
+        let args = argument_json(args)?;
         let request_id = identity.request_id(uuid::Uuid::new_v4().as_bytes());
         let command = PreparedCommand {
             version: crate::contract::COMMAND_VERSION,
@@ -386,7 +346,7 @@ impl ModuleClient {
             };
             let result = self
                 .client
-                .mutate_value(
+                .mutate_with_args(
                     &command.database,
                     &command.module,
                     &command.method,

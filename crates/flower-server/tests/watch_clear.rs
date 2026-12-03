@@ -28,7 +28,7 @@ fn guest(
     args: &Value,
     host: &mut dyn HostCall,
 ) -> Result<Value, Failure> {
-    let key = s(r#""x""#);
+    let key = s("x");
     match (kind, name) {
         (CallKind::Query, "get") => hc(host, HostOp::Get, vec![s(""), s("vault"), key]),
         (CallKind::Mutation, "put") => {

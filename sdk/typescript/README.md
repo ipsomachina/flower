@@ -1,0 +1,309 @@
+# Flower browser client
+
+Use the public HTTP aliases and wire types from your deployed Rust module in a browser or another Fetch runtime. The ESM package has no runtime dependencies. The development package name is `@flower-local/browser`.
+
+## Install and generate a contract
+
+In a Flower checkout, run `npm ci && npm pack` in `sdk/typescript` to build the SDK archive. Install the Flower CLI with `cargo install --path crates/cargo-flower` from the repository root if needed. In your application, install the archive and generate the TypeScript contract from the manifest you deployed.
+
+```sh
+npm install /path/to/flower-local-browser-0.4.1.tgz
+cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
+```
+
+Import the ESM package through your bundler or browser import map. Use TypeScript 5.4 or newer with `strict` and `exactOptionalPropertyTypes`. This example uses the generated `goblin-pizza` contract and a `userToken(): string` function from the application's sign-in flow.
+
+```ts
+import { createClient } from "@flower-local/browser";
+import type { Queries, Mutations } from "./goblin-pizza.js";
+
+const app = createClient<Queries, Mutations>({
+  endpoint: location.origin, db: "sdk", module: "pizza",
+  credentials: () => ({ bearer: userToken() }),
+});
+const shop: [string, string] = ["garden", "store-0"];
+const current = await app.query("pizza.shop", shop);
+if (current.ok) console.log(current.value.tips);
+
+const tip = app.prepareMutation("pizza.tip", { shop, amount: 3 });
+const receipt = await tip.send();
+if (receipt.ok) console.log(receipt.value, receipt.revision, receipt.duplicate);
+```
+
+The provider synchronously returns the module's current JSON credentials. The SDK reads it when starting a call or watch and checks it again on watch reconnect and prepared mutation delivery. Omit the provider for public methods. Use an absolute HTTP(S) endpoint on the application's origin because Flower does not send CORS headers. A reverse proxy mounted at `https://example.test/flower` receives requests at `/flower/v1/…`. The endpoint accepts a base path and rejects user info, queries and fragments. Pass an optional `{ signal }` to cancel a query or mutation delivery.
+
+## Read after a write
+
+Pass the receipt’s read token to a query that must see that write. Flower checks the database history and the replica’s progress before serving the result. A new database can return a receipt without a token.
+
+```ts
+if (receipt.ok && receipt.readToken) {
+  const updated = await app.query("pizza.shop", shop, { atLeast: receipt.readToken });
+  if (updated.ok) console.log(updated.value.tips);
+}
+```
+
+The SDK checks the returned token before exposing a successful result. A missing or mismatched acknowledgment, an older revision, or a lower position in the same group produces an `invalid-response` error. A lagging replica can return HTTP 503. Retry with the same token to keep the bound. A restored database can return HTTP 409 with `wrong_history`. To accept the restored history, explicitly issue a new query without that token. When serving across origins, configure the proxy to allow `x-flower-at-least` on requests and expose both `x-flower-at-least` and `x-flower-read-token` on responses.
+
+Queries that use foreign-key joins and mutations that update or delete a bounded set of rows use the same generated aliases as other calls. Use `watch` or `watchOffline` on a watchable joined query to receive its complete result when a dependency changes. The Rust module declares the join, the write limit and the result type. Regenerate the contract when the deployed module’s API changes.
+
+## Watch a query
+
+```ts
+const subscription = app.watch("pizza.shop", shop, {
+  deltas: true, // Optional. Request compact updates on this connection.
+  onSnapshot({ value, reset }) {
+    console.log(reset ? "Current snapshot" : "Update", value.tips);
+  },
+  onError(error, reconnecting) {
+    console.log(error.message, reconnecting);
+  },
+});
+const latest = subscription.latest; // undefined until the first snapshot
+// When leaving this view:
+subscription.cancel();
+```
+
+The callback receives the complete typed query result. Watches default to full snapshots. Set `deltas: true` on `watch` or `watchOffline` to allow a smaller patch. The server may send a full snapshot on any update. Both representations preserve the snapshot’s numeric value, including signed zero. The SDK keeps the live base private so editing a callback value cannot change a subsequent result.
+
+The SDK applies each patch to the last frame ID it delivered on this connection. IDs and revisions are `bigint`. On each connection the SDK requests `watch_envelope: 2` and reads the server’s acknowledgement from the SSE content type. Older snapshot-only servers can omit the ID or history and send a terminal refusal containing just a code and message. Delta streams require complete frames. IDs may skip and two updates can share a revision. A missing base or invalid patch triggers `onError(error, true)` and a fresh authorized connection. After three such gaps without a successful patch, the subscription reopens in snapshot-only mode. An unexpected patch in that mode ends the subscription. Offline watches persist complete confirmed views and always wait for a fresh server snapshot before applying a patch.
+
+The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. If the server reports a leader transition as `forward` with `retryable: false`, reopen the subscription after election.
+
+An access refusal stops the subscription and clears its in-memory snapshot. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect clears watches from the old context and calls `onError` with `client_identity_changed` and `reconnecting: false`. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
+
+## Keep a personal view offline
+
+Opt in with `app.watchOffline` for each query the user should be able to reopen on this device. The sign-in flow supplies stable, nonempty local IDs for the account and, if applicable, the organization. Use opaque IDs that remain the same when transport credentials rotate. Here `panel` displays the leaderboard and `storageNotice` reports persistence problems.
+
+```ts
+const scope = { account: session.localAccountId, organization: session.localOrganizationId };
+const board = app.watchOffline("pizza.leaderboard", session.tenant, {
+  scope,
+  version: "leaderboard-v1",
+  onState(state) {
+    if (state.kind === "empty") {
+      panel.textContent = "No leaderboard available.";
+      return;
+    }
+    const names = state.snapshot.value.map((shop) => shop.name).join(", ") || "No shops";
+    const when = new Date(state.confirmedAt).toLocaleString();
+    panel.textContent = state.kind === "cached" ? `${names} · Last confirmed ${when}` : names;
+  },
+  onError(error) {
+    if (error.code === "client_offline_view_changed") {
+      panel.textContent = "Reopen the leaderboard for the current account.";
+    }
+  },
+  onStorageError() {
+    storageNotice.textContent = "This leaderboard may be unavailable on your next visit.";
+  },
+});
+
+async function leaveAccount() {
+  app.invalidateIdentity();
+  await app.invalidateOfflineScope(scope);
+}
+```
+
+### Display the result
+
+| `onState` / `board.latest` | What it means |
+| --- | --- |
+| `empty` | No usable result for this view. This includes a first visit and a view cleared after an access refusal. |
+| `cached` | A full result restored from this device or retained after the stream disconnected. Show its last confirmation time. |
+| `confirmed` | Flower returned a complete result for this subscription. Replace the displayed value, including any removed rows or fields. An empty array and a valid `null` are results. |
+
+Both populated states carry `snapshot` and `confirmedAt`. The timestamp is the device time when the SDK received the snapshot, in milliseconds since the Unix epoch. Restoring it preserves that timestamp and the exact `bigint` protocol counters. During a network outage the saved result reflects the permissions in force when Flower last returned it. Flower applies current permissions when it delivers the next result. A slow disk read cannot overwrite a fresh result.
+
+`board.latest` is `undefined` before the first state and after `board.cancel()`. The callback and `latest` share the same object. Treat the snapshot as read-only, including nested values. For example, copy an array before sorting it for display.
+
+### Identify the view
+
+The SDK keys each view by API origin and base path, database, module, account, optional organization, contract version, query alias and JSON arguments as sent. Mounts `/a` and `/a/` share a view. Mount `/b` on the same origin has its own. Object member order is immaterial. Array order and exact numeric tokens are significant.
+
+Choose arguments and result fields that your application can retain on the device. The SDK stores the arguments and full results. Transport credentials and headers stay outside the cache. When a token rotates for the same account, reopen with the same scope and version to reuse the saved result. Supply a nonempty `version` and change it when the result shape or its meaning changes. The SDK checks the stored snapshot envelope and relies on your application's version for the payload inside it. Use `watchOffline` to open a saved result. Ordinary `query` calls and mutations require a connection, even with previously used arguments.
+
+### Close the view or change accounts
+
+Call `board.cancel()` when leaving the component. This stops callbacks immediately and keeps the saved view for a future visit. While the page remains open, a snapshot already received can finish saving under its original account.
+
+On sign-out or an account or organization switch, run `leaveAccount()` above **before opening the next account's views**. `invalidateIdentity()` synchronously retires this client's active requests and subscriptions. `await app.invalidateOfflineScope(scope)` removes every saved query and version for that scope in this deployment, database and module. If deletion rejects, retry it before switching. IndexedDB deletes the records and revokes older writers in one transaction. Other tabs check the revocation before delivering a delayed snapshot or error. BroadcastChannel and storage events prompt idle tabs to clear their screens. A tab that misses those notifications rechecks on its next delivery or when it returns from the browser's back/forward cache.
+
+### Handle refusals and interrupted watches
+
+| Event | Watch behavior and application action |
+| --- | --- |
+| Network interruption | A displayed result becomes `cached`. Use `onError(error, reconnecting)` to show whether the transport will retry. |
+| HTTP 401 or 403, or an authorization refusal in the stream | The SDK clears the view and starts erasing its saved result. HTTP headers trigger this immediately. A delayed error body can be discarded if the original account can no longer be verified. |
+| Flower reports `watch_scope_changed` for a changed principal | The watch stops and invalidates the whole old scope. Open a new subscription for the signed-in principal. |
+| Credentials become unavailable on an active watch | The watch clears the screen and reports `client_credentials_unavailable` once. When credentials recover, the same account can reopen its saved view. |
+| Startup reports `client_offline_view_changed` | The SDK emitted `empty` and stopped because it could not rule out a concurrent invalidation. Verify the current identity and open a fresh watch. |
+
+The initial `watchOffline(...)` call throws synchronously if the credentials provider fails before a subscription exists.
+
+When Web Locks and Web Storage are available, the SDK can distinguish unrelated logouts using a history of 64 coordinated erasures. A gap in that history, a previously unseen erasure, or two tabs initializing a fresh browser profile can require a fresh watch.
+
+### Storage limits, outages and upgrades
+
+IndexedDB holds up to **64 complete results per application origin**. Saving a new result at capacity evicts the oldest other result by confirmation time. Up to **512 distinct view keys** can reserve space across scopes, including keys whose results were evicted. Invalidating an unused scope frees its slots.
+
+While a write is in flight, the SDK keeps the latest complete snapshot waiting to be saved. Within the same group and incarnation, even a reset must reach the last saved revision. A reset can establish a lower revision when the history changes. Ordinary frames from a different history cannot replace it. Two explicit resets from different histories have incomparable revisions, so the last committed reset supplies the saved baseline. Revisions from two streams without history identifiers are also incomparable.
+
+Use `onStorageError` to report a quota failure or inaccessible storage. A server-confirmed result can still be displayed if saving it fails. A new watch that cannot open IndexedDB or read the deletion journal skips the disk cache and starts online. If a previously accessible database goes away, a watch can continue showing live results while its Web Storage revocation stamp remains unchanged. If it has an earlier database generation but no usable stamp, it can wait to display further updates until the database can verify them. With both stores unavailable from startup, a watch relies on its in-memory identity and available cross-tab notifications. If no notification or storage change reaches it, it cannot observe another tab's logout.
+
+A failed server-triggered erase calls `onStorageError`. When Web Storage and Web Locks are available, the SDK can queue up to 64 pending deletions and retries matching ones before reopening a saved view. An explicit scope invalidation resolves only after the records have been deleted.
+
+Offline view format 5 keys each snapshot by its normalized deployment and the exact numeric arguments sent to Flower. A browser with an older view database reports an incompatible format and keeps that database intact. Use a fresh view database with this SDK. The action journal is separate.
+
+## Mutation outcomes and recovery
+
+For a conditional write, pass `{ expectedRevision: snapshot.revision }` to `mutate` or `prepareMutation` using the revision from a watch snapshot. A mutation receipt also carries a revision. The value is a `bigint` for the whole database. An intervening write can cause Flower to return `stale_revision`. Refresh the data before deciding whether to submit a new intent. A prepared mutation retains the original revision on every send.
+
+For a single delivery, `await app.mutate("pizza.tip", { shop, amount: 3 })` includes the generated `idempotencyKey` in its result. To retain the intent before making a request, call `prepareMutation` as above. Pass `{ idempotencyKey: savedKey }` to use your own key. Each send rechecks the credential context before sending the captured arguments, credentials and key. If reading a request option triggers an account switch, the SDK stops the old call before dispatch. A mutation keeps its idempotency key. Call `app.invalidateIdentity()` at sign-out or account switch. This releases saved mutation payloads, cancels pending requests and discards late responses from the previous identity. A write interrupted after dispatch returns its key with `execution: "unknown"`. Reconcile that write under its original account. Retrying an old handle then returns `client_identity_changed` with `execution: "not_started"` without sending it. If credentials rotate for the same account, prepare the original arguments with the original key after confirming that identity. Each delivery through a prepared handle is explicit.
+
+After an interrupted write, `!receipt.ok && receipt.error.execution === "unknown"` means the application can show **Confirmation pending**. Certainty describes each attempt. A later authorization refusal or an abort before dispatch leaves the first outcome pending until a receipt or reconciliation establishes what happened. Retain the prepared intent. Within the database's retry window, call `await tip.send()` to retrieve its recorded outcome. Use the optional durable queue below for automatic recovery across reloads. A prepared handle lives in memory and belongs to its original credential context. Flower can replay the outcome, including a recorded business failure, with `duplicate: true`.
+
+A plain key identifies one intent. The server accepts different content under that key and returns the first receipt. The default `cargo flower serve` window is 24 hours (collection normally occurs within 24–27 hours). Operators can change retention. After collection, resending a plain key can execute a second write. Reconcile with application state when the window is over. See [Flower's receipt semantics](https://github.com/ipsomachina/flower/blob/main/web/docs/concepts/retries.html).
+
+## Record a mutation offline
+
+Import the optional action queue in the part of the application that handles offline writes. Use the generated mutation contract from the deployed manifest. Creating a queue activates its journal, scheduler, retention requests and inter-tab notifications. Importing the ordinary client or using its existing methods leaves these facilities inactive.
+
+```ts
+import { createActionQueue, type ActionSession } from "@flower-local/browser/actions";
+import type { Mutations } from "./routes.js";
+
+// The sign-in flow owns both the provider and the signal for this login.
+declare const readSession: () => ActionSession | undefined;
+declare const login: AbortController;
+declare const parcel: string;
+const queue = createActionQueue<Mutations>({
+  endpoint: new URL("/flower/", location.origin), db: "sdk", module: "routes",
+  contract: "routes-delivery-v1", session: readSession, signal: login.signal,
+});
+
+const intent = crypto.randomUUID(); // One ID per user gesture.
+const saved = await queue.enqueue("mark_delivered", { parcel, intent }, {
+  intentId: intent, orderKey: parcel,
+});
+// Show the pending state only after the IndexedDB write commits.
+const stop = queue.observe("mark_delivered", saved.id, (row) => {
+  if (row?.receipt?.state === "confirmed") showDelivery(row.receipt.value);
+  if (row?.receipt?.state === "rejected") {
+    const refusal = row.receipt.refusal.declared("PARCEL_REASSIGNED");
+    showReason(refusal?.message ?? row.receipt.refusal.code);
+  }
+  if (row?.status === "verify" || row?.status === "blocked") showReason(row.reason);
+  if (row && ["queued", "sending", "retry", "auth"].includes(row.status)) {
+    showPending("En attente de confirmation");
+  }
+});
+```
+
+Here `showDelivery`, `showReason` and `showPending` are application UI callbacks. `observe` starts with the current durable state, including after reload. Call `stop()` when the screen closes. `get(alias, id)` retrieves one action in the active scope. `page({limit, after})` and `observePage({limit, after}, callback)` traverse actions in local insertion order. Pass a page’s `next` as `after`. The default limit is 32 and the maximum is 100. Use `observeHead(orderKey, callback)` to show the earliest unfinished action next to its parcel even when the history screen displays another page. Each action in a page or single-action snapshot carries a generation, a machine-readable reason, the attempted delivery count and any next scheduled time (Unix milliseconds).
+
+Each gesture gets a random local `id`. An optional application `intentId` allows two callers recording the same gesture to recover the existing action. Keep the argument content, alias, contract, order key and precondition stable. Reordered object members can recover the same action and its original wire bytes. Incompatible reuse rejects. Explicit `null` travels as JSON null. An optional `expectedRevision: bigint` pins a u64 precondition. Getters and `toJSON` run when the user records the action. Later edits to the argument object cannot change delivery.
+
+### A delivery decision
+
+| Status | Meaning and UI action |
+| --- | --- |
+| `queued` | Saved locally, never sent. `awaiting-retry-identity` is possible on first use offline. Show the pending intention. |
+| `sending` | An ongoing or interrupted dispatch has a durable key and lease. Its effect is already uncertain. |
+| `auth` / `retry` | Wait for the session or the next eligible attempt. The `certainty` field preserves any uncertainty from an earlier attempt. |
+| `confirmed` / `rejected` | A recorded decision. Read the typed receipt. `proof` identifies an explicit business reconciliation. |
+| `verify` | “À vérifier”. Automatic delivery has stopped. Consult an authorized business record for this exact gesture. |
+| `blocked` | Inspect `reason` and `certainty`. A changed contract, invalid envelope or exhausted retry budget needs attention. |
+| `cancelled` / `retired` | The user closed a never-sent gesture, or explicitly retired a blocked action whose nonexecution was established. |
+
+`certainty` distinguishes `never-sent`, `not-executed`, `unknown` and `decided`. A transport failure can leave `retry` with `unknown` certainty. A later receipt can resolve it. A later “not started” or access refusal leaves a prior possible execution outstanding. A log position on an admission refusal does not establish a business outcome. A zero-position response can establish an outcome only when Flower identifies a replayed receipt. A committed receipt includes the server's available revision, position, per-group positions, per-database revisions, read token and duplicate flag, including for a business rejection. Counter fields retain their full u64 precision as `bigint`. Optional per-alias `decoders` validate successful application payloads when presented. A decoder exception leaves the durable confirmation and metadata available with reason `application_decode_failed`. Restore a compatible decoder to read the result.
+
+The queue obtains the current database retry identity from `GET /v1/retry?db=…`. A fresh, offline-only installation can save a gesture before discovering an initialized identity with a nonzero incarnation. Before each dispatch the worker atomically claims a generation and records its possible execution and `f1` key. The key binds the history, epoch and SHA-256 digest of the local intention. Flower checks the command contents and principal when it receives that key. The queue retains the same key, arguments and precondition across timeouts, browser restarts and token rotation.
+
+After a lost response, identical redelivery can retrieve the receipt. Flower can accept a predecessor incarnation after a partition move. A restored history or retired epoch can refuse the old key. `GET /v1/retry` reports retention policy and identity. The mutation response establishes whether its receipt can still be recovered. Changing the device clock can change when a local deadline wakes the worker. Flower checks the original key against the current history and retention floor on every submission. Revoked access, a key collision or an unavailable receipt after an uncertain dispatch require verification. Application proof may also be unavailable. Leave the action visible in that case.
+
+When redelivery recovers a scoped business refusal, Flower returns its original revision and position with `duplicate: true`. If Flower reports `outcome_unavailable`, the queue enters `verify`. Resolve it with authorized business evidence. New f1 receipts are bound to the authenticated subject and tenant across credential rotation. Upgrade all serving members before relying on this protection. A stored f1 receipt from an older node contains no owner proof. The upgraded node returns `outcome_unavailable` for matching legacy content. Keep the original key and reconcile with authorized business evidence.
+
+A guest can also return an error code that Flower uses for routing or admission. A current node identifies a durably recorded refusal with `receipt_recorded: true` and its commit coordinates. The queue can then display the business refusal and its details on the first response as well as on replay. Without this evidence or a matching duplicate receipt, reserved codes retain their conservative recovery semantics.
+
+```ts
+const checked = await app.query("delivery_proof", { intent });
+const pending = await queue.get("mark_delivered", saved.id);
+const history = checked.ok && checked.readToken
+  ? BigInt(checked.readToken.incarnation).toString(16).padStart(16, "0")
+  : undefined;
+if (checked.ok && checked.value?.parcel === parcel && checked.value.intent === intent &&
+    pending?.intentId === intent && pending.certainty === "unknown" &&
+    history && pending.requestId?.startsWith(`f1:${history}:`)) {
+  await queue.reconcile("mark_delivered", saved.id, {
+    actionId: saved.id, state: "confirmed", value: checked.value,
+    source: `routes.delivery_proof/${intent}`,
+  });
+}
+```
+
+In this snippet `app` is a routes client using the same login. Flower authenticates the query. The application checks the parcel and intention, then matches the proof query’s read token to the database incarnation in the action’s durable key. This prevents a different history served at the same URL from supplying evidence for this gesture. Reconciliation writes the outcome locally. A rejected outcome takes `{ actionId, state: "rejected", refusal, source }`. A new gesture after a user's decision receives a fresh action and business intention ID. For example, after a first dispatch under an obsolete history returns `wrong_history` with `not-executed` certainty, let the user dismiss it with `retire(alias, id)`. Retirement releases its order key. If the user still wants delivery under the new history, enqueue a new intention. An earlier possible execution instead requires evidence.
+
+### Scheduling, sessions and storage
+
+Give dependent actions the same `orderKey`, for example the parcel ID. Calls to the same queue with that order key retain their invocation order, including when an argument getter enqueues another gesture. Across tabs, the journal’s committed insertion order establishes the sequence. The earliest unfinished action holds it until resolved. A blocked or uncertain parcel can coexist with deliveries for other parcels. Each worker considers up to 16 eligible actions per batch and submits sequentially. A scope shares four active dispatch leases across its tabs. A stalled lease can expire after eight seconds. Another tab can send the identical request while an old reply is in flight. IndexedDB generation checks fence late owners. Flower's scoped receipt protects the business effect.
+
+A queue resumes on creation, network and foreground events and periodic polling while open. A closed browser resumes when the application reopens and identifies the account. `resume()` asks the worker to process eligible records. `pause()` stops this queue instance until an explicit `resume()`, including across credential renewals. Other open tabs can own work. Use `waiting()` or `observeWaiting(callback)` to inspect a wait shared by the scope, for example `retry_identity_uninitialized`, `authorization_wait` or `retry_after`. The gate reports its `nextAt` and consecutive `failures`. When a longer local authorization wait overlaps a shorter server deadline, `retryAfterUntil` records the server deadline. Credential renewal can release the local wait once the server deadline passes. An absent gate leaves individual action deadlines in force. Retry deadlines, backoff with jitter and server wait hints survive reload. Five consecutive unsuccessful mutation submissions exhaust the budget. A local credential failure before fetch preserves the previous certainty and attempt count. An HTTP Retry-After survives a truncated response body and credential renewal. A late authorization refusal for a retired token leaves the renewed login eligible once any server deadline passes. A lower epoch or retention floor for the same known history produces a visible `retry_identity_regressed` wait. After investigating `attempt_budget_exhausted`, call `retry(alias, id)` to allow another bounded set with the original key.
+
+Return account ID, organization ID and fresh JSON credentials from one synchronous `session()` snapshot. Use stable opaque local IDs. A locally identified user can enqueue while credentials are unavailable. Provide credentials when authorized and call `credentialsChanged()` after renewal. Broadcast sign-in state changes through your application's normal session mechanism to every tab. Abort the old login's signal or call `queue.lock()` synchronously at logout, organization change or deployment switch, then clear the screen. Create a fresh queue for the next login. An old instance stays locked. The same account can reopen its journal. The scope includes the normalized API origin and proxy path, database and module.
+
+Transport credentials belong only in the provider. Keep tokens out of scope IDs, arguments, intent labels, proof strings and business results, all of which may be retained. IndexedDB is shared by scripts with access to the browser profile and application origin. The SDK's scope checks isolate application sessions through its API. Inter-tab notifications carry an invalidation signal; recipients read state from their own scope.
+
+IndexedDB schema version 3 builds independent references for the action list, intention IDs and ordered lanes. The upgrade reads earlier records in place and preserves their request keys and certainty. A stored decision whose receipt fails validation appears as a blocked, unreadable record. Older workers close their connection on upgrade. The journal allows 4,096 entries and 32 MiB of encoded action data per scope. Each admitted entry reserves an additional 1 KiB within that budget for subsequent claim and status metadata. The browser may enforce a smaller origin quota. `forget(alias, id)` frees a terminal record and its application intent ID. `cancel(alias, id)` accepts a gesture known never to have been dispatched. Pending and uncertain actions require an explicit user decision to remove. A full `purge()` pauses the instance and erases its scope, including uncertain actions. Recording operations already bound to the erased scope generation reject if their digest finishes later. Obtain the user's decision while the original session still owns the queue. An issued request may still commit. Losing its key can also lose the ability to recover a receipt. Keep the queue locked on ordinary logout. Separately call `app.invalidateIdentity()` and await `app.invalidateOfflineScope(oldScope)` to clear personal views.
+
+Handle a rejected `enqueue` before displaying local confirmation. Failed reads and background writes surface through the returned promises or `onError("action_storage_unavailable")`. A transaction which fails to save a server receipt leaves the earlier claim recoverable. Observers see terminal outcomes after successful storage. A committed IndexedDB transaction survives the normal close/reopen cycle. Site-data clearing, browser eviction, private-profile deletion or device loss can remove the journal. Deploy the application on HTTPS or loopback with IndexedDB and Web Crypto.
+
+Supply a new `contract` version whenever wire shape **or meaning** changes. A different contract blocks reuse of existing arguments. Unknown or invalid journal formats are exposed for inspection under an opaque ID. Keep a deployment compatible with its original contract while its commands remain outstanding. Once a record is blocked for a changed contract, restoring the old version string alone cannot re-arm it. Inspect the old version under its own contract, cancel a never-sent action or reconcile an unknown effect before replacing it. Restore the matching decoders to read decided outcomes. A migration must preserve content, scope, possible execution and key. Changing any of these requires an explicit new gesture.
+
+### Run the “Marquer livré” screen
+
+The package includes the compiled UI for the `routes` example module. Pass its address and the same login provider used for the queue.
+
+```ts
+import { mountDeliveryScreen } from "@flower-local/browser/examples/mark-delivered";
+
+const screen = mountDeliveryScreen(document.getElementById("routes")!, {
+  endpoint: new URL("/flower/", location.origin), db: "sdk", module: "routes",
+  session: readSession, signal: login.signal,
+});
+```
+
+The route comes from `watchOffline("my_route", …)`. The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks the principal and current assignment inside the mutation. A delivery refused with `PARCEL_REASSIGNED` displays “Refusé · colis réaffecté”, including after reconciliation. Call `screen.credentialsChanged()` on renewal and await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
+
+If the browser cannot erase the cached route, `screen.logout()` rejects. The screen is already blank and its queue is locked. Retry `screen.logout()` after storage recovers, while the original login is still active. A successful retry completes the physical erase.
+
+For a cold start offline the application shell must also be available. The integration harness installs a service worker while online and caches the shell and installed ESM modules. API traffic, credentials and the connectivity probe use the network. The browser tests reopen the same Chromium profile with network access disabled, recover the queued gesture and then reconnect. The harness's drop-after-commit proxy and dispatcher's independent effect counter distinguish a missing reply from a missing write. Run `npm run test:integration` with the prerequisites below to reproduce these cases.
+
+## Contracts and diagnostics
+
+The SDK checks the protocol envelope. Flower checks method arguments on the server. The client trusts the deployed module to produce the result and declared error shapes in its manifest. Generated TypeScript types provide editor completion and compile-time checks. Keep the generated contract aligned with the deployment. Pass JSON values for arguments and credentials. Convert containers such as JavaScript maps and sets to the shape your module expects before calling the SDK. Omit optional fields or send explicit `null` where allowed. A successful response must contain `value`, even when its value is `null`.
+
+A failed call returns `error.kind` (`authorization`, `business`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. Direct calls trust method-specific payloads. The optional action queue also supports application-supplied result decoders.
+
+Numeric protocol counters (including revision and position) are `bigint`. Decimal strings in read tokens and application wire types stay strings. The decoder reads numeric protocol counters from the original JSON text and preserves the full u64 range. Application values use ordinary JSON number semantics. Rust `DecimalI64` and `DecimalU64` arguments and results are decimal strings in the generated TypeScript contract. Convert a JavaScript `bigint` with `.toString()` to send the full range. An argument supplied as a JavaScript `number` carries its existing binary64 value, including the sign of zero. The SDK writes an integral number outside the safe interval using the exact integer held by that binary64. For example, `Number(1000000000000000128n)` travels as `1000000000000000128`. An explicit raw JSON number keeps its supplied token. For integer arguments Flower checks the exact JSON number it receives.
+
+## Development
+
+The SDK development checks run on Node.js 24 in CI.
+
+Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and imports the ESM client.
+
+For `npm run test:integration`, install the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `FLOWER_TEST_ARCHIVE` to an existing SDK tarball to test those exact bytes. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and starts temporary local nodes. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+
+Run `bash integration/run.sh --sql` from `sdk/typescript` to exercise the two SQL examples on their own. The harness compiles a consumer against the generated contracts for `sql-queries` and `doc-snippets`, then runs it in Chrome against the installed package. The browser observes row and field visibility through INNER and LEFT JOIN, checks affected-row counts and a replayed DELETE receipt, and reconnects a live watch after switching the same URL to a database with a different history. This scenario also runs in `npm run test:integration`.
+
+### Desktop and mobile browser checks
+
+`npm run test:browsers` runs the reassignment, lost response and expired receipt scenarios against the installed package and a live Flower node. Choose drivers with `FLOWER_MATRIX_TARGETS`, a comma-separated list. For desktop and emulated mobile coverage of online calls and watches, pass the same portable targets to `npm run test:integration`. Install the pinned Firefox and WebKit builds with `npx playwright-core install firefox webkit`. For example, on macOS with Safari WebDriver and an Xcode iPhone simulator available:
+
+```sh
+FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,firefox-android-emulated npm run test:browsers
+```
+
+The portable targets are `chrome`, `firefox`, `webkit`, `chrome-android-emulated`, `firefox-android-emulated` and `webkit-ios-emulated`. The emulated profiles exercise phone dimensions and touch input on desktop engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.

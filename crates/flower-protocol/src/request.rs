@@ -12,11 +12,11 @@ pub struct CallPrincipal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct QueryRequest {
+pub struct QueryRequest<A = Value> {
     pub db: String,
     pub module: String,
     pub name: String,
-    pub args: Value,
+    pub args: A,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<CallPrincipal>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,6 +31,16 @@ impl QueryRequest {
         name: impl Into<String>,
         args: Value,
     ) -> Self {
+        Self::with_args(db, module, name, args)
+    }
+}
+impl<A> QueryRequest<A> {
+    pub fn with_args(
+        db: impl Into<String>,
+        module: impl Into<String>,
+        name: impl Into<String>,
+        args: A,
+    ) -> Self {
         Self {
             db: db.into(),
             module: module.into(),
@@ -43,30 +53,34 @@ impl QueryRequest {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MutationRequest {
+pub struct MutationRequest<A = Value> {
     #[serde(flatten)]
-    pub call: QueryRequest,
+    pub call: QueryRequest<A>,
     pub idempotency_key: Option<String>,
     pub expected_revision: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WatchRequest {
+pub struct WatchRequest<A = Value> {
     #[serde(flatten)]
-    pub call: QueryRequest,
+    pub call: QueryRequest<A>,
+    /// Accept patches against the last delivered frame on this connection.
     #[serde(default)]
     pub deltas: bool,
+    /// Optional SSE envelope version the caller understands, independent of patches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_envelope: Option<u8>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransactionStep {
+pub struct TransactionStep<A = Value> {
     pub db: String,
     pub module: String,
     pub method: String,
     #[serde(default)]
-    pub args: Value,
+    pub args: A,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransactionRequest {
-    pub steps: Vec<TransactionStep>,
+pub struct TransactionRequest<Steps = Vec<TransactionStep>> {
+    pub steps: Steps,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<CallPrincipal>,
     #[serde(skip_serializing_if = "Option::is_none")]

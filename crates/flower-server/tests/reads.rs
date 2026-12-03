@@ -168,10 +168,6 @@ impl Cluster {
     }
 }
 
-fn key(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 async fn post(
     http: &reqwest::Client,
     url: String,
@@ -212,7 +208,7 @@ async fn put(http: &reqwest::Client, base: &str, name: &str, title: &str) -> ser
         format!("{base}/v1/mutate"),
         serde_json::json!({
             "db": "db", "module": "app", "name": "put",
-            "args": {"key": key(name), "title": title},
+            "args": {"key": name, "title": title},
             "idempotency_key": format!("{name}-{title}"),
         }),
         &[],
@@ -232,7 +228,7 @@ async fn query(
     post(
         http,
         format!("{base}/v1/query"),
-        serde_json::json!({"db": "db", "module": "app", "name": name, "args": {"key": key(row)}}),
+        serde_json::json!({"db": "db", "module": "app", "name": name, "args": {"key": row}}),
         headers,
     )
     .await
@@ -355,7 +351,7 @@ async fn forwarded_requests_keep_the_callers_credential() {
         format!("{follower}/v1/mutate"),
         serde_json::json!({
             "db": "db", "module": "app", "name": "put",
-            "args": {"key": key("a"), "title": "first"},
+            "args": {"key": "a", "title": "first"},
         }),
         &[("x-flower-forwarded-by", "9")],
     )
@@ -429,7 +425,7 @@ async fn watches_on_followers_stream_fresh_snapshots() {
     let follower = &cluster.bases[cluster.follower().await];
     deploy(&http, leader, Some("secret")).await;
     put(&http, leader, "a", "first").await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let mut response = http
         .post(format!("{follower}/v1/watch"))
         .json(&serde_json::json!({"db": "db", "module": "app", "name": "get", "args": args}))
@@ -455,7 +451,7 @@ async fn bounded_watches_end_on_a_follower_cut_off_past_their_bound() {
     deploy(&http, &cluster.bases[leader], Some("secret")).await;
     put(&http, &cluster.bases[leader], "a", "first").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "\"a\""}"#).unwrap();
+    let args: serde_json::Value = serde_json::from_slice(br#"{"key": "a"}"#).unwrap();
     let watch = |name: &str| {
         http.post(format!("{}/v1/watch", cluster.bases[follower]))
             .json(&serde_json::json!({"db": "db", "module": "app", "name": name, "args": args}))

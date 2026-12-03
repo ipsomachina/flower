@@ -101,7 +101,7 @@ fn spins() -> Vec<u8> {
     vec![0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00]
 }
 
-/// A raw guest: imports `flower.host_call`, exports the ABI. Bodies
+/// A raw guest: imports `flower.host_call_v2`, exports the ABI. Bodies
 /// are instruction bytes without the trailing `end`.
 struct Raw {
     memory: bool,
@@ -132,10 +132,10 @@ impl Raw {
         types.extend([0x60, 1, I32, 1, I32]);
         types.extend([0x60, 0, 1, I64]);
         section(1, types, &mut out);
-        // Import function 0: flower.host_call.
+        // Import function 0: flower.host_call_v2.
         let mut imports = vec![1];
         name("flower", &mut imports);
-        name("host_call", &mut imports);
+        name("host_call_v2", &mut imports);
         imports.extend([0x00, 0]);
         section(2, imports, &mut out);
         // Functions 1 alloc, 2 invoke, 3 manifest, 4 init.

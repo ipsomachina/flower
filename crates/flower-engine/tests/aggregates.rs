@@ -86,9 +86,9 @@ fn app(
 ) -> Result<Value, Failure> {
     match (kind, name) {
         (CallKind::Mutation, "put") => {
-            let key = format!("\"{}\"", member(args, "id").as_str().unwrap_or_default());
+            let key = member(args, "id").clone();
             let row = obj(vec![("shop", member(args, "shop").clone())]);
-            call(host, HostOp::Set, vec![s(""), s("orders"), s(&key), row])
+            call(host, HostOp::Set, vec![s(""), s("orders"), key, row])
         }
         (CallKind::Query, "read") => call(
             host,
@@ -109,13 +109,8 @@ fn app(
                 Value::Array(group) => group[0].clone(),
                 _ => return Err(fail("TYPE_MISMATCH", "count takes a group")),
             };
-            let prefix = format!("\"{}\"", shop.as_str().unwrap_or_default());
             let bounds = obj(vec![
-                ("prefix", Value::Array(vec![s(&prefix)])),
-                ("gt", Value::Null),
-                ("gte", Value::Null),
-                ("lt", Value::Null),
-                ("lte", Value::Null),
+                ("prefix", Value::Array(vec![shop])),
                 ("limit", Value::Number(1000.0)),
                 ("after", Value::Null),
                 ("reverse", Value::Bool(false)),

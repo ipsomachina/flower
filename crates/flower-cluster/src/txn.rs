@@ -32,6 +32,11 @@
 //! what no coordinator can commit (it has no record, or no longer
 //! exists). Participants never commit on their own.
 
+mod history;
+pub(crate) mod retirement;
+pub use history::previous_owners;
+pub use retirement::{Retirement, RetirementPhase};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
@@ -68,6 +73,25 @@ pub const KEEP_TOMBSTONES: Duration = Duration::from_secs(60 * 60);
 /// Most history rows one collection deletes.
 const COLLECT_PAGE: usize = 1024;
 
+/// Local root control key of a restored two-phase receipt, independent of
+/// subsequent partition placement and the transaction's current route.
+pub fn restored_receipt_key(db: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut hash = flower_crypto::hash::Hasher::default();
+    hash.update(&(db.len() as u64).to_be_bytes());
+    hash.update(db);
+    hash.update(key);
+    let mut address = flower_engine::txn::RESTORED_RECEIPTS.to_vec();
+    address.extend_from_slice(&hash.finish());
+    address
+}
+
+/// A completed coordinator receipt remains available for the source window.
+pub fn restored_until(r: &CoordinatorRecord) -> u64 {
+    r.completed_ms
+        .unwrap_or(0)
+        .saturating_add(KEEP_RECORDS.as_millis() as u64)
+}
+
 /// One step on the wire to a participant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepWire {
@@ -79,19 +103,46 @@ pub struct StepWire {
     pub module: String,
     /// Its mutation (or HTTP alias).
     pub method: String,
-    /// Its arguments, canonical JSON text.
+    /// Canonical typed arguments or original JSON when integer precision is pending.
     pub args: String,
+    /// Recheck original number tokens against this participant's executing schema.
+    pub check_integer_input: bool,
 }
 
 impl StepWire {
-    /// The engine's step.
-    pub fn step(&self) -> Result<MultiStep, NodeError> {
+    fn from_step(
+        index: usize,
+        db: String,
+        step: &MultiStep,
+        call: &CallOptions,
+    ) -> Result<Self, NodeError> {
+        let raw = call.numeric_inputs.get(&step.db);
+        Ok(Self {
+            index,
+            db,
+            module: step.module.clone(),
+            method: step.method.clone(),
+            args: match raw {
+                Some(text) => text.to_string(),
+                None => render(&step.args)?,
+            },
+            check_integer_input: raw.is_some(),
+        })
+    }
+
+    /// The engine's step and any integer precision check pending on this group.
+    pub fn step(&self, options: &mut CallOptions) -> Result<MultiStep, NodeError> {
+        let args = parse(&self.args)?;
+        if self.check_integer_input {
+            options
+                .numeric_inputs
+                .insert(self.db.as_bytes().to_vec(), self.args.as_str().into());
+        }
         Ok(MultiStep {
             db: self.db.as_bytes().to_vec(),
             module: self.module.clone(),
             method: self.method.clone(),
-            args: flower_engine::json::parse_value(self.args.as_bytes())
-                .map_err(NodeError::engine)?,
+            args,
         })
     }
 }
@@ -173,6 +224,7 @@ impl CallWire {
             timestamp_ms: self.timestamp_ms,
             credentials: self.credentials.as_deref().map(parse).transpose()?,
             external: self.external,
+            numeric_inputs: Default::default(),
         })
     }
 }
@@ -243,6 +295,15 @@ pub struct PrepareRequest {
 /// What one group asks another about a transaction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TxnRequest {
+    /// On the root leader, inspect or record the first opening of a restore.
+    RestoreOpen { origin: [u8; 32], commit: bool },
+    /// Reauthorize a duplicate against the current owner without executing it.
+    AuthorizeRestored {
+        step: StepWire,
+        options: Box<CallWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_native: Option<String>,
+    },
     /// Prepare these steps (to a participant).
     Prepare(Box<PrepareRequest>),
     /// Apply the decision (to a participant).
@@ -257,11 +318,16 @@ pub enum TxnRequest {
         /// The transaction.
         id: String,
     },
-    /// The coordinator's record (to the coordinator).
+    /// The coordinator's record (to the coordinator). Older binaries see
+    /// the optional retirement envelope as a harmless lookup of an empty ID.
     Coordinator {
         /// The transaction.
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retirement: Option<Box<Retirement>>,
     },
+    /// Look up a retained caller key at a previous owner of its first database.
+    CoordinatorByKey { key: String },
     /// Abort it if it has not decided (to the coordinator, from an
     /// operator): the coordinator may always abort an undecided
     /// transaction, and the first decision applied wins.
@@ -310,15 +376,94 @@ pub(crate) async fn answer(
         Ok(ControlAnswer::Applied(value.encode()?))
     };
     match request {
+        TxnRequest::RestoreOpen { origin, commit } => {
+            if !node.group().is_root() {
+                return Err(NodeError::coded(
+                    "restore_origin",
+                    "only root may open a restore",
+                ));
+            }
+            node.forward_unless_leading()?;
+            node.read_barrier().await?;
+            let read = node
+                .reader()
+                .store()
+                .begin_read()
+                .map_err(NodeError::engine)?;
+            let scope = read
+                .meta(
+                    flower_engine::txn::TXN_DB,
+                    flower_engine::txn::RESTORE_ORIGIN,
+                )
+                .map_err(NodeError::engine)?;
+            if scope.as_deref() != Some(origin.as_slice()) {
+                return Err(NodeError::coded(
+                    "restore_origin",
+                    "root belongs to another operation",
+                ));
+            }
+            let opened = read
+                .meta(flower_engine::txn::TXN_DB, flower_engine::txn::RESTORE_OPEN)
+                .map_err(NodeError::engine)?
+                .as_deref()
+                == Some(origin.as_slice());
+            drop(read);
+            if opened || !commit {
+                return json(&opened);
+            }
+            applied(node.txn_command(TxnCommand::OpenRestore { origin }).await?)
+        }
+        TxnRequest::AuthorizeRestored {
+            step,
+            options,
+            check_native,
+        } => {
+            node.forward_unless_leading()?;
+            node.read_barrier().await?;
+            let mut call = options.call_options()?;
+            let step = step.step(&mut call)?;
+            node.with_reader(move |reader| {
+                let view = reader.view().map_err(NodeError::failure)?;
+                if let Err(failure) = view.authorize_transaction_step(&step, &call) {
+                    // A control refusal preserves the argument's structured path
+                    // across groups. Transport errors only carry a code and message.
+                    return applied(Err(failure));
+                }
+                if let Some(key) = check_native {
+                    let key = flower_engine::hex::decode(&key).ok_or_else(|| {
+                        NodeError::coded("transaction_history_conflict", "invalid caller key")
+                    })?;
+                    if view
+                        .transaction_receipt(&step, &key, &call)
+                        .map_err(NodeError::failure)?
+                        .is_some()
+                    {
+                        return Err(NodeError::coded(
+                            "transaction_history_conflict",
+                            "retained local and distributed outcomes for the same database",
+                        ));
+                    }
+                }
+                Ok(ControlAnswer::Applied("null".into()))
+            })
+            .await
+        }
         TxnRequest::Prepare(request) => applied(node.prepare_txn(*request).await?),
         TxnRequest::Finish { id, decision } => applied(node.finish_txn(&id, decision).await?),
         TxnRequest::Participant { id } => {
             node.forward_unless_leading()?;
             json(&node.participant_state(&id).await?)
         }
-        TxnRequest::Coordinator { id } => {
+        TxnRequest::Coordinator { id, retirement } => {
+            if let Some(request) = retirement {
+                return applied(node.apply_retirement(*request).await?);
+            }
             node.forward_unless_leading()?;
             json(&node.coordinator_record(&id).await?)
+        }
+        TxnRequest::CoordinatorByKey { key } => {
+            node.forward_unless_leading()?;
+            json(&node.coordinator_by_key(&key).await?)
         }
         TxnRequest::Records => {
             node.forward_unless_leading()?;
@@ -426,13 +571,16 @@ impl Host {
 
     /// Where each step's database is served, grouped: `None` when they
     /// all live in one group.
-    fn plan(&self, steps: &[MultiStep]) -> Result<Option<Plan>, NodeError> {
-        let catalog = self.cached_catalog();
+    fn plan(
+        &self,
+        catalog: &flower_engine::catalog::Catalog,
+        steps: &[MultiStep],
+    ) -> Result<Option<Plan>, NodeError> {
         let mut by_group: BTreeMap<GroupId, Vec<PlacedDb>> = BTreeMap::new();
         let mut order: Vec<GroupId> = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             let db = String::from_utf8_lossy(&step.db).into_owned();
-            let route = self.route_in(&catalog, &db).ok_or_else(|| {
+            let route = self.route_in(catalog, &db).ok_or_else(|| {
                 NodeError::coded(
                     flower_engine::placement::PARTITION_MOVED,
                     format!("partition `{db}` names no listed group"),
@@ -465,6 +613,155 @@ impl Host {
         Ok(Some(Plan { participants }))
     }
 
+    /// Root's restored receipt index is immutable and already present in all
+    /// replacement images. An indexed key identifies the native coordinator
+    /// even if the first database moved before the recovery point.
+    async fn restored_transaction(
+        &self,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+        key: &[u8],
+    ) -> Result<Option<WriteResponse>, NodeError> {
+        let address = restored_receipt_key(&steps[0].db, key);
+        let receipt = self
+            .root()
+            .with_reader(move |reader| {
+                let read = reader.store().begin_read().map_err(NodeError::engine)?;
+                let bytes = read
+                    .meta(flower_engine::txn::TXN_DB, &address)
+                    .map_err(NodeError::engine)?;
+                bytes
+                    .map(|b| {
+                        serde_json::from_slice::<CoordinatorRecord>(&b)
+                            .map_err(|e| NodeError::coded("restore_receipt", e))
+                    })
+                    .transpose()
+            })
+            .await?;
+        let Some(record) = receipt else {
+            return Ok(None);
+        };
+        let original = record.participants.first().ok_or_else(|| {
+            NodeError::coded("restore_receipt", "archived receipt lacks its coordinator")
+        })?;
+        let key = flower_engine::hex::encode(key);
+        if record.key.as_ref() != Some(&key) {
+            return Err(NodeError::coded(
+                "restore_receipt",
+                "archived receipt has a different key",
+            ));
+        }
+        let catalog = self.cached_catalog();
+        if catalog
+            .groups
+            .get(&original.group)
+            .is_some_and(|group| group.uid == original.uid && group.receipt_drain_proven())
+        {
+            return Ok(None);
+        }
+        let group = self.group_id(&catalog, &original.group)
+            .filter(|group| group.uid == original.uid)
+            .ok_or_else(|| NodeError::coded("transaction_history_unavailable", "the archived coordinator has no matching retained identity or certified retirement"))?;
+        // A replicated key release is irreversible. A router's wall clock can
+        // move backwards after the key was collected and used for another call.
+        let Some(bound) = self.coordinator_binding(&group, &key).await? else {
+            return Ok(None);
+        };
+        if bound.key != record.key
+            || bound
+                .participants
+                .first()
+                .is_none_or(|p| p.group != group.name.as_ref() || p.uid != group.uid)
+        {
+            return Err(NodeError::coded(
+                "transaction_history_conflict",
+                "native key or coordinator identity changed",
+            ));
+        }
+        if bound.id != record.id {
+            return Ok(None);
+        }
+        self.authorize_coordinator_retry(&record, steps, options)
+            .await?;
+        let mut response = answer_of(&record)?;
+        response.duplicate = true;
+        Ok(Some(response))
+    }
+
+    async fn authorize_coordinator_retry(
+        &self,
+        record: &CoordinatorRecord,
+        steps: &[MultiStep],
+        options: &MutationOptions,
+    ) -> Result<(), NodeError> {
+        let mut named = vec![None; steps.len()];
+        for p in &record.participants {
+            for db in &p.dbs {
+                for &i in &db.steps {
+                    if i >= named.len() || named[i].replace(db.db.as_bytes()).is_some() {
+                        return Err(NodeError::coded(
+                            "idempotency_mismatch",
+                            "transaction key belongs to a different step list",
+                        ));
+                    }
+                }
+            }
+        }
+        if record.steps != steps.len()
+            || steps
+                .iter()
+                .zip(named)
+                .any(|(s, db)| Some(s.db.as_slice()) != db)
+        {
+            return Err(NodeError::coded(
+                "idempotency_mismatch",
+                "transaction key belongs to different databases",
+            ));
+        }
+        let native_key = record
+            .key
+            .as_deref()
+            .filter(|_| self.check_native_transaction_receipts);
+        self.authorize_retry_steps(steps.iter().enumerate(), options, native_key)
+            .await
+    }
+
+    async fn authorize_retry_steps<'a>(
+        &self,
+        steps: impl Iterator<Item = (usize, &'a MultiStep)>,
+        options: &MutationOptions,
+        check_native: Option<&str>,
+    ) -> Result<(), NodeError> {
+        for (index, step) in steps {
+            let db = String::from_utf8_lossy(&step.db);
+            let owner = self
+                .route(&db)
+                .ok_or_else(|| NodeError::coded("partition", "missing owner during retry"))?
+                .group;
+            let step = StepWire::from_step(index, db.into_owned(), step, &options.call)?;
+            if let ControlAnswer::Refused {
+                code,
+                message,
+                details,
+            } = self
+                .txn_request(
+                    &owner,
+                    TxnRequest::AuthorizeRestored {
+                        step,
+                        options: Box::new(CallWire::of(&options.call)?),
+                        check_native: check_native.filter(|_| index == 0).map(str::to_owned),
+                    },
+                )
+                .await?
+            {
+                let mut failure = Failure::new(code, message);
+                failure.details = details.as_deref().map(parse).transpose()?;
+                return Err(NodeError::failure(failure));
+            }
+        }
+        Ok(())
+    }
+
     /// Run a multi-database transaction from this host. Steps that all
     /// live in one group commit as one entry there; steps across groups
     /// commit by two-phase commit coordinated by the first step's group,
@@ -476,16 +773,45 @@ impl Host {
     ) -> Result<WriteResponse, NodeError> {
         // Linear, before any writer or hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
-        let Some(plan) = self.plan(steps)? else {
+        if self.has_restored_receipts
+            && let Some(key) = &options.idempotency_key
+            && options.retry.is_none()
+            && options.expected_revision.is_none()
+            && let Some(answer) = self.restored_transaction(steps, options, key).await?
+        {
+            return Ok(answer);
+        }
+        let catalog = self.cached_catalog();
+        let plan = self.plan(&catalog, steps)?;
+        if self.check_native_transaction_receipts
+            && let Some(reply) = self
+                .moved_transaction(&catalog, steps, options, plan.is_none())
+                .await?
+        {
+            return Ok(reply);
+        }
+        let Some(plan) = plan else {
             let group = match steps.first() {
                 Some(step) => self
-                    .route(&String::from_utf8_lossy(&step.db))
+                    .route_in(&catalog, &String::from_utf8_lossy(&step.db))
                     .map(|route| route.group)
                     .unwrap_or_else(GroupId::root),
                 None => GroupId::root(),
             };
             let node = crate::partitions::hosted(self, &group)
                 .ok_or(NodeError::Forward { leader: None })?;
+            if self.check_native_transaction_receipts && options.idempotency_key.is_some() {
+                let epochs = steps
+                    .iter()
+                    .map(|s| {
+                        catalog
+                            .partitions
+                            .get(String::from_utf8_lossy(&s.db).as_ref())
+                            .map_or(0, |p| p.epoch)
+                    })
+                    .collect();
+                return node.transaction_at(steps, options, Some(epochs)).await;
+            }
             return node.transaction(steps, options).await;
         };
         let coordinator_group = GroupId::new(&plan.participants[0].group, plan.participants[0].uid)
@@ -504,14 +830,63 @@ impl Host {
             .idempotency_key
             .as_ref()
             .map(|key| flower_engine::hex::encode(key));
-        // A retry with the same key finds what the first attempt began,
-        // and answers its outcome: nothing runs again.
-        if let Some(caller_key) = &key
-            && let Some(record) = coordinator.coordinator_by_key(caller_key).await?
-        {
-            let mut response = self.finish_coordination(&coordinator_group, record).await?;
-            response.duplicate = true;
-            return Ok(response);
+        if let Some(caller_key) = &key {
+            // The coordinator lookup also establishes a linearizable read
+            // for the local receipt stored in the first business database.
+            let record = coordinator.coordinator_by_key(caller_key).await?;
+            if self.check_native_transaction_receipts
+                && let Some(raw_key) = &options.idempotency_key
+            {
+                // A formerly colocated transaction can now span groups. Its
+                // native receipt takes precedence over an unrelated 2PC record
+                // with identical caller bytes at the same Raft coordinator.
+                let first = steps[0].clone();
+                let raw_key = raw_key.clone();
+                let call = options.call.clone();
+                let local = coordinator
+                    .with_reader(move |reader| {
+                        reader
+                            .view()
+                            .map_err(NodeError::failure)?
+                            .transaction_receipt(&first, &raw_key, &call)
+                            .map_err(NodeError::failure)
+                    })
+                    .await?;
+                if let Some(local) = local {
+                    if record
+                        .as_ref()
+                        .and_then(|r| r.participants.first())
+                        .is_some_and(|p| {
+                            p.dbs
+                                .iter()
+                                .any(|db| db.steps.contains(&0) && db.db.as_bytes() == steps[0].db)
+                        })
+                    {
+                        return Err(NodeError::coded(
+                            "transaction_history_conflict",
+                            "retained local and distributed outcomes for the same database",
+                        ));
+                    }
+                    self.authorize_retry_steps(steps.iter().enumerate().skip(1), options, None)
+                        .await?;
+                    let (revision, position) = local.reply_coordinates();
+                    return crate::node::Node::outcome_response(
+                        local.result,
+                        revision,
+                        position,
+                        true,
+                    );
+                }
+            }
+            if let Some(record) = record {
+                // Access and integer precision both depend on the participants'
+                // current schemas. Apply the same checks to every caller retry.
+                self.authorize_coordinator_retry(&record, steps, options)
+                    .await?;
+                let mut response = self.finish_coordination(&coordinator_group, record).await?;
+                response.duplicate = true;
+                return Ok(response);
+            }
         }
         let id = flower_engine::hex::encode(&rand::random::<[u8; 16]>());
         let record = CoordinatorRecord {
@@ -546,10 +921,15 @@ impl Host {
     ) -> Result<WriteResponse, NodeError> {
         let coordinator =
             crate::partitions::hosted(self, group).ok_or(NodeError::Forward { leader: None })?;
+        let first = (self.check_native_transaction_receipts && record.key.is_some())
+            .then(|| (steps[0].db.clone(), record.participants[0].dbs[0].epoch));
         let begun = coordinator
-            .txn_command(TxnCommand::Begin {
-                record: Box::new(record.clone()),
-            })
+            .txn_command_at(
+                TxnCommand::Begin {
+                    record: Box::new(record.clone()),
+                },
+                first,
+            )
             .await?
             .map_err(NodeError::failure)?;
         let _ = begun;
@@ -562,13 +942,12 @@ impl Host {
             for placed in &participant.dbs {
                 for index in &placed.steps {
                     let step = &steps[*index];
-                    wire.push(StepWire {
-                        index: *index,
-                        db: placed.db.clone(),
-                        module: step.module.clone(),
-                        method: step.method.clone(),
-                        args: render(&step.args)?,
-                    });
+                    wire.push(StepWire::from_step(
+                        *index,
+                        placed.db.clone(),
+                        step,
+                        &options.call,
+                    )?);
                 }
             }
             let request = PrepareRequest {
@@ -750,6 +1129,7 @@ impl Host {
                         && done.decision == Decision::Commit
                     {
                         commits.push(ParticipantCommit {
+                            inherited: false,
                             group: name.clone(),
                             position: done.position,
                             revisions: done.revisions,
@@ -1054,6 +1434,7 @@ impl Host {
                 &group,
                 TxnRequest::Coordinator {
                     id: record.id.clone(),
+                    retirement: None,
                 },
             )
             .await
@@ -1165,4 +1546,31 @@ pub fn participant_groups(record: &CoordinatorRecord) -> BTreeSet<String> {
         .iter()
         .map(|participant| participant.group.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_source_decimals_need_validation_at_the_participant() {
+        let step = MultiStep {
+            db: b"a".to_vec(),
+            module: "test".into(),
+            method: "write".into(),
+            args: Value::Number(1e30),
+        };
+        let mut call = CallOptions::default();
+        for check in [false, true] {
+            if check {
+                call.numeric_inputs.insert(step.db.clone(), "1e30".into());
+            }
+            let wire = StepWire::from_step(0, "a".into(), &step, &call).unwrap();
+            let wire: StepWire =
+                serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            let mut received = CallOptions::default();
+            assert_eq!(wire.step(&mut received).unwrap(), step);
+            assert_eq!(received.numeric_inputs, call.numeric_inputs);
+        }
+    }
 }

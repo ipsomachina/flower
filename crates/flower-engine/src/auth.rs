@@ -23,7 +23,7 @@
 //! while it holds, without running the hook (see [`crate::decisions`]).
 //!
 //! Credentials reach the hook only: never the business arguments, the
-//! retry fingerprint or any receipt. Unscoped idempotency receipts belong
+//! retry fingerprint or any receipt. Unscoped and f1 idempotency receipts belong
 //! to the stable part of the principal that produced them, subject and
 //! tenant ([`receipt_owner`]), so a key reused by another principal never
 //! replays its result.
@@ -86,6 +86,7 @@ impl Authorized {
 
 /// One call's authentication input.
 pub(crate) struct Presented<'a> {
+    pub numeric_inputs: &'a std::collections::BTreeMap<Vec<u8>, Arc<str>>,
     /// The caller-asserted principal.
     pub principal: Option<&'a Principal>,
     /// Opaque credentials for the hook.
@@ -180,6 +181,16 @@ fn decide(
     certify: bool,
 ) -> HostResult<(Authorized, Option<Arc<Certificate>>)> {
     let defs = env.descriptors.get(module);
+    let check_precision = |authorized: &Authorized| -> HostResult<()> {
+        if let Some(raw) = presented.numeric_inputs.get(db)
+            && let Some(schema) = defs.and_then(|defs| defs.args_schema(authorized.definition()))
+        {
+            // Validate on the executing catalog even when authorization was
+            // recalled. Admission and a watch refresh can span redeployment.
+            flower_protocol::json::check_integer_args(raw.as_bytes(), *schema, "call arguments")?;
+        }
+        Ok(())
+    };
     let hooked = defs.is_some_and(|defs| defs.authorize);
     // Only a hook's decision is worth keeping, and only one made on a
     // state the change journal follows.
@@ -207,6 +218,7 @@ fn decide(
             &recall.standing(db, *revision, presented.timestamp_ms),
         )
     {
+        check_precision(&authorized)?;
         return Ok((authorized, Some(certificate)));
     }
     let definition = if presented.external {
@@ -246,6 +258,7 @@ fn decide(
         definition,
         principal,
     };
+    check_precision(&authorized)?;
     if let Some((recall, revision, call)) = memo
         && let Some(certificate) = &certificate
     {
@@ -418,7 +431,7 @@ fn decode_decision(decision: Value) -> HostResult<Decided> {
     })
 }
 
-/// The owner of an unscoped idempotency receipt: zeros for anonymous
+/// The stable owner used in idempotency fingerprints: zeros for anonymous
 /// callers (the fingerprint such receipts always carried), else SHA-256
 /// over the framed subject and tenant. Claims own nothing: they change as
 /// tokens refresh, and a refreshed token must still recover its result.

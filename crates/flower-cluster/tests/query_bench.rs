@@ -112,15 +112,14 @@ impl RuntimeFactory for Bench {
                   name: &str,
                   args: &Value,
                   host: &mut dyn HostCall| {
-                let row = |host: &mut dyn HostCall| {
-                    hc(host, HostOp::Get, vec![s(""), s("rows"), s("\"a\"")])
-                };
+                let row =
+                    |host: &mut dyn HostCall| hc(host, HostOp::Get, vec![s(""), s("rows"), s("a")]);
                 match (kind, name) {
                     (CallKind::Mutation, "put") => {
                         hc(
                             host,
                             HostOp::Set,
-                            vec![s(""), s("rows"), s("\"a\""), args.clone()],
+                            vec![s(""), s("rows"), s("a"), args.clone()],
                         )?;
                         Ok(Value::Null)
                     }

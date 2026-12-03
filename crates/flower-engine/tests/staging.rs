@@ -4,7 +4,7 @@
 mod fixtures;
 
 use fixtures::{
-    Guest, arr, field, hc, index, json_schema, k, n, num_schema, obj, object_schema, s, str_schema,
+    Guest, arr, field, hc, index, json_schema, n, num_schema, obj, object_schema, s, str_schema,
 };
 
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
@@ -91,13 +91,9 @@ fn decode_page(page: &Value) -> (Vec<(Value, Value)>, Option<String>) {
     (rows, cursor)
 }
 
-fn bounds(prefix: Vec<&str>, limit: u32) -> Value {
+fn bounds(prefix: Vec<Value>, limit: u32) -> Value {
     obj(vec![
-        ("prefix", arr(prefix.into_iter().map(s).collect())),
-        ("gt", Value::Null),
-        ("gte", Value::Null),
-        ("lt", Value::Null),
-        ("lte", Value::Null),
+        ("prefix", arr(prefix)),
         ("limit", n(limit as f64)),
         ("after", Value::Null),
         ("reverse", Value::Bool(false)),
@@ -150,7 +146,7 @@ fn seed_cells(engine: &mut Engine, rows: &[(&str, f64)]) {
     }
 }
 
-fn probe(engine: &Engine, prefix: Vec<&str>) -> Value {
+fn probe(engine: &Engine, prefix: Vec<Value>) -> Value {
     engine
         .invoke_query(
             b"db",
@@ -180,7 +176,7 @@ fn versioned_runtime(tag: &'static str) -> ClosureRuntime<impl Guest> {
                         Some(Value::Number(_)) => map.get("v").unwrap().clone(),
                         _ => return Err(fail("TYPE_MISMATCH", "put v is not a number")),
                     };
-                    set(host, "cells", &k(&key), obj(vec![("v", value)]))?;
+                    set(host, "cells", &key, obj(vec![("v", value)]))?;
                     Ok(Value::Null)
                 }
                 (CallKind::Query, "probe") => hc(
@@ -232,7 +228,7 @@ fn readded_runtime() -> ClosureRuntime<impl Guest> {
         |kind: CallKind, _module: &str, name: &str, args: &Value, host: &mut dyn HostCall| {
             let key = |args: &Value| match args {
                 Value::Array(items) => match items.first() {
-                    Some(Value::String(key)) => Ok(k(key)),
+                    Some(Value::String(key)) => Ok(key.clone()),
                     _ => Err(fail("TYPE_MISMATCH", "a note key is a string")),
                 },
                 _ => Err(fail("TYPE_MISMATCH", "note takes [key, value]")),
@@ -339,7 +335,7 @@ fn instant_deploy_backfills_added_index() {
             Box::new(versioned_runtime("v2")),
         )
         .unwrap();
-    let page = probe(&engine, vec!["1"]);
+    let page = probe(&engine, vec![n(1.0)]);
     assert_eq!(row_keys(&page), vec!["t1".to_string(), "t3".to_string()]);
     teardown(engine, path);
 }
@@ -417,7 +413,7 @@ fn old_bundle_serves_during_staging() {
         )
         .unwrap();
     assert_eq!(out, s("v2"));
-    let page = probe(&engine, vec!["1"]);
+    let page = probe(&engine, vec![n(1.0)]);
     assert_eq!(row_keys(&page), vec!["t1".to_string()]);
     teardown(engine, path);
 }
@@ -447,7 +443,7 @@ fn dual_write_covers_concurrent_writes() {
     engine
         .activate(b"db", "app", Box::new(versioned_runtime("v2")))
         .unwrap();
-    let page = probe(&engine, vec!["1"]);
+    let page = probe(&engine, vec![n(1.0)]);
     assert_eq!(row_keys(&page), vec!["t0".to_string(), "t1".to_string()]);
     teardown(engine, path);
 }
@@ -497,8 +493,14 @@ fn dual_write_covers_patches_prepared_before_staging() {
     engine
         .activate(b"db", "app", Box::new(versioned_runtime("v2")))
         .unwrap();
-    assert_eq!(row_keys(&probe(&engine, vec!["1"])), vec!["t0".to_string()]);
-    assert_eq!(row_keys(&probe(&engine, vec!["5"])), vec!["t1".to_string()]);
+    assert_eq!(
+        row_keys(&probe(&engine, vec![n(1.0)])),
+        vec!["t0".to_string()]
+    );
+    assert_eq!(
+        row_keys(&probe(&engine, vec![n(5.0)])),
+        vec!["t1".to_string()]
+    );
     assert_eq!(index_entry_count(&engine, "app", "cells", "by_v"), 3);
     teardown(engine, path);
 }
@@ -687,7 +689,7 @@ fn restart_resumes_drain() {
     engine
         .activate(b"db", "app", Box::new(versioned_runtime("v2")))
         .unwrap();
-    let page = probe(&engine, vec!["1"]);
+    let page = probe(&engine, vec![n(1.0)]);
     assert_eq!(row_keys(&page), vec!["t1".to_string(), "t3".to_string()]);
     teardown(engine, path);
 }
@@ -742,7 +744,7 @@ fn follower_applies_activation() {
             Box::new(versioned_runtime("v2")),
         )
         .unwrap();
-    let page = probe(&follower, vec!["1"]);
+    let page = probe(&follower, vec![n(1.0)]);
     assert_eq!(row_keys(&page), vec!["t1".to_string()]);
     let out = follower
         .invoke_query(
@@ -769,7 +771,7 @@ fn derived_outcomes_re_evaluate_after_activation() {
                   host: &mut dyn HostCall| {
                 match (kind, name) {
                     (CallKind::Mutation, "put") => {
-                        set(host, "cells", &k("t1"), obj(vec![("v", n(1.0))]))?;
+                        set(host, "cells", "t1", obj(vec![("v", n(1.0))]))?;
                         Ok(Value::Null)
                     }
                     (CallKind::Derived, "answer") => Ok(s(tag)),
@@ -1099,7 +1101,7 @@ fn deposed_leader_yields_to_another_target_of_its_module() {
         .unwrap();
     assert_eq!(out, s("v3"));
     assert_eq!(
-        row_keys(&probe(&deposed, vec!["1"])),
+        row_keys(&probe(&deposed, vec![n(1.0)])),
         vec!["t1".to_string()]
     );
     assert_eq!(index_entry_count(&deposed, "app", "cells", "by_v"), 2);
@@ -1135,7 +1137,7 @@ fn deposed_leader_rebuilds_its_target_from_the_bindings() {
     assert_bound(&deposed, &activation);
     assert!(deposed.staging_status(b"db", "other").unwrap().is_none());
     assert_eq!(
-        row_keys(&probe(&deposed, vec!["1"])),
+        row_keys(&probe(&deposed, vec![n(1.0)])),
         vec!["t1".to_string()]
     );
     assert_eq!(index_entry_count(&deposed, "app", "cells", "by_v"), 2);
@@ -1268,7 +1270,10 @@ fn replicated_staging_builds_alike_on_every_member() {
                 Box::new(versioned_runtime("v2")),
             )
             .unwrap();
-        assert_eq!(row_keys(&probe(member, vec!["3"])), vec!["t3".to_string()]);
+        assert_eq!(
+            row_keys(&probe(member, vec![n(3.0)])),
+            vec!["t3".to_string()]
+        );
         assert!(member.staging_status(b"db", "app").unwrap().is_none());
     }
     teardown(leader, leader_path);
@@ -1414,7 +1419,7 @@ fn scaled_runtime(
                     let Value::String(key) = field(args, "key") else {
                         return Err(fail("TYPE_MISMATCH", "put key is not a string"));
                     };
-                    set(host, "cells", &k(&key), obj(vec![("v", field(args, "v"))]))?;
+                    set(host, "cells", &key, obj(vec![("v", field(args, "v"))]))?;
                     Ok(Value::Null)
                 }
                 (CallKind::Derived, "scaled") => {
@@ -1422,7 +1427,7 @@ fn scaled_runtime(
                     let Value::String(key) = field(args, "key") else {
                         return Err(fail("TYPE_MISMATCH", "scaled key is not a string"));
                     };
-                    let row = hc(host, HostOp::Get, vec![s(""), s("cells"), s(&k(&key))])?;
+                    let row = hc(host, HostOp::Get, vec![s(""), s("cells"), s(&key)])?;
                     let Value::Number(v) = field(&row, "v") else {
                         return Err(fail("NOT_FOUND", "no such cell"));
                     };
@@ -1689,12 +1694,7 @@ fn tasks_runtime() -> ClosureRuntime<impl Guest> {
                     else {
                         return Err(fail("TYPE_MISMATCH", "add takes [key, status]"));
                     };
-                    set(
-                        host,
-                        "tasks",
-                        &k(key),
-                        obj(vec![("status", status.clone())]),
-                    )?;
+                    set(host, "tasks", key, obj(vec![("status", status.clone())]))?;
                     Ok(Value::Null)
                 }
                 (CallKind::Derived, "open_count") => Ok(rows(hc(
@@ -1704,7 +1704,7 @@ fn tasks_runtime() -> ClosureRuntime<impl Guest> {
                         s(""),
                         s("tasks"),
                         s("by_status"),
-                        bounds(vec![&k("open")], 1000),
+                        bounds(vec![s("open")], 1000),
                     ],
                 )?)),
                 (CallKind::Derived, "count") => Ok(rows(hc(

@@ -50,7 +50,7 @@
 
 <pre><code class="language-rust" data-include="examples/snippets/src/collections.rs#read-write"></code></pre>
 
-<p>On the wire and in storage a key is its canonical JSON rendering — the string key <code>milk</code> is <code>"milk"</code>, the tuple key <code>("acme", 7)</code> is <code>["acme",7]</code> — so every key has exactly one form, and keys of every type order consistently in scans. The SDK renders keys for you; the raw context operations take keys as <code>Value</code>s (anything <code>FlowerType</code> encodes to one) and render them the same way.</p>
+<p>The SDK passes a typed binary value to the host. A number carries its binary64 bits, including the sign of zero. The host renders a collection key once as canonical JSON for storage. For example, the string <code>milk</code> is stored as <code>"milk"</code>, and the tuple <code>("acme", 7)</code> as <code>["acme",7]</code>. Collection scans use the physical key order. Raw string storage takes the key text verbatim.</p>
 
 <p>Scan and range results hand keys back as decoded values (<code>row.key</code> is a <code>String</code> above), so you never parse key text.</p>
 

@@ -38,10 +38,6 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
     )
 }
 
-fn k(name: &str) -> String {
-    format!("\"{name}\"")
-}
-
 fn opt(value: Value) -> Option<Value> {
     if value == Value::Null {
         None
@@ -65,7 +61,7 @@ fn app_handler() -> Handler {
                 (kind, name, map.get("rows"))
             {
                 for row in 0..*rows as u64 {
-                    let key = k(&format!("f{row}"));
+                    let key = format!("f{row}");
                     let title = s(&format!("t{row}"));
                     hc(
                         host,
@@ -327,7 +323,7 @@ async fn unary_roundtrip_via_client() {
         .unwrap();
     assert!(deployed.position >= 1);
 
-    let args = serde_json::json!({"key": k("a"), "title": "first"});
+    let args = serde_json::json!({"key": "a", "title": "first"});
     let mutated = client
         .mutate_value("db", "app", "put", &args, &MutationOptions::default())
         .await
@@ -340,7 +336,7 @@ async fn unary_roundtrip_via_client() {
         request_id: Some("order-1".to_string()),
         ..MutationOptions::default()
     };
-    let args = serde_json::json!({"key": k("b"), "title": "first"});
+    let args = serde_json::json!({"key": "b", "title": "first"});
     let original = client
         .mutate_value("db", "app", "put", &args, &keyed)
         .await
@@ -356,7 +352,7 @@ async fn unary_roundtrip_via_client() {
         (original.value, original.revision, original.position)
     );
 
-    let args = serde_json::json!({"key": k("a")});
+    let args = serde_json::json!({"key": "a"});
     let got = client
         .query_value("db", "app", "get", &args, &RequestOptions::default())
         .await
@@ -394,7 +390,7 @@ async fn client_surfaces_business_forward_and_auth() {
         FlowerError::Business { ref code, .. } if code == "TYPE_MISMATCH"
     ));
 
-    let args = serde_json::json!({"key": k("a")});
+    let args = serde_json::json!({"key": "a"});
     let error = client
         .query_value("db", "app", "nope", &args, &RequestOptions::default())
         .await
@@ -574,7 +570,7 @@ async fn retry_recovers_flaky_transport() {
         .transport(flaky)
         .build()
         .unwrap();
-    let args = serde_json::json!({"key": k("missing")});
+    let args = serde_json::json!({"key": "missing"});
     let policy = RetryPolicy {
         attempts: 4,
         initial_delay: Duration::from_millis(1),
@@ -606,7 +602,7 @@ async fn mutation_redelivery_dedups() {
         .await
         .unwrap();
 
-    let args = serde_json::json!({"key": k("a"), "title": "once"});
+    let args = serde_json::json!({"key": "a", "title": "once"});
     let options = MutationOptions::new().request_id("fixed-1".to_string());
     let first = client
         .mutate_value("db", "app", "put", &args, &options)
@@ -639,7 +635,7 @@ async fn sync_catch_up_into_device() {
         )
         .await
         .unwrap();
-    let args = serde_json::json!({"key": k("a"), "title": "synced"});
+    let args = serde_json::json!({"key": "a", "title": "synced"});
     client
         .mutate_value("db", "app", "put", &args, &MutationOptions::default())
         .await
@@ -656,7 +652,7 @@ async fn sync_catch_up_into_device() {
 
     // The device serves the synced row locally.
     let engine = engine.lock().await;
-    let args = flower_engine::json::parse_value(br#"{"key": "\"a\""}"#).unwrap();
+    let args = flower_engine::json::parse_value(br#"{"key": "a"}"#).unwrap();
     let got = engine
         .invoke_query(b"db", "app", "get", &args, &CallOptions::default())
         .unwrap();
@@ -686,7 +682,7 @@ async fn intent_queue_offline_then_submit() {
     let engine = device_engine(dir.path(), "queue.redb");
     let queue = IntentQueue::new(client.clone(), engine.clone());
     initialize_queue(&served, &client, &queue).await;
-    let args = flower_engine::json::parse_value(br#"{"key": "\"q\"", "title": "queued"}"#).unwrap();
+    let args = flower_engine::json::parse_value(br#"{"key": "q", "title": "queued"}"#).unwrap();
     queue
         .enqueue(b"db", "app", "put", &args, None)
         .await
@@ -696,7 +692,7 @@ async fn intent_queue_offline_then_submit() {
     assert_eq!(summary.failed_business, 0);
     assert_eq!(summary.still_pending, 0);
 
-    let args = serde_json::json!({"key": k("q")});
+    let args = serde_json::json!({"key": "q"});
     let got = client
         .query_value("db", "app", "get", &args, &RequestOptions::default())
         .await
@@ -738,13 +734,13 @@ async fn watch_deltas_stream_snapshots() {
         )
         .await
         .unwrap();
-    let args = serde_json::json!({"key": k("a"), "title": "first"});
+    let args = serde_json::json!({"key": "a", "title": "first"});
     client
         .mutate_value("db", "app", "put", &args, &MutationOptions::default())
         .await
         .unwrap();
 
-    let args = serde_json::json!({"key": k("a")});
+    let args = serde_json::json!({"key": "a"});
     let mut watch = client
         .watch_deltas("db", "app", "get", &args, &WatchOptions::default())
         .await
@@ -755,7 +751,7 @@ async fn watch_deltas_stream_snapshots() {
         }
         WatchEvent::Reset { .. } => panic!("first event is a snapshot"),
     }
-    let args = serde_json::json!({"key": k("a"), "title": "second"});
+    let args = serde_json::json!({"key": "a", "title": "second"});
     client
         .mutate_value("db", "app", "put", &args, &MutationOptions::default())
         .await
@@ -789,13 +785,13 @@ async fn subscribe_reconnects_after_restart() {
         )
         .await
         .unwrap();
-    let args = serde_json::json!({"key": k("a"), "title": "first"});
+    let args = serde_json::json!({"key": "a", "title": "first"});
     client
         .mutate_value("db", "app", "put", &args, &MutationOptions::default())
         .await
         .unwrap();
 
-    let args = serde_json::json!({"key": k("a")});
+    let args = serde_json::json!({"key": "a"});
     let options = SubscribeOptions {
         retry: Retry::Policy(RetryPolicy {
             attempts: 100,
@@ -848,13 +844,13 @@ async fn wait_until_truthy_resolves() {
     let writer = client.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let args = serde_json::json!({"key": k("w"), "title": "late"});
+        let args = serde_json::json!({"key": "w", "title": "late"});
         writer
             .mutate_value("db", "app", "put", &args, &MutationOptions::default())
             .await
             .unwrap();
     });
-    let args = serde_json::json!({"key": k("w")});
+    let args = serde_json::json!({"key": "w"});
     let update = tokio::time::timeout(
         Duration::from_secs(10),
         client.wait_until_truthy("db", "app", "get", &args, &SubscribeOptions::default()),
@@ -881,7 +877,7 @@ async fn watch_unknown_definition_fails_clean() {
         )
         .await
         .unwrap();
-    let args = serde_json::json!({"key": k("a")});
+    let args = serde_json::json!({"key": "a"});
     let error = client
         .watch_deltas("db", "app", "nope", &args, &WatchOptions::default())
         .await
@@ -1000,13 +996,13 @@ async fn transaction_runs_via_client() {
             db: "dba".to_string(),
             module: "app".to_string(),
             method: "put".to_string(),
-            args: serde_json::json!({"key": k("a"), "title": "first"}),
+            args: serde_json::json!({"key": "a", "title": "first"}),
         },
         TransactionStep {
             db: "dbb".to_string(),
             module: "app".to_string(),
             method: "put".to_string(),
-            args: serde_json::json!({"key": k("b"), "title": "second"}),
+            args: serde_json::json!({"key": "b", "title": "second"}),
         },
     ];
     let committed = client
@@ -1020,7 +1016,7 @@ async fn transaction_runs_via_client() {
     assert_eq!(committed.revisions.get("dba"), Some(&1));
     assert_eq!(committed.revisions.get("dbb"), Some(&1));
     assert!(committed.position >= 1);
-    let args = serde_json::json!({"key": k("b")});
+    let args = serde_json::json!({"key": "b"});
     let read = client
         .query_value("dbb", "app", "get", &args, &RequestOptions::default())
         .await
@@ -1378,7 +1374,7 @@ async fn backup_via_client_reports_summary() {
         )
         .await
         .unwrap();
-    let args = serde_json::json!({"key": k("a"), "title": "kept"});
+    let args = serde_json::json!({"key": "a", "title": "kept"});
     let put = client
         .mutate_value("db", "app", "put", &args, &MutationOptions::default())
         .await
@@ -1416,7 +1412,7 @@ async fn seed_rows(client: &FlowerClient, rows: &[(&str, &str)]) {
         .await
         .unwrap();
     for (key, title) in rows {
-        let args = serde_json::json!({"key": k(key), "title": title});
+        let args = serde_json::json!({"key": key, "title": title});
         client
             .mutate_value("db", "app", "put", &args, &MutationOptions::default())
             .await
@@ -1426,10 +1422,66 @@ async fn seed_rows(client: &FlowerClient, rows: &[(&str, &str)]) {
 
 async fn device_get(engine: &Arc<tokio::sync::Mutex<Engine>>, key: &str) -> Value {
     let engine = engine.lock().await;
-    let args = obj(vec![("key", s(&k(key)))]);
+    let args = obj(vec![("key", s(key))]);
     engine
         .invoke_query(b"db", "app", "get", &args, &CallOptions::default())
         .unwrap()
+}
+
+#[tokio::test]
+async fn device_refuses_old_sync_before_applying_history_or_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device_engine(dir.path(), "old-sync");
+    let sync = sync_client("http://127.0.0.1:9", device, device_builder());
+    let batch = serde_json::from_value(serde_json::json!({
+        "version": 6, "since": 0, "incarnation": 42,
+        "entries": [], "current": 3, "snapshot": null
+    }))
+    .unwrap();
+    assert!(matches!(sync.apply_batch(&batch).await,
+        Err(flower_client::FlowerError::Unsupported(message)) if message.contains("sync value format 6, expected 7")));
+    assert_eq!(sync.position().await.unwrap(), 0);
+    assert_eq!(sync.incarnation().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn mixed_snapshot_formats_are_refused_before_journaling_any_view() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let device = device_engine(dir.path(), "device.redb");
+    let source = GroupStore::create(dir.path().join("source.redb")).unwrap();
+    let mut views = Vec::new();
+    for db in [b"first".as_slice(), b"old"] {
+        let (meta, mut payload) = flower_engine::snapshot::encode_snapshot(&source, db).unwrap();
+        if db == b"old" {
+            payload[0] = 6;
+        }
+        views.push(serde_json::json!({
+            "meta": {"db": db, "revision": meta.revision, "applied_log": meta.applied_log, "incarnation": meta.incarnation},
+            "payload": payload
+        }));
+    }
+    let file = serde_json::json!({"version": flower_protocol::SYNC_SNAPSHOT_VERSION, "dbs": views});
+    let bytes = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
+    let batch = serde_json::from_value(serde_json::json!({
+        "version": flower_protocol::VALUE_FORMAT, "since": 0, "incarnation": 42,
+        "entries": [], "current": 3, "snapshot": {"last_index": 3, "bytes_b64": bytes}
+    }))
+    .unwrap();
+    let write = device.lock().await.store().begin_write().unwrap();
+    write.set_meta_u64(b"first", b"sentinel", 42).unwrap();
+    write.commit().unwrap();
+    let sync = sync_client("http://127.0.0.1:9", device.clone(), device_builder());
+    let refused = sync.apply_batch(&batch).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unsupported snapshot value format 6"),
+        "{refused}"
+    );
+    let read = device.lock().await.store().begin_read().unwrap();
+    assert_eq!(read.meta_u64(b"first", b"sentinel").unwrap(), 42);
+    assert!(read.meta(b"$sync", b"install").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1538,7 +1590,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
     };
     let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -1566,7 +1618,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
     // Whatever arrives next, the interrupted install finishes first.
     unavailable.store(false, Ordering::SeqCst);
     let empty: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -1596,14 +1648,14 @@ async fn acknowledged_intent_previews_until_receipt_syncs() {
 
     let queue = IntentQueue::new(client.clone(), engine.clone());
     initialize_queue(&served, &client, &queue).await;
-    let args = obj(vec![("key", s(&k("p"))), ("title", s("pending"))]);
+    let args = obj(vec![("key", s("p")), ("title", s("pending"))]);
     queue
         .enqueue(b"db", "app", "put", &args, None)
         .await
         .unwrap();
     assert_eq!(queue.submit_pending(8).await.unwrap().submitted, 1);
 
-    let read_args = obj(vec![("key", s(&k("p")))]);
+    let read_args = obj(vec![("key", s("p"))]);
     let identity = {
         let engine = engine.lock().await;
         let intents = engine.list_intents(None).unwrap();
@@ -1658,6 +1710,52 @@ async fn acknowledged_intent_previews_until_receipt_syncs() {
 }
 
 #[tokio::test]
+async fn replica_intents_distinguish_recorded_refusals_from_a_new_history() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_engine::intent::IntentStatus;
+    let mut body = serde_json::json!({
+        "ok": false, "code": "wrong_history", "message": "refused",
+        "revision": 3, "position": 11, "duplicate": false
+    });
+    let restored = MockReply::json(422, &body);
+    body["receipt_recorded"] = true.into();
+    let transport = MockTransport::scripted([MockReply::json(422, &body), restored]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = device_engine(dir.path(), "queue.redb");
+    let queue = IntentQueue::new(transport.client(), engine.clone());
+    queue
+        .bind_identity(
+            b"db",
+            &flower_client::RetryIdentity {
+                incarnation: 9,
+                epoch: 0,
+                min_epoch: 0,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .await
+        .unwrap();
+    for key in ["recorded", "old-history"] {
+        queue
+            .enqueue(
+                b"db",
+                "app",
+                "put",
+                &obj(vec![("key", s(key)), ("title", s(key))]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let summary = queue.submit_pending(2).await.unwrap();
+    assert_eq!(summary.failed_business, 1);
+    let records = engine.lock().await.list_intents(None).unwrap();
+    assert!(matches!(records[0].status, IntentStatus::Failed { .. }));
+    assert!(matches!(records[1].status, IntentStatus::Unresolved { .. }));
+}
+
+#[tokio::test]
 async fn intent_queue_stops_at_first_unknown_outcome() {
     use flower_engine::intent::IntentStatus;
     let dir = tempfile::tempdir().unwrap();
@@ -1690,7 +1788,7 @@ async fn intent_queue_stops_at_first_unknown_outcome() {
         .await
         .unwrap();
     for key in ["first", "second"] {
-        let args = obj(vec![("key", s(&k(key))), ("title", s(key))]);
+        let args = obj(vec![("key", s(key)), ("title", s(key))]);
         queue
             .enqueue(b"db", "app", "put", &args, None)
             .await
@@ -1728,7 +1826,9 @@ async fn subscription_heartbeats_keep_idle_watch_alive() {
     // One snapshot, 1.2 s of heartbeat comments, then a second
     // snapshot: far past the 400 ms stall timeout, but never silent.
     let transport = scripted(no_post, |connect| {
-        let first = format!("event: snapshot\ndata: {{\"revision\":1,\"value\":{connect}}}\n\n");
+        let first = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"id\":1,\"history\":null,\"value\":{connect}}}\n\n"
+        );
         Box::pin(futures_util::stream::unfold(0u32, move |step| {
             let first = first.clone();
             async move {
@@ -1739,7 +1839,9 @@ async fn subscription_heartbeats_keep_idle_watch_alive() {
                         Some((sse(":keepalive\n\n"), step + 1))
                     }
                     61 => Some((
-                        sse("event: snapshot\ndata: {\"revision\":2,\"value\":99}\n\n"),
+                        sse(
+                            "event: snapshot\ndata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":99}\n\n",
+                        ),
                         62,
                     )),
                     _ => std::future::pending().await,
@@ -1776,8 +1878,9 @@ async fn subscription_reconnect_budget_restarts_after_data() {
     use flower_client::watch::SubscribeOptions;
     // Every connection delivers one snapshot, then closes.
     let transport = scripted(no_post, |connect| {
-        let event =
-            format!("event: snapshot\ndata: {{\"revision\":{connect},\"value\":{connect}}}\n\n");
+        let event = format!(
+            "event: snapshot\ndata: {{\"revision\":{connect},\"id\":{connect},\"history\":null,\"value\":{connect}}}\n\n"
+        );
         Box::pin(futures_util::stream::iter(vec![sse(&event)]))
     });
     let client = scripted_client(transport);
@@ -1806,8 +1909,12 @@ async fn watch_dispatches_crlf_and_cr_framed_events() {
     let transport = scripted(no_post, |_| {
         Box::pin(futures_util::StreamExt::chain(
             futures_util::stream::iter(vec![
-                sse("event: snapshot\r\ndata: {\"revision\":1,\"value\":\"one\"}\r\n\r\n"),
-                sse("event: snapshot\rdata: {\"revision\":2,\"value\":\"two\"}\r\r"),
+                sse(
+                    "event: snapshot\r\ndata: {\"revision\":1,\"id\":1,\"history\":null,\"value\":\"one\"}\r\n\r\n",
+                ),
+                sse(
+                    "event: snapshot\rdata: {\"revision\":2,\"id\":2,\"history\":null,\"value\":\"two\"}\r\r",
+                ),
             ]),
             futures_util::stream::pending(),
         ))
@@ -1958,7 +2065,7 @@ async fn keyed_put(
         idempotency_key: Some(b"key-1".to_vec()),
         ..flower_engine::engine::MutationOptions::default()
     };
-    let args = obj(vec![("key", s(&k("a"))), ("title", s("first"))]);
+    let args = obj(vec![("key", s("a")), ("title", s("first"))]);
     let prepared = server
         .lock()
         .await
@@ -2041,7 +2148,7 @@ async fn sync_reads_receipt_expiry_at_the_server_clock() {
         .map(|(offset, write)| serde_json::json!({"index": offset + 1, "write": write}))
         .collect();
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": entries,
@@ -2081,7 +2188,7 @@ async fn sync_moves_the_head_past_key_changes() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2165,7 +2272,7 @@ async fn sync_drops_derived_values_that_resolved_a_key() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2228,7 +2335,7 @@ async fn sync_adopts_the_server_incarnation_with_its_first_write() {
     };
     let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
     let snapshot: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -2268,7 +2375,7 @@ async fn scoped_request_ids_and_retry_sessions_over_http() {
     let identity = client.retry_identity("db", &options).await.unwrap();
     assert!(identity.initialized);
     assert_eq!((identity.epoch, identity.min_epoch), (0, 0));
-    let put = |title: &str| serde_json::json!({"key": k("a"), "title": title});
+    let put = |title: &str| serde_json::json!({"key": "a", "title": title});
     let order = MutationOptions::new().request_id(identity.request_id(b"order-1"));
     let first = client
         .mutate_value("db", "app", "put", &put("first"), &order)
@@ -2341,6 +2448,60 @@ async fn scoped_request_ids_and_retry_sessions_over_http() {
 }
 
 #[tokio::test]
+async fn offline_and_direct_commands_submit_the_same_ambiguous_raw_argument() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_sdk::MutationOp;
+    let mock = MockTransport::scripted([
+        MockReply::ok(serde_json::Value::Null),
+        MockReply::ok(serde_json::Value::Null),
+    ]);
+    let client = mock.client();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = device_engine(dir.path(), "numeric-source.redb");
+    let queue = IntentQueue::new(client.clone(), engine);
+    let scope = client.database("db").module("app");
+    let op: MutationOp<Value, Value> = MutationOp::new("put");
+    let command = scope
+        .prepare_with_identity(
+            &op,
+            &Value::Number(2.0),
+            &flower_client::RetryIdentity {
+                incarnation: 7,
+                epoch: 1,
+                min_epoch: 1,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .unwrap();
+    let raw = serde_json::to_string(&command)
+        .unwrap()
+        .replace(r#""args":2"#, r#""args":1.999999999999999999"#);
+    let command = scope.restore(&op, raw.as_bytes()).unwrap();
+    queue.enqueue_command(&command).await.unwrap();
+    scope
+        .execute(&command, &CommandOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(queue.submit_pending(1).await.unwrap().submitted, 1);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let call: flower_protocol::request::QueryRequest<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(call.args.get(), "1.999999999999999999");
+        assert!(
+            flower_protocol::json::check_integer_args(
+                call.args.get().as_bytes(),
+                flower_sdk::schema::v::int().build(),
+                "args"
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn persisted_offline_commands_replay_and_retired_history_requires_resolution() {
     use flower_client::Execution;
     use flower_engine::intent::IntentStatus;
@@ -2357,7 +2518,7 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
         .unwrap();
     let scope = client.database("db").module("app");
     let op: MutationOp<Value, Value> = MutationOp::new("put");
-    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
+    let args = obj(vec![("key", s("once")), ("title", s("first"))]);
     let command = scope.prepare_with_identity(&op, &args, &identity).unwrap();
     let handle = queue.enqueue_command(&command).await.unwrap();
     assert_eq!(queue.enqueue_command(&command).await.unwrap(), handle);
@@ -2382,7 +2543,7 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
     let causal = session.database("db").module("app");
     let query = flower_sdk::QueryOp::<Value, Value>::new("get");
     let read = causal
-        .query(&query, &obj(vec![("key", s(&k("once")))]))
+        .query(&query, &obj(vec![("key", s("once"))]))
         .await
         .unwrap();
     assert!(read.read_token.unwrap().revision >= first.revision);
@@ -2399,7 +2560,7 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
             "db",
             "app",
             "get",
-            &serde_json::json!({"key":k("once")}),
+            &serde_json::json!({"key":"once"}),
             &RequestOptions::new().at_least(minimum.clone()),
         )
         .await
@@ -2411,7 +2572,7 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
             "db",
             "app",
             "get",
-            &serde_json::json!({"key":k("once")}),
+            &serde_json::json!({"key":"once"}),
             &RequestOptions::new().at_least(minimum),
         )
         .await
@@ -2465,7 +2626,7 @@ async fn typed_transaction_failures_identify_the_step_and_keep_the_cause() {
             .unwrap();
     }
     let op: MutationOp<Value, Value> = MutationOp::new("put");
-    let good = obj(vec![("key", s(&k("a"))), ("title", s("kept"))]);
+    let good = obj(vec![("key", s("a")), ("title", s("kept"))]);
     let bad = obj(vec![("title", s("missing key"))]);
     let tx = TypedTransaction::new()
         .step("one", "app", &op, &good)
@@ -2487,7 +2648,7 @@ async fn typed_transaction_failures_identify_the_step_and_keep_the_cause() {
             "one",
             "app",
             "get",
-            &serde_json::json!({"key":k("a")}),
+            &serde_json::json!({"key":"a"}),
             &RequestOptions::new(),
         )
         .await
@@ -2626,7 +2787,7 @@ async fn device_query(
     key: &str,
 ) -> Result<Value, Failure> {
     let engine = engine.lock().await;
-    let args = obj(vec![("key", s(&k(key)))]);
+    let args = obj(vec![("key", s(key))]);
     engine.invoke_query(b"db", module, "get", &args, &CallOptions::default())
 }
 
@@ -2648,7 +2809,7 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
             "db",
             "app",
             "put",
-            &serde_json::json!({"key": k("a"), "title": "kept"}),
+            &serde_json::json!({"key": "a", "title": "kept"}),
             &MutationOptions::default(),
         )
         .await
@@ -2748,7 +2909,7 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
     };
     let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::VALUE_FORMAT,
         "since": 0,
                 "entries": [],
         "current": reached,
