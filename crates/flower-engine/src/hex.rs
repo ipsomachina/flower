@@ -14,22 +14,33 @@ pub fn encode(bytes: &[u8]) -> String {
     text
 }
 
-/// Decode lowercase hex, or `None` for odd lengths and any other digit.
-pub fn decode(text: &str) -> Option<Vec<u8>> {
-    let digits = text.as_bytes();
-    if !digits.len().is_multiple_of(2) {
-        return None;
-    }
+fn byte([high, low]: &[u8; 2]) -> Option<u8> {
     let nibble = |digit: u8| match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'a'..=b'f' => Some(digit - b'a' + 10),
         _ => None,
     };
-    let (pairs, _) = digits.as_chunks::<2>();
-    pairs
-        .iter()
-        .map(|[high, low]| Some(nibble(*high)? << 4 | nibble(*low)?))
-        .collect()
+    Some(nibble(*high)? << 4 | nibble(*low)?)
+}
+
+fn pairs(text: &str) -> Option<&[[u8; 2]]> {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    rest.is_empty().then_some(pairs)
+}
+
+/// Decode lowercase hex, or `None` for odd lengths and any other digit.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    pairs(text)?.iter().map(byte).collect()
+}
+
+/// Decode a fixed-size identifier directly into its binary representation.
+pub(crate) fn decode_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits: &[[u8; 2]; N] = pairs(text)?.try_into().ok()?;
+    let mut bytes = [0; N];
+    for (out, pair) in bytes.iter_mut().zip(digits) {
+        *out = byte(pair)?;
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]

@@ -1,0 +1,78 @@
+name: PostgreSQL domain transfer
+
+on:
+  push:
+    paths:
+      - '.github/workflows/postgres-domain-transfer.yml'
+      - 'examples/postgres-domain-transfer/**'
+  pull_request:
+    paths:
+      - '.github/workflows/postgres-domain-transfer.yml'
+      - 'examples/postgres-domain-transfer/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transfer:
+    name: PostgreSQL 17.12 handback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex clang cmake pkg-config libssl-dev python3-venv
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          python3 -m venv "$RUNNER_TEMP/uv-env"
+          "$RUNNER_TEMP/uv-env/bin/pip" install uv==0.12.3
+          echo "$RUNNER_TEMP/uv-env/bin" >> "$GITHUB_PATH"
+      - name: Build the pinned PostgreSQL server
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 --remote-name https://ftp.postgresql.org/pub/source/v17.12/postgresql-17.12.tar.bz2
+          echo '9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55  postgresql-17.12.tar.bz2' | sha256sum --check
+          tar xf postgresql-17.12.tar.bz2
+          cd postgresql-17.12
+          ./configure --prefix="$RUNNER_TEMP/pg17" --without-icu --without-readline
+          make -s -j2
+          make -s install
+          echo "PG_BINDIR=$RUNNER_TEMP/pg17/bin" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Rehearse transfer under live traffic and process failures
+        env:
+          PYTHONWARNINGS: error
+        run: ./examples/postgres-domain-transfer/rehearse.sh --output-dir "$RUNNER_TEMP/delivery-evidence"
+      - name: Run connector regressions
+        env:
+          PYTHONWARNINGS: error
+        working-directory: examples/postgres-domain-transfer
+        run: uv run --python 3.13 --with-requirements requirements.txt python -m unittest discover -v
+      - name: Measure durable write latency and recipient progress
+        working-directory: examples/postgres-domain-transfer
+        env:
+          PYTHONWARNINGS: error
+        run: |
+          target=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          uv run --python 3.13 --with-requirements requirements.txt python latency.py \
+            --node "$target/release/cargo-flower" --wasm "$target/wasm32-unknown-unknown/release/delivery_transfer.wasm" \
+            --samples 500 --modes off,mixed --output-dir "$RUNNER_TEMP/delivery-evidence/latency"
+          FLOWER_WRITER_SUCCESSOR_WAIT_US=500 uv run --python 3.13 --with-requirements requirements.txt python latency.py \
+            --node "$target/release/cargo-flower" --wasm "$target/wasm32-unknown-unknown/release/delivery_transfer.wasm" \
+            --samples 500 --modes off,mixed --output-dir "$RUNNER_TEMP/delivery-evidence/latency-shared-commit"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: delivery-transfer-evidence
+          path: ${{ runner.temp }}/delivery-evidence
+          if-no-files-found: ignore

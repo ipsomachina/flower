@@ -1,0 +1,373 @@
+{
+  "adoption_retry": {
+    "accepted_while_adopting": {
+      "command_id": "adoption-retry",
+      "id": "parcel-pre",
+      "version": 2
+    },
+    "imported": {
+      "command_id": "before-adoption",
+      "id": "parcel-pre",
+      "version": 1
+    }
+  },
+  "cost": {
+    "drain": [
+      {
+        "claims": 100,
+        "mode": "disabled",
+        "seconds": 0.05305062513798475
+      },
+      {
+        "claims": 3,
+        "mode": "enabled",
+        "seconds": 0.019566208124160767
+      },
+      {
+        "claims": 4,
+        "mode": "enabled",
+        "seconds": 0.0281832090113312
+      },
+      {
+        "claims": 100,
+        "mode": "disabled",
+        "seconds": 0.06326279183849692
+      }
+    ],
+    "route_updates_per_round": [
+      18,
+      27,
+      32,
+      20
+    ],
+    "writes": {
+      "disabled": {
+        "p95_ms": 9.048375,
+        "p99_ms": 11.981416,
+        "writes": 200
+      },
+      "enabled": {
+        "p95_ms": 15.385541,
+        "p99_ms": 21.514667,
+        "writes": 200
+      }
+    }
+  },
+  "delayed_drain": {
+    "claims": 1,
+    "seconds": 0.5121722498442978
+  },
+  "environment": {
+    "architecture": "arm64",
+    "coordinator_peak_rss_bytes": 52461568,
+    "flower_apply_flush_ms": 1000,
+    "flower_fsync": "on",
+    "guest_sha256": "e4eb4c59d27943c82a6bbce23adfecb351a54397c1c3c36ec7b24140edc9c758",
+    "libpq": 170006,
+    "logical_cpus": 10,
+    "node_sha256": "17b54e3bbc1a199a9bc0f5af24434aa88aa444ed4186dd23f0405c32bcd7e576",
+    "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "postgres": "17.12",
+    "psycopg2": "2.9.11 (dt dec pq3 ext lo64)",
+    "python": "3.13.15",
+    "replication_libpq": 180006,
+    "replication_psycopg": "3.3.9",
+    "rows": 512,
+    "worker_coalesce_ms": 20,
+    "writer_successor_wait_us": 0
+  },
+  "handback": {
+    "accepted_traffic": 7,
+    "concurrent_planning_commits": 24,
+    "cutover": {
+      "adoption": "7-ae569604a8744e6493f95e8b1e553233",
+      "artifact": {
+        "boundary": {
+          "generation": "7-4089aa0a823f4d0bb7c544a41cbced40",
+          "position": "0/D568F10",
+          "snapshot": "0/D508568",
+          "source": "{\"database\":\"postgres\",\"database_oid\":5,\"relation_oid\":16387,\"system\":\"7715146848097021265\",\"timeline\":1}"
+        },
+        "records": 930,
+        "serial": 413,
+        "sha256": "7946851fb7e3c8d1fb6cdd82840339297f0a3aedbd3f109771fe6dcf6fa45139"
+      },
+      "interruption_seconds": 0.16325,
+      "live_plans_removed": 1,
+      "live_plans_updated_or_added": 2,
+      "phase": "postgres_exit",
+      "proof": {
+        "generation": "7-4089aa0a823f4d0bb7c544a41cbced40",
+        "marker": "b2a47529e2034e8482f6ebef353a8253",
+        "position": "0/D568F10",
+        "rows": 517,
+        "sha256": "c3e6abd8fb6ed73316cd7c5a26c5931f371e5eb4638816c6c3b1dfc654a7a020"
+      },
+      "reconciled_receipts": 8,
+      "reconciliation_seconds": 0.08289325004443526,
+      "slot_released": true
+    },
+    "export_bytes": 81439,
+    "observed_command_gap_ms": {
+      "lower": 136.073834,
+      "upper": 187.689
+    },
+    "refusals": {
+      "late_worker": "Recipient fenced (phase postgres_exit)",
+      "new_postgres": "Delivery writer is fenced in PostgreSQL (phase exiting); retry the same command identity",
+      "old_flower": "FENCED: Flower is not accepting new delivery decisions"
+    },
+    "refused_old_writer": 9,
+    "resumed_after_fence": true
+  },
+  "inbound": {
+    "apply_crashes": {
+      "after_apply": {
+        "before": "0/1620DA8",
+        "commit": "0/1632858",
+        "replay": {
+          "changes": 0,
+          "changes_per_second": 0.0,
+          "generation": "2-e452d8d4501045219321243c8effd13c",
+          "lag_before_bytes": 11752,
+          "marker": "5419aad7026541da8fb695320e53f1f0",
+          "peak_transaction_payload_bytes": 102,
+          "position": "0/1635640",
+          "replayed_transactions": 1,
+          "retained_wal_bytes_at_start": 344544,
+          "seconds": 0.01777654211036861,
+          "transactions": 2
+        },
+        "source_confirmation": "0/1620DA8",
+        "target_after_kill": "0/1632858",
+        "verified": {
+          "compare_seconds": 0.028235833160579205,
+          "marker": "4bee971d7ee949069fc6aded9ade0ef4",
+          "position": "0/16356D8",
+          "rows": 512,
+          "sha256": "0aa982d65bf545a5f5d7c5009a64dd423bc3897255df7cf30cd0a10d90c4793e",
+          "symmetric_difference": 0
+        }
+      },
+      "before_apply": {
+        "before": "0/16204F0",
+        "commit": "0/1620BE0",
+        "replay": {
+          "changes": 2,
+          "changes_per_second": 78.81695738004346,
+          "generation": "2-e452d8d4501045219321243c8effd13c",
+          "lag_before_bytes": 2080,
+          "marker": "bbb590a46563438a8873bca9ed475b5a",
+          "peak_transaction_payload_bytes": 102,
+          "position": "0/1620D10",
+          "replayed_transactions": 0,
+          "retained_wal_bytes_at_start": 260272,
+          "seconds": 0.025375250028446317,
+          "transactions": 3
+        },
+        "source_confirmation": "0/16204F0",
+        "target_after_kill": "0/16204F0",
+        "verified": {
+          "compare_seconds": 0.04152516718022525,
+          "marker": "cecb67a81e5a4cc7bde93bc0409ce1db",
+          "position": "0/1620DA8",
+          "rows": 512,
+          "sha256": "1a9b5b6693818ab47204f4cdec4f70129c5d19eeb42e4049b692909e858b59cf",
+          "symmetric_difference": 0
+        }
+      }
+    },
+    "archive_replay": {
+      "archive_files": 2,
+      "changes": 3,
+      "position": "0/16204F0",
+      "symmetric_difference": 0
+    },
+    "backlog_drain": {
+      "changes": 128,
+      "changes_per_second": 1361.6224587464833,
+      "generation": "2-e452d8d4501045219321243c8effd13c",
+      "lag_before_bytes": 74688,
+      "marker": "c2f9d6d4c2fa487a857337302de4b60c",
+      "peak_transaction_payload_bytes": 414,
+      "position": "0/1647A98",
+      "replayed_transactions": 0,
+      "retained_wal_bytes_at_start": 419384,
+      "seconds": 0.09400549996644258,
+      "transactions": 17
+    },
+    "bootstrap": {
+      "changes": 5,
+      "changes_per_second": 205.91208226412851,
+      "connector_peak_rss_bytes": 46039040,
+      "copy_batches": 16,
+      "copy_rows": 512,
+      "copy_rows_per_second": 2987.184132852092,
+      "copy_seconds": 0.1713988750707358,
+      "generation": "2-e452d8d4501045219321243c8effd13c",
+      "lag_before_bytes": 1008,
+      "marker": "6cdf124cf277489f84523155ed26dcac",
+      "peak_copy_batch_payload_bytes": 9046,
+      "peak_transaction_payload_bytes": 263,
+      "position": "0/15E1888",
+      "replayed_transactions": 0,
+      "retained_wal_bytes_at_start": 1064,
+      "seconds": 0.024282207945361733,
+      "snapshot": "0/15E1498",
+      "staged_plan_field_bytes": 22649,
+      "transactions": 2
+    },
+    "bootstrap_verification": {
+      "compare_seconds": 0.02962350007146597,
+      "marker": "99e05384c61549e38a7e35126c92e0dc",
+      "position": "0/15E1920",
+      "rows": 512,
+      "sha256": "04c7a0531bb3e2de23b624294ca5cc3e1bc28285a015bc242e8ccd7b741fbc50",
+      "symmetric_difference": 0
+    },
+    "busy_copy_observation": {
+      "active": false,
+      "confirmed": "0/15E12D0",
+      "invalidation_reason": null,
+      "retained_wal_bytes": 456,
+      "safe_wal_bytes": 77720480,
+      "slot": "flower_delivery_v1_5",
+      "source_head": "0/15E1460",
+      "unconfirmed_wal_bytes": 400,
+      "wal_status": "reserved"
+    },
+    "dataset_rows": 512,
+    "final_snapshot": "0/D042BA8",
+    "final_verification": {
+      "compare_seconds": 0.04939841595478356,
+      "marker": "a8ac072d81894e8ca0c4e47d1171cc1d",
+      "position": "0/D068FA0",
+      "rows": 512,
+      "sha256": "48f4e552c29c936f32f78af40f4a5b5c4724912e57558ea51afb2d840d77a41c",
+      "symmetric_difference": 0
+    },
+    "history_verification": {
+      "compare_seconds": 0.05098487506620586,
+      "marker": "c386a826d0c3414e9b252e0adbf05845",
+      "position": "0/D0088A8",
+      "rows": 512,
+      "sha256": "e7176deef66f94dae8dbe7dc7530a651ddfbeea10b354555be07af58c8f0c789",
+      "symmetric_difference": 0
+    },
+    "incompatible_status": {
+      "adoption": "",
+      "authority": "postgres",
+      "current": false,
+      "detail": "restore the ordinary v1 planning table, columns and primary key",
+      "epoch": 0,
+      "generation": "2-14a0ca7735cc46ceb33b506d4617cd4b",
+      "phase": "current",
+      "position": "0/D0088A8",
+      "reason": "",
+      "recovery": "restore the v1 source schema and run rebuild",
+      "serial": 0,
+      "snapshot": "0/D008778",
+      "source": "{\"database\":\"postgres\",\"database_oid\":5,\"relation_oid\":16387,\"system\":\"7715146848097021265\",\"timeline\":1}",
+      "transfer_state": "SchemaMismatch"
+    },
+    "interrupted_generation": "2-8ef7e41b590f44bd83138ef93d9af364",
+    "lost_history": "wal_removed",
+    "lost_status": {
+      "adoption": "",
+      "authority": "postgres",
+      "current": false,
+      "detail": "replication slot flower_delivery_v1_5 invalidated: wal_removed",
+      "epoch": 0,
+      "generation": "2-e452d8d4501045219321243c8effd13c",
+      "phase": "current",
+      "position": "0/1647A98",
+      "reason": "",
+      "recovery": "run rebuild with a fresh slot snapshot on the original source history",
+      "serial": 0,
+      "snapshot": "0/15E1498",
+      "source": "{\"database\":\"postgres\",\"database_oid\":5,\"relation_oid\":16387,\"system\":\"7715146848097021265\",\"timeline\":1}",
+      "transfer_state": "HistoryLost"
+    },
+    "outage_load_seconds": 0.0029432920273393393,
+    "rebuilt_generation": "2-14a0ca7735cc46ceb33b506d4617cd4b",
+    "reverted_publication_status": {
+      "adoption": "",
+      "authority": "postgres",
+      "current": false,
+      "detail": "planning schema or publication changed since snapshot; run rebuild",
+      "epoch": 0,
+      "generation": "5-5649885ae5fd4d9aac9f3e5f9586b4d4",
+      "phase": "current",
+      "position": "0/D03CF78",
+      "reason": "",
+      "recovery": "restore the v1 source schema and run rebuild",
+      "serial": 0,
+      "snapshot": "0/D03CEE0",
+      "source": "{\"database\":\"postgres\",\"database_oid\":5,\"relation_oid\":16387,\"system\":\"7715146848097021265\",\"timeline\":1}",
+      "transfer_state": "SchemaMismatch"
+    },
+    "unreadable_phase": "copy"
+  },
+  "isolated_reader": {
+    "ledger_sha256": "9cf9a5e2d17852d45b0232da7e0e8479c9991fa188b8734661d9d2a2586e0406",
+    "receipts": 413,
+    "rows": 517,
+    "sha256": "c3e6abd8fb6ed73316cd7c5a26c5931f371e5eb4638816c6c3b1dfc654a7a020"
+  },
+  "postgres_staging_bytes_at_exit": 417792,
+  "rebuild_while_flower_owned": {
+    "generation": "7-4089aa0a823f4d0bb7c544a41cbced40",
+    "row": {
+      "command_id": "third",
+      "id": "parcel-crash",
+      "route": "replanned",
+      "stops": "9223372036854775807",
+      "version": 3
+    }
+  },
+  "reconciliation": {
+    "boundary": {
+      "generation": "7-4089aa0a823f4d0bb7c544a41cbced40",
+      "position": "0/D5086E8",
+      "snapshot": "0/D508568",
+      "source": "{\"database\":\"postgres\",\"database_oid\":5,\"relation_oid\":16387,\"system\":\"7715146848097021265\",\"timeline\":1}"
+    },
+    "recipient_missing_or_different": 0,
+    "recipient_outside_snapshot": 0,
+    "records": 522,
+    "serial": 5,
+    "sha256": "b258695c2db1d5b8d4b8aa364d1a6a8b6be306e54499fdc05606510a43caac6b",
+    "verified_plans": {
+      "rows": 517,
+      "sha256": "49ffe7b1d710c155a1fa89319d06c7d6c8c4573e33a110927a57eebd995e0ab6"
+    }
+  },
+  "redelivery": {
+    "attempts": 2,
+    "final_effect": [
+      "third",
+      3
+    ],
+    "node_crash_recovered": true,
+    "receipt": {
+      "command_id": "arrived",
+      "id": "parcel-crash",
+      "version": 1
+    },
+    "redelivery": {
+      "applied": 0,
+      "claimed": 1,
+      "deferred": 0,
+      "duplicates": 1
+    },
+    "third_before_second": "deferred",
+    "wrong_adoption": "Event belongs to a different delivery adoption"
+  },
+  "sampled_flower_peak_rss_bytes": 154058752,
+  "standalone": {
+    "command_id": "after-stop",
+    "id": "parcel-crash",
+    "version": 4
+  },
+  "wrong_source_refusal": "source system, timeline, database or relation identity changed"
+}

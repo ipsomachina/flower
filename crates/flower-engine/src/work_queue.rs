@@ -68,7 +68,7 @@
 //!
 //! [`Engine::plan_poll_queue`]: crate::engine::Engine::plan_poll_queue
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use flower_sdk::error::codes;
 use flower_sdk::schema::Schema;
@@ -713,41 +713,25 @@ fn decode_pointer(queue: &str, id: &[u8; 16], bytes: &[u8]) -> Result<Vec<u8>, E
 
 /// Decode a stored item ID (always 32 lowercase hex chars).
 fn item_id(id: &str) -> Result<[u8; 16], Error> {
-    crate::hex::decode(id)
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| Error::corrupt("queue item ID is not 16 hex bytes"))
+    crate::hex::decode_array(id).ok_or_else(|| Error::corrupt("queue item ID is not 16 hex bytes"))
 }
 
 /// Decode a caller-supplied 32-char hex ID.
 fn decode_id(id: &str) -> Result<[u8; 16], Failure> {
-    crate::hex::decode(id)
-        .and_then(|bytes| bytes.try_into().ok())
+    crate::hex::decode_array(id)
         .ok_or_else(|| fail(codes::INVALID_VALUE, "item ID is 32 lowercase hex chars"))
 }
 
 /// The record writes storing an item, as of `now_ms`: its state row in
 /// the class its state and due time call for, plus its ID row.
-pub(crate) fn item_rows(
-    queue: &str,
-    item: &QueueItem,
-    now_ms: u64,
-) -> Result<Vec<RowWrite>, Error> {
+fn item_rows(queue: &str, item: &QueueItem, now_ms: u64) -> Result<[RowWrite; 2], Error> {
     let id = item_id(&item.id)?;
     let key = state_key(queue, item, class_for(item, now_ms), &id);
     let pointer = crate::json::render(&Value::String(crate::hex::encode(&key)))?;
-    Ok(vec![
+    Ok([
         (key, Some(encode_item(item)?)),
         (id_key(queue, &id), Some(pointer)),
     ])
-}
-
-/// The write removing an item's state row from wherever it is stored.
-fn state_removal(queue: &str, item: &QueueItem) -> Result<Option<RowWrite>, Error> {
-    let Some(class) = item.class else {
-        return Ok(None);
-    };
-    let id = item_id(&item.id)?;
-    Ok(Some((state_key(queue, item, class, &id), None)))
 }
 
 /// Find an item by queue and ID through its ID row.
@@ -1209,6 +1193,16 @@ pub enum Report<'a> {
     Kill,
 }
 
+/// Identity and lease token for completing a claimed queue item.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimToken {
+    /// Queue item ID.
+    pub id: String,
+    /// Token issued by the claim.
+    pub token: String,
+}
+
 /// An operation's answer plus the record writes carrying it out.
 pub(crate) type Plan<T> = Result<(T, Vec<RecordWrite>), Failure>;
 
@@ -1303,6 +1297,12 @@ struct Waiter {
     key: Vec<u8>,
 }
 
+/// The original key to remove and the final value of one touched item.
+struct ItemChange {
+    original_key: Option<Vec<u8>>,
+    after: Option<QueueItem>,
+}
+
 /// The writes one plan makes, with the counters and items it changed
 /// along the way, so later steps of the plan read its own changes.
 struct Changes<'q> {
@@ -1311,9 +1311,8 @@ struct Changes<'q> {
     now_ms: u64,
     /// Counter rows by key: the value now, `None` once deleted.
     counters: BTreeMap<Vec<u8>, Option<u64>>,
-    /// Touched items by ID: as stored before the plan, and as it leaves
-    /// them (`None`: removed).
-    items: BTreeMap<String, (QueueItem, Option<QueueItem>)>,
+    /// The original state key to remove and the final item for each touched ID.
+    items: BTreeMap<[u8; 16], ItemChange>,
     /// Other rows, in order.
     rows: Vec<RowWrite>,
 }
@@ -1330,27 +1329,44 @@ impl<'q> Changes<'q> {
         }
     }
 
-    /// Record an item's new state (or its removal).
-    fn put(&mut self, before: &QueueItem, after: Option<QueueItem>) {
-        match self.items.get_mut(&before.id) {
-            Some(entry) => entry.1 = after,
-            None => {
-                self.items
-                    .insert(before.id.clone(), (before.clone(), after));
+    /// Preserve the original storage key on first touch. Only the final
+    /// value is needed by later steps or by the patch.
+    fn after(&mut self, before: &QueueItem) -> Result<&mut Option<QueueItem>, Error> {
+        let id = item_id(&before.id)?;
+        let entry = self.items.entry(id).or_insert_with(|| {
+            let key = before
+                .class
+                .map(|class| state_key(self.queue, before, class, &id));
+            ItemChange {
+                original_key: key,
+                after: None,
             }
-        }
+        });
+        Ok(&mut entry.after)
     }
 
     /// The record writes carrying every change out.
     fn finish(self) -> Result<Vec<RecordWrite>, Failure> {
-        let mut rows = Vec::new();
-        for (before, after) in self.items.into_values() {
-            if let Some(removal) = state_removal(self.queue, &before)? {
-                rows.push(removal);
+        let mut writes =
+            Vec::with_capacity(3 * self.items.len() + self.counters.len() + self.rows.len());
+        let mut push = |(key, value)| {
+            writes.push(RecordWrite {
+                collection: self.collection,
+                key,
+                value,
+            })
+        };
+        for (id, change) in self.items {
+            if let Some(key) = change.original_key {
+                push((key, None));
             }
-            match after {
-                Some(after) => rows.extend(item_rows(self.queue, &after, self.now_ms)?),
-                None => rows.push((id_key(self.queue, &item_id(&before.id)?), None)),
+            match change.after {
+                Some(after) => {
+                    for row in item_rows(self.queue, &after, self.now_ms)? {
+                        push(row);
+                    }
+                }
+                None => push((id_key(self.queue, &id), None)),
             }
         }
         for (key, value) in self.counters {
@@ -1358,17 +1374,10 @@ impl<'q> Changes<'q> {
                 Some(value) => Some(crate::json::render(&Value::String(value.to_string()))?),
                 None => None,
             };
-            rows.push((key, value));
+            push((key, value));
         }
-        rows.extend(self.rows);
-        Ok(rows
-            .into_iter()
-            .map(|(key, value)| RecordWrite {
-                collection: self.collection,
-                key,
-                value,
-            })
-            .collect())
+        self.rows.into_iter().for_each(push);
+        Ok(writes)
     }
 }
 
@@ -1408,8 +1417,8 @@ impl<R: RecordRead> QueueView<'_, R> {
 
     /// Find an item, preferring what this plan already changed.
     fn current(&self, changes: &Changes, id: &[u8; 16]) -> Result<Option<QueueItem>, Error> {
-        match changes.items.get(&crate::hex::encode(id)) {
-            Some((_, after)) => Ok(after.clone()),
+        match changes.items.get(id) {
+            Some(change) => Ok(change.after.clone()),
             None => self.find(id),
         }
     }
@@ -1494,7 +1503,16 @@ impl<R: RecordRead> QueueView<'_, R> {
         token: &str,
         now_ms: u64,
     ) -> Result<QueueItem, Failure> {
-        match self.current(changes, &decode_id(id)?)? {
+        self.validate_claim(self.current(changes, &decode_id(id)?)?, token, now_ms)
+    }
+
+    fn validate_claim(
+        &self,
+        item: Option<QueueItem>,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<QueueItem, Failure> {
+        match item {
             Some(item) if item.state == ItemState::Claimed => {
                 if item.token.as_deref() != Some(token) {
                     return Err(fail(codes::INVALID_VALUE, "claim token mismatch"));
@@ -1537,10 +1555,8 @@ impl<R: RecordRead> QueueView<'_, R> {
         // `replace` takes it (the stored item still names its row).
         if let Some(existing) = &existing
             && (!item.replace
-                || matches!(
-                    effective(existing.clone(), now_ms).state,
-                    ItemState::Pending | ItemState::Claimed
-                ))
+                || matches!(existing.state, ItemState::Pending | ItemState::Claimed)
+                    && !lapsed_dead(existing, now_ms))
         {
             return Err(fail(
                 "JOB_EXISTS",
@@ -1571,11 +1587,10 @@ impl<R: RecordRead> QueueView<'_, R> {
             updated_ms: now_ms,
             class: None,
         };
-        match existing {
-            Some(existing) => changes.put(&existing, Some(stored.clone())),
-            None => changes.put(&stored, Some(stored.clone())),
-        }
-        Ok((stored.id, changes.finish()?))
+        let id = stored.id.clone();
+        let after = changes.after(existing.as_ref().unwrap_or(&stored))?;
+        *after = Some(stored);
+        Ok((id, changes.finish()?))
     }
 
     /// Move into the ready rows what became claimable in one scope: waiting
@@ -1626,19 +1641,21 @@ impl<R: RecordRead> QueueView<'_, R> {
         let mut ready = Vec::new();
         for (key, bytes) in rows {
             let item = decode_item(&key, &bytes)?;
-            if changes.items.contains_key(&item.id) {
+            if changes.items.contains_key(&item_id(&item.id)?) {
                 continue;
             }
+            let after = changes.after(&item)?;
             let next = match item.state {
-                ItemState::Claimed => lapsed(&item),
-                _ => item.clone(),
+                ItemState::Claimed => lapsed(item),
+                _ => item,
             };
             if next.state == ItemState::Dead {
-                changes.put(&item, Some(next));
-                continue;
+                *after = Some(next);
+            } else {
+                // Keep one owner of the payload while the poll orders candidates.
+                // The original storage key is already recorded in changes.
+                ready.push(next);
             }
-            changes.put(&item, Some(next.clone()));
-            ready.push(next);
         }
         Ok(ready)
     }
@@ -1897,7 +1914,14 @@ impl<R: RecordRead> QueueView<'_, R> {
                 &right.id,
             ))
         });
-        candidates.truncate(limit);
+        // Preserve unclaimed promotions. Candidates from existing ready rows
+        // were never staged and need no write.
+        for item in candidates.drain(limit.min(candidates.len())..) {
+            if item.class != Some(Class::Ready) {
+                let after = changes.after(&item)?;
+                *after = Some(item);
+            }
+        }
         let fence_key = self.fence_key(&hash);
         let mut fence = self.counter(&changes, &fence_key)?;
         let mut claimed = Vec::with_capacity(candidates.len());
@@ -1905,22 +1929,6 @@ impl<R: RecordRead> QueueView<'_, R> {
             fence = fence
                 .checked_add(1)
                 .ok_or_else(|| fail(codes::INVALID_VALUE, "fencing tokens ran out"))?;
-            let stored = match changes.items.get(&item.id) {
-                Some((before, _)) => before.clone(),
-                None => item.clone(),
-            };
-            let mut next = item.clone();
-            next.state = ItemState::Claimed;
-            next.attempts = item.attempts.saturating_add(1);
-            next.claimed_until_ms = now_ms.saturating_add(request.lease_ms);
-            next.token = Some(token.clone());
-            next.fence = fence;
-            next.owner = request.owner.map(str::to_string);
-            // A database with no incarnation yet (a new cluster, before
-            // its leader established one) binds nothing: establishing the
-            // first one names this history, it does not replace it.
-            next.incarnation = (self.incarnation != 0).then_some(self.incarnation);
-            next.updated_ms = now_ms;
             // The priority's clock reaches the claimed turn; a group's
             // record matters only while it has later turns queued.
             let clock = self.clock_key(&hash, item.priority);
@@ -1933,7 +1941,21 @@ impl<R: RecordRead> QueueView<'_, R> {
                     changes.counters.insert(key, None);
                 }
             }
-            changes.put(&stored, Some(next.clone()));
+            let available_ms = item.due_ms.max(item.enqueued_ms);
+            let after = changes.after(&item)?;
+            let mut next = item;
+            next.state = ItemState::Claimed;
+            next.attempts = next.attempts.saturating_add(1);
+            next.claimed_until_ms = now_ms.saturating_add(request.lease_ms);
+            next.token = Some(token.clone());
+            next.fence = fence;
+            next.owner = request.owner.map(str::to_string);
+            // A database with no incarnation yet (a new cluster, before
+            // its leader established one) binds nothing: establishing the
+            // first one names this history, it does not replace it.
+            next.incarnation = (self.incarnation != 0).then_some(self.incarnation);
+            next.updated_ms = now_ms;
+            *after = Some(next.clone());
             claimed.push(ClaimedItem {
                 id: next.id,
                 name: next.name,
@@ -1946,7 +1968,7 @@ impl<R: RecordRead> QueueView<'_, R> {
                 group: next.group,
                 owner: next.owner,
                 expires_ms: next.claimed_until_ms,
-                available_ms: item.due_ms.max(item.enqueued_ms),
+                available_ms,
                 claimed_ms: now_ms,
             });
         }
@@ -1996,12 +2018,22 @@ impl<R: RecordRead> QueueView<'_, R> {
         tokens: &[String],
     ) -> Plan<Vec<ClaimedItem>> {
         request.validate()?;
-        let collection = self.collection()?;
         let ((), reported) = match report {
             Report::Complete(result) => self.complete(id, token, result, now_ms)?,
             Report::Fail(delay_ms) => self.fail(id, token, now_ms, delay_ms)?,
             Report::Kill => self.kill(id, token, now_ms)?,
         };
+        self.claim_after(reported, request, now_ms, tokens)
+    }
+
+    fn claim_after(
+        &self,
+        reported: Vec<RecordWrite>,
+        request: &ClaimRequest,
+        now_ms: u64,
+        tokens: &[String],
+    ) -> Plan<Vec<ClaimedItem>> {
+        let collection = self.collection()?;
         // Stage the report's writes; later writes to a key replace
         // earlier ones, so each row is written once.
         let mut staged = Staged::default();
@@ -2047,10 +2079,11 @@ impl<R: RecordRead> QueueView<'_, R> {
         if item.claimed_until_ms <= now_ms {
             return Err(fail(codes::INVALID_VALUE, "claim lapsed"));
         }
-        let mut next = item.clone();
-        next.claimed_until_ms = now_ms.saturating_add(lease_ms);
-        let expires = next.claimed_until_ms;
-        changes.put(&item, Some(next));
+        let after = changes.after(&item)?;
+        let mut next = item;
+        let expires = now_ms.saturating_add(lease_ms);
+        next.claimed_until_ms = expires;
+        *after = Some(next);
         Ok((expires, changes.finish()?))
     }
 
@@ -2068,8 +2101,9 @@ impl<R: RecordRead> QueueView<'_, R> {
         }
         let mut changes = Changes::new(self.queue, self.collection()?, now_ms);
         let item = self.claimed(&changes, id, token, now_ms)?;
-        let next = result.map(|result| {
-            let mut next = item.clone();
+        let after = changes.after(&item)?;
+        *after = result.map(|result| {
+            let mut next = item;
             next.state = ItemState::Completed;
             next.result = Some(result.clone());
             next.token = None;
@@ -2077,7 +2111,6 @@ impl<R: RecordRead> QueueView<'_, R> {
             next.updated_ms = now_ms;
             next
         });
-        changes.put(&item, next);
         Ok(((), changes.finish()?))
     }
 
@@ -2087,23 +2120,25 @@ impl<R: RecordRead> QueueView<'_, R> {
         validate_delay(delay_ms, "fail")?;
         let mut changes = Changes::new(self.queue, self.collection()?, now_ms);
         let item = self.claimed(&changes, id, token, now_ms)?;
-        let mut next = unclaimed(&item, now_ms);
-        if item.attempts >= item.max_attempts {
+        let after = changes.after(&item)?;
+        let mut next = unclaimed(item, now_ms);
+        if next.attempts >= next.max_attempts {
             next.state = ItemState::Dead;
         } else {
             next.state = ItemState::Pending;
             next.due_ms = now_ms.saturating_add(delay_ms);
         }
-        changes.put(&item, Some(next));
+        *after = Some(next);
         Ok(((), changes.finish()?))
     }
 
     pub(crate) fn kill(&self, id: &str, token: &str, now_ms: u64) -> Plan<()> {
         let mut changes = Changes::new(self.queue, self.collection()?, now_ms);
         let item = self.claimed(&changes, id, token, now_ms)?;
-        let mut next = unclaimed(&item, now_ms);
+        let after = changes.after(&item)?;
+        let mut next = unclaimed(item, now_ms);
         next.state = ItemState::Dead;
-        changes.put(&item, Some(next));
+        *after = Some(next);
         Ok(((), changes.finish()?))
     }
 
@@ -2112,10 +2147,11 @@ impl<R: RecordRead> QueueView<'_, R> {
         validate_delay(delay_ms, "release")?;
         let mut changes = Changes::new(self.queue, self.collection()?, now_ms);
         let item = self.claimed(&changes, id, token, now_ms)?;
-        let mut next = unclaimed(&item, now_ms);
+        let after = changes.after(&item)?;
+        let mut next = unclaimed(item, now_ms);
         next.state = ItemState::Pending;
         next.due_ms = now_ms.saturating_add(delay_ms);
-        changes.put(&item, Some(next));
+        *after = Some(next);
         Ok(((), changes.finish()?))
     }
 
@@ -2126,7 +2162,7 @@ impl<R: RecordRead> QueueView<'_, R> {
             return Ok((false, Vec::new()));
         };
         let mut changes = Changes::new(self.queue, self.collection()?, now_ms);
-        changes.put(&item, None);
+        *changes.after(&item)? = None;
         Ok((true, changes.finish()?))
     }
 
@@ -2138,19 +2174,20 @@ impl<R: RecordRead> QueueView<'_, R> {
         let Some(item) = self.find(&job.id()?)? else {
             return Err(fail(codes::INVALID_VALUE, "unknown queue item"));
         };
-        let dead = effective(item.clone(), now_ms);
-        if dead.state != ItemState::Dead {
+        if item.state != ItemState::Dead && !lapsed_dead(&item, now_ms) {
             return Err(fail(codes::INVALID_VALUE, "only dead items retry"));
         }
         let mut changes = Changes::new(self.queue, self.collection()?, now_ms);
         // From the dead item, while the stored one names the row to drop.
-        let mut next = dead;
-        next.turn = self.place(
+        let turn = self.place(
             &mut changes,
             &scope_hash(&item.scope),
             item.priority,
             item.group.as_deref(),
         )?;
+        let after = changes.after(&item)?;
+        let mut next = effective(item, now_ms);
+        next.turn = turn;
         next.state = ItemState::Pending;
         next.attempts = 0;
         next.token = None;
@@ -2158,7 +2195,7 @@ impl<R: RecordRead> QueueView<'_, R> {
         next.claimed_until_ms = 0;
         next.due_ms = now_ms.saturating_add(delay_ms);
         next.updated_ms = now_ms;
-        changes.put(&item, Some(next));
+        *after = Some(next);
         Ok(((), changes.finish()?))
     }
 
@@ -2178,7 +2215,7 @@ impl<R: RecordRead> QueueView<'_, R> {
             let mut visit = |key: Vec<u8>, bytes: Vec<u8>| -> Result<(), Error> {
                 let item = decode_item(&key, &bytes)?;
                 if item.enqueued_ms < older_than_ms {
-                    changes.put(&item, None);
+                    *changes.after(&item)? = None;
                     purged += 1;
                 }
                 Ok(())
@@ -2328,20 +2365,15 @@ impl<R: RecordRead> QueueView<'_, R> {
 
 /// A claimed item once its lease lapsed, at the lease's end: pending again,
 /// or dead on its last attempt.
-fn lapsed(item: &QueueItem) -> QueueItem {
-    let mut next = item.clone();
-    next.state = if item.attempts >= item.max_attempts {
+fn lapsed(mut item: QueueItem) -> QueueItem {
+    item.state = if item.attempts >= item.max_attempts {
         ItemState::Dead
     } else {
         ItemState::Pending
     };
-    next.due_ms = item.claimed_until_ms;
-    next.claimed_until_ms = 0;
-    next.token = None;
-    next.owner = None;
-    next.incarnation = None;
-    next.updated_ms = item.claimed_until_ms;
-    next
+    let until = item.claimed_until_ms;
+    item.due_ms = until;
+    unclaimed(item, until)
 }
 
 /// Whether a claim lapsed on its last attempt by `now_ms`.
@@ -2359,21 +2391,20 @@ fn lapsed_dead(item: &QueueItem, now_ms: u64) -> bool {
 /// (whose `class` and times name its row) is what a plan replaces.
 pub(crate) fn effective(item: QueueItem, now_ms: u64) -> QueueItem {
     if lapsed_dead(&item, now_ms) {
-        lapsed(&item)
+        lapsed(item)
     } else {
         item
     }
 }
 
 /// An item's claim settled: no token, owner, lease or history binding.
-fn unclaimed(item: &QueueItem, now_ms: u64) -> QueueItem {
-    let mut next = item.clone();
-    next.token = None;
-    next.owner = None;
-    next.incarnation = None;
-    next.claimed_until_ms = 0;
-    next.updated_ms = now_ms;
-    next
+fn unclaimed(mut item: QueueItem, now_ms: u64) -> QueueItem {
+    item.token = None;
+    item.owner = None;
+    item.incarnation = None;
+    item.claimed_until_ms = 0;
+    item.updated_ms = now_ms;
+    item
 }
 
 /// The time right after a timed key's prefix.
@@ -2652,6 +2683,58 @@ impl crate::engine::Engine {
         request.validate()?;
         self.plan_queue(db, queue, |view| {
             view.report_then_claim(id, token, report, request, now_ms, tokens)
+        })
+    }
+
+    /// Plan an atomic batch of completions without results. The optional
+    /// claim sees the whole batch. A refused token leaves every lease alone.
+    pub fn plan_complete_batch(
+        &self,
+        db: &[u8],
+        queue: &str,
+        claims: &[ClaimToken],
+        next: Option<&ClaimRequest>,
+        now_ms: u64,
+        tokens: &[String],
+    ) -> Result<Planned<Vec<ClaimedItem>>, Failure> {
+        if !(1..=MAX_POLL_LIMIT).contains(&claims.len()) {
+            return Err(fail(
+                codes::INVALID_VALUE,
+                "invalid queue completion batch size",
+            ));
+        }
+        if let Some(request) = next {
+            request.validate()?;
+        }
+        self.plan_queue(db, queue, |view| {
+            let collection = view.collection()?;
+            let mut seen = HashSet::with_capacity(claims.len());
+            let mut writes = Vec::with_capacity(2 * claims.len());
+            for claim in claims {
+                let id = decode_id(&claim.id)?;
+                if !seen.insert(id) {
+                    return Err(fail(codes::INVALID_VALUE, "duplicate queue completion"));
+                }
+                let item = view.validate_claim(view.find(&id)?, &claim.token, now_ms)?;
+                // Only the two tombstones survive this iteration. Retaining
+                // QueueItems until the batch ends would retain every payload.
+                if let Some(class) = item.class {
+                    writes.push(RecordWrite {
+                        collection,
+                        key: state_key(queue, &item, class, &id),
+                        value: None,
+                    });
+                }
+                writes.push(RecordWrite {
+                    collection,
+                    key: id_key(queue, &id),
+                    value: None,
+                });
+            }
+            match next {
+                Some(request) => view.claim_after(writes, request, now_ms, tokens),
+                None => Ok((Vec::new(), writes)),
+            }
         })
     }
 

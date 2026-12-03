@@ -244,6 +244,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--admission-refresh-share-percent</code></td><td>25</td><td>Watch refreshes' minimum share while queries wait.</td></tr>
     <tr><td><code>--evaluation-memory-bytes</code></td><td>256 MiB</td><td>Memory reserved per running evaluation.</td></tr>
     <tr><td><code>--writer-preparation-workers</code></td><td>min(CPUs, 8)</td><td>Threads preparing mutations speculatively.</td></tr>
+    <tr><td><code>--writer-successor-wait-us</code></td><td>0</td><td>Wait up to this many microseconds (0–1000) for one more request to share a small prepared Raft entry after the preceding commit. Zero submits immediately.</td></tr>
     <tr><td><code>--writer-conflict-prediction</code></td><td>1</td><td>Run methods whose speculation keeps conflicting in turn.</td></tr>
   </tbody>
 </table>

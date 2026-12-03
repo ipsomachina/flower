@@ -1455,6 +1455,10 @@ struct ServeArgs {
         value_parser = clap::value_parser!(u16).range(1..=256)
     )]
     writer_preparation_workers: u16,
+    /// Microseconds to wait for one arrival after a small prepared
+    /// successor's predecessor commits (0..1000; 0 disables the wait).
+    #[arg(long, env = "FLOWER_WRITER_SUCCESSOR_WAIT_US", default_value = "0")]
+    writer_successor_wait_us: flower_cluster::writer::SuccessorWait,
     /// Conflict prediction: `1` places calls of methods (and records)
     /// whose speculative preparations keep conflicting in their turn
     /// instead of speculating them; `0` speculates every mutation.
@@ -3788,6 +3792,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         );
         let retry_window = (args.retry_window_ms > 0)
             .then(|| std::time::Duration::from_millis(args.retry_window_ms));
+        let successor_wait = args.writer_successor_wait_us;
         let speculation = flower_cluster::speculation::SpeculationSettings {
             workers: usize::from(args.writer_preparation_workers),
             prediction: args.writer_conflict_prediction,
@@ -3797,6 +3802,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
             node.set_query_flight_bytes(query_flight_bytes);
             node.reader().set_decision_memo_bytes(decision_memo_bytes);
             node.set_speculation(speculation);
+            node.set_writer_successor_wait(successor_wait);
             node.set_api_url(api_url.clone());
             node.set_retry_window(retry_window);
             let own = catalogs
@@ -4572,6 +4578,22 @@ mod tests {
             flower_engine::decisions::DEFAULT_DECISION_MEMO_BYTES
         );
         assert_eq!(memo(&["--decision-memo-bytes", "0"]), 0);
+        let successor = |extra: &[&str]| {
+            let mut argv = vec!["serve", "--dir", "n", "--id", "1"];
+            argv.extend_from_slice(extra);
+            parse(&argv).map(|command| match command {
+                Command::Serve(args) => args.writer_successor_wait_us,
+                _ => panic!("expected serve"),
+            })
+        };
+        assert_eq!(successor(&[]).unwrap(), Default::default());
+        assert_eq!(
+            successor(&["--writer-successor-wait-us", "500"]).unwrap(),
+            "500".parse().unwrap()
+        );
+        assert!(successor(&["--writer-successor-wait-us", "1000"]).is_ok());
+        assert!(successor(&["--writer-successor-wait-us", "1001"]).is_err());
+        assert!(successor(&["--writer-successor-wait-us", "-1"]).is_err());
         let speculation = |extra: &[&str]| {
             let mut argv = vec!["serve", "--dir", "n", "--id", "1"];
             argv.extend_from_slice(extra);

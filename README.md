@@ -73,6 +73,8 @@ Bundled third-party components retain their own licenses, including the
   provider through the `tasks.v1` interface and a `$tasks` slot bound at
   deployment).
 
+A PostgreSQL delivery service can adopt one Flower operation and return it under traffic. The [delivery transfer example](examples/postgres-domain-transfer/README.md) includes the connector, portable logical format, operator commands and a real-process failure rehearsal.
+
 ## Development
 
 With Nix flakes enabled, run `nix develop`, or run `direnv allow` once if
