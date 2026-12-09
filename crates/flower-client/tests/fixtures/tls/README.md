@@ -1,11 +1,6 @@
-# Client TLS test fixtures
+# Client TLS test certificates
 
-Test-only credentials for `tests/transport.rs`, copied from
-`crates/flower-cluster/tests/fixtures/tls` (see its README for how they
-were made). Never use them outside tests.
-
-- `ca.crt`: the trusted root, `CN=Flower test CA` (its key was discarded).
-- `node.crt`, `node.key`: a leaf for `DNS:localhost` and `IP:127.0.0.1`, signed by `ca.crt`; PKCS#8 P-256 key.
-- `untrusted.crt`: the `node.key` leaf for the same names, signed by a root nobody trusts.
-
-All expire in 2126.
+The HTTP/2 transport tests and the cluster's TLS failover test call
+`localhost()` to create a fresh CA and a short-lived certificate for
+`localhost` and `127.0.0.1`. Every call uses a separate temporary directory
+and generates its own keys. The untrusted-server test uses two independent CAs.

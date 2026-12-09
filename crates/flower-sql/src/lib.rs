@@ -1,5 +1,6 @@
-//! A deliberately small, read-only SQL dialect. Parsing and binding happen at
-//! deployment. Evaluation sees only policy-filtered rows supplied by the host.
+//! A bounded, read-only SQL dialect. Named plans, including foreign-key joins,
+//! bind at deployment. Scoped endpoints bind single-collection statements at
+//! request time. Evaluation sees only policy-filtered rows supplied by the host.
 //! All scans, expression work and retained bytes have explicit ceilings.
 
 #![no_std]
@@ -11,6 +12,7 @@ mod parse;
 pub use access::{Access, Index};
 
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     format,
     string::{String, ToString},
@@ -44,6 +46,7 @@ pub struct Plan {
     row: Schema,
     key: Schema,
     value: Schema,
+    right: Option<Box<SourceSchema>>,
     budget: SqlBudget,
     access: access::Path,
 }
@@ -79,15 +82,67 @@ pub fn binding_work(statement: &str, params: &Value) -> u64 {
         .saturating_add(payload_size(params)) as u64
 }
 
-/// The local collection named by a syntactically valid statement.
+/// Result of an authorized left row without a matching right record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    /// Discard the unmatched row.
+    Inner,
+    /// Preserve the row and extend every right column to SQL NULL.
+    Left,
+}
+
+/// Catalog names requested by a named plan. The host resolves these only in
+/// the deploying module and proves the declared single-field foreign key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinSource {
+    /// Whether unmatched rows survive the ON clause.
+    pub kind: JoinKind,
+    /// Right collection, addressed through its primary key.
+    pub collection: String,
+    /// Top-level field of the left collection that points to that key.
+    pub foreign_key: String,
+}
+
+/// Schema and masking contract of one catalog collection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceSchema {
+    /// Collection primary key.
+    pub key: Schema,
+    /// Stored value before field policies.
+    pub value: Schema,
+    /// A collection policy may omit value fields in visible rows.
+    pub redactable: bool,
+}
+
+/// Resolve named-plan source syntax before looking up catalog schemas.
+pub fn named_sources(statement: &str) -> Result<(String, Option<JoinSource>)> {
+    let ast = parse::parse(statement)?;
+    Ok((ast.collection, ast.join.map(|join| *join)))
+}
+
+/// The sole local collection of a request-time statement. Refuse JOIN before
+/// the endpoint allowlist, catalog lookup, execution or EXPLAIN.
 pub fn collection(statement: &str) -> Result<String> {
-    Ok(parse::parse(statement)?.collection)
+    let (source, join) = named_sources(statement)?;
+    if join.is_some() {
+        return Err(invalid("JOIN is available only in named SQL plans"));
+    }
+    Ok(source)
 }
 
 fn inner(schema: Schema) -> Schema {
     match schema {
         Schema::Nullable { inner: value } => inner(*value),
         _ => schema,
+    }
+}
+
+// JOIN resolves reference and index fields on the object inside a nullable
+// collection schema. Single-source binding keeps its original root schema.
+fn source_fields(schema: Schema, joined: bool) -> Option<&'static [flower_sdk::schema::Field]> {
+    match if joined { inner(schema) } else { schema } {
+        Schema::Object { fields } => Some(fields),
+        _ => None,
     }
 }
 
@@ -169,24 +224,51 @@ impl Plan {
     ) -> Result<Self> {
         Self::build(
             statement,
-            key,
-            value,
+            SourceSchema {
+                key,
+                value,
+                redactable,
+            },
+            None,
             Parameters::Declared(params),
             row,
             budget,
-            redactable,
+        )
+    }
+
+    /// Bind a named two-source plan after the host has verified the declared
+    /// reference in its catalog using [`named_sources`].
+    pub fn bind_join(
+        statement: &str,
+        left: SourceSchema,
+        right: SourceSchema,
+        params: Schema,
+        row: Schema,
+        budget: SqlBudget,
+    ) -> Result<Self> {
+        Self::build(
+            statement,
+            left,
+            Some(right),
+            Parameters::Declared(params),
+            row,
+            budget,
         )
     }
 
     fn build(
         statement: &str,
-        key: Schema,
-        value: Schema,
+        left: SourceSchema,
+        right: Option<SourceSchema>,
         params: Parameters,
         row: Schema,
         budget: SqlBudget,
-        redactable: bool,
     ) -> Result<Self> {
+        let SourceSchema {
+            key,
+            value,
+            redactable,
+        } = left;
         validate_budget(budget)?;
         if matches!(params, Parameters::Declared(schema) if !matches!(schema,Schema::Object { .. } | Schema::Null))
         {
@@ -195,10 +277,33 @@ impl Plan {
             ));
         }
         let mut ast = parse::parse(statement)?;
-        if let Schema::Object { fields } = value
-            && fields.iter().any(|f| f.name == "_key")
-        {
-            return Err(invalid("SQL reserves `_key` for the collection key"));
+        match (&ast.join, right) {
+            (Some(join), Some(right)) => {
+                let foreign_type = source_fields(value, true)
+                    .and_then(|fields| fields.iter().find(|f| f.name == join.foreign_key))
+                    .map(|f| inner(f.schema));
+                if !matches!(foreign_type, Some(Schema::String { .. }))
+                    || !matches!(right.key, Schema::String { .. })
+                {
+                    return Err(invalid(
+                        "JOIN requires a String reference and a String primary key for exact lookup",
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(invalid(
+                    "JOIN requires a named plan with two bound catalog sources",
+                ));
+            }
+            (None, Some(_)) => return Err(invalid("second catalog source requires a JOIN")),
+            (None, None) => {}
+        }
+        for source in core::iter::once(left).chain(right) {
+            if let Some(fields) = source_fields(source.value, right.is_some())
+                && fields.iter().any(|f| f.name == "_key")
+            {
+                return Err(invalid("SQL reserves `_key` for the collection key"));
+            }
         }
         if ast.star {
             let Schema::Object { fields } = value else {
@@ -221,6 +326,7 @@ impl Plan {
             ast,
             key,
             value,
+            right: right.map(Box::new),
             params,
             row,
             budget,
@@ -240,12 +346,25 @@ impl Plan {
                     "SQL projection and row contract must name the same columns",
                 ));
             }
+            let left_join = plan.join().is_some_and(|join| join.kind == JoinKind::Left);
             for (name, expr) in &plan.ast.projection {
                 let (schema, absent, nullable_parent) = plan.expr_schema(expr)?;
                 let field = fields.iter().find(|f| f.name == name).ok_or_else(|| {
                     invalid(format!("unknown projected column `{name}` in row contract"))
                 })?;
-                let may_redact = redactable && expr.reads_value();
+                if left_join
+                    && matches!(expr, Expr::RightPath(_))
+                    && !field.schema.accepts(&Schema::Null)
+                {
+                    return Err(invalid(format!(
+                        "LEFT JOIN column `{name}` must accept NULL for unmatched rows"
+                    )));
+                }
+                let may_redact = expr.reads_value()
+                    && match expr {
+                        Expr::RightPath(_) => right.is_some_and(|source| source.redactable),
+                        _ => redactable,
+                    };
                 let fits = match expr {
                     Expr::Literal(v) => field.schema.is(v),
                     _ => field.schema.accepts(&schema),
@@ -292,10 +411,15 @@ impl Plan {
         Ok(plan)
     }
 
-    /// The collection scanned by this plan.
+    /// The driving collection for this plan.
     pub fn collection(&self) -> &str {
         &self.ast.collection
     }
+    /// Right primary-key lookup for a deployment-bound join.
+    pub fn join(&self) -> Option<&JoinSource> {
+        self.ast.join.as_deref()
+    }
+
     /// Configured ceilings, never claims about the collection's cardinality.
     pub fn budget(&self) -> SqlBudget {
         self.budget
@@ -305,10 +429,17 @@ impl Plan {
     pub fn explain(&self) -> Value {
         let mut result = BTreeMap::new();
         result.insert("version".into(), Value::Number(2.0));
-        let (name, dependencies, bound, probes) = match &self.access {
-            access::Path::Scan => ("bounded_collection_scan", "whole_collection", false, 0),
-            access::Path::Key(_) => ("primary_key_lookup", "record", true, 1),
-            access::Path::Index { name, fields, .. } => {
+        let (name, dependencies, bound, probes, index_seeks) = match &self.access {
+            access::Path::Scan => ("bounded_collection_scan", "whole_collection", None, 0, 0),
+            access::Path::Key(selector) => {
+                let maximum = self.max_selector_probes(core::slice::from_ref(selector));
+                ("primary_key_lookup", "record", Some(maximum), maximum, 0)
+            }
+            access::Path::Index {
+                name,
+                fields,
+                values,
+            } => {
                 result.insert("index".into(), Value::String(name.clone()));
                 result.insert(
                     "equality_fields".into(),
@@ -317,42 +448,75 @@ impl Plan {
                 (
                     "index_equality",
                     "index_bucket_and_records",
-                    false,
+                    None,
                     self.budget.candidates,
+                    self.max_selector_probes(values),
                 )
             }
         };
         result.insert("access".into(), Value::String(name.into()));
-        result.insert("max_record_probes".into(), Value::Number(probes.into()));
+        let right_probes = if let Some(join) = self.join() {
+            let maximum = bound
+                .unwrap_or(self.budget.candidates)
+                .min(self.budget.candidates);
+            let details = BTreeMap::from([
+                (
+                    "kind".into(),
+                    Value::from(match join.kind {
+                        JoinKind::Inner => "inner",
+                        JoinKind::Left => "left",
+                    }),
+                ),
+                ("collection".into(), Value::String(join.collection.clone())),
+                (
+                    "foreign_key".into(),
+                    Value::String(join.foreign_key.clone()),
+                ),
+                ("access".into(), Value::from("primary_key_lookup")),
+                (
+                    "dependencies".into(),
+                    Value::from("probed_records_and_policy_reads"),
+                ),
+                ("max_distinct_keys".into(), Value::Number(maximum.into())),
+                ("max_record_probes".into(), Value::Number(maximum.into())),
+            ]);
+            // The source-access bound excludes any additional point reads
+            // performed by row or field policies for this caller.
+            result.insert(
+                "record_probe_scope".into(),
+                Value::from("source_access_only"),
+            );
+            result.insert("join".into(), Value::Object(details));
+            maximum
+        } else {
+            0
+        };
+        result.insert(
+            "max_record_probes".into(),
+            Value::Number((probes + right_probes).into()),
+        );
         result.insert(
             "candidate_bound".into(),
-            if bound {
-                Value::Number(1.0)
-            } else {
-                Value::Null
-            },
+            bound.map_or(Value::Null, |n| Value::Number(n.into())),
         );
         result.insert(
             "collection".into(),
             Value::String(self.ast.collection.clone()),
         );
-        result.insert("input_bound_proven".into(), Value::Bool(bound));
+        result.insert("input_bound_proven".into(), Value::Bool(bound.is_some()));
         result.insert(
             "max_candidates".into(),
             Value::Number(self.budget.candidates.into()),
         );
         result.insert(
             "overflow_probe".into(),
-            Value::Number(if bound { 0.0 } else { 1.0 }),
-        );
-        result.insert(
-            "max_index_seeks".into(),
-            Value::Number(if matches!(self.access, access::Path::Index { .. }) {
-                1.0
-            } else {
+            Value::Number(if bound.is_some_and(|n| n <= self.budget.candidates) {
                 0.0
+            } else {
+                1.0
             }),
         );
+        result.insert("max_index_seeks".into(), Value::Number(index_seeks.into()));
         result.insert("max_bytes".into(), Value::Number(self.budget.bytes.into()));
         result.insert("max_work".into(), Value::Number(self.budget.work.into()));
         result.insert(
@@ -449,13 +613,21 @@ impl Plan {
                 }
                 Ok((f.schema, false, false))
             }
-            Expr::Path(path) => {
-                let mut schema = self.value;
+            Expr::Path(path) | Expr::RightPath(path) => {
+                let (mut schema, key) = if matches!(expr, Expr::RightPath(_)) {
+                    let source = self
+                        .right
+                        .as_ref()
+                        .ok_or_else(|| invalid("unbound right source"))?;
+                    (source.value, source.key)
+                } else {
+                    (self.value, self.key)
+                };
                 let mut absent = false;
                 let mut nullable_parent = false;
                 for (i, part) in path.iter().enumerate() {
-                    if i == 0 && *part == parse::Part::Field("_key".into()) {
-                        schema = self.key;
+                    if i == 0 && matches!(part, parse::Part::Field(name) if name == "_key") {
+                        schema = key;
                         continue;
                     }
                     nullable_parent |= matches!(schema, Schema::Nullable { .. });
@@ -476,6 +648,16 @@ impl Plan {
                 }
                 Ok((schema, absent, nullable_parent))
             }
+        }
+    }
+
+    // A null-typed operand supplies no comparison type for previously stored values.
+    fn comparison_schema(&self, a: &Expr, b: &Expr) -> Result<Schema> {
+        let schema = self.expr_schema(a)?.0;
+        if inner(schema) == Schema::Null {
+            Ok(self.expr_schema(b)?.0)
+        } else {
+            Ok(schema)
         }
     }
 
@@ -508,6 +690,31 @@ impl Plan {
     /// Start evaluating policy-visible rows. `input_bytes` accounts for the
     /// host's committed/staged scan buffers, including rows hidden by policy.
     pub fn evaluator<'a>(&'a self, params: &'a Value, input_bytes: usize) -> Result<Evaluator<'a>> {
+        if self.join().is_some() {
+            return Err(invalid("JOIN requires an evaluator for record pairs"));
+        }
+        self.start(params, input_bytes, ())
+    }
+
+    /// Start a stream of joined records. Binding the right source here keeps
+    /// the single-collection row loop independent of JOIN.
+    pub fn join_evaluator<'a>(
+        &'a self,
+        params: &'a Value,
+        input_bytes: usize,
+    ) -> Result<JoinEvaluator<'a>> {
+        let join = self
+            .join()
+            .ok_or_else(|| invalid("paired records require a JOIN"))?;
+        self.start(params, input_bytes, join)
+    }
+
+    fn start<'a, S>(
+        &'a self,
+        params: &'a Value,
+        input_bytes: usize,
+        source: S,
+    ) -> Result<Evaluator<'a, S>> {
         self.validate_params(params)?;
         let bytes = input_bytes.saturating_add(payload_size(params));
         if bytes > self.budget.bytes as usize {
@@ -518,6 +725,7 @@ impl Plan {
             return Err(exhausted("input work"));
         }
         Ok(Evaluator {
+            source,
             plan: self,
             params,
             rows: Vec::new(),
@@ -530,7 +738,8 @@ impl Plan {
 }
 
 /// Incremental evaluator. No unredacted values may be supplied by the host.
-pub struct Evaluator<'a> {
+pub struct Evaluator<'a, S = ()> {
+    source: S,
     plan: &'a Plan,
     params: &'a Value,
     rows: Vec<Output>,
@@ -539,6 +748,9 @@ pub struct Evaluator<'a> {
     bytes: usize,
     candidates: u32,
 }
+
+/// Incremental evaluator for a named foreign-key join.
+pub type JoinEvaluator<'a> = Evaluator<'a, &'a JoinSource>;
 
 struct Output {
     key: Value,
@@ -577,37 +789,42 @@ impl Truth {
     }
 }
 
-fn eval<'a>(
-    expr: &'a Expr,
+#[derive(Clone, Copy)]
+struct Records<'a> {
     key: &'a Value,
-    row: &'a Value,
-    params: &'a Value,
-) -> Option<&'a Value> {
+    left: &'a Value,
+    right: Option<(&'a Value, &'a Value)>,
+}
+
+fn eval<'a>(expr: &'a Expr, records: Records<'a>, params: &'a Value) -> Option<&'a Value> {
     match expr {
         Expr::Literal(v) => Some(v),
-        Expr::Param(name) => match params {
-            Value::Object(map) => map.get(name),
-            _ => None,
-        },
-        Expr::Path(parts) => {
-            let mut value = row;
-            for (i, part) in parts.iter().enumerate() {
-                if i == 0 && *part == parse::Part::Field("_key".into()) {
-                    value = key;
-                    continue;
-                }
-                if *value == Value::Null {
-                    return Some(value);
-                }
-                value = match (value, part) {
-                    (Value::Object(map), parse::Part::Field(name)) => map.get(name)?,
-                    (Value::Array(items), parse::Part::Index(i)) => items.get(*i)?,
-                    _ => return None,
-                };
-            }
-            Some(value)
+        Expr::Param(name) => params.as_object()?.get(name),
+        Expr::Path(parts) => eval_path(parts, records.key, records.left),
+        Expr::RightPath(parts) => {
+            let (key, row) = records.right?;
+            eval_path(parts, key, row)
         }
     }
+}
+
+fn eval_path<'a>(parts: &[parse::Part], key: &'a Value, row: &'a Value) -> Option<&'a Value> {
+    let mut value = row;
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 && matches!(part, parse::Part::Field(name) if name == "_key") {
+            value = key;
+            continue;
+        }
+        if *value == Value::Null {
+            return Some(value);
+        }
+        value = match (value, part) {
+            (Value::Object(map), parse::Part::Field(name)) => map.get(name)?,
+            (Value::Array(items), parse::Part::Index(i)) => items.get(*i)?,
+            _ => return None,
+        };
+    }
+    Some(value)
 }
 
 /// Logical comparison, independent of legacy canonical-JSON index bytes.
@@ -654,6 +871,82 @@ pub fn compare(a: &Value, b: &Value, schema: Schema) -> Result<Ordering> {
 }
 
 impl Evaluator<'_> {
+    /// Supply one visible row, after the host applies row and field policy.
+    pub fn push(&mut self, key: Value, row: Value) -> Result<()> {
+        self.candidate(&key, &row)?;
+        self.project(key, &row, None)
+    }
+}
+
+impl JoinEvaluator<'_> {
+    /// Count a driving candidate denied by row policy without passing its
+    /// hidden key or value into the evaluator.
+    pub fn reject_candidate(&mut self) -> Result<()> {
+        self.count_candidate()
+    }
+
+    /// Retained input/cache bytes still available. A bounded right record read
+    /// must honor both this allowance and the invocation's remaining fuel.
+    pub fn remaining_input_bytes(&self) -> usize {
+        (self.plan.budget.bytes as usize)
+            .saturating_sub(self.bytes)
+            .min(self.work_limit.saturating_sub(self.work) as usize)
+    }
+
+    /// Charge input and cache entries, including refused/absent parent probes.
+    pub fn charge_input(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.spend(bytes.min(u32::MAX as usize) as u32)?;
+        if self.bytes > self.plan.budget.bytes as usize {
+            return Err(exhausted("bytes"));
+        }
+        Ok(())
+    }
+
+    /// Supply a visible left row whose reference is NULL, absent or redacted,
+    /// or whose exact parent lookup yielded no visible row.
+    pub fn push_unmatched(&mut self, key: Value, row: &Value) -> Result<()> {
+        self.candidate(&key, row)?;
+        self.unmatched(key, row)
+    }
+
+    fn unmatched(&mut self, key: Value, row: &Value) -> Result<()> {
+        match self.source.kind {
+            JoinKind::Inner => Ok(()),
+            // Both the right key and value are SQL NULL. The same path
+            // evaluation propagates this explicit NULL at any nesting depth.
+            JoinKind::Left => self.project(key, row, Some((&Value::Null, &Value::Null))),
+        }
+    }
+
+    /// Supply a policy-visible pair after the host's exact parent lookup.
+    /// The right row is borrowed so a shared parent can stay in the local cache.
+    pub fn push_joined(
+        &mut self,
+        key: Value,
+        row: &Value,
+        right_key: &Value,
+        right_row: &Value,
+    ) -> Result<()> {
+        self.candidate(&key, row)?;
+        let reference = row
+            .as_object()
+            .and_then(|fields| fields.get(&self.source.foreign_key));
+        let Some(id) = right_key.as_str() else {
+            return self.unmatched(key, row);
+        };
+        self.spend((id.len() as u32).saturating_add(1))?;
+        if reference != Some(right_key) {
+            return self.unmatched(key, row);
+        }
+        // Visiting an already retained parent still consumes expression work.
+        right_row.validate()?;
+        self.spend(weight(right_row))?;
+        self.project(key, row, Some((right_key, right_row)))
+    }
+}
+
+impl<S> Evaluator<'_, S> {
     fn spend(&mut self, work: u32) -> Result<()> {
         self.work = self.work.saturating_add(work);
         if self.work > self.work_limit {
@@ -662,19 +955,19 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    fn predicate(&mut self, pred: &Predicate, key: &Value, row: &Value) -> Result<Truth> {
+    fn predicate(&mut self, pred: &Predicate, records: Records<'_>) -> Result<Truth> {
         self.spend(1)?;
         Ok(match pred {
             Predicate::And(a, b) => {
-                let a = self.predicate(a, key, row)?;
-                a.and(self.predicate(b, key, row)?)
+                let a = self.predicate(a, records)?;
+                a.and(self.predicate(b, records)?)
             }
             Predicate::Or(a, b) => {
-                let a = self.predicate(a, key, row)?;
-                a.or(self.predicate(b, key, row)?)
+                let a = self.predicate(a, records)?;
+                a.or(self.predicate(b, records)?)
             }
-            Predicate::Not(p) => self.predicate(p, key, row)?.not(),
-            Predicate::IsNull(expr, not) => match eval(expr, key, row, self.params) {
+            Predicate::Not(p) => self.predicate(p, records)?.not(),
+            Predicate::IsNull(expr, not) => match eval(expr, records, self.params) {
                 None => Truth::Unknown,
                 Some(v) => {
                     if (*v == Value::Null) != *not {
@@ -685,41 +978,23 @@ impl Evaluator<'_> {
                 }
             },
             Predicate::Compare(a, op, b) => {
-                match (
-                    eval(a, key, row, self.params),
-                    eval(b, key, row, self.params),
-                ) {
+                match (eval(a, records, self.params), eval(b, records, self.params)) {
                     (Some(a_value), Some(b_value))
                         if *a_value != Value::Null && *b_value != Value::Null =>
                     {
                         let cost = weight(a_value).saturating_add(weight(b_value));
                         self.spend(cost)?;
-                        let schema = self.plan.expr_schema(a)?.0;
-                        let schema = if schema == Schema::Null {
-                            self.plan.expr_schema(b)?.0
-                        } else {
-                            schema
-                        };
-                        let order = compare(a_value, b_value, schema);
+                        let schema = self.plan.comparison_schema(a, b)?;
+                        let order = || compare(a_value, b_value, schema);
                         let yes = match op {
-                            parse::Compare::Eq => {
-                                if ordered(schema) {
-                                    order? == Ordering::Equal
-                                } else {
-                                    a_value == b_value
-                                }
-                            }
-                            parse::Compare::Ne => {
-                                if ordered(schema) {
-                                    order? != Ordering::Equal
-                                } else {
-                                    a_value != b_value
-                                }
-                            }
-                            parse::Compare::Lt => order? == Ordering::Less,
-                            parse::Compare::Le => order? != Ordering::Greater,
-                            parse::Compare::Gt => order? == Ordering::Greater,
-                            parse::Compare::Ge => order? != Ordering::Less,
+                            parse::Compare::Eq if !ordered(schema) => a_value == b_value,
+                            parse::Compare::Ne if !ordered(schema) => a_value != b_value,
+                            parse::Compare::Eq => order()? == Ordering::Equal,
+                            parse::Compare::Ne => order()? != Ordering::Equal,
+                            parse::Compare::Lt => order()? == Ordering::Less,
+                            parse::Compare::Le => order()? != Ordering::Greater,
+                            parse::Compare::Gt => order()? == Ordering::Greater,
+                            parse::Compare::Ge => order()? != Ordering::Less,
                         };
                         if yes { Truth::True } else { Truth::False }
                     }
@@ -729,25 +1004,36 @@ impl Evaluator<'_> {
         })
     }
 
-    /// Supply one visible row, after the host applies row and field policy.
-    pub fn push(&mut self, key: Value, row: Value) -> Result<()> {
+    fn candidate(&mut self, key: &Value, row: &Value) -> Result<()> {
         key.validate()?;
         row.validate()?;
+        self.count_candidate()
+    }
+
+    fn count_candidate(&mut self) -> Result<()> {
         self.candidates = self.candidates.saturating_add(1);
         if self.candidates > self.plan.budget.candidates {
             return Err(exhausted("candidates"));
         }
-        self.spend(1)?;
+        self.spend(1)
+    }
+
+    fn project(&mut self, key: Value, row: &Value, right: Option<(&Value, &Value)>) -> Result<()> {
+        let records = Records {
+            key: &key,
+            left: row,
+            right,
+        };
         if let Some(predicate) = &self.plan.ast.predicate
-            && self.predicate(predicate, &key, &row)? != Truth::True
+            && self.predicate(predicate, records)? != Truth::True
         {
             return Ok(());
         }
         self.spend((self.plan.ast.projection.len() + self.plan.ast.order.len()) as u32)?;
-        self.spend(weight(&key).saturating_add(weight(&row)))?;
+        self.spend(weight(&key).saturating_add(weight(row)))?;
         let mut size = payload_size(&key).saturating_add(138); // two containers plus per-row allowance
         for (name, expr) in &self.plan.ast.projection {
-            if let Some(value) = eval(expr, &key, &row, self.params) {
+            if let Some(value) = eval(expr, records, self.params) {
                 size = size
                     .saturating_add(4)
                     .saturating_add(name.len())
@@ -755,7 +1041,7 @@ impl Evaluator<'_> {
             }
         }
         for (expr, _) in &self.plan.ast.order {
-            size = size.saturating_add(eval(expr, &key, &row, self.params).map_or(1, payload_size));
+            size = size.saturating_add(eval(expr, records, self.params).map_or(1, payload_size));
         }
         let bytes = self.bytes.saturating_add(size);
         if bytes > self.plan.budget.bytes as usize {
@@ -765,7 +1051,7 @@ impl Evaluator<'_> {
         self.bytes = bytes;
         let mut projected = BTreeMap::new();
         for (name, expr) in &self.plan.ast.projection {
-            if let Some(v) = eval(expr, &key, &row, self.params) {
+            if let Some(v) = eval(expr, records, self.params) {
                 projected.insert(name.clone(), v.clone());
             }
         }
@@ -775,7 +1061,7 @@ impl Evaluator<'_> {
             .order
             .iter()
             .map(|(expr, _)| {
-                eval(expr, &key, &row, self.params)
+                eval(expr, records, self.params)
                     .cloned()
                     .unwrap_or(Value::Null)
             })
@@ -864,9 +1150,9 @@ impl Evaluator<'_> {
             }
         }
         let order = compare(&a.key, &b.key, self.plan.key)?;
-        if order == Ordering::Equal && a.key != b.key {
-            // Legacy decimal strings can include leading zeros. Distinct
-            // stored keys with equal logical values still need a total order.
+        if order == Ordering::Equal {
+            // Leading decimal zeros and signed numeric zeros can identify
+            // distinct stored keys even when their logical values compare equal.
             return Ok(a.key.canonical_json()?.cmp(&b.key.canonical_json()?));
         }
         Ok(order)

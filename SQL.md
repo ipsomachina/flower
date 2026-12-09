@@ -5,14 +5,15 @@ Both plan and endpoint handles offer `explain_typed`, returning `SqlExplain` wit
 typed resource ceilings and the original response for extension fields.
 `SqlBudget::new` names ceilings independently of access policy; `scan` remains
 available. Parser diagnostics carry zero-based UTF-8 `start_byte` and exclusive
-`end_byte` offsets; an end-of-input error has an empty span. Evaluator budget
-errors include the exhausted budget dimension in `details.budget`.
+`end_byte` offsets; an end-of-input error has an empty span. For parser errors in a named plan,
+deployment and offline `cargo flower sql-explain` report the plan name and byte range.
+Evaluator budget errors include the exhausted budget dimension in `details.budget`.
 
-Status: **implemented for single-collection reads**. Named typed plans,
+Status: **single-collection reads and named foreign-key INNER and LEFT JOINs are implemented**. Named typed plans,
 request-time SQL through scoped SDK endpoints,
 deployment binding, bounded scans, primary-key lookups, complete index equality
 buckets, logical value ordering and `EXPLAIN` are implemented. Stored value-ordered
-indexes, joins, aggregates, cursors and administrative ad hoc SQL remain future
+indexes, aggregates, cursors and administrative ad hoc SQL remain future
 work, with their acceptance conditions below.
 
 SQL is another way to write a Flower read. A plan uses the invocation's pinned
@@ -149,9 +150,87 @@ cargo flower sql-explain --manifest .flower/sql-queries.manifest.json --plan ord
 
 `EXPLAIN` version 2 reports the selected path, index name/equality fields,
 logical sort, dependency scope and probe ceilings without showing parameter or
-sort values. `input_bound_proven: true` and `candidate_bound: 1` describe a point
-lookup; index equality buckets and scans report no cardinality proof. Explaining
+sort values. Primary-key access reports `input_bound_proven: true` and a
+`candidate_bound` of one for a String key. A numeric or tuple key can have
+several physical encodings. Equality buckets and scans have no proven candidate bound. Explaining
 a plan does not read collection rows.
+
+## Named foreign-key joins
+
+The `sql-queries` guest exposes two watchable Rust queries, `project_tasks` (INNER)
+and `all_project_tasks` (LEFT).
+Tasks are publicly readable in this example. The caller can create or update
+only its own tasks and projects, and an update preserves the owner.
+Each task has a nullable String reference to `projects`. The catalog declares
+`reference(target = Projects, fields(project), on_delete = cascade)` and the
+covering `by_project` index. A separate `by_owner` equality index drives this plan.
+
+```sql
+SELECT t.title AS task_title, p.name AS project_name
+FROM tasks AS t INNER JOIN projects AS p ON t.project = p._key
+WHERE t.owner = :owner ORDER BY t._key ASC LIMIT :limit
+```
+
+Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
+`#[component]`, and call `run(ctx, &TaskFilter { owner, limit })` from a
+`#[query(http)]`. The complete definitions and mutations are in the
+[buildable guest](examples/sql-queries/src/lib.rs). Subscribe through
+`POST /v1/watch` using the same arguments as for `POST /v1/query`.
+
+- Name two distinct local collections. An explicit `AS` replaces a source's
+  name in expressions. Qualify every column, including `_key`, with its visible
+  source name. Select individual columns with unique output names. Either operand
+  order in `ON` is accepted. A declared single-field String reference to the
+  right String primary key is required. Deployment checks the current schema,
+  reference and indexes again on redeployment.
+- The left point, equality-bucket or bounded scan supplies the candidates.
+  `require_index()` applies to that access. The engine reads each distinct
+  visible non-null foreign key by primary key at the same snapshot, including
+  staged writes. The per-evaluation cache also remembers misses and denied
+  parents. Its entry count is bounded by the left candidate ceiling.
+- With INNER each visible task with a visible parent yields one candidate for
+  `WHERE`, even when multiple tasks share the parent. A null, missing or hidden
+  reference, or a missing or hidden parent, yields no match. A readable parent
+  with a masked name **does** match. The name is omitted in JSON. Declare that
+  result field as `Omittable<String>` so a Rust query can return it. Ties in
+  logical ordering break on the left primary key.
+- Replace `INNER JOIN` with `LEFT JOIN` to keep a visible task whose reference
+  is null, absent or masked, or whose parent is absent or unreadable. The
+  extended right side yields explicit SQL NULL for every right expression,
+  including `p._key` and nested field paths. A visible parent still matches
+  when a requested field is absent or masked. For the name in this example,
+  `Omittable<Option<String>>` decodes a visible name as `Present(Some(name))`,
+  the name of an unmatched project as `Present(None)`, and a masked name
+  on a matched project as `Missing`. A projected right String key takes
+  `Option<String>`.
+- LEFT applies `WHERE` after the match or null extension. For example,
+  `WHERE t.owner = :owner AND p.name = :name` excludes unmatched tasks.
+  `WHERE t.owner = :owner AND p.name IS NULL` includes unmatched tasks; an
+  absent or masked name on a visible parent gives UNKNOWN and is filtered out. Ordering, the left-key
+  tie-breaker and LIMIT then apply to the surviving rows. A parent hidden
+  from the caller exposes neither its key nor a different diagnostic.
+  Reaching a resource ceiling fails the entire evaluation.
+- The byte and work ceilings include parent data and probes, per-entry
+  allowances, policy reads and intermediate results. They apply before output
+  truncation. A JOIN checks that a policy lookup key fits, including JSON
+  escaping and tuple framing, before retaining its address. If the key fits
+  but the stored row exceeds the budget, the certificate still observes the
+  row, so reducing its size can repair the result. EXPLAIN keeps the left access and
+  adds `join` with the operator, collection, foreign key, primary-key access,
+  dependency scope and maximum distinct keys and record probes. These are
+  upper bounds calculated without reading the data. Record-probe counts describe
+  the two source access paths. Additional policy lookups such as `stored` or
+  `readable` consume the shared byte, work and invocation fuel budgets.
+- The certificate records the driving access, the right keys it probes and
+  policy reads. Renaming a parent therefore refreshes the watch even without a
+  write to a task. An unrelated project leaves a precise certificate valid.
+  Above 4,096 dependencies the watch uses broad database invalidation. It
+  still responds to clocks and managed-key changes observed by the query or
+  its policies. If a derived value remains unexplored, either event can wake
+  the watch. A watch that read only ordinary records keeps its original clock schedule.
+- Request-time endpoints accept single-collection statements only, including
+  EXPLAIN. Chained joins, secondary-key targets and cross-module joins are
+  outside this dialect.
 
 ## Implemented dialect
 
@@ -159,7 +238,7 @@ One statement has this shape:
 
 ```sql
 SELECT expression [AS column], ... | *
-FROM local_collection
+FROM local_collection [AS left_alias] [{INNER | LEFT} JOIN right_collection [AS right_alias] ON foreign_key = right_key]
 [WHERE predicate]
 [ORDER BY expression [ASC | DESC], ...]
 LIMIT positive_integer_or_named_parameter
@@ -184,7 +263,7 @@ LIMIT positive_integer_or_named_parameter
   SQL reserves `_key`; a collection with a stored member of that name is refused.
 
 Unsupported syntax fails deployment. This includes qualified/cross-module
-sources, joins, functions, arithmetic, `IN`, `BETWEEN`, `LIKE`, `DISTINCT`,
+sources, arbitrary joins, functions, arithmetic, `IN`, `BETWEEN`, `LIKE`, `DISTINCT`,
 aggregates, grouping, subqueries, CTEs, unions, windows and additional statements.
 Parser ceilings are 16KiB, 2,048 tokens, 128 predicate nodes, nesting/path depth
 32, 64 projected columns and eight sort expressions.
@@ -196,12 +275,12 @@ The planner extracts field/literal or field/parameter equality from required
 does not select an access path. Every candidate still passes the full predicate
 after redaction, and sorting/limiting stays in logical value order.
 
-1. A whole-key equality selects a point lookup when logical equality matches
-   canonical byte equality. Scalar strings/enums, booleans and numbers qualify,
+1. A whole-key equality selects primary-key access when the planner can
+   enumerate the stored encodings. Scalar strings/enums, booleans and numbers qualify,
    as do tuples of those types. Decimal keys, including decimal tuple elements,
    keep the scan path because distinct strings such as `"07"` and `"7"` compare
-   equal numerically. A staged replacement/deletion takes precedence over the
-   committed row, so a point read observes at most one candidate.
+   equal numerically. Each physical key yields at most one candidate. A staged
+   replacement or deletion takes precedence over its committed row.
 2. A legacy secondary index qualifies only when **every** component has a
    required equality, with string/enum, boolean or numeric logical types.
    Decimal and JSON components are excluded. NULL equality parameters yield an
@@ -213,11 +292,24 @@ after redaction, and sorting/limiting stays in logical value order.
    SQL considers indexes with at most 64 components. Otherwise it selects the
    explicit bounded scan, or rejects deployment for `require_index()`.
 
+Flower stores numeric `-0` and `0` with different bytes. SQL treats them as
+equal and probes both forms in primary keys and equality indexes. With two zero
+components it probes four combinations. The probes share the same budgets and
+record dependencies even for empty buckets or missing keys. String foreign
+keys still take one probe per distinct parent. A schema change can leave older
+records in place. Equality lookups account for zeros inside stored JSON arrays
+and objects when the selector can match historical data. EXPLAIN uses the plan
+ceilings if the parameter contract leaves the number of zeros unbounded. If
+the current field type is NULL and the parameter is decimal, the comparison
+uses the parameter's numeric semantics. Old values such as `"07"` and `"7"`
+can both match. This predicate needs a bounded scan or an index selected by
+another required condition.
+
 Nonunique equality buckets can be arbitrarily large. Their physical committed
 and staged entries must fit the candidate cap before any row/predicate is
-filtered. A single index seek and at most one record probe per admitted candidate
-are sufficient; `EXPLAIN` reports both ceilings. Exhaustion fails rather than
-changing access paths at runtime. Newly deployed indexes are backfilled before
+filtered. `EXPLAIN` reports the maximum index seeks and record probes.
+Exhaustion fails the evaluation. The engine keeps the planned access path.
+Newly deployed indexes are backfilled before
 the new plan activates. Removing an index rebinds/revalidates plans and fails
 deployment if it would leave a required indexed plan without a safe path.
 
@@ -241,8 +333,9 @@ logical comparisons, including for `_key` and deterministic ties:
   sort values share that position. `_key ASC` breaks all remaining ties, including
   when an explicit sort uses descending order. Without `ORDER BY`, keys sort in
   logical ascending order, independent of storage scan order.
-  If distinct stored decimal keys have equal numeric values (e.g. legacy `"07"`
-  and `"7"`), their canonical JSON bytes break the remaining tie.
+  When distinct stored keys compare equal, their canonical JSON bytes break
+  the remaining tie. Examples include numeric `-0` and `0`, tuples containing
+  them, and legacy decimal strings `"07"` and `"7"`.
 - JSON objects and arrays permit equality where their contracts match, but have
   no SQL order. Ordered tuple keys must have ordered element types.
 
@@ -261,8 +354,10 @@ collection scan, **before** SQL predicates, projection and ordering. SQL runs wi
 the authority of the containing invocation. Derived invocations keep Flower's
 existing definer semantics; an invoker query does not acquire them by using SQL.
 
-For a collection with an access policy, value projections must be optional in
-the result contract, conservatively including fields the current rule allows.
+For a single-collection plan with an access policy, value projections must be
+optional in the result contract. In a join this check applies independently
+to each source with a field read policy that may redact a value. A row-only
+policy can hide the entire match while keeping visible rows’ required fields.
 Use `Omittable<T>` (or `Omittable<Option<T>>`) when returning those rows from a
 typed query: it re-encodes absence correctly. `Field<T>` can decode a redacted
 read internally, but its existing checked encoding rejects redacted values.
@@ -294,10 +389,15 @@ order.
   One additional non-decoding probe detects overflow. Ceilings are conservative:
   a staged replacement counts alongside its committed version. The host reserves
   the declared candidate count from shared fuel, including on failed scans.
-  Index buckets reserve twice that count plus one for their entry/record probes;
-  a point lookup reserves one and uses the overlay before the committed record.
+  An indexed equality reserves twice that count for entry/record probes, plus
+  one seek per physical bucket. Each primary-key probe costs one unit and
+  checks the overlay before the committed record.
 - **Bytes** bound decoded scan payloads and per-row framing allowances, plus
-  parameter, projected-row, key and sort payloads. Stored expansion lengths are
+  parameter, projected-row, key and sort payloads. Primary keys and index
+  components must fit after canonical JSON escaping, before the host encodes
+  them. A selector too large to probe creates no dependency on that address.
+  A probed record whose value is too large still creates a dependency.
+  Stored expansion lengths are
   checked before decompression, and staged lengths before copying. This is a
   logical retained-byte budget, not an exact allocator/RSS measurement; row and
   expression ceilings also bound object/container overhead. Defaults are never
@@ -307,16 +407,19 @@ order.
   projection input and fallible sorting. Work shares the invocation's remaining
   fuel, including failures. Input reads are restricted by remaining work/fuel
   before decompression. Sorting stops when its budget is exhausted. Host
-  policies retain their own existing fuel and dependency accounting.
-  An input-gathering budget failure conservatively charges the plan's full work
-  ceiling: a partially decoded scan cannot be retried for free by catching it.
+  policies also charge shared invocation fuel. A single-source input-gathering
+  failure charges the plan's full work ceiling. A JOIN that fails while
+  gathering its left input charges the bounded input allowance up to the
+  remaining fuel. A rejected JOIN expression charges at most the SQL work
+  ceiling. The guest can catch `SQL_BUDGET` and use its remaining fuel. Actual
+  exhaustion of the invocation's fuel still terminates the call.
 - Maximum declarations are 10,000 candidates, 64MiB and 10,000,000 work units.
   `SQL_BUDGET` fails the statement without returning partial rows. Syntax/binding
   failures use `SQL_INVALID`; parameter contract failures use `INVALID_ARGUMENT`.
 
-Full scans record a whole-collection dependency. Point lookups record the exact
-key, including absence. Equality reads record the whole index bucket plus every
-record probed: entering/leaving the bucket invalidates the result, and so does a
+Full scans record a whole-collection dependency. Primary-key reads observe
+each physical key probed, including absence. Equality reads record each
+probed index bucket and record. Entering or leaving a bucket invalidates the result, as does a
 change to a non-indexed projected/predicate field. Other buckets do not invalidate
 it unless a policy lookup observes them. Dependencies are registered before reads,
 so cached budget failures repair when relevant data changes. A NULL required
@@ -332,15 +435,12 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**; the current build uses **state_machine 12**
-and **raft_wire 7**, including durable partition plans and transaction footprints
-with certified derived sources and precise receipt, timer and queue conflicts.
-Peer handshakes reject older members; deployments must not run in mixed
-groups. Storage-contract checks reject files claimed by earlier state machines.
-Use the existing backup/restore procedure into a fresh directory for a contract
-change; do not rewrite a file's marker. No index/record codec changed:
-`value_format` remains 4 and the snapshot format is unchanged. No automatic
-in-place contract upgrade or index migration is introduced here.
+were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
+Every cluster member validates and executes plans and must use the same
+state-machine version. The peer protocol is **raft_wire 7**, the stored
+value format is **4**, and the snapshot format is **1**. To upgrade across
+a storage-contract change, back up the database and restore it into a fresh
+directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
 
 ## Next increments and acceptance conditions
 
@@ -357,7 +457,7 @@ in-place contract upgrade or index migration is introduced here.
    Bind continuation to plan/version, parameters, authority, schema/index
    generation, database identity and history. Carry no readable secret sort
    values; choose authenticated opaque or server-held state with explicit expiry.
-3. **Indexed joins.** Prove the inner access path and cap candidates, distinct
+3. **Joins beyond a declared reference to a primary key.** Prove the inner access path and cap candidates, distinct
    lookups, probes, bytes and intermediates. Nonunique equality buckets are not
    bounded. Coalesce dependencies conservatively or fall back to a broader
    dependency before reaching the certificate limit; one range per lookup alone

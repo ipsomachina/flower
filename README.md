@@ -8,8 +8,9 @@ devices follow as synced replicas with offline intent queues.
 
 See `spec.md` for the architecture and API specification.
 
-Bounded read-only SQL is available through typed named plans and scoped SDK
-endpoints accepting SQL text through ordinary module queries.
+Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
+a declared foreign key to a local collection's primary key. Scoped SDK
+endpoints accept single-collection SQL through ordinary module queries.
 See [SQL semantics and limits](SQL.md) and the
 [working example](examples/sql-queries/src/lib.rs).
 

@@ -2459,6 +2459,8 @@ pub(crate) fn index_components(
     let value = parse_value(json)?;
     let map = match value {
         Value::Object(map) => map,
+        // A nullable object has no indexed fields while its value is NULL.
+        Value::Null => return Ok(None),
         _ => return Err(Error::corrupt("indexed row is not an object")),
     };
     let mut components = Vec::with_capacity(fields.len());

@@ -81,6 +81,79 @@ pub fn render(value: &Value) -> Result<Vec<u8>> {
         })
 }
 
+/// Whether a canonical key fits before rendering it or retaining a dependency.
+/// Policy operands can come from the principal and exceed the entire SQL budget.
+pub(crate) fn key_fits(value: &Value, limit: usize) -> bool {
+    // Every UTF-8 byte in a string expands to at most six JSON bytes. Most
+    // scalar record keys therefore need no traversal before their normal render.
+    if let Value::String(s) = value
+        && limit >= 2
+        && s.len() <= (limit - 2) / 6
+    {
+        return true;
+    }
+    key_bytes_left(value, limit, 0).is_some()
+}
+
+/// Check the same array framing as a materialized key while its parts are
+/// still borrowed from the policy operands.
+pub(crate) fn key_parts_fit(parts: &[std::borrow::Cow<'_, Value>], limit: usize) -> bool {
+    let Some(left) = limit.checked_sub(2 + parts.len().saturating_sub(1)) else {
+        return false;
+    };
+    parts
+        .iter()
+        .try_fold(left, |left, part| key_bytes_left(part, left, 1))
+        .is_some()
+}
+
+fn key_bytes_left(value: &Value, limit: usize, depth: usize) -> Option<usize> {
+    fn take(left: &mut usize, bytes: usize) -> Option<()> {
+        *left = left.checked_sub(bytes)?;
+        Some(())
+    }
+    fn string(left: &mut usize, s: &str) -> Option<()> {
+        take(left, 2 + s.len())?;
+        for byte in s.bytes() {
+            let extra = match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+                0..=31 => 5,
+                _ => continue,
+            };
+            take(left, extra)?;
+        }
+        Some(())
+    }
+    fn visit(left: &mut usize, value: &Value, depth: usize) -> Option<()> {
+        if depth > MAX_VALUE_DEPTH {
+            // The canonical renderer rejects this operand without allocating
+            // the encoded key; it keeps the ordinary absent-key semantics.
+            return Some(());
+        }
+        match value {
+            Value::Null | Value::Bool(true) => take(left, 4),
+            Value::Bool(false) => take(left, 5),
+            Value::Number(n) => take(left, n.to_string().len()),
+            Value::String(s) => string(left, s),
+            Value::Array(values) => {
+                take(left, 2 + values.len().saturating_sub(1))?;
+                values.iter().try_for_each(|v| visit(left, v, depth + 1))
+            }
+            Value::Object(map) => {
+                take(left, 2 + map.len().saturating_sub(1) + map.len())?;
+                for (key, v) in map {
+                    string(left, key)?;
+                    visit(left, v, depth + 1)?;
+                }
+                Some(())
+            }
+        }
+    }
+    let mut left = limit;
+    visit(&mut left, value, depth)?;
+    Some(left)
+}
+
 /// Largest integer an `f64` represents exactly together with its
 /// neighbours: `2^53 - 1`.
 pub const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -111,6 +184,36 @@ fn numbers_are_exact(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_lookup_key_limits_include_escapes_and_composite_framing() {
+        let text = "\0\u{8}\u{c}\n\r\t\"\\é";
+        for value in [
+            Value::from(text),
+            Value::Array(Vec::new()),
+            Value::Object(Default::default()),
+            Value::Array(vec![
+                Value::Number(-0.0),
+                Value::Number(f64::MIN_POSITIVE),
+                Value::Object(
+                    [(
+                        text.to_owned(),
+                        Value::Array(vec![
+                            Value::Null,
+                            Value::Bool(true),
+                            Value::Bool(false),
+                            Value::from(text),
+                        ]),
+                    )]
+                    .into(),
+                ),
+            ]),
+        ] {
+            let size = render(&value).unwrap().len();
+            assert!(key_fits(&value, size));
+            assert!(!key_fits(&value, size - 1));
+        }
+    }
 
     #[test]
     fn values_round_trip_canonically() {

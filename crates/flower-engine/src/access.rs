@@ -417,8 +417,7 @@ impl CollectionPolicy {
     }
 
     /// Whether some field's read rule can hide it.
-    #[cfg(test)]
-    fn redacts(&self) -> bool {
+    pub(crate) fn redacts(&self) -> bool {
         self.fields.iter().any(|field| {
             field
                 .read
@@ -540,6 +539,12 @@ impl Op {
 /// Where rules find the rows `stored` and `readable` name: a guarded
 /// host's view of its module, its own writes included.
 pub(crate) trait Rows {
+    /// A metered lookup can reject a composite address before copying its
+    /// operands. Ordinary policy reads use the existing value limits.
+    fn check_key_parts(&mut self, _parts: &[std::borrow::Cow<'_, Value>]) -> OpResult<()> {
+        Ok(())
+    }
+
     /// The row of the module's `collection` at `key`, counted and
     /// recorded as read.
     fn row(&mut self, collection: &str, key: &Value) -> OpResult<Option<Value>>;
@@ -646,27 +651,29 @@ impl Term {
 
     /// The key a lookup names: a present value, or the array of a list's
     /// present parts.
-    fn key(&self, at: At<'_>, timed: &mut bool) -> Option<Value> {
+    fn key<'a>(
+        &'a self,
+        at: At<'a>,
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<Resolved<'a>> {
         match self {
             Term::List(parts) => {
                 let mut values = Vec::with_capacity(parts.len());
                 for part in parts {
-                    let resolved = part.resolve(at, timed);
-                    if !present(&resolved) {
-                        return None;
-                    }
-                    values.push(resolved?.into_owned());
+                    let Some(resolved) = part.resolve(at, timed).filter(|v| !v.is_null()) else {
+                        return Ok(None);
+                    };
+                    values.push(resolved);
                 }
-                Some(Value::Array(values))
+                rows.check_key_parts(&values)?;
+                let values = values
+                    .into_iter()
+                    .map(std::borrow::Cow::into_owned)
+                    .collect();
+                Ok(Some(std::borrow::Cow::Owned(Value::Array(values))))
             }
-            _ => {
-                let resolved = self.resolve(at, timed);
-                if present(&resolved) {
-                    resolved.map(std::borrow::Cow::into_owned)
-                } else {
-                    None
-                }
-            }
+            _ => Ok(self.resolve(at, timed).filter(|v| !v.is_null())),
         }
     }
 }
@@ -793,7 +800,7 @@ impl Check {
                 op.holds(&left, &right)
             }
             Check::Exists(term) => present(&term.resolve(at, timed)),
-            Check::Stored { collection, key } => match key.key(at, timed) {
+            Check::Stored { collection, key } => match key.key(at, rows, timed)? {
                 None => false,
                 Some(key) => rows.row(collection, &key)?.is_some(),
             },
@@ -802,7 +809,7 @@ impl Check {
                 read,
                 key,
             } => {
-                let Some(key) = key.key(at, timed) else {
+                let Some(key) = key.key(at, rows, timed)? else {
                     return Ok(false);
                 };
                 match rows.row(collection, &key)? {
@@ -945,6 +952,22 @@ impl Folded {
             }
         }
         Ok(true)
+    }
+
+    /// Apply row visibility and field masking, flagging clock reads for the caller.
+    pub(crate) fn shown(
+        &self,
+        key: &Value,
+        row: Value,
+        fields: &[String],
+        rows: &mut dyn Rows,
+        timed: &mut bool,
+    ) -> OpResult<Option<Value>> {
+        if self.visible(key, &row, fields, rows, timed)? {
+            self.redact(key, row, rows, timed).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     /// The row without the fields the caller can't read.
@@ -1230,10 +1253,7 @@ impl<'a> Host<'a> {
         fields: &[String],
     ) -> OpResult<Option<Value>> {
         self.checking(module, |rows, timed| {
-            if !policy.visible(key, &row, fields, rows, timed)? {
-                return Ok(None);
-            }
-            policy.redact(key, row, rows, timed).map(Some)
+            policy.shown(key, row, fields, rows, timed)
         })
     }
 
