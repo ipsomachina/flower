@@ -9,7 +9,7 @@ use fixtures::{arr, hc, n, obj, s};
 use flower_engine::engine::{CallOptions, Engine, MutationOptions};
 use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall, Runtime};
 use flower_engine::storage::GroupStore;
-use flower_engine::work_queue::ItemState;
+use flower_engine::work_queue::{ClaimToken, ItemState};
 use flower_sdk::abi::HostOp;
 use flower_sdk::{Failure, Value, fail};
 
@@ -109,6 +109,41 @@ fn guest_enqueue_staged_pollable() {
     assert_eq!(claimed[0].attempts, 1);
     let stats = engine.queue_stats(b"db", "email").unwrap();
     assert_eq!((stats.pending, stats.claimed, stats.dead), (0, 1, 0));
+    teardown(engine, path);
+}
+
+#[test]
+fn completing_large_payloads_builds_only_two_tombstones_per_lease() {
+    let (engine, path) = setup("batch-tombstones", manifest(vec![]), send_runtime());
+    let payload = Value::String("p".repeat(64 * 1024));
+    for _ in 0..16 {
+        engine.enqueue(b"db", "jobs", &payload, 0, 5, 10).unwrap();
+    }
+    let tokens: Vec<_> = engine
+        .poll_queue(b"db", "jobs", 10, 16, 30000)
+        .unwrap()
+        .into_iter()
+        .map(|item| ClaimToken {
+            id: item.id,
+            token: item.token,
+        })
+        .collect();
+    assert_eq!(tokens.len(), 16);
+    let batch = engine
+        .plan_complete_batch(b"db", "jobs", &tokens, None, 11, &[])
+        .unwrap();
+    assert!(batch.outcome.is_empty());
+    assert_eq!(batch.writes.len(), 2 * tokens.len());
+    for (claim, pair) in tokens.iter().zip(batch.writes.as_chunks::<2>().0) {
+        let single = engine
+            .plan_complete_queue(b"db", "jobs", &claim.id, &claim.token, 11)
+            .unwrap();
+        assert_eq!(pair.as_slice(), single.writes);
+        assert!(
+            pair.iter()
+                .all(|row| row.value.is_none() && row.key.len() < 512)
+        );
+    }
     teardown(engine, path);
 }
 
@@ -279,6 +314,59 @@ fn poll_claim_lifecycle() {
     assert_eq!(due[0].id, delayed);
     let stats = engine.queue_stats(b"db", "jobs").unwrap();
     assert_eq!((stats.pending, stats.claimed, stats.dead), (0, 1, 0));
+    teardown(engine, path);
+}
+
+#[test]
+fn short_polls_keep_every_unclaimed_promotion() {
+    use flower_engine::work_queue::JobRef;
+    use std::collections::BTreeMap;
+
+    let manifest = manifest(vec![definition("send", "mutation")]);
+    let (engine, path) = setup("short-promotions", manifest, send_runtime());
+    let now = 2_000_000;
+    let due = now + 5_000;
+    for (queue, limit) in [("jobs", 0), ("email", 1)] {
+        let lapsed = engine
+            .enqueue(b"db", queue, &s("lapsed"), 0, 3, now)
+            .unwrap();
+        let lease = engine.poll_queue(b"db", queue, now, 1, 5_000).unwrap();
+        assert_eq!(lease[0].id, lapsed);
+        let mut expected = BTreeMap::from([(lapsed, (s("lapsed"), 2))]);
+        for (payload, delay) in [
+            ("already-ready", 0),
+            ("waiting-a", 5_000),
+            ("waiting-b", 5_000),
+        ] {
+            let id = engine
+                .enqueue(b"db", queue, &s(payload), delay, 3, now)
+                .unwrap();
+            expected.insert(id, (s(payload), 1));
+        }
+        let first = engine.poll_queue(b"db", queue, due, limit, 5_000).unwrap();
+        assert_eq!(first.len(), limit);
+        for (id, (payload, _)) in &expected {
+            let item = engine
+                .find_queue_item_at(b"db", queue, &JobRef::Id(id), due)
+                .unwrap()
+                .unwrap();
+            let state = if first.iter().any(|claimed| &claimed.id == id) {
+                ItemState::Claimed
+            } else {
+                ItemState::Pending
+            };
+            assert_eq!(item.state, state);
+            assert_eq!(&item.payload, payload);
+        }
+        let rest = engine.poll_queue(b"db", queue, due, 10, 5_000).unwrap();
+        for claimed in first.into_iter().chain(rest) {
+            assert_eq!(
+                expected.remove(&claimed.id),
+                Some((claimed.payload, claimed.attempts))
+            );
+        }
+        assert!(expected.is_empty());
+    }
     teardown(engine, path);
 }
 

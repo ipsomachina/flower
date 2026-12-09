@@ -21,6 +21,7 @@ members = [
     "examples/external-transactions",
     "examples/crypto-ticket",
     "examples/goblin-pizza",
+    "examples/postgres-domain-transfer/guest",
     "examples/typed-modules-contract",
     "examples/typed-modules-provider",
     "examples/typed-modules-consumer",

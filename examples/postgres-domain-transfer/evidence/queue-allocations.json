@@ -1,0 +1,58 @@
+{
+  "system": "Apple M4, arm64, macOS 27.0.1",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "baseline": "671ae7ed44602524881f0b0079ee5393546475ca",
+  "optimized_engine_blob": "e4a38c2151d759da13e54e5da469cc2e84868cda",
+  "repetitions_per_variant": 3,
+  "items": 16,
+  "payload_bytes_per_item": 65536,
+  "probe_source": "crates/flower-engine/examples/queue_allocations.rs",
+  "results": {
+    "ready": {
+      "plan_sha256": "76e69768c76ec9c9948c9a8064c455c406bc0d1beb6f407d571a2ae1f92109b9",
+      "baseline": {
+        "allocation_calls": 3958,
+        "requested_bytes": 26568610,
+        "peak_extra_bytes": 3519718,
+        "returned_extra_bytes": 3174066
+      },
+      "optimized": {
+        "allocation_calls": 3713,
+        "requested_bytes": 23402906,
+        "peak_extra_bytes": 3447557,
+        "returned_extra_bytes": 3174066
+      }
+    },
+    "promoted": {
+      "plan_sha256": "1ce07fa9c4de61f24cb535ac88d350041a4c0a53df61eadcbe091d6a695cd244",
+      "baseline": {
+        "allocation_calls": 4054,
+        "requested_bytes": 28666951,
+        "peak_extra_bytes": 3519720,
+        "returned_extra_bytes": 3174066
+      },
+      "optimized": {
+        "allocation_calls": 3713,
+        "requested_bytes": 23402783,
+        "peak_extra_bytes": 3447559,
+        "returned_extra_bytes": 3174066
+      }
+    },
+    "redelivered": {
+      "plan_sha256": "4763bfa06282ad342c302c205d1c93226eda0318dbdb3db50cd6c9aee5639b34",
+      "baseline": {
+        "allocation_calls": 4139,
+        "requested_bytes": 28671471,
+        "peak_extra_bytes": 3519754,
+        "returned_extra_bytes": 3174066
+      },
+      "optimized": {
+        "allocation_calls": 3750,
+        "requested_bytes": 23405767,
+        "peak_extra_bytes": 3447561,
+        "returned_extra_bytes": 3174066
+      }
+    }
+  },
+  "scope": "Rust System allocator requests above pre-plan live heap. Reallocations count at their full new size. Process RSS, allocator slack and elapsed time are outside this measurement."
+}

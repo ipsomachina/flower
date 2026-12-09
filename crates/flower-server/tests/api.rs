@@ -752,6 +752,88 @@ async fn queue_dead_letter_over_http() {
 }
 
 #[tokio::test]
+async fn queue_batch_completion_is_bounded_atomic_and_can_claim_again() {
+    let (_dir, served) = serve_configured(|state| state.with_worker_token("worker".into())).await;
+    deploy(&admin_http(), &served.base).await;
+    let http = reqwest::Client::new();
+    let now = test_now_ms();
+    {
+        let engine = served.node.engine().lock().await;
+        for value in ["a", "b", "c"] {
+            engine.enqueue(b"db", "jobs", &s(value), 0, 5, now).unwrap();
+        }
+    }
+    let post = |path: &str, body: serde_json::Value| {
+        http.post(format!("{}/v1/queue/{path}", served.base))
+            .bearer_auth("worker")
+            .json(&body)
+            .send()
+    };
+    let poll: serde_json::Value = post(
+        "poll",
+        serde_json::json!({"db":"db","queue":"jobs","limit":2}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(poll["batch_complete"], true);
+    let claims: Vec<_> = poll["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| serde_json::json!({"id":item["id"], "token":item["token"]}))
+        .collect();
+    assert_eq!(claims.len(), 2);
+    let batch = |claims: &[serde_json::Value]| {
+        post(
+            "complete-batch",
+            serde_json::json!({
+                "db":"db","queue":"jobs","claims":claims,"next":{"limit":1,"owner":"worker"}
+            }),
+        )
+    };
+    let before = served.node.reader().revision(b"db").unwrap();
+    let mut stale = claims.clone();
+    stale[1]["token"] = serde_json::json!("old");
+    for rejected in [stale, vec![claims[0].clone(), claims[0].clone()]] {
+        let reply: serde_json::Value = batch(&rejected).await.unwrap().json().await.unwrap();
+        assert_eq!(reply["code"], "INVALID_VALUE", "{reply}");
+        assert_eq!(reply["items"], serde_json::json!([]));
+    }
+    assert_eq!(batch(&[]).await.unwrap().status(), 400);
+    assert_eq!(
+        status_with(
+            http.post(format!("{}/v1/queue/complete-batch", served.base)),
+            None
+        )
+        .await,
+        403
+    );
+    assert_eq!(
+        batch(&vec![claims[0].clone(); 101]).await.unwrap().status(),
+        400
+    );
+    let too_large = http
+        .post(format!("{}/v1/queue/complete-batch", served.base))
+        .bearer_auth("worker")
+        .header("content-type", "application/json")
+        .body(" ".repeat(32 * 1024 + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), 413);
+    assert_eq!(served.node.reader().revision(b"db").unwrap(), before);
+    let reply: serde_json::Value = batch(&claims).await.unwrap().json().await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let next = reply["items"].as_array().unwrap();
+    assert_eq!(next.len(), 1);
+    assert!(claims.iter().all(|claim| claim["id"] != next[0]["id"]));
+    assert_eq!(served.node.reader().revision(b"db").unwrap(), before + 1);
+}
+
+#[tokio::test]
 async fn queue_delays_are_bounded_over_http() {
     let (_dir, served) = serve_node().await;
     let http = admin_http();

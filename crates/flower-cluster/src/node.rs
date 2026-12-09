@@ -1467,6 +1467,11 @@ impl Node {
         place
     }
 
+    /// Set the bounded opportunity for a small successor to share its Raft entry.
+    pub fn set_writer_successor_wait(&self, wait: crate::writer::SuccessorWait) {
+        self.writer.set_successor_wait(wait);
+    }
+
     /// What the writer did since this member opened: batches, the
     /// writes they carried and the batches that went stale.
     pub fn writer_stats(&self) -> WriterStats {
@@ -1870,6 +1875,7 @@ impl Node {
             QueueOp::Heartbeat { .. }
                 | QueueOp::Complete { .. }
                 | QueueOp::CompleteWith { .. }
+                | QueueOp::CompleteBatch { next: None, .. }
                 | QueueOp::Fail { .. }
                 | QueueOp::Kill { .. }
                 | QueueOp::Release { .. }

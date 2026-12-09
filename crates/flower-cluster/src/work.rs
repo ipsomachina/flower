@@ -29,7 +29,9 @@
 use flower_engine::engine::Engine;
 use flower_engine::json::render;
 use flower_engine::patch::{Patch, Planned, RecordWrite, encode_patch};
-use flower_engine::work_queue::{ClaimRequest, ClaimedItem, MAX_POLL_LIMIT, Report, new_token};
+use flower_engine::work_queue::{
+    ClaimRequest, ClaimToken, ClaimedItem, MAX_POLL_LIMIT, Report, new_token,
+};
 use flower_sdk::{Failure, Value};
 
 /// One worker or operator queue operation.
@@ -136,6 +138,13 @@ pub enum QueueOp {
         /// The claim that follows it.
         next: NextClaim,
     },
+    /// Complete all of these leases together and optionally claim more.
+    CompleteBatch {
+        /// A nonempty batch of at most the maximum poll size.
+        claims: Vec<ClaimToken>,
+        /// The next claim, planned after every completion.
+        next: Option<NextClaim>,
+    },
 }
 
 /// How a chained report settles its claim.
@@ -170,6 +179,18 @@ pub struct NextClaim {
     /// Wait in the scope's line this long when the claim comes back
     /// short (needs an owner).
     pub wait_ms: Option<u64>,
+}
+
+impl NextClaim {
+    fn request(&self) -> ClaimRequest<'_> {
+        ClaimRequest {
+            scope: &self.scope,
+            owner: self.owner.as_deref(),
+            limit: self.limit,
+            lease_ms: self.lease_ms,
+            wait_ms: self.wait_ms,
+        }
+    }
 }
 
 /// A committed queue operation's outcome.
@@ -394,15 +415,18 @@ pub(crate) fn prepare_queue(
             let tokens: Vec<String> = (0..next.limit.min(MAX_POLL_LIMIT))
                 .map(|_| new_token())
                 .collect();
-            let request = ClaimRequest {
-                scope: &next.scope,
-                owner: next.owner.as_deref(),
-                limit: next.limit,
-                lease_ms: next.lease_ms,
-                wait_ms: next.wait_ms,
-            };
+            let request = next.request();
             let planned = engine
                 .plan_report_and_claim(db, queue, id, token, report, &request, now_ms, &tokens)?;
+            Prepared::from_plan(db, planned, false, QueueOutcome::Claimed)
+        }
+        QueueOp::CompleteBatch { claims, next } => {
+            let request = next.as_ref().map(NextClaim::request);
+            let tokens = (0..next.as_ref().map_or(0, |n| n.limit.min(MAX_POLL_LIMIT)))
+                .map(|_| new_token())
+                .collect::<Vec<_>>();
+            let planned =
+                engine.plan_complete_batch(db, queue, claims, request.as_ref(), now_ms, &tokens)?;
             Prepared::from_plan(db, planned, false, QueueOutcome::Claimed)
         }
     }

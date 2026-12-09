@@ -8,11 +8,11 @@
 //! `ok: false`, like calls.
 
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::response::Json;
 use axum::routing::{get, post};
 use flower_cluster::work::{NextClaim, QueueOp, QueueOutcome, Settle};
-use flower_engine::work_queue::JobRef;
+use flower_engine::work_queue::{ClaimToken, JobRef, MAX_POLL_LIMIT};
 use flower_sdk::Failure;
 
 use crate::api::{ApiError, AppState, engine_read, value_to_json};
@@ -26,6 +26,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/queue/poll", post(post_poll))
         .route("/v1/queue/heartbeat", post(post_heartbeat))
         .route("/v1/queue/complete", post(post_complete))
+        .route(
+            "/v1/queue/complete-batch",
+            post(post_complete_batch).route_layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/v1/queue/fail", post(post_fail))
         .route("/v1/queue/kill", post(post_kill))
         .route("/v1/queue/release", post(post_release))
@@ -119,7 +123,7 @@ async fn run(
                     "claimed_ms": item.claimed_ms,
                 }));
             }
-            serde_json::json!({"items": items})
+            serde_json::json!({"items": items, "batch_complete": true})
         }
         Ok(QueueOutcome::Done) => serde_json::json!({}),
         Ok(QueueOutcome::Removed(removed)) => serde_json::json!({"removed": removed}),
@@ -228,6 +232,50 @@ struct NextRequest {
     wait_ms: Option<u64>,
 }
 
+impl From<NextRequest> for NextClaim {
+    fn from(next: NextRequest) -> Self {
+        Self {
+            scope: next.scope,
+            owner: next.owner,
+            limit: next.limit.unwrap_or(10),
+            lease_ms: next.lease_ms.unwrap_or(DEFAULT_LEASE_MS),
+            wait_ms: next.wait_ms,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteBatchRequest {
+    db: String,
+    queue: String,
+    claims: Vec<ClaimToken>,
+    next: Option<NextRequest>,
+}
+
+async fn post_complete_batch(
+    State(state): State<AppState>,
+    Json(body): Json<CompleteBatchRequest>,
+) -> Result<Json<Outcome>, ApiError> {
+    if !(1..=MAX_POLL_LIMIT).contains(&body.claims.len()) {
+        return Err(ApiError::BadRequest(
+            "invalid queue completion batch size".into(),
+        ));
+    }
+    let op = QueueOp::CompleteBatch {
+        claims: body.claims,
+        next: body.next.map(NextClaim::from),
+    };
+    run(
+        &state,
+        &body.db,
+        &body.queue,
+        op,
+        serde_json::json!({"items": []}),
+    )
+    .await
+}
+
 /// Run a report alone, or chained to the reporter's next claim when it
 /// asks for one.
 async fn report(
@@ -243,13 +291,7 @@ async fn report(
         id: body.id,
         token: body.token,
         report: settle,
-        next: NextClaim {
-            scope: next.scope,
-            owner: next.owner,
-            limit: next.limit.unwrap_or(10),
-            lease_ms: next.lease_ms.unwrap_or(DEFAULT_LEASE_MS),
-            wait_ms: next.wait_ms,
-        },
+        next: next.into(),
     };
     run(
         state,
