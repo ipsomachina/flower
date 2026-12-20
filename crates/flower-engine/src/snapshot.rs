@@ -93,10 +93,19 @@ impl<'a> Snapshot<'a> {
         &self.meta
     }
 
-    /// Stream the original payload format to a possibly non-seekable writer.
-    /// Each table's count precedes its rows, so walk the same immutable
-    /// range twice to avoid buffering it or backpatching the output.
-    pub fn write_to(&self, mut out: impl Write) -> Result<()> {
+    /// Stream the engine payload, without buffering a table.
+    pub fn write_to(&self, out: impl Write) -> Result<()> {
+        self.write_payload(out, false)
+    }
+
+    /// Prefix the same payload with its big-endian byte length. The
+    /// immutable count pass also measures the rows, so a receiver can
+    /// limit its reader to this database without spooling another file.
+    pub fn write_sized_to(&self, out: impl Write) -> Result<()> {
+        self.write_payload(out, true)
+    }
+
+    fn write_payload(&self, mut out: impl Write, sized: bool) -> Result<()> {
         let meta = &self.meta;
         let mut header = vec![SNAPSHOT_TAG];
         push_sized(&mut header, &meta.db)?;
@@ -104,15 +113,26 @@ impl<'a> Snapshot<'a> {
         push_u64(&mut header, meta.applied_log);
         push_u64(&mut header, meta.incarnation);
         push_count(&mut header, SnapshotTable::ALL.len())?;
-        out.write_all(&header).map_err(output_error)?;
-        for table in SnapshotTable::ALL {
-            let mut count = 0u32;
-            self.read.walk_db_raw(table, &meta.db, |_, _| {
-                count = count
+        let mut size = header.len() as u64;
+        let mut counts = [0u32; SnapshotTable::ALL.len()];
+        for (table, count) in SnapshotTable::ALL.into_iter().zip(&mut counts) {
+            size += 1 + size_of::<u32>() as u64;
+            self.read.walk_db_raw(table, &meta.db, |key, value| {
+                *count = count
                     .checked_add(1)
                     .ok_or_else(|| Error::corrupt("count too long"))?;
+                let row = 2 * size_of::<u32>() + key.len() + value.len();
+                size = size
+                    .checked_add(row as u64)
+                    .ok_or_else(|| Error::corrupt("snapshot too long"))?;
                 Ok(())
             })?;
+        }
+        if sized {
+            out.write_all(&size.to_be_bytes()).map_err(output_error)?;
+        }
+        out.write_all(&header).map_err(output_error)?;
+        for (table, count) in SnapshotTable::ALL.into_iter().zip(counts) {
             out.write_all(&[table.tag()]).map_err(output_error)?;
             out.write_all(&count.to_be_bytes()).map_err(output_error)?;
             self.read.walk_db_raw(table, &meta.db, |key, value| {
@@ -447,6 +467,10 @@ mod tests {
         let mut actual = Vec::new();
         snapshot.write_to(&mut actual).unwrap();
         assert_eq!(actual, expected);
+        let mut sized = Vec::new();
+        snapshot.write_sized_to(&mut sized).unwrap();
+        assert_eq!(&sized[..8], &(expected.len() as u64).to_be_bytes());
+        assert_eq!(&sized[8..], expected);
         // A sink that fills mid-view must fail the build.
         assert!(
             snapshot

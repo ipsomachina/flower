@@ -129,13 +129,17 @@ cargo flower membership \
 
 <p>Members compare a <strong>compatibility contract</strong> covering how entries apply, how snapshots and values encode, and how peers frame messages. <code>cargo flower membership</code> also reports the runtime and build versions for diagnostics.</p>
 
-<pre><code class="language-console">compatibility=wire8-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261105</code></pre>
+<pre><code class="language-console">compatibility=wire9-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261105</code></pre>
 
 <ul>
   <li><strong>Same contract.</strong> Move leadership away from the member, stop it, start the new binary on the same directory, and wait for readiness and catch-up before proceeding to the next member. This also applies to a runtime upgrade that preserves Flower’s guest validation and execution rules.</li>
-  <li><strong>Wire change only.</strong> Different wire versions refuse each other’s connections. Take a backup, stop writes, wait for the replicas to catch up, stop all members and restart them together on their existing directories. The transition from wire 7 to 8 removes the Wasmtime version from the peer check.</li>
+  <li><strong>Wire change only.</strong> Different wire versions refuse each other’s connections. Take a backup, stop writes, wait for the replicas to catch up, stop all members and restart them together on their existing directories. You can move from wire 7 or 8 directly to wire 9 with the same storage contract. Wire 9 carries binary snapshot segments. The Wasmtime version is diagnostic.</li>
   <li><strong>Storage change.</strong> A different state machine, snapshot or value version prevents reopening the old files (<code>incompatible_store</code>). Follow the release migration instructions and <a href="backups.html#restore">restore</a> a compatible backup into fresh directories. Preserve the old directories until verification finishes.</li>
 </ul>
+
+<p>New Raft images use Zstandard by default. A replacement needs room beside the current image until it is durable. Existing JSON images stay readable. To keep the option of an immediate downgrade, start every new member with <code>FLOWER_SNAPSHOT_COMPRESSION=off</code>. After verifying the cluster, roll members one at a time with the default <code>zstd</code>.</p>
+
+<p>Older releases cannot read compact images. For a later downgrade, allow space for an expanded JSON copy, restart the new release with compression off on every member and verify all current images have returned to plain <code>&lt;n&gt;.snapshot</code> names. Then perform the coordinated wire change. Never delete the current snapshot to make space.</p>
 
 <p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves.</p>
 

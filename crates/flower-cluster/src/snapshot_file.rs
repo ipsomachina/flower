@@ -9,8 +9,8 @@
 //! and the database list (payloads skipped unparsed into memory), then
 //! once more handing each database view to the install as it decodes.
 //! Both directions stream the payload within a view, too.
-//! The bytes are exactly a [`SyncSnapshotFile`]'s JSON, the
-//! format devices decode, so sync serving ships the file as it is.
+//! Raft sends the Zstandard file verbatim. Legacy JSON images remain
+//! readable. Only device sync and rollback need the old JSON encoding.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -29,9 +29,9 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, AsyncWriteExt, ReadBuf};
 use crate::sync::{SYNC_SNAPSHOT_VERSION, SyncDbMeta, SyncDbSnapshot};
 use crate::types::NodeId;
 
+mod binary;
 mod payload;
-pub(crate) use payload::for_each_payload;
-
+pub(crate) use binary::{BinaryWriter, for_each_payload, to_sync_json};
 /// An image file, the Raft snapshot data: OpenRaft reads one segment by
 /// segment to send it, and writes a follower's arriving segments into
 /// one, at their offsets.
@@ -106,20 +106,26 @@ impl AsyncSeek for SnapshotFile {
     }
 }
 
+pub(crate) fn compressed(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| Path::new(stem).extension())
+        .is_some_and(|ext| ext == "zst")
+}
+
 /// Image file names end in this once complete.
 const IMAGE_SUFFIX: &str = ".snapshot";
 /// Image file names end in this while being built or received.
 const PART_SUFFIX: &str = ".part";
 
-/// The directory a log store keeps its images in: `<n>.snapshot` once
-/// complete and sealed, `<n>.part` while a build or a transfer writes
-/// one. Numbers are never reused within a directory, so a deleted image
-/// a reader still holds open never shares a name with a new one.
+/// Images are named `<n>[.zst].part` during a build or transfer and
+/// `<n>[.zst].snapshot` once sealed. Numbers are never reused within
+/// a directory, so an open reader never aliases another image.
 #[derive(Debug)]
 pub(crate) struct Images {
     dir: PathBuf,
     next: AtomicU64,
     sync: AtomicBool,
+    pub(crate) compress: bool,
 }
 
 impl Images {
@@ -133,7 +139,19 @@ impl Images {
                 next = next.max(number + 1);
             }
         }
+        let compress = match std::env::var("FLOWER_SNAPSHOT_COMPRESSION") {
+            Ok(value) if value == "off" => false,
+            Ok(value) if value == "zstd" => true,
+            Err(std::env::VarError::NotPresent) => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "FLOWER_SNAPSHOT_COMPRESSION must be zstd or off",
+                ));
+            }
+        };
         Ok(Images {
+            compress,
             dir,
             next: AtomicU64::new(next),
             sync: AtomicBool::new(true),
@@ -150,9 +168,10 @@ impl Images {
     }
 
     /// A new part file, open for reading and writing.
-    pub(crate) fn part(&self) -> io::Result<(PathBuf, std::fs::File)> {
+    pub(crate) fn part(&self, compressed: bool) -> io::Result<(PathBuf, std::fs::File)> {
         let number = self.next.fetch_add(1, Ordering::AcqRel);
-        let path = self.dir.join(format!("{number}{PART_SUFFIX}"));
+        let codec = if compressed { ".zst" } else { "" };
+        let path = self.dir.join(format!("{number}{codec}{PART_SUFFIX}"));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -172,7 +191,7 @@ impl Images {
         if ours {
             return Ok(file.to_path_buf());
         }
-        let (path, mut part) = self.part()?;
+        let (path, mut part) = self.part(compressed(file))?;
         io::copy(&mut std::fs::File::open(file)?, &mut part)?;
         Ok(path)
     }
@@ -184,9 +203,16 @@ impl Images {
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_suffix(PART_SUFFIX))
-            .filter(|stem| stem.parse::<u64>().is_ok())
+            .filter(|stem| image_number(stem).is_some())
             .ok_or_else(|| io::Error::other(format!("{} is not a part file", part.display())))?;
-        let image = format!("{name}{IMAGE_SUFFIX}");
+        // Transfers can deliver either a legacy image or a new one.
+        let codec = if binary::is_binary(&mut io::BufReader::new(std::fs::File::open(part)?))? {
+            ".zst"
+        } else {
+            ""
+        };
+        let number = image_number(name).ok_or_else(|| io::Error::other("invalid image name"))?;
+        let image = format!("{number}{codec}{IMAGE_SUFFIX}");
         if self.sync() {
             // Windows flushes only handles opened for writing.
             std::fs::OpenOptions::new()
@@ -271,10 +297,14 @@ impl Images {
 
 /// The number of an image or part file name.
 fn number(name: &str) -> Option<u64> {
-    name.strip_suffix(IMAGE_SUFFIX)
-        .or_else(|| name.strip_suffix(PART_SUFFIX))?
-        .parse()
-        .ok()
+    image_number(
+        name.strip_suffix(IMAGE_SUFFIX)
+            .or_else(|| name.strip_suffix(PART_SUFFIX))?,
+    )
+}
+
+fn image_number(stem: &str) -> Option<u64> {
+    stem.strip_suffix(".zst").unwrap_or(stem).parse().ok()
 }
 
 /// FNV-1a over an image's bytes: corruption detection for images in
@@ -394,24 +424,26 @@ impl<W: Write> FileWriter<W> {
 
     /// Append the same JSON as a SyncDbSnapshot without collecting the payload.
     pub(crate) fn snapshot(&mut self, snapshot: &Snapshot<'_>) -> io::Result<()> {
+        let meta = SyncDbMeta::from(snapshot.meta());
+        self.payload(&meta, |out| {
+            snapshot.write_to(out).map_err(io::Error::other)
+        })
+    }
+
+    fn payload(
+        &mut self,
+        meta: &SyncDbMeta,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.views > 0 {
             self.out.write_all(b",")?;
         }
-        let meta = snapshot.meta();
         self.out.write_all(b"{\"meta\":")?;
-        serde_json::to_writer(
-            &mut self.out,
-            &SyncDbMeta {
-                db: meta.db.clone(),
-                revision: meta.revision,
-                applied_log: meta.applied_log,
-                incarnation: meta.incarnation,
-            },
-        )?;
+        serde_json::to_writer(&mut self.out, meta)?;
         self.out.write_all(b",\"payload\":")?;
         let mut serializer = serde_json::Serializer::new(&mut self.out);
         let mut payload = PayloadWriter(serializer.serialize_seq(None)?);
-        snapshot.write_to(&mut payload).map_err(io::Error::other)?;
+        write(&mut payload)?;
         payload.0.end()?;
         self.out.write_all(b"}")?;
         self.views += 1;
@@ -442,7 +474,7 @@ impl<S: SerializeSeq<Error = serde_json::Error>> Write for PayloadWriter<S> {
 }
 
 /// An image's header and database list, read without its payloads.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileHeader {
     /// Wire version.
     pub version: u32,
@@ -466,6 +498,9 @@ struct ViewMeta {
 fn view_metas<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<SyncDbMeta>, D::Error> {
+    if !deserializer.is_human_readable() {
+        return serde::Deserialize::deserialize(deserializer);
+    }
     let views: Vec<ViewMeta> = serde::Deserialize::deserialize(deserializer)?;
     Ok(views.into_iter().map(|view| view.meta).collect())
 }
@@ -473,6 +508,10 @@ fn view_metas<'de, D: serde::Deserializer<'de>>(
 /// Read and check an image's header: the whole file parses (a truncated
 /// image or trailing bytes fail here) and its version is this build's.
 pub fn read_header<R: Read>(reader: R) -> io::Result<FileHeader> {
+    let mut reader = io::BufReader::new(reader);
+    if binary::is_binary(&mut reader)? {
+        return binary::check(reader);
+    }
     let header: FileHeader = serde_json::from_reader(reader)?;
     if header.version != SYNC_SNAPSHOT_VERSION {
         return Err(io::Error::new(
@@ -669,6 +708,59 @@ mod tests {
         assert!(views.next().is_none());
         let refused = for_each_payload(bytes.as_slice(), &header, |_, _| Err("stop"));
         assert!(matches!(refused, Err(ViewsError::Install("stop"))));
+    }
+
+    #[test]
+    fn binary_images_round_trip_as_legacy_json_and_reject_bad_frames() {
+        use flower_engine::storage::GroupStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        write
+            .set_meta(b"db", b"key", &vec![81; 1024 * 1024])
+            .unwrap();
+        write.commit().unwrap();
+        let read = store.begin_read().unwrap();
+        let views = [
+            Snapshot::new(&read, b"db").unwrap(),
+            Snapshot::new(&read, b"$cluster").unwrap(),
+        ];
+        let build = |name| {
+            let mut writer = BinaryWriter::begin(
+                Vec::new(),
+                Path::new(name),
+                None,
+                &StoredMembership::default(),
+                &views,
+            )
+            .unwrap();
+            for view in &views {
+                writer.snapshot(view).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let binary = build("1.zst.part");
+        let legacy = build("2.part");
+        let mut json = Vec::new();
+        to_sync_json(binary.as_slice(), &mut json).unwrap();
+        assert_eq!(json, legacy);
+        assert_eq!(
+            read_header(&*binary).unwrap(),
+            read_header(&*legacy).unwrap()
+        );
+        assert!(binary.len() < legacy.len() / 100);
+        let mut header = read_header(&*binary).unwrap();
+        header.dbs[1].revision += 1;
+        let result = for_each_payload(&*binary, &header, |_, _| Err("changed view"));
+        assert!(matches!(result, Err(ViewsError::Decode(_))));
+        assert!(read_header(&binary[..binary.len() - 1]).is_err());
+        let mut raw = zstd::decode_all(&*binary).unwrap();
+        raw.push(0);
+        assert!(read_header(&*zstd::encode_all(&*raw, 1).unwrap()).is_err());
+        raw.truncate(raw.len() - 2);
+        assert!(read_header(&*zstd::encode_all(&*raw, 1).unwrap()).is_err());
+        raw[0] ^= 1;
+        assert!(read_header(&*zstd::encode_all(&*raw, 1).unwrap()).is_err());
     }
 
     #[test]

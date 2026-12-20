@@ -129,7 +129,8 @@ pub fn compatibility() -> &'static Compatibility {
         // resize and preferred-leader catalog control requests.
         // 8: the guest runtime package version is diagnostic. Peers still
         // compare the state machine, including deployment validation.
-        raft_wire: 8,
+        // 9: binary snapshot frames. Readers still accept legacy images.
+        raft_wire: 9,
         // 2: `ClusterWrite::Batch` entries, and every data entry records
         // the group head batches check (`flower_engine::batch`);
         // `ClusterWrite::Keys` catalog entries; manifests with exports,
@@ -290,7 +291,7 @@ mod tests {
             assert!(!current.compatible_with(&previous));
             assert_ne!(current.stored(), previous.stored());
         }
-        assert_eq!((current.raft_wire, current.value_format), (8, 4));
+        assert_eq!((current.raft_wire, current.value_format), (9, 4));
     }
 
     #[test]

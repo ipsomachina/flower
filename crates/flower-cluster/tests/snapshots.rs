@@ -17,7 +17,7 @@ use flower_engine::storage::GroupStore;
 use flower_sdk::Value;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use redb::ReadableDatabase;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 /// These members run no modules.
 struct NoRuntimes;
@@ -242,19 +242,35 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
     assert_eq!(built.meta.last_log_id.map(|id| id.index), Some(2));
     let mut wire = Vec::new();
     built.snapshot.read_to_end(&mut wire).await.unwrap();
-    assert!(wire.len() > 2 << 20, "{} bytes", wire.len());
+    let raw = zstd::decode_all(wire.as_slice()).unwrap();
+    assert!(raw.starts_with(b"FLRSNP02"));
+    assert!(raw.len() > 800_000);
+    assert!(wire.len() < raw.len());
     let images: Vec<_> = std::fs::read_dir(dir.path().join("leader/snapshots"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(images.len(), 1, "{images:?}");
-    assert!(images[0].ends_with(".snapshot"), "{images:?}");
+    assert!(images[0].ends_with(".zst.snapshot"), "{images:?}");
+    assert_eq!(std::fs::read(built.snapshot.path()).unwrap(), wire);
+    assert_eq!(
+        built.snapshot.seek(SeekFrom::End(0)).await.unwrap(),
+        wire.len() as u64
+    );
+    let retry = (wire.len() / 3) as u64;
+    built.snapshot.seek(SeekFrom::Start(retry)).await.unwrap();
+    let mut tail = Vec::new();
+    built.snapshot.read_to_end(&mut tail).await.unwrap();
+    assert_eq!(tail, &wire[retry as usize..]);
 
     let follower_dir = dir.path().join("follower");
     {
         let (mut follower, logs, follower_engine) = machine(&follower_dir);
         let mut receiving = follower.begin_receiving_snapshot().await.unwrap();
-        for segment in wire.chunks(17_113) {
+        // A lost acknowledgement and a retry inside a previously flushed frame.
+        receiving.write_all(&wire[..wire.len() / 2]).await.unwrap();
+        receiving.seek(SeekFrom::Start(retry)).await.unwrap();
+        for segment in tail.chunks(17_113) {
             receiving.write_all(segment).await.unwrap();
         }
         follower
@@ -262,6 +278,13 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
             .await
             .unwrap();
         assert!(logs.pending_install().unwrap().is_none());
+        let installed_path = logs.current_image().unwrap().unwrap().path;
+        assert_eq!(std::fs::read(installed_path).unwrap(), wire);
+        let legacy = logs.load_snapshot().unwrap().unwrap().bytes;
+        let sync: flower_cluster::sync::SyncSnapshotFile = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(sync.applied, built.meta.last_log_id);
+        assert!(legacy.len() > 2 << 20);
+        assert!(wire.len() < legacy.len() / 3);
         let installed = || {
             let engine = follower_engine.blocking_lock();
             let read = engine.store().begin_read().unwrap();
@@ -278,17 +301,10 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
         let before = tokio::task::block_in_place(installed);
         assert_eq!(before.0, 200);
         assert_eq!(before.1.map(|id| id.index), Some(2));
-        // A byte that changed in transit leaves well-formed JSON behind:
-        // only the checksum the snapshot ID carries tells.
-        let mut corrupt = wire.clone();
-        let middle = wire.len() / 2;
-        let at = middle
-            + wire[middle..]
-                .windows(3)
-                .position(|window| window == b",1,")
-                .expect("a payload byte of 1");
-        corrupt[at + 1] = b'2';
-        serde_json::from_slice::<serde_json::Value>(&corrupt).expect("still well formed");
+        // A different, well-formed Zstandard stream with the same
+        // logical payload must still fail the image ID checksum.
+        let corrupt = zstd::encode_all(raw.as_slice(), 5).unwrap();
+        assert_ne!(corrupt, wire);
         // Truncated, padded and corrupt images fail their check: no
         // marker, the same current snapshot, the same state.
         for bad in [

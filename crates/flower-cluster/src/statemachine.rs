@@ -69,7 +69,7 @@ use crate::flush::ApplyDurability;
 use crate::keys::{KEY_CATALOG, KeyCatalogCell, KeyCatalogs};
 use crate::logstore::LogStore;
 use crate::snapshot_file::{
-    Checksum, Checksummed, FileHeader, FileWriter, SnapshotFile, ViewsError, for_each_payload,
+    BinaryWriter, Checksum, Checksummed, FileHeader, SnapshotFile, ViewsError, for_each_payload,
     read_header,
 };
 use crate::snapshot_policy::{Accounting, entry_bytes};
@@ -1961,11 +1961,15 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                 let (part, file) = logs.image_part().map_err(write_err)?;
                 let written = (|| {
                     let out = Checksummed::new(BufWriter::with_capacity(IMAGE_BUFFER, file));
-                    let mut writer =
-                        FileWriter::begin(out, &applied, &membership).map_err(write_err)?;
-                    for db in &dbs {
-                        let snapshot = DbSnapshot::new(&read, db).map_err(fail_map_read)?;
-                        writer.snapshot(&snapshot).map_err(write_err)?;
+                    let views = dbs
+                        .iter()
+                        .map(|db| DbSnapshot::new(&read, db))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(fail_map_read)?;
+                    let mut writer = BinaryWriter::begin(out, &part, applied, &membership, &views)
+                        .map_err(write_err)?;
+                    for snapshot in &views {
+                        writer.snapshot(snapshot).map_err(write_err)?;
                         #[cfg(test)]
                         if let Some(hook) = &hook {
                             hook();

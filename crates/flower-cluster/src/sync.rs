@@ -56,8 +56,8 @@ pub struct SyncDbSnapshot {
 
 /// A sync snapshot file: every replicated database plus the group
 /// position and membership the views were taken at. This is the
-/// client-visible wire contract; the Raft snapshot builder writes it
-/// and catching-up replicas decode it.
+/// client-visible wire contract. Serving a compact Raft image converts
+/// it to this format for catching-up replicas.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SyncSnapshotFile {
     /// Wire version, always [`SYNC_SNAPSHOT_VERSION`].
