@@ -53,8 +53,7 @@ export type CallError<E> =
   | (FailureInfo & { kind: "invalid-response" });
 
 export type CallResult<T, E> =
-  | ({ ok: true; value: T } & CallMetadata & HttpResponse)
-  | { ok: false; error: CallError<E> };
+  ({ ok: true; value: T } & CallMetadata & HttpResponse) | { ok: false; error: CallError<E> };
 
 export type WriteResult<T, E> = CallResult<T, E> &
   ({ ok: false } | { revision: bigint; position: bigint });

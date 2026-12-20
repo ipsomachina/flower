@@ -18,7 +18,9 @@ import { createClient } from "@flower-local/browser";
 import type { Queries, Mutations } from "./goblin-pizza.js";
 
 const app = createClient<Queries, Mutations>({
-  endpoint: location.origin, db: "sdk", module: "pizza",
+  endpoint: location.origin,
+  db: "sdk",
+  module: "pizza",
   credentials: () => ({ bearer: userToken() }),
 });
 const shop: [string, string] = ["garden", "store-0"];

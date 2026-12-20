@@ -50,7 +50,10 @@ test("unquoted u64s stay exact without converting numbers inside application dat
   assert.equal(result.ok, true);
   assert.equal(result.revision, 9007199254740993n);
   assert.equal(result.position, 18446744073709551615n);
-  assert.equal(result.revisions.__proto__, 9007199254740993n);
+  assert.equal(
+    Object.getOwnPropertyDescriptor(result.revisions, "__proto__")?.value,
+    9007199254740993n,
+  );
   assert.equal(result.duplicate, true);
   assert.deepEqual(result.value, { revision: 2.5, position: "01", nested: [null, false, 3] });
 });
