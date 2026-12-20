@@ -43,25 +43,43 @@ const HEAD_ROW: &[u8] = b"group_head";
 /// Why a whole batch rejected: its head moved before it applied.
 pub const STALE_BATCH: &str = "stale_batch";
 
+/// Store opaque payloads as byte strings in binary formats. Keep the
+/// existing sequence representation for JSON peers and backup archives.
+#[doc(hidden)]
+pub fn binary_bytes<S: serde::Serializer>(
+    bytes: &[u8],
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if out.is_human_readable() {
+        bytes.serialize(out)
+    } else {
+        out.serialize_bytes(bytes)
+    }
+}
+
 /// One write inside a batch entry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum BatchItem {
     /// An accepted mutation, queue or timer patch for one database.
     Patch {
         /// Database identifier bytes.
+        #[serde(serialize_with = "binary_bytes")]
         db: Vec<u8>,
         /// Encoded patch bytes.
+        #[serde(serialize_with = "binary_bytes")]
         patch: Vec<u8>,
     },
     /// An atomic multi-database transaction patch.
     MultiPatch {
         /// Encoded multi-patch bytes.
+        #[serde(serialize_with = "binary_bytes")]
         patches: Vec<u8>,
     },
     /// A retention transition for one database: epochs, collection or
     /// a retry session (see [`crate::retention`]).
     Retention {
         /// Database identifier bytes.
+        #[serde(serialize_with = "binary_bytes")]
         db: Vec<u8>,
         /// The transition.
         command: RetentionCommand,
@@ -76,6 +94,7 @@ pub enum BatchItem {
     /// [`crate::placement`]).
     Placement {
         /// Database identifier bytes.
+        #[serde(serialize_with = "binary_bytes")]
         db: Vec<u8>,
         /// The change.
         command: PlacementCommand,
@@ -89,6 +108,7 @@ pub enum BatchItem {
     /// [`crate::purge`]).
     Purge {
         /// Database identifier bytes.
+        #[serde(serialize_with = "binary_bytes")]
         db: Vec<u8>,
         /// The page.
         page: PurgePage,
@@ -97,6 +117,7 @@ pub enum BatchItem {
     /// [`crate::staging`]).
     Staging {
         /// Database identifier bytes.
+        #[serde(serialize_with = "binary_bytes")]
         db: Vec<u8>,
         /// The step.
         command: StagingCommand,

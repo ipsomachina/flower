@@ -221,8 +221,21 @@ pub struct ForwardedResponse {
     pub status: u16,
     /// The headers the client reads.
     pub headers: Vec<(String, String)>,
-    /// The body.
-    pub body: String,
+    /// Raw HTTP bytes. Text answers retain their original JSON wire form.
+    #[serde(with = "text_response")]
+    pub body: Vec<u8>,
+}
+
+mod text_response {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+        String::deserialize(input).map(String::into_bytes)
+    }
 }
 
 /// Serves forwarded requests through this member's API.

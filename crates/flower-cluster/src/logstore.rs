@@ -57,6 +57,8 @@
 //! (see [`flower_engine::storage::compact`]), so the file tracks the
 //! retained window instead of its high-water mark.
 
+mod entries;
+
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
@@ -408,7 +410,7 @@ where
     let mut entries = Vec::new();
     for row in rows {
         let (_, value) = row.map_err(read_logs)?;
-        entries.push(serde_json::from_slice(value.value()).map_err(read_logs)?);
+        entries.push(entries::decode(value.value()).map_err(read_logs)?);
     }
     Ok(entries)
 }
@@ -1074,7 +1076,7 @@ impl LogStore {
                 drop(read);
                 let snapshot = match record {
                     None => None,
-                    Some(record) => match self.read_image(&record)? {
+                    Some(record) => match self.read_device_image(&record)? {
                         Some(snapshot) => Some(snapshot),
                         None => continue,
                     },
@@ -1278,7 +1280,11 @@ impl LogStore {
                 .map_err(write_logs)?
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
-                Some(stored) if stored == contract => Ok(()),
+                Some(stored)
+                    if stored == contract || entries::matches_contract(&stored, contract) =>
+                {
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
                     let vote = write.open_table(VOTE).map_err(write_logs)?;
@@ -1299,6 +1305,9 @@ impl LogStore {
             }
         };
         write.commit().map_err(write_logs)?;
+        if claimed.is_ok() {
+            self.migrate_entries(contract, self.inner.images.compress)?;
+        }
         Ok(claimed)
     }
 
@@ -1448,6 +1457,23 @@ impl LogStore {
 
     /// Read a recorded image into memory; `None` when a newer snapshot
     /// replaced (and deleted) it since its record was read.
+    fn read_device_image(
+        &self,
+        record: &ImageRecord,
+    ) -> Result<Option<StoredSnapshot>, StorageIOError<NodeId>> {
+        let path = self.inner.images.path(&record.file).map_err(read_logs)?;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(read_logs(error)),
+        };
+        let bytes = crate::snapshot_file::device_image(file, &record.meta).map_err(read_logs)?;
+        Ok(Some(StoredSnapshot {
+            meta: serde_json::to_vec(&record.meta).map_err(read_logs)?,
+            bytes,
+        }))
+    }
+
     fn read_image(
         &self,
         record: &ImageRecord,
@@ -1486,7 +1512,7 @@ impl LogStore {
         let Some(row) = table.last().map_err(read_logs)? else {
             return Ok(None);
         };
-        let entry: Entry<TypeConfig> = serde_json::from_slice(row.1.value()).map_err(read_logs)?;
+        let entry = entries::decode(row.1.value()).map_err(read_logs)?;
         Ok(Some(entry.log_id))
     }
 
@@ -1911,7 +1937,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 EntryPayload::Blank => blank = true,
                 EntryPayload::Normal(_) => {}
             }
-            let bytes = serde_json::to_vec(&entry).map_err(write_logs)?;
+            let bytes = entries::encode(&entry, self.inner.images.compress).map_err(write_logs)?;
             trace.bytes(bytes.len());
             rows.push((entry.log_id.index, bytes));
         }

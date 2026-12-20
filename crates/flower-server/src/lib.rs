@@ -1,6 +1,6 @@
 //! `flower-server`: the HTTP API over a cluster node.
 //!
-//! JSON over HTTP/1.1 or HTTP/2, over in-process TLS when configured
+//! JSON and binary device sync over HTTP/1.1 or HTTP/2, with optional TLS
 //! ([`listener`]):
 //!
 //! - `POST /v1/query`, `POST /v1/mutate` and `POST /v1/transaction`

@@ -3,7 +3,7 @@
 
 use std::io::{self, Cursor, Read, Write};
 
-use flower_engine::{snapshot::write_row, storage::codec::unpacked_size};
+use crate::{snapshot::write_row, storage::codec::unpacked_size};
 
 use super::{columns, invalid};
 
@@ -13,7 +13,7 @@ const PARQUET: u8 = 2;
 const RAW_BYTES: usize = 128 << 10;
 const MAX_FRAME: usize = 4 * columns::BYTES;
 
-pub(super) struct Frames<W> {
+pub struct Frames<W> {
     out: W,
     raw: Vec<u8>,
     rows: Vec<(Vec<u8>, Vec<u8>)>,
@@ -32,7 +32,7 @@ fn emit(out: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl<W: Write> Frames<W> {
-    pub(super) fn new(out: W, db: &[u8]) -> Self {
+    pub fn new(out: W, db: &[u8]) -> Self {
         Self {
             out,
             raw: Vec::with_capacity(RAW_BYTES),
@@ -60,7 +60,7 @@ impl<W: Write> Frames<W> {
         Ok(())
     }
 
-    pub(super) fn record(&mut self, key: &[u8], packed: &[u8]) -> io::Result<()> {
+    pub fn record(&mut self, key: &[u8], packed: &[u8]) -> io::Result<()> {
         let collection = key
             .get(..self.prefix)
             .ok_or_else(|| invalid("short record key"))?;
@@ -81,7 +81,7 @@ impl<W: Write> Frames<W> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<()> {
+    pub fn finish(mut self) -> io::Result<()> {
         self.flush_raw()?;
         self.flush_rows()?;
         self.out.write_all(&[END])
@@ -106,14 +106,14 @@ impl<W: Write> Write for Frames<W> {
     }
 }
 
-pub(super) struct Payload<R> {
+pub struct Payload<R> {
     reader: R,
     frame: Cursor<Vec<u8>>,
     done: bool,
 }
 
 impl<R: Read> Payload<R> {
-    pub(super) fn new(reader: R) -> Self {
+    pub fn new(reader: R) -> Self {
         Self {
             reader,
             frame: Cursor::default(),

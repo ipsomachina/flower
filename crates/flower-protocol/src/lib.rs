@@ -294,7 +294,9 @@ pub struct SyncEntry<W> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncSnapshot {
     pub last_index: u64,
-    pub bytes_b64: String,
+    /// The compressed snapshot follows the metadata frame on the wire.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
     pub fn validate(&self, position: u64) -> Result<(), String> {

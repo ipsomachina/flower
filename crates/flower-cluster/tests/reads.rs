@@ -574,7 +574,7 @@ impl Forwarder for Echo {
             Ok(ForwardedResponse {
                 status: 200,
                 headers: vec![("content-type".to_string(), "application/json".to_string())],
-                body: format!("{{\"served_by\":{id},\"path\":\"{}\"}}", request.path),
+                body: format!("{{\"served_by\":{id},\"path\":\"{}\"}}", request.path).into_bytes(),
             })
         })
     }
@@ -648,7 +648,7 @@ async fn tcp_followers_read_fresh_and_forward_to_the_leader() {
     assert_eq!(answered.status, 200);
     assert_eq!(
         answered.body,
-        format!("{{\"served_by\":{},\"path\":\"/v1/mutate\"}}", leader.id())
+        format!("{{\"served_by\":{},\"path\":\"/v1/mutate\"}}", leader.id()).into_bytes()
     );
     // The leader describes where its API serves.
     leader.set_api_url(Some("http://leader.example".to_string()));
@@ -685,7 +685,7 @@ impl Forwarder for Gate {
             Ok(ForwardedResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: "{}".to_string(),
+                body: b"{}".to_vec(),
             })
         })
     }
@@ -782,7 +782,7 @@ async fn forwards_past_half_the_connection_cap_are_answered_overloaded_at_once()
         .expect("the second forward waited")
         .unwrap();
     assert_eq!(second.status, 503);
-    let body: serde_json::Value = serde_json::from_str(&second.body).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&second.body).unwrap();
     assert_eq!(body["code"], "overloaded");
     assert!(
         second

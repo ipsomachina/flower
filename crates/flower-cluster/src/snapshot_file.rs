@@ -10,7 +10,7 @@
 //! once more handing each database view to the install as it decodes.
 //! Both directions stream the payload within a view, too.
 //! Raft sends the Zstandard file verbatim. Legacy JSON images remain
-//! readable. Only device sync and rollback need the old JSON encoding.
+//! readable. Explicit downgrades can regenerate the old JSON encoding.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -31,7 +31,7 @@ use crate::types::NodeId;
 
 mod binary;
 mod payload;
-pub(crate) use binary::{BinaryWriter, for_each_payload, to_sync_json};
+pub(crate) use binary::{BinaryWriter, device_image, for_each_payload, to_sync_json};
 /// An image file, the Raft snapshot data: OpenRaft reads one segment by
 /// segment to send it, and writes a follower's arriving segments into
 /// one, at their offsets.

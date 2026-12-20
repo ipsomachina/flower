@@ -31,7 +31,7 @@ axum = { version = "0.8", optional = true, features = ["http2"] }
 
 [features]
 default = []
-replica = ["dep:flower-engine"]
+replica = ["dep:flower-engine", "flower-engine/snapshot-transport"]
 conformance = ["dep:axum", "tokio/net", "tokio/rt-multi-thread"]
 
 [[test]]

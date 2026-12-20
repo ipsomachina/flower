@@ -344,7 +344,7 @@ impl Forwarder for RouterForwarder {
             Ok(ForwardedResponse {
                 status,
                 headers,
-                body: String::from_utf8_lossy(&body).into_owned(),
+                body: body.to_vec(),
             })
         })
     }
