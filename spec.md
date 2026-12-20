@@ -349,7 +349,7 @@ A build using unpatched crates with matching version numbers is not equivalent t
 
 | Dependency | Requirement → version | Configuration and reason |
 |---|---|---|
-| `wasmtime` | **`=49.0.0`** → `49.0.0` | Defaults off; `std,runtime,cranelift,pooling-allocator,incremental-cache`; native compilation, isolated execution, pooled instance slots and an in-memory compiled-function cache. No async, GC, component model or on-disk cache. |
+| `wasmtime` | **`=49.0.7`** → `49.0.7` | Defaults off; `std,runtime,cranelift,pooling-allocator,incremental-cache`; native compilation, isolated execution, pooled instance slots and an in-memory compiled-function cache. No async, GC, component model or on-disk cache. |
 | `wasmparser`, `wasm-encoder` | `0.258` → `0.258.3` | Defaults off; `std` (and `simd` for the parser); read a guest module and write back its initialized image. Wasmtime resolves the same versions, so they add no crates. |
 
 All backends share one process-wide Wasmtime engine, one epoch ticker thread, one pooling allocator and one image cache, created by the first backend and kept for the process's life, so an image prepared to validate a deployment serves its registration when the entry applies. `wasm::configure` fixes their settings before the first backend exists and refuses other settings while the engine runs; `cargo flower serve` passes `--wasm-pool-slots`, `--wasm-keep-resident-bytes`, `--image-cache-bytes` and `--code-cache-bytes` (`FLOWER_WASM_POOL_SLOTS`, `FLOWER_WASM_KEEP_RESIDENT_BYTES`, `FLOWER_IMAGE_CACHE_BYTES`, `FLOWER_CODE_CACHE_BYTES`) and sizes pooled tables for `--guest-table-elements`. A backend is one (database, module) runtime, so deploying new code for a module name in one database never changes another database's code; backends share compiled images, never instances. A module goes through three stages.
@@ -500,7 +500,7 @@ The native build is not pure Rust. Important transitive families include:
 
 | Family | Examples | Build/runtime significance |
 |---|---|---|
-| Wasm compiler/runtime | Wasmtime `49.0.0`, Cranelift, register allocation, object/debug-format and platform mapping crates | Native compilation and isolated execution. |
+| Wasm compiler/runtime | Wasmtime `49.0.7`, Cranelift, register allocation, object/debug-format and platform mapping crates | Native compilation and isolated execution. |
 | Backup compression | `zstd-sys`, `cc` | Native Zstandard codec/build for backup objects and segments. A C compiler is required. |
 | TLS/certificates | rustls with `aws-lc-sys`; reqwest's default provider in the client | Peer TLS, the API's in-process TLS and OTLP export over HTTPS; AWS-LC's C and assembly need clang on Windows ARM64. The client's outbound HTTPS uses reqwest's default provider. |
 | OpenTelemetry | `opentelemetry-proto`, `prost`; the `opentelemetry` API and `tracing-opentelemetry` in `flower-cluster` | OTLP/HTTP encoding for export, built whether or not export is enabled; the cluster's instruments bind through the API's `experimental_metrics_bound_instruments`, which the server's SDK enables too (without it bound measurements would be dropped). |

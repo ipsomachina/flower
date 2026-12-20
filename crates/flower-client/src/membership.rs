@@ -34,7 +34,7 @@ pub struct LeaderId {
     pub node_id: u64,
 }
 
-/// What members must share to form one group; `build` is diagnostic.
+/// Membership contract and diagnostic runtime and build versions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compatibility {
     /// Peer protocol version.
@@ -45,7 +45,7 @@ pub struct Compatibility {
     pub snapshot_format: u32,
     /// Stored value encoding version.
     pub value_format: u32,
-    /// The Wasm runtime validating deployed modules.
+    /// The Wasm runtime validating deployed modules, for diagnostics.
     pub guest_runtime: String,
     /// The package version.
     pub build: String,
