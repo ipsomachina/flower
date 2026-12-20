@@ -378,17 +378,17 @@ Wasmtime's pooled slots with `PAGEMAP_SCAN` resets recycle memory on Linux witho
 | `sha2` | `0.10` | SHA-256 content hashing and artifact identity; in the engine core, the owner digest unscoped idempotency receipts record. |
 | `aes-gcm` | `0.10` | AES-GCM versioned backup envelopes. |
 | `rand` | `0.8` | Nonces and key entropy. |
-| `tokio-rustls` | `0.26.5` | `default-features = false`, `aws-lc-rs`, `tls12`: peer TLS on the Raft port (`flower-cluster`) and API TLS on the HTTP port (`flower-server`). |
-| `zeroize` | `1` → 1.9.0 | Wipes peer and API TLS private key bytes once loaded, and managed key material and NaCl secrets after use. |
+| `tokio-rustls` | `0.26.5` → `0.26.6` | `default-features = false`, `aws-lc-rs`, `tls12`: peer TLS on the Raft port (`flower-cluster`) and API TLS on the HTTP port (`flower-server`). |
+| `zeroize` | `1` → 1.9.2 | Wipes peer and API TLS private key bytes once loaded, and managed key material and NaCl secrets after use. |
 | `ed25519-dalek` | `2` → 2.2.0 | Ed25519 signing for managed keys and NaCl `sign`. |
-| `aws-lc-rs` | `1.18.1` → 1.18.2 | RSA, P-256, HMAC and AES-256-GCM for managed keys and JOSE. |
+| `aws-lc-rs` | `1.18.1` → 1.20.0 | RSA, P-256, HMAC and AES-256-GCM for managed keys and JOSE. |
 | `jsonwebtoken` | `11.1.0` | `default-features = false`, `aws_lc_rs`, `use_pem`: JWS signing and verification with raw and managed keys. |
 | `p256` | `0.14.0` | `ecdsa`, `pem`: managed P-256 (ES256) signing and JOSE P-256 keys. |
 | `crypto_secretbox` | `0.1.1` | `default-features = false`, `salsa20`: NaCl `secretbox` and `box`. |
 | `x25519-dalek` | `2` → 2.0.1 | NaCl `box` key agreement and managed X25519 keys. |
 | `subtle` | `2.6.1` | Constant-time comparisons in NaCl verification. |
 | `pem`, `base64` | `3.0.6`, `0.23.1` | Key import and export, JOSE segments. |
-| `anyhow` | `1` → 1.0.104 | Error context inside the crypto modules and the catalog. |
+| `anyhow` | `1` → 1.0.105 | Error context inside the crypto modules and the catalog. |
 
 The crypto crates live in `flower-crypto`, a native host lane: guests reach them through `crypto_call` and hold no secrets or crypto code of their own (see [Cryptography and managed keys](#cryptography-and-managed-keys)). Peer TLS lives in `flower-cluster` and brings AWS-LC (whose assembly needs clang to build on Windows ARM64) and rustls's PEM parsing; `flower-crypto` shares that AWS-LC build. There is no `getrandom`-direct dependency. The HTTP API terminates TLS in process when given a certificate (see [Listener: TLS, HTTP/2 and inherited sockets](#listener-tls-http2-and-inherited-sockets)); the client's outbound TLS comes from reqwest's default provider.
 
