@@ -56,9 +56,9 @@ pub fn max_transaction_bytes() -> usize {
     MAX_TRANSACTION_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The peer frame an entry of `max_entry` bytes needs: its JSON encoding
-/// (at most four times it) plus 1 MiB of framing. Every member's inbound
-/// frame must be this large for what any leader proposes.
+/// Conservative peer frame requirement for an entry of `max_entry`
+/// bytes. Keep the original framing and encoding headroom on every
+/// member, regardless of how well a particular entry compresses.
 pub fn frame_for_entry(max_entry: u64) -> u64 {
     max_entry.saturating_mul(4).saturating_add(1 << 20)
 }

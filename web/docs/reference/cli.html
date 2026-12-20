@@ -219,7 +219,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--guest-memory-bytes</code></td><td>128 MiB</td><td>Linear memory per instance.</td></tr>
     <tr><td><code>--guest-invocation-memory-bytes</code></td><td>1 GiB</td><td>Memory across an invocation's nested instances.</td></tr>
     <tr><td><code>--guest-table-elements</code></td><td>65536</td><td>Table elements per instance.</td></tr>
-    <tr><td><code>--max-transaction-bytes</code></td><td>32 MiB</td><td>Largest encoded effects one mutation or transaction may commit; larger ones fail <code>transaction_too_large</code> (413) before anything is proposed. Four times it must fit <code>--raft-max-frame-bytes</code>, here and on every peer.</td></tr>
+    <tr><td><code>--max-transaction-bytes</code></td><td>32 MiB</td><td>Largest encoded effects one mutation or transaction may commit; larger ones fail <code>transaction_too_large</code> (413) before anything is proposed. Four times this limit plus 1 MiB must fit <code>--raft-max-frame-bytes</code> on every peer.</td></tr>
     <tr><td><code>--deploy-max-bytes</code></td><td>64 MiB</td><td>Largest deployment request.</td></tr>
     <tr><td><code>--wasm-pool-slots</code></td><td>1000</td><td>Live guest instances, process-wide.</td></tr>
     <tr><td><code>--wasm-keep-resident-bytes</code></td><td>1 MiB</td><td>Guest memory a released slot keeps resident (Linux 6.7+).</td></tr>

@@ -1,4 +1,4 @@
-//! Member transport: in-process routing plus authenticated, framed JSON
+//! Member transport: in-process routing plus authenticated, framed RPCs
 //! over pooled TCP connections.
 //!
 //! The in-process network routes RPCs through a shared registry for
@@ -25,14 +25,16 @@
 //! without one). With [`PeerConfig::tls`] the connection is TLS first
 //! ([`crate::tls`]) and everything above runs inside it unchanged.
 //!
-//! Frames are length-prefixed JSON except for snapshot requests, which
-//! carry a binary header and raw segment. Bodies are read incrementally, never
+//! Data appends use compressed CBOR. Snapshot segments and forwarded sync
+//! bodies have binary headers. Other frames use JSON. All carry a length
+//! prefix. Bodies are read incrementally, never
 //! pre-allocated from the claimed length, and capped at
 //! [`PeerConfig::max_frame`]; reads and writes run under per-connection
 //! deadlines, and the listener serves at most
 //! [`PeerConfig::max_connections`] connections at once. Frames over
 //! 64 KiB also take room from a budget of bytes the listener holds at
-//! once ([`PeerConfig::max_queued_bytes`]) until their response is
+//! once ([`PeerConfig::max_queued_bytes`]), charging the larger of the wire
+//! and uncompressed lengths, until their response is
 //! written; a frame that finds no room is read off the wire and
 //! discarded, and answered `Busy`. A leader told `Busy` resends one
 //! entry at a time and, after a second refusal in a row, waits before
@@ -869,7 +871,7 @@ pub struct PeerConfig {
     /// authentication, for loopback test clusters only.
     pub token: Option<Arc<str>>,
     /// Largest request or response frame, in bytes. Must exceed the
-    /// JSON encoding of the largest single log entry (a deployment's
+    /// plain and compressed sizes of a single log entry (a deployment's
     /// Wasm bundle) and of one snapshot segment.
     pub max_frame: u64,
     /// Most concurrent inbound connections, every group's together. At
@@ -1378,25 +1380,98 @@ async fn read_identity<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<
 
 /// A byte sink that stops at a cap: an oversized request stops
 /// encoding there instead of allocating all of itself.
-struct Capped {
-    bytes: Vec<u8>,
+struct Capped<W> {
+    out: W,
     cap: u64,
+    written: u64,
     exceeded: bool,
 }
 
-impl std::io::Write for Capped {
+impl<W> Capped<W> {
+    fn new(out: W, cap: u64) -> Self {
+        Self {
+            out,
+            cap,
+            written: 0,
+            exceeded: false,
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Capped<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if (self.bytes.len() + bytes.len()) as u64 > self.cap {
+        if bytes.len() as u64 > self.cap - self.written {
             self.exceeded = true;
             return Err(std::io::Error::other("frame cap exceeded"));
         }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
+        let n = self.out.write(bytes)?;
+        self.written += n as u64;
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.out.flush()
     }
+}
+
+// One byte distinguishes data appends from JSON and snapshot chunks.
+// Declare the exact CBOR length for admission before inflating anything.
+const APPEND_FRAME: u8 = 1;
+
+fn request_size(bytes: &[u8]) -> Option<u64> {
+    let wire = bytes.len() as u64;
+    if let Some((&APPEND_FRAME, body)) = bytes.split_first() {
+        let (size, _) = body.split_first_chunk::<8>()?;
+        return Some(wire.max(u64::from_be_bytes(*size)));
+    }
+    Some(wire)
+}
+
+fn encode_append(
+    rpc: &AppendEntriesRequest<TypeConfig>,
+    body: &mut Capped<Vec<u8>>,
+) -> std::io::Result<()> {
+    use std::io::{BufWriter, Error};
+    body.write_all(&[APPEND_FRAME])?;
+    body.write_all(&[0; 8])?;
+    let cap = body.cap;
+    let mut encoder = zstd::Encoder::new(&mut *body, 1)?;
+    encoder.include_checksum(true)?;
+    let mut plain = Capped::new(BufWriter::new(encoder), cap);
+    let result = ciborium::into_writer(rpc, &mut plain);
+    if plain.exceeded {
+        drop(plain);
+        body.exceeded = true;
+        return Err(Error::other("uncompressed append exceeds frame cap"));
+    }
+    result.map_err(Error::other)?;
+    let size = plain.written;
+    let sink = plain
+        .out
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .finish()?;
+    sink.out[1..9].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
+fn decode_append(body: &[u8]) -> Option<TcpRequest> {
+    use std::io::{BufReader, Read};
+    let (size, bytes) = body.split_first_chunk::<8>()?;
+    let mut frame = zstd::Decoder::with_buffer(bytes).ok()?.single_frame();
+    frame.window_log_max(23).ok()?;
+    let mut reader = BufReader::new(frame.take(u64::from_be_bytes(*size)));
+    let rpc: AppendEntriesRequest<TypeConfig> = ciborium::from_reader(&mut reader).ok()?;
+    // Check both sides of the declared length, including the frame's
+    // checksum at EOF and any bytes outside the single Zstandard frame.
+    if rpc.entries.is_empty() || reader.read(&mut [0]).ok()? != 0 || reader.get_ref().limit() != 0 {
+        return None;
+    }
+    let mut frame = reader.into_inner().into_inner();
+    if frame.read(&mut [0]).ok()? != 0 || !frame.finish().is_empty() {
+        return None;
+    }
+    Some(TcpRequest::AppendEntries(rpc))
 }
 
 // A zero byte cannot start a JSON request. Only the small metadata
@@ -1405,6 +1480,9 @@ impl std::io::Write for Capped {
 const SNAPSHOT_FRAME: u8 = 0;
 
 fn decode_request(bytes: &[u8]) -> Option<TcpRequest> {
+    if let Some((&APPEND_FRAME, body)) = bytes.split_first() {
+        return decode_append(body);
+    }
     if let Some((&SNAPSHOT_FRAME, body)) = bytes.split_first() {
         let ((vote, meta, offset, done), data) = postcard::take_from_bytes(body).ok()?;
         return Some(TcpRequest::InstallSnapshot(InstallSnapshotRequest {
@@ -1420,30 +1498,23 @@ fn decode_request(bytes: &[u8]) -> Option<TcpRequest> {
 
 /// Encode a request within the frame cap.
 fn encode(request: &TcpRequest, cap: u64) -> Result<Vec<u8>, Failure> {
-    let mut body = Capped {
-        bytes: Vec::new(),
-        cap,
-        exceeded: false,
-    };
-    if let TcpRequest::InstallSnapshot(rpc) = request {
-        let header = (&rpc.vote, &rpc.meta, rpc.offset, rpc.done);
-        let write = (|| -> std::io::Result<()> {
-            body.write_all(&[SNAPSHOT_FRAME])?;
-            postcard::to_io(&header, &mut body).map_err(std::io::Error::other)?;
-            body.write_all(&rpc.data)
-        })();
-        return match write {
-            Ok(()) => Ok(body.bytes),
-            Err(_) if body.exceeded => Err(Failure::TooLarge(cap.saturating_add(1))),
-            Err(error) => Err(Failure::Exchange(error.to_string())),
-        };
-    }
-    match serde_json::to_writer(&mut body, request) {
-        Ok(()) => {
-            body.flush()
-                .map_err(|error| Failure::Exchange(error.to_string()))?;
-            Ok(body.bytes)
+    let mut body = Capped::new(Vec::new(), cap);
+    let result = (|| -> std::io::Result<()> {
+        match request {
+            TcpRequest::AppendEntries(rpc) if !rpc.entries.is_empty() => {
+                encode_append(rpc, &mut body)
+            }
+            TcpRequest::InstallSnapshot(rpc) => {
+                let header = (&rpc.vote, &rpc.meta, rpc.offset, rpc.done);
+                body.write_all(&[SNAPSHOT_FRAME])?;
+                postcard::to_io(&header, &mut body).map_err(std::io::Error::other)?;
+                body.write_all(&rpc.data)
+            }
+            _ => serde_json::to_writer(&mut body, request).map_err(std::io::Error::other),
         }
+    })();
+    match result {
+        Ok(()) => Ok(body.out),
         Err(_) if body.exceeded => Err(Failure::TooLarge(cap.saturating_add(1))),
         Err(error) => Err(Failure::Exchange(error.to_string())),
     }
@@ -2046,19 +2117,31 @@ impl Room {
     /// Room for a frame of `bytes`, if there is some. Small frames need
     /// none.
     fn take(&self, bytes: u64) -> Option<Held<'_>> {
-        if bytes <= SMALL_FRAME {
-            return Some(Held {
-                room: self,
-                bytes: 0,
-            });
+        let mut held = Held {
+            room: self,
+            bytes: 0,
+        };
+        held.grow(bytes).then_some(held)
+    }
+}
+
+impl Held<'_> {
+    /// A small compressed frame can represent a large request. Reserve
+    /// the difference before decoding, retaining the original reservation
+    /// until the reply is sent even on refusal.
+    fn grow(&mut self, bytes: u64) -> bool {
+        if bytes <= SMALL_FRAME || bytes <= self.bytes {
+            return true;
         }
-        let mut used = self.used.lock().expect("room poisoned");
-        if used.saturating_add(bytes) > self.limit {
-            self.refused.fetch_add(1, Ordering::Relaxed);
-            return None;
+        let extra = bytes - self.bytes;
+        let mut used = self.room.used.lock().expect("room poisoned");
+        if extra > self.room.limit - *used {
+            self.room.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        *used += bytes;
-        Some(Held { room: self, bytes })
+        *used += extra;
+        self.bytes = bytes;
+        true
     }
 }
 
@@ -2584,7 +2667,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
         if len > config.max_frame {
             return;
         }
-        let response = match room.take(len) {
+        let mut reservation = room.take(len);
+        let response = match &mut reservation {
             Some(held) => {
                 let body = match tokio::time::timeout(
                     config.io_timeout,
@@ -2595,29 +2679,27 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(Ok(body)) => body,
                     _ => return,
                 };
-                let Some(request) = decode_request(&body) else {
+                let Some(size) = request_size(&body).filter(|size| *size <= config.max_frame)
+                else {
                     return;
                 };
-                drop(body);
-                let response = if matches!(request, TcpRequest::Member(MemberRequest::Forward(_))) {
-                    match connections.forwards.try_acquire() {
-                        Ok(_serving) => route(service, request).await,
-                        Err(_) => {
-                            TcpResponse::Member(Ok(MemberResponse::Forward(forward_overloaded())))
-                        }
-                    }
+                if !held.grow(size) {
+                    TcpResponse::Busy
                 } else {
-                    route(service, request).await
-                };
-                let Ok(bytes) = encode_response(&response) else {
-                    return;
-                };
-                let written =
-                    tokio::time::timeout(config.io_timeout, write_frame(socket, &bytes)).await;
-                drop(held);
-                match written {
-                    Ok(Ok(())) => continue,
-                    _ => return,
+                    let Some(request) = decode_request(&body) else {
+                        return;
+                    };
+                    drop(body);
+                    if matches!(request, TcpRequest::Member(MemberRequest::Forward(_))) {
+                        match connections.forwards.try_acquire() {
+                            Ok(_serving) => route(service, request).await,
+                            Err(_) => TcpResponse::Member(Ok(MemberResponse::Forward(
+                                forward_overloaded(),
+                            ))),
+                        }
+                    } else {
+                        route(service, request).await
+                    }
                 }
             }
             None => {
@@ -2667,6 +2749,57 @@ async fn route(service: &PeerService, request: TcpRequest) -> TcpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_appends_bound_both_sizes_and_validate_the_whole_frame() {
+        let mut rpc = append(1);
+        rpc.entries[0].payload = EntryPayload::Normal(crate::types::ClusterWrite::Patch {
+            db: b"app".to_vec(),
+            patch: (0..=255).cycle().take(256 * 1024).collect(),
+            proposed_ms: 123,
+        });
+        let request = TcpRequest::AppendEntries(rpc);
+        let wire = encode(&request, 1 << 20).unwrap();
+        assert_eq!(wire[0], APPEND_FRAME);
+        assert!(wire.len() < 4096);
+        let plain = request_size(&wire).unwrap();
+        assert!((256 * 1024..257 * 1024).contains(&plain));
+        assert_eq!(encode(&request, plain).unwrap(), wire);
+        assert!(matches!(
+            encode(&request, plain - 1),
+            Err(Failure::TooLarge(_))
+        ));
+        assert!(matches!(encode(&request, 8), Err(Failure::TooLarge(_))));
+        let decoded = decode_request(&wire).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&decoded).unwrap(),
+            serde_json::to_vec(&request).unwrap()
+        );
+        for len in [0, plain - 1, plain + 1, u64::MAX] {
+            let mut bad = wire.clone();
+            bad[1..9].copy_from_slice(&len.to_be_bytes());
+            assert!(decode_request(&bad).is_none());
+        }
+        let mut corrupt = wire.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(decode_request(&corrupt).is_none());
+        assert!(decode_request(&wire[..wire.len() - 1]).is_none());
+        assert!(decode_request(&[wire.as_slice(), &wire[9..]].concat()).is_none());
+        assert!(request_size(&wire[..8]).is_none());
+
+        // A small frame must still compete for its full decoded size.
+        let room = Room::new(plain);
+        let mut held = room.take(wire.len() as u64).unwrap();
+        assert!(held.grow(plain));
+        assert!(!room.take(wire.len() as u64).unwrap().grow(plain));
+        drop(held);
+        assert!(room.take(plain).is_some());
+        let heartbeat = TcpRequest::AppendEntries(append(0));
+        assert_eq!(
+            encode(&heartbeat, 1024).unwrap(),
+            serde_json::to_vec(&heartbeat).unwrap()
+        );
+    }
 
     #[test]
     fn snapshot_segments_are_raw_bounded_and_round_trip() {
