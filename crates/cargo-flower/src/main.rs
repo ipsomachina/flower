@@ -1431,6 +1431,9 @@ struct ServeArgs {
     /// in bytes; 0 keeps none.
     #[arg(long, env = "FLOWER_CODE_CACHE_BYTES", default_value_t = wasm::DEFAULT_CODE_CACHE_BYTES)]
     code_cache_bytes: usize,
+    /// Page cache bytes per storage file. Each group has a state file and a Raft log.
+    #[arg(long, env = "FLOWER_STORAGE_CACHE_BYTES", default_value_t = flower_engine::storage::DEFAULT_STORAGE_CACHE_BYTES)]
+    storage_cache_bytes: usize,
     /// Query results kept for reuse across revisions their reads did
     /// not change, in bytes; 0 disables the cache.
     #[arg(long, env = "FLOWER_QUERY_CACHE_BYTES", default_value_t = flower_engine::query_cache::DEFAULT_QUERY_CACHE_BYTES)]
@@ -3909,12 +3912,13 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         drive: true,
         leader_placement: args.leader_placement == "on",
     };
-    let host = Host::open(
+    let host = Host::open_with_storage_cache(
         args.id,
         &args.dir,
         runtimes,
         Transport::Tcp(peers.clone()),
         settings,
+        args.storage_cache_bytes,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -5371,6 +5375,11 @@ mod tests {
         assert!(serve(&["--leader-flush", "later"]).flush().is_err());
         assert!(serve(&["--leader-flush-interval-ms", "0"]).flush().is_err());
         // Durability is the default; anything but on or off is refused.
+        assert_eq!(serve(&[]).storage_cache_bytes, 64 * 1024 * 1024);
+        assert_eq!(
+            serve(&["--storage-cache-bytes", "1048576"]).storage_cache_bytes,
+            1048576
+        );
         assert!(Durability::parse(Some(&serve(&[]).fsync)).unwrap().fsync);
         let off = serve(&["--fsync", "off"]).fsync;
         assert!(!Durability::parse(Some(&off)).unwrap().fsync);

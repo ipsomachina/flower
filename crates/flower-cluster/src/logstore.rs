@@ -521,7 +521,9 @@ fn delete_head(
 impl LogStore {
     /// Open or create the Raft file.
     pub fn open(path: &Path) -> Result<Self, StorageIOError<NodeId>> {
-        let db = redb::Database::create(path).map_err(read_logs)?;
+        let db = flower_engine::storage::database_builder()
+            .create(path)
+            .map_err(read_logs)?;
         Self::from_database(db, Some(path))
     }
 

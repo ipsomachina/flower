@@ -49,7 +49,7 @@ use flower_engine::query_cache::Lookup;
 use flower_engine::retry::Committed;
 use flower_engine::staging::StagingPhase;
 use flower_engine::storage::compact::{CompactionSettings, CompactionStats, Compactor};
-use flower_engine::storage::{GroupStore, meta};
+use flower_engine::storage::{DEFAULT_STORAGE_CACHE_BYTES, GroupStore, database_builder, meta};
 use flower_engine::task::TaskPrepare;
 use flower_sdk::abi::{decode_envelope, encode_err};
 use flower_sdk::{Failure, Value};
@@ -684,7 +684,7 @@ impl Node {
     where
         N: PeerFactory,
     {
-        let files: FileOpener = Arc::new(|path| redb::Database::create(path));
+        let files: FileOpener = Arc::new(|path| database_builder().create(path));
         Self::open_with(id, dir, config, network, runtimes, files).await
     }
 
@@ -706,6 +706,27 @@ impl Node {
     where
         N: PeerFactory,
     {
+        Self::open_with_storage(
+            id,
+            dir,
+            config,
+            network,
+            runtimes,
+            durability,
+            DEFAULT_STORAGE_CACHE_BYTES,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_storage<N: PeerFactory>(
+        id: NodeId,
+        dir: &Path,
+        config: Arc<Config>,
+        network: N,
+        runtimes: Arc<dyn RuntimeFactory>,
+        durability: Durability,
+        cache_bytes: usize,
+    ) -> Result<Self, NodeError> {
         let synced = durability.fsync;
         // A file an earlier boot left unsynced may lack writes this member
         // acknowledged: it rejoins its group (see `crate::fsync`).
@@ -724,7 +745,8 @@ impl Node {
             }
         }
         let opener = durability.clone();
-        let files: FileOpener = Arc::new(move |path| fsync::open(path, &opener));
+        let files: FileOpener =
+            Arc::new(move |path| fsync::open_with_cache(path, &opener, cache_bytes));
         let mut node = Self::open_files(id, dir, config, network, runtimes, files, lost).await?;
         if lost {
             // The rejoining mark is in the Raft file, unsynced with fsync

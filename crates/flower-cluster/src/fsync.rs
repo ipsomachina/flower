@@ -314,6 +314,20 @@ pub fn resettle(file: &Path, durability: &Durability) -> io::Result<()> {
 /// file an earlier boot left unsynced opens with its marker untouched:
 /// the member rejoins, then [`resettle`]s it.
 pub fn open(path: &Path, durability: &Durability) -> Result<redb::Database, redb::DatabaseError> {
+    open_with_cache(
+        path,
+        durability,
+        flower_engine::storage::DEFAULT_STORAGE_CACHE_BYTES,
+    )
+}
+
+pub(crate) fn open_with_cache(
+    path: &Path,
+    durability: &Durability,
+    cache_bytes: usize,
+) -> Result<redb::Database, redb::DatabaseError> {
+    let mut builder = redb::Database::builder();
+    builder.set_cache_size(cache_bytes);
     let io = |error: io::Error| redb::DatabaseError::Storage(redb::StorageError::Io(error));
     let left = read_marker(path).map_err(io)?;
     let earlier = match judge(left.as_ref(), durability.boot.as_deref()) {
@@ -325,7 +339,7 @@ pub fn open(path: &Path, durability: &Durability) -> Result<redb::Database, redb
         Left::ThisBoot | Left::Nothing => false,
     };
     if durability.fsync {
-        return redb::Database::create(path);
+        return builder.create(path);
     }
     if !earlier {
         mark(path, durability.boot.as_deref()).map_err(io)?;
@@ -337,7 +351,7 @@ pub fn open(path: &Path, durability: &Durability) -> Result<redb::Database, redb
         .truncate(false)
         .open(path)
         .map_err(io)?;
-    redb::Builder::new().create_with_backend(Unsynced(FileBackend::new(file)?))
+    builder.create_with_backend(Unsynced(FileBackend::new(file)?))
 }
 
 /// A file whose flushes are left to the kernel.

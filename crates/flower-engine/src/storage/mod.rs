@@ -279,6 +279,17 @@ impl SnapshotTable {
     }
 }
 
+/// Page cache budget per file. A Raft group opens two files and a host
+/// can run many groups. Leave cold pages to the OS after a full scan.
+pub const DEFAULT_STORAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Open ordinary engine and Raft files with the same page cache policy.
+pub fn database_builder() -> redb::Builder {
+    let mut builder = redb::Database::builder();
+    builder.set_cache_size(DEFAULT_STORAGE_CACHE_BYTES);
+    builder
+}
+
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
     db: Arc<redb::Database>,
@@ -291,13 +302,13 @@ pub struct GroupStore {
 impl GroupStore {
     /// Create a new group file, initializing all ten tables.
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        let db = redb::Database::create(path.as_ref()).map_err(storage)?;
+        let db = database_builder().create(path.as_ref()).map_err(storage)?;
         Self::from_database(db, Some(path.as_ref()))
     }
 
     /// Open an existing group file, creating any missing tables.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db = redb::Database::open(path.as_ref()).map_err(storage)?;
+        let db = database_builder().open(path.as_ref()).map_err(storage)?;
         Self::from_database(db, Some(path.as_ref()))
     }
 
