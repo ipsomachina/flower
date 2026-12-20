@@ -12,7 +12,7 @@ description = "Derives and adapters for Flower guest applications"
 proc-macro = true
 
 [dependencies]
-syn = { version = "2", features = ["derive", "extra-traits", "full", "parsing", "printing", "proc-macro"] }
+syn = { version = "3", features = ["derive", "extra-traits", "full", "parsing", "printing", "proc-macro"] }
 quote = "1"
 proc-macro2 = "1"
 

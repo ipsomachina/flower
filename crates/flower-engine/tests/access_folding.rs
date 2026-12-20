@@ -18,7 +18,7 @@ use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
 use flower_engine::storage::GroupStore;
 use flower_sdk::abi::HostOp;
 use flower_sdk::{Failure, Principal, Value, fail};
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 fn json(text: &str) -> Value {
     flower_engine::json::parse_value(text.as_bytes()).unwrap()

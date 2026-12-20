@@ -21,7 +21,7 @@
 //! frame by authenticated frame.
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit};
 
 /// Envelope magic bytes.
 pub const MAGIC: &[u8; 4] = b"FLB1";
@@ -85,14 +85,14 @@ pub fn seal(
     nonce: &[u8; NONCE_LEN],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&version.to_be_bytes());
     header.extend_from_slice(nonce);
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: plaintext,
                 aad: &header,
@@ -114,10 +114,12 @@ pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<(u32, Vec<u8>), CryptoError
         return Err(CryptoError::BadMagic);
     }
     let version = u32::from_be_bytes([sealed[4], sealed[5], sealed[6], sealed[7]]);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&sealed[8..HEADER_LEN]),
+            sealed[8..HEADER_LEN]
+                .try_into()
+                .map_err(|_| CryptoError::Truncated)?,
             Payload {
                 msg: &sealed[HEADER_LEN..],
                 aad: &sealed[..HEADER_LEN],
@@ -185,7 +187,7 @@ impl StreamSealer {
         header[8..24].copy_from_slice(&rand::random::<[u8; 16]>());
         header[24..].copy_from_slice(&(frame_len as u32).to_be_bytes());
         Ok(StreamSealer {
-            cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)),
+            cipher: Aes256Gcm::new(key.into()),
             header,
             frame_len,
             index: 0,
@@ -232,7 +234,7 @@ impl StreamSealer {
         let ciphertext = self
             .cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: &self.plain,
                     aad: &aad,
@@ -274,7 +276,7 @@ impl StreamOpener {
             return Err(CryptoError::BadHeader);
         }
         Ok(StreamOpener {
-            cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)),
+            cipher: Aes256Gcm::new(key.into()),
             header,
             frame_len,
             index: 0,
@@ -317,7 +319,9 @@ impl StreamOpener {
         let plaintext = self
             .cipher
             .decrypt(
-                Nonce::from_slice(&frame[..NONCE_LEN]),
+                frame[..NONCE_LEN]
+                    .try_into()
+                    .map_err(|_| CryptoError::Truncated)?,
                 Payload {
                     msg: &frame[NONCE_LEN..],
                     aad: &aad,
@@ -383,9 +387,9 @@ pub(crate) fn seal_raw(
     nonce: &[u8; NONCE_LEN],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     cipher
-        .encrypt(Nonce::from_slice(nonce), plaintext)
+        .encrypt(nonce.into(), plaintext)
         .map_err(|_| CryptoError::SealFailed)
 }
 
@@ -395,11 +399,9 @@ pub(crate) fn open_raw(
     nonce: &[u8],
     sealed: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    if nonce.len() != NONCE_LEN {
-        return Err(CryptoError::Truncated);
-    }
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let nonce: &[u8; NONCE_LEN] = nonce.try_into().map_err(|_| CryptoError::Truncated)?;
+    let cipher = Aes256Gcm::new(key.into());
     cipher
-        .decrypt(Nonce::from_slice(nonce), sealed)
+        .decrypt(nonce.into(), sealed)
         .map_err(|_| CryptoError::AuthFailed)
 }

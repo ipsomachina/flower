@@ -1791,12 +1791,12 @@ mod tests {
 
     impl Gen {
         fn pick<T: Clone>(&mut self, items: &[T]) -> T {
-            use rand::Rng;
+            use rand::RngExt;
             items[self.0.random_range(0..items.len())].clone()
         }
 
         fn chance(&mut self, percent: u32) -> bool {
-            use rand::Rng;
+            use rand::RngExt;
             self.0.random_range(0..100) < percent
         }
 

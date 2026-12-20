@@ -100,7 +100,7 @@ impl Identities {
     /// tokens for `tenants` and the administrator.
     pub fn generate<'a>(tenants: impl IntoIterator<Item = &'a String>) -> Result<Self, String> {
         let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).map_err(|error| format!("randomness: {error}"))?;
+        getrandom::fill(&mut seed).map_err(|error| format!("randomness: {error}"))?;
         Ok(Self::from_seed(seed, tenants, now_seconds()))
     }
 

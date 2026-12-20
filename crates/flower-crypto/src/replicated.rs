@@ -43,7 +43,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rand::RngCore;
+use rand::TryRng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -137,10 +137,12 @@ fn open(
     Ok(output)
 }
 
-fn random<const N: usize>() -> [u8; N] {
+fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    bytes
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .context("system entropy unavailable")?;
+    Ok(bytes)
 }
 
 fn decode(text: &str) -> Result<Vec<u8>> {
@@ -761,15 +763,15 @@ impl ManagedKeys {
         bytes: &[u8],
     ) -> Result<Envelope> {
         let provider = self.active_key()?;
-        let dek = Zeroizing::new(random::<32>());
-        let nonce = random::<12>();
+        let dek = Zeroizing::new(random::<32>()?);
+        let nonce = random::<12>()?;
         let ciphertext = seal(
             &cipher(&*dek)?,
             nonce,
             &aad(domain, id, version, algorithm, "material"),
             bytes,
         )?;
-        let wrapping_nonce = random::<12>();
+        let wrapping_nonce = random::<12>()?;
         let wrapped = seal(
             &provider.cipher,
             wrapping_nonce,
@@ -932,7 +934,7 @@ impl ManagedKeys {
         let mut next = base.clone();
         next.receipts.clear();
         if next.domain.is_empty() {
-            next.domain = URL_SAFE_NO_PAD.encode(random::<16>());
+            next.domain = URL_SAFE_NO_PAD.encode(random::<16>()?);
         }
         let bits = request
             .get("bits")
@@ -959,7 +961,7 @@ impl ManagedKeys {
                     canonical(algorithm, &bytes, &format)?
                 };
                 PreparedKey::prepare(algorithm, &bytes)?;
-                let id = URL_SAFE_NO_PAD.encode(random::<16>());
+                let id = URL_SAFE_NO_PAD.encode(random::<16>()?);
                 let envelope = self.envelope(&next.domain, &id, 1, algorithm, &bytes)?;
                 next.keys.insert(
                     name.to_string(),
@@ -1115,7 +1117,7 @@ impl ManagedKeys {
                                     &decode(&envelope.wrapped_dek)?,
                                 )?;
                                 ensure!(dek.len() == 32, "invalid wrapped data key");
-                                let wrapping_nonce = random::<12>();
+                                let wrapping_nonce = random::<12>()?;
                                 envelope.wrapped_dek = URL_SAFE_NO_PAD.encode(seal(
                                     &provider.cipher,
                                     wrapping_nonce,
@@ -1620,7 +1622,7 @@ fn generate(algorithm: Algorithm, bits: Option<u64>) -> Result<Zeroizing<Vec<u8>
                 .as_ref()
                 .to_vec()
         }
-        _ => random::<32>().to_vec(),
+        _ => random::<32>()?.to_vec(),
     }))
 }
 
@@ -1733,7 +1735,7 @@ pub fn seal_import(wrapping: &WrappingKey, bytes: &[u8], format: &str) -> Result
         "der" => 2,
         _ => bail!("key format must be raw, pem or der"),
     };
-    let nonce = random::<12>();
+    let nonce = random::<12>()?;
     let mut plaintext = Zeroizing::new(vec![tag]);
     plaintext.extend_from_slice(bytes);
     Ok(json!({

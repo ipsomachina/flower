@@ -26,8 +26,8 @@ openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "process", "time"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-rand = "0.9"
+sha2 = "0.11"
+rand = "0.10"
 zeroize = "1"
 
 [dev-dependencies]

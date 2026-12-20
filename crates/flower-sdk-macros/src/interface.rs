@@ -99,7 +99,10 @@ pub(crate) fn expand(
             "interfaces cannot be generic",
         ));
     }
-    if item.unsafety.is_some() || item.auto_token.is_some() || !item.supertraits.is_empty() {
+    if item.unsafety.is_some()
+        || item.modifiers.auto_token.is_some()
+        || !item.supertraits.is_empty()
+    {
         return Err(syn::Error::new_spanned(
             &item.ident,
             "interfaces are plain traits without supertraits",

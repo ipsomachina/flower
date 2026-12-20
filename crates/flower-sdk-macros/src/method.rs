@@ -367,7 +367,7 @@ pub(crate) fn signature(kind: Kind, sig: &syn::Signature) -> syn::Result<Signatu
             format!("{} methods must be synchronous", kind.as_str()),
         ));
     }
-    if sig.unsafety.is_some() || sig.abi.is_some() || sig.variadic.is_some() {
+    if !matches!(sig.safety, syn::Safety::Default) || sig.abi.is_some() || sig.variadic.is_some() {
         return Err(syn::Error::new_spanned(
             sig,
             format!("{} methods must use a plain Rust signature", kind.as_str()),

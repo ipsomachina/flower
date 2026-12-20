@@ -267,7 +267,7 @@ The `native-host` feature (native targets only, pulling in `std`) adds `abi::nat
 |---|---|---|
 | `proc-macro2` | `1` → `1.0.107` | Rust token representation for generated declarations. |
 | `quote` | `1` → `1.0.47` | Token generation. |
-| `syn` | `2` → `2.0.119` | Parse Rust declarations; explicitly `full`. |
+| `syn` | `3` → `3.0.10` | Parse Rust declarations; explicitly `full`. |
 
 `flower-sdk` depends on this crate by path; the dependency expands at build time only. These crates execute on the compiler host; they are not linked into the guest's runtime merely by using a derive. Authors can use explicit descriptors without using the macro crate. There is no procedural-macro runtime, schema server or code-generation daemon. Generated code uses fully-qualified `::flower_sdk` and `::alloc` paths; guests need `extern crate alloc;` and no other imports for them.
 
@@ -284,8 +284,8 @@ The direct runtime dependencies are:
 | `tokio-util` `0.7` | `CancellationToken` for call cancellation, re-exported. |
 | `serde` `1`, `serde_json` `1` | Native serialization; serde derive. |
 | `uuid` `1` | v4 intent/request identities. |
-| `base64` `0.22` | Snapshot and artifact encoding. |
-| `sha2` `0.10` | Intent fingerprints. |
+| `base64` `0.23.1` | Snapshot and artifact encoding. |
+| `sha2` `0.11` | Intent fingerprints. |
 | `fastrand` `2` | Retry jitter. |
 | `async-trait` `0.1`, `tracing` `0.1` | Transport abstraction and spans. |
 
@@ -301,7 +301,7 @@ The crate runs `run_queue_worker` over any `QueueClient` (`FlowerClient` impleme
 
 #### `cargo-flower` 0.1.0: operator tooling and serving
 
-Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.10` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. `tempfile` and Tokio `process,io-util,time` are development dependencies for subprocess tests.
+Direct dependencies are path `flower-server`, `flower-client`, `flower-cluster`, `flower-engine`, `flower-sdk`, `flower-crypto` and `flower-backup`, plus `clap` `4` with `derive,env`, `openraft` `0.9`, `serde` `1` (derive, for Cargo's JSON messages), `serde_json` `1`, `sha2` `0.11` (artifact digests) and Tokio `1` with `rt-multi-thread,macros,signal`. `tempfile` and Tokio `process,io-util,time` are development dependencies for subprocess tests.
 
 Contract inspection, diffs, `build` and `plan` link the engine core (and its wasmtime backend) and need no operating cluster. Serving links the server and cluster crates. The tool reports string errors to stderr with a nonzero exit; there is no `anyhow` dependency.
 
@@ -324,7 +324,7 @@ The following are **direct dependencies**, grouped by responsibility. Versions a
 | `serde_json` | `1` | Protocol parsing and raw JSON handling under Flower's own validation budgets. |
 | `futures-util` | `0.3` | Stream bounds for SSE responses. |
 | `tokio-stream` | `0.1` | SSE stream combinators for watches. |
-| `base64` | `0.22` | Binary/key/artifact encoding. |
+| `base64` | `0.23.1` | Binary/key/artifact encoding. |
 
 There is no `anyhow` dependency: crates report typed or string errors. There is no `ryu-js`, `rustc-hash` or `futures-executor` dependency, and `libc` only on Unix in `flower-cluster` (the evaluating thread's CPU time, free disk space before a failed member exits, macOS's boot session for `FLOWER_FSYNC=off`), as `windows-sys` is on Windows; canonical number rendering goes through the engine's canonicalizer over `serde_json`. Neither `serde_json/preserve_order` nor `arbitrary_precision` is enabled: workspace feature unification must not change the map/number representation on which server canonicalization relies. Float round-trip parsing policy needs consistency when native callers re-canonicalize read values.
 
@@ -335,11 +335,11 @@ There is no `anyhow` dependency: crates report typed or string errors. There is 
 | `openraft` (alias) | `flower-openraft = "=0.9.25-flower.1"` → `vendor/openraft` | Defaults off; `serde,storage-v2,loosen-follower-log-revert`; consensus/log ordering. Vendored with six changes (see "Patched dependencies and why"). |
 | `redb` (alias) | `flower-redb = "=4.4.0-flower.1"` → `vendor/redb` | Embedded transactional durable storage and pinned read snapshots. `[patch.crates-io]` resolves it to `vendor/redb`: upstream 4.4.0 plus bounded online compaction (below). |
 | `lz4_flex` | `0.14` | Defaults off; `std,safe-encode,safe-decode`; lz4-packed record values. |
-| `zstd` | `0.13` | Continuous-backup object/segment compression at level 3. Backup only. |
+| `zstd` | `0.14` | Continuous-backup object/segment compression at level 3. Backup only. |
 | `object_store` | `0.14` | Backup object storage: memory and local backends, plus S3 behind the `s3` feature; multipart uploads for objects past one part. |
 | `bytes` | `1` | Backup downloads: `object_store`'s byte chunks, opened frame by frame. |
 | `tempfile` | `3` | Restore spools each verified backup view to an unnamed temporary file beside its target. |
-| `rand` | `0.8` | Nonces and backup identity entropy. |
+| `rand` | `0.10` | Nonces and backup identity entropy. |
 
 The workspace `[patch.crates-io]` section redirects `flower-redb` to `vendor/redb` and `flower-openraft` to `vendor/openraft`, both excluded from normal workspace lint/test gates. Dependencies explicitly name those fork packages with exact versions, retaining the Rust aliases `redb` and `openraft`. Registry consumers therefore install the same forks without supplying patches themselves; the release workspace includes and publishes both forks under their upstream licenses. There is no `im` dependency (overlays use standard maps), no `mimalloc`, and `tempfile` is production only in `flower-backup` (restore's spooled views).
 
@@ -375,19 +375,19 @@ Wasmtime's pooled slots with `PAGEMAP_SCAN` resets recycle memory on Linux witho
 
 | Dependency | Requirement → version | Configuration and reason |
 |---|---|---|
-| `sha2` | `0.10` | SHA-256 content hashing and artifact identity; in the engine core, the owner digest unscoped idempotency receipts record. |
-| `aes-gcm` | `0.10` | AES-GCM versioned backup envelopes. |
-| `rand` | `0.8` | Nonces and key entropy. |
+| `sha2` | `0.11` | SHA-256 content hashing and artifact identity; in the engine core, the owner digest unscoped idempotency receipts record. |
+| `aes-gcm` | `0.11` | AES-GCM versioned backup envelopes. |
+| `rand` | `0.10` | Nonces and key entropy. |
 | `tokio-rustls` | `0.26.5` → `0.26.6` | `default-features = false`, `aws-lc-rs`, `tls12`: peer TLS on the Raft port (`flower-cluster`) and API TLS on the HTTP port (`flower-server`). |
 | `zeroize` | `1` → 1.9.2 | Wipes peer and API TLS private key bytes once loaded, and managed key material and NaCl secrets after use. |
-| `ed25519-dalek` | `2` → 2.2.0 | Ed25519 signing for managed keys and NaCl `sign`. |
+| `ed25519-dalek` | `3` → 3.0.0 | Ed25519 signing for managed keys and NaCl `sign`. |
 | `aws-lc-rs` | `1.18.1` → 1.20.0 | RSA, P-256, HMAC and AES-256-GCM for managed keys and JOSE. |
-| `jsonwebtoken` | `11.1.0` | `default-features = false`, `aws_lc_rs`, `use_pem`: JWS signing and verification with raw and managed keys. |
+| `jsonwebtoken` | `12` | `default-features = false`, `aws_lc_rs`, `use_pem`: JWS signing and verification with raw and managed keys. |
 | `p256` | `0.14.0` | `ecdsa`, `pem`: managed P-256 (ES256) signing and JOSE P-256 keys. |
 | `crypto_secretbox` | `0.1.1` | `default-features = false`, `salsa20`: NaCl `secretbox` and `box`. |
-| `x25519-dalek` | `2` → 2.0.1 | NaCl `box` key agreement and managed X25519 keys. |
+| `x25519-dalek` | `3` → 3.0.0 | NaCl `box` key agreement and managed X25519 keys. |
 | `subtle` | `2.6.1` | Constant-time comparisons in NaCl verification. |
-| `pem`, `base64` | `3.0.6`, `0.23.1` | Key import and export, JOSE segments. |
+| `pem`, `base64` | `4`, `0.23.1` | Key import and export, JOSE segments. |
 | `anyhow` | `1` → 1.0.105 | Error context inside the crypto modules and the catalog. |
 
 The crypto crates live in `flower-crypto`, a native host lane: guests reach them through `crypto_call` and hold no secrets or crypto code of their own (see [Cryptography and managed keys](#cryptography-and-managed-keys)). Peer TLS lives in `flower-cluster` and brings AWS-LC (whose assembly needs clang to build on Windows ARM64) and rustls's PEM parsing; `flower-crypto` shares that AWS-LC build. There is no `getrandom`-direct dependency. The HTTP API terminates TLS in process when given a certificate (see [Listener: TLS, HTTP/2 and inherited sockets](#listener-tls-http2-and-inherited-sockets)); the client's outbound TLS comes from reqwest's default provider.

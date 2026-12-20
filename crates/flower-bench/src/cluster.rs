@@ -250,7 +250,7 @@ impl Cluster {
             use std::io::Write;
 
             let mut key = [0u8; 32];
-            getrandom::getrandom(&mut key).map_err(|error| format!("randomness: {error}"))?;
+            getrandom::fill(&mut key).map_err(|error| format!("randomness: {error}"))?;
             let path = dir.path().join("key-wrapping.bin");
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);

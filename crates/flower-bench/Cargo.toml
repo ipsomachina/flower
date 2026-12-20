@@ -26,13 +26,13 @@ serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a report read back holds its figures to the bit, so
 # comparing a report with itself sees no change.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "net", "io-util"] }
 # --auth: the run's Ed25519 signing key (the crate flower-crypto uses)
 # and the OS randomness it is drawn from, as is the key-wrapping key.
-ed25519-dalek = "2"
-getrandom = "0.2"
+ed25519-dalek = "3"
+getrandom = "0.4"
 # --cpu-profile: Rust frame names, demangled (already in the lockfile
 # through backtrace).
 rustc-demangle = "0.1"
@@ -51,7 +51,7 @@ tokio-rustls = { version = "0.26.5", default-features = false, features = ["aws-
 # and --cpu-profile's stack walking on Windows (DbgHelp, thread
 # suspension and cycle counters).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

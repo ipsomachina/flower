@@ -22,7 +22,7 @@ flower-sdk = { version = "0.0.20261105", path = "../flower-sdk", features = ["na
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Queue item IDs and claim tokens.
-rand = "0.9"
+rand = "0.10"
 # Guest execution. Only the runtime, the Cranelift compiler with its
 # in-memory incremental cache, and the pooling instance allocator: no
 # async, GC, component model or on-disk cache.
@@ -34,7 +34,7 @@ wasmparser = { version = "0.258", default-features = false, features = ["std", "
 wasm-encoder = { version = "0.258", default-features = false, features = ["std"] }
 # Receipt owners: unscoped idempotency receipts record SHA-256 over the
 # principal's subject and tenant (the same crate flower-crypto uses).
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 flower-crypto = { path = "../flower-crypto" }

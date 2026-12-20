@@ -263,7 +263,8 @@ fn random_bytes(args: &[Value]) -> Result<Value> {
         return Err(fail(codes::INVALID_VALUE, "random exceeds 1024 bytes"));
     }
     let mut bytes = vec![0u8; len as usize];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes)
+        .map_err(|_| fail(CRYPTO_ERROR, "system entropy unavailable"))?;
     Ok(Value::String(hex_encode(&bytes)))
 }
 

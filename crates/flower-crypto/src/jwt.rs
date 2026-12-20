@@ -259,7 +259,7 @@ fn hmac_key(key: &[u8], format: KeyFormat) -> Result<()> {
 fn signing_key(key: &[u8], algorithm: Algorithm, format: KeyFormat) -> Result<EncodingKey> {
     if algorithm == Algorithm::HS256 {
         hmac_key(key, format)?;
-        return Ok(EncodingKey::from_secret(key));
+        return Ok(EncodingKey::from_secret(key)?);
     }
     let key = pem(key, format, true)?;
     Ok(match algorithm {
@@ -273,7 +273,7 @@ fn signing_key(key: &[u8], algorithm: Algorithm, format: KeyFormat) -> Result<En
 fn verifying_key(key: &[u8], algorithm: Algorithm, format: KeyFormat) -> Result<DecodingKey> {
     if algorithm == Algorithm::HS256 {
         hmac_key(key, format)?;
-        return Ok(DecodingKey::from_secret(key));
+        return Ok(DecodingKey::from_secret(key)?);
     }
     let key = pem(key, format, false)?;
     Ok(match algorithm {
@@ -816,7 +816,7 @@ mod tests {
         );
         let sig = jsonwebtoken::crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(&[7; 32]),
+            &EncodingKey::from_secret(&[7; 32]).unwrap(),
             jsonwebtoken::Algorithm::HS256,
         )
         .unwrap();
@@ -1027,7 +1027,7 @@ mod tests {
         );
         let signature = jsonwebtoken::crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(public),
+            &EncodingKey::from_secret(public).unwrap(),
             jsonwebtoken::Algorithm::HS256,
         )
         .unwrap();

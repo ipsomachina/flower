@@ -20,7 +20,7 @@ openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-base64 = "0.22"
+base64 = "0.23.1"
 futures-util = "0.3"
 tokio-stream = "0.1"
 # Running forwarded requests through the API's own router.
@@ -64,7 +64,7 @@ flower-sdk = { path = "../flower-sdk" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 # Storage backends that fail on demand, for storage-failure tests.
 redb = { package = "flower-redb", version = "=4.4.0-flower.1" }
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.13", features = ["json"] }
 serde_json = "1"
 # A backup store whose uploads wait on the test.
 object_store = "0.14"
