@@ -8,8 +8,8 @@
 //! as they arrive; installing reads the file twice, once for the header
 //! and the database list (payloads skipped unparsed into memory), then
 //! once more handing each database view to the install as it decodes.
-//! So no image is ever whole in memory: one database's payload at a
-//! time is. The bytes are exactly a [`SyncSnapshotFile`]'s JSON, the
+//! Both directions stream the payload within a view, too.
+//! The bytes are exactly a [`SyncSnapshotFile`]'s JSON, the
 //! format devices decode, so sync serving ships the file as it is.
 
 use std::fmt;
@@ -19,13 +19,18 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
+use flower_engine::snapshot::Snapshot;
 use openraft::{BasicNode, LogId, StoredMembership};
 use serde::Deserializer as _;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeSeq, Serializer};
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::sync::{SYNC_SNAPSHOT_VERSION, SyncDbMeta, SyncDbSnapshot};
 use crate::types::NodeId;
+
+mod payload;
+pub(crate) use payload::for_each_payload;
 
 /// An image file, the Raft snapshot data: OpenRaft reads one segment by
 /// segment to send it, and writes a follower's arriving segments into
@@ -387,10 +392,52 @@ impl<W: Write> FileWriter<W> {
         Ok(())
     }
 
+    /// Append the same JSON as a SyncDbSnapshot without collecting the payload.
+    pub(crate) fn snapshot(&mut self, snapshot: &Snapshot<'_>) -> io::Result<()> {
+        if self.views > 0 {
+            self.out.write_all(b",")?;
+        }
+        let meta = snapshot.meta();
+        self.out.write_all(b"{\"meta\":")?;
+        serde_json::to_writer(
+            &mut self.out,
+            &SyncDbMeta {
+                db: meta.db.clone(),
+                revision: meta.revision,
+                applied_log: meta.applied_log,
+                incarnation: meta.incarnation,
+            },
+        )?;
+        self.out.write_all(b",\"payload\":")?;
+        let mut serializer = serde_json::Serializer::new(&mut self.out);
+        let mut payload = PayloadWriter(serializer.serialize_seq(None)?);
+        snapshot.write_to(&mut payload).map_err(io::Error::other)?;
+        payload.0.end()?;
+        self.out.write_all(b"}")?;
+        self.views += 1;
+        Ok(())
+    }
+
     /// Close the file's JSON and hand back the writer.
     pub fn finish(mut self) -> io::Result<W> {
         self.out.write_all(b"]}")?;
         Ok(self.out)
+    }
+}
+
+/// Keep the wire format's single JSON array across all writes.
+struct PayloadWriter<S>(S);
+
+impl<S: SerializeSeq<Error = serde_json::Error>> Write for PayloadWriter<S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for byte in bytes {
+            self.0.serialize_element(byte)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -412,6 +459,8 @@ pub struct FileHeader {
 #[derive(serde::Deserialize)]
 struct ViewMeta {
     meta: SyncDbMeta,
+    #[serde(rename = "payload")]
+    _payload: IgnoredAny,
 }
 
 fn view_metas<'de, D: serde::Deserializer<'de>>(
@@ -454,14 +503,13 @@ where
     F: FnMut(SyncDbSnapshot) -> Result<(), E>,
 {
     let mut failed = None;
-    let mut deserializer = serde_json::Deserializer::from_reader(reader);
-    let body = Body {
-        install: &mut install,
-        failed: &mut failed,
-    };
-    let decoded = deserializer
-        .deserialize_map(body)
-        .and_then(|()| deserializer.end());
+    let decoded = read_views(
+        reader,
+        Views {
+            install: &mut install,
+            failed: &mut failed,
+        },
+    );
     match (failed, decoded) {
         (Some(error), _) => Err(ViewsError::Install(error)),
         (None, Err(error)) => Err(ViewsError::Decode(error)),
@@ -469,16 +517,19 @@ where
     }
 }
 
-/// The file's top-level object: everything but `dbs` is skipped.
-struct Body<'a, F, E> {
-    install: &'a mut F,
-    failed: &'a mut Option<E>,
+fn read_views<R: Read, S>(reader: R, views: S) -> serde_json::Result<()>
+where
+    S: for<'de> DeserializeSeed<'de, Value = ()>,
+{
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    deserializer.deserialize_map(Body(views))?;
+    deserializer.end()
 }
 
-impl<'de, F, E> Visitor<'de> for Body<'_, F, E>
-where
-    F: FnMut(SyncDbSnapshot) -> Result<(), E>,
-{
+/// The file's top-level object: everything but the database array is skipped.
+struct Body<S>(S);
+
+impl<'de, S: DeserializeSeed<'de, Value = ()>> Visitor<'de> for Body<S> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -486,15 +537,20 @@ where
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut views = Some(self.0);
         while let Some(key) = map.next_key::<String>()? {
             if key == "dbs" {
-                map.next_value_seed(Views {
-                    install: &mut *self.install,
-                    failed: &mut *self.failed,
-                })?;
+                map.next_value_seed(
+                    views
+                        .take()
+                        .ok_or_else(|| de::Error::duplicate_field("dbs"))?,
+                )?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
+        }
+        if views.is_some() {
+            return Err(de::Error::missing_field("dbs"));
         }
         Ok(())
     }
@@ -579,6 +635,60 @@ mod tests {
         let empty = written(&[]);
         let file: SyncSnapshotFile = serde_json::from_slice(&empty).unwrap();
         assert!(file.dbs.is_empty());
+    }
+
+    #[test]
+    fn streamed_payloads_match_the_owned_wire_format_in_both_directions() {
+        use flower_engine::storage::GroupStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        let bytes: Vec<_> = (0..=u8::MAX).cycle().take(70_000).collect();
+        write.set_meta(b"db", b"all bytes", &bytes).unwrap();
+        write.commit().unwrap();
+        let read = store.begin_read().unwrap();
+        let mut writer =
+            FileWriter::begin(Vec::new(), &None, &StoredMembership::default()).unwrap();
+        for db in [b"db".as_slice(), b"$cluster"] {
+            writer.snapshot(&Snapshot::new(&read, db).unwrap()).unwrap();
+        }
+        let bytes = writer.finish().unwrap();
+        let file: SyncSnapshotFile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&file).unwrap(), bytes);
+        let header = read_header(bytes.as_slice()).unwrap();
+        let mut views = file.dbs.iter();
+        for_each_payload(bytes.as_slice(), &header, |meta, payload| {
+            let expected = views.next().unwrap();
+            assert_eq!(meta, &expected.meta);
+            let mut actual = Vec::new();
+            payload.read_to_end(&mut actual)?;
+            assert_eq!(actual, expected.payload);
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert!(views.next().is_none());
+        let refused = for_each_payload(bytes.as_slice(), &header, |_, _| Err("stop"));
+        assert!(matches!(refused, Err(ViewsError::Install("stop"))));
+    }
+
+    #[test]
+    fn streaming_rejects_bad_bytes_and_changed_headers() {
+        let bytes = written(&[view(b"a", vec![7, 42])]);
+        let mut header = read_header(bytes.as_slice()).unwrap();
+        let invalid = String::from_utf8(bytes.clone())
+            .unwrap()
+            .replace("[7,42]", "[7,256]");
+        let result = for_each_payload(invalid.as_bytes(), &header, |_, payload| {
+            io::copy(payload, &mut io::sink()).map(|_| ())
+        });
+        assert!(
+            matches!(result, Err(ViewsError::Install(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        header.dbs[0].revision += 1;
+        let changed = for_each_payload(bytes.as_slice(), &header, |_, _| {
+            Err("the changed view reached the installer")
+        });
+        assert!(matches!(changed, Err(ViewsError::Decode(_))));
     }
 
     #[test]

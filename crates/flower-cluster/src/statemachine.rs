@@ -52,7 +52,7 @@ use flower_engine::engine::{Activation, ApplyOutcome, Engine, MultiApplyOutcome}
 use flower_engine::json::{parse_value, render};
 use flower_engine::placement::PlacementEffect;
 use flower_engine::runtime::Runtime;
-use flower_engine::snapshot::{SnapshotMeta, apply_snapshot, encode_snapshot_in};
+use flower_engine::snapshot::{Snapshot as DbSnapshot, SnapshotMeta, apply_snapshot_from};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
 use flower_engine::storage::{GroupStore, ReadTxn, StagedWrite, WriteTxn, meta};
 use flower_sdk::abi::encode_err;
@@ -69,11 +69,13 @@ use crate::flush::ApplyDurability;
 use crate::keys::{KEY_CATALOG, KeyCatalogCell, KeyCatalogs};
 use crate::logstore::LogStore;
 use crate::snapshot_file::{
-    Checksum, Checksummed, FileHeader, FileWriter, SnapshotFile, ViewsError, for_each_view,
+    Checksum, Checksummed, FileHeader, FileWriter, SnapshotFile, ViewsError, for_each_payload,
     read_header,
 };
 use crate::snapshot_policy::{Accounting, entry_bytes};
-use crate::sync::{SyncDbMeta, SyncDbSnapshot};
+use crate::sync::SyncDbMeta;
+#[cfg(test)]
+use crate::sync::SyncDbSnapshot;
 use crate::telemetry::{
     self, SnapshotOutcome, SnapshotPhase, SnapshotWork, StorageBatch, StorageOperation,
     StorageStage,
@@ -1030,21 +1032,13 @@ impl StateMachine {
             write.commit().map_err(fail_map)?;
             engine.forget_database(db);
         }
-        let mut installed = 0;
-        let streamed = for_each_view(open().map_err(read_err)?, |view| {
-            if header.dbs.get(installed).map(|meta| &meta.db) != Some(&view.meta.db) {
-                return Err(poison("snapshot views changed under the install".into()));
-            }
-            installed += 1;
-            Self::install_view(engine, runtimes, view)
+        let streamed = for_each_payload(open().map_err(read_err)?, header, |meta, payload| {
+            Self::install_view(engine, runtimes, meta, payload)
         });
         match streamed {
             Ok(()) => {}
             Err(ViewsError::Install(error)) => return Err(error),
             Err(ViewsError::Decode(error)) => return Err(ser_read(error)),
-        }
-        if installed != header.dbs.len() {
-            return Err(poison("snapshot views changed under the install".into()));
         }
         let write = engine.store().begin_write().map_err(fail_map)?;
         if let Some(applied) = &header.applied {
@@ -1065,16 +1059,16 @@ impl StateMachine {
     fn install_view(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
-        view: SyncDbSnapshot,
+        meta: &SyncDbMeta,
+        payload: &mut dyn Read,
     ) -> Result<(), StorageError<NodeId>> {
         let fenced = SnapshotMeta {
-            db: view.meta.db.clone(),
-            revision: view.meta.revision,
-            applied_log: view.meta.applied_log,
-            incarnation: view.meta.incarnation,
+            db: meta.db.clone(),
+            revision: meta.revision,
+            applied_log: meta.applied_log,
+            incarnation: meta.incarnation,
         };
-        apply_snapshot(engine.store(), &fenced, &view.payload).map_err(fail_map)?;
-        drop(view.payload);
+        apply_snapshot_from(engine.store(), &fenced, payload).map_err(fail_map)?;
         // Modules the old rows deployed must not outlive them.
         engine.forget_database(&fenced.db);
         if fenced.db.as_slice() != CLUSTER_DB {
@@ -1970,18 +1964,8 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                     let mut writer =
                         FileWriter::begin(out, &applied, &membership).map_err(write_err)?;
                     for db in &dbs {
-                        let (meta, payload) =
-                            encode_snapshot_in(&read, db).map_err(fail_map_read)?;
-                        let view = SyncDbSnapshot {
-                            meta: SyncDbMeta {
-                                db: meta.db,
-                                revision: meta.revision,
-                                applied_log: meta.applied_log,
-                                incarnation: meta.incarnation,
-                            },
-                            payload,
-                        };
-                        writer.view(&view).map_err(write_err)?;
+                        let snapshot = DbSnapshot::new(&read, db).map_err(fail_map_read)?;
+                        writer.snapshot(&snapshot).map_err(write_err)?;
                         #[cfg(test)]
                         if let Some(hook) = &hook {
                             hook();
