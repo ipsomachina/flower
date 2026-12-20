@@ -799,7 +799,7 @@ impl Driver {
             last_index: since + 1,
             entries: Vec::new(),
         };
-        for entry in &entries {
+        for entry in entries {
             let index = entry.log_id.index;
             if segment.entries.len() >= SEGMENT_ENTRIES {
                 let next = LogSegment {
@@ -811,24 +811,25 @@ impl Driver {
                 segments.push(std::mem::replace(&mut segment, next));
             }
             segment.last_index = index;
-            if let EntryPayload::Normal(write) = &entry.payload {
+            if let EntryPayload::Normal(write) = entry.payload {
                 let proposed_ms = write.proposed_ms();
                 segment.entries.push(SegmentEntry {
                     index,
                     proposed_ms,
-                    write: write.clone(),
+                    write,
                 });
             }
         }
         segments.push(segment);
         let mut archived = 0usize;
         let mut bytes = 0u64;
-        for segment in &segments {
+        let segment_count = segments.len() as u32;
+        for segment in segments {
             let uploaded = self
                 .put_object(
                     &segment_name(incarnation, segment.first_index, segment.last_index),
                     true,
-                    &encode_json(segment)?,
+                    &encode_json(&segment)?,
                 )
                 .await?;
             archived += segment.entries.len();
@@ -840,7 +841,7 @@ impl Driver {
         Ok(ArchiveSummary {
             from,
             to,
-            segments: segments.len() as u32,
+            segments: segment_count,
             entries: archived,
             bytes,
         })

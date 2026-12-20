@@ -158,7 +158,7 @@ pub fn serve_since(
     }
     let mut entries = Vec::new();
     let mut current = since;
-    for entry in &view.entries {
+    for entry in view.entries {
         if entry.log_id.index != current + 1 {
             return Err(invariant(format!(
                 "log gap after {current}: next retained entry is {}",
@@ -171,16 +171,16 @@ pub fn serve_since(
         // emptied but naming its database, because it moves the group
         // head on every applier (a batch prepared before it is stale
         // there too) and drops that database's key readers.
-        if let EntryPayload::Normal(write) = &entry.payload {
+        if let EntryPayload::Normal(write) = entry.payload {
             let write = match write {
                 ClusterWrite::Keys {
                     db, proposed_ms, ..
                 } => ClusterWrite::Keys {
-                    db: db.clone(),
+                    db,
                     change: Vec::new(),
-                    proposed_ms: *proposed_ms,
+                    proposed_ms,
                 },
-                write => write.clone(),
+                write => write,
             };
             entries.push(SyncedEntry {
                 index: current,
