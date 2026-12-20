@@ -21,9 +21,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
 use crate::storage::keys::{encode_db, encode_meta_key};
-use crate::storage::{ReadTxn, SnapshotTable, WriteTxn, meta};
+use crate::storage::{ReadTxn, Row, SnapshotTable, WriteTxn, meta};
 
-/// Rows one export page holds at most.
+/// Row cap on each input window of a difference scan.
 pub const PAGE_ROWS: usize = 4096;
 
 /// One row to put (`value`) or delete (`None`).
@@ -113,19 +113,12 @@ pub fn digest(read: &ReadTxn, db: &[u8]) -> Result<Digest> {
     let stay = group_rows(db)?;
     let mut digest = Digest::default();
     for table in SnapshotTable::ALL {
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let rows = read.scan_db_raw_page(table, db, after.as_deref(), PAGE_ROWS)?;
-            for (key, value) in &rows {
-                if moves_with_database(&stay, table, key) {
-                    digest.add(row_hash(table, key, value));
-                }
+        read.walk_db_raw(table, db, |key, value| {
+            if moves_with_database(&stay, table, key) {
+                digest.add(row_hash(table, key, value));
             }
-            match rows.last() {
-                Some((key, _)) if rows.len() == PAGE_ROWS => after = Some(key.clone()),
-                _ => break,
-            }
-        }
+            Ok(())
+        })?;
     }
     Ok(digest)
 }
@@ -147,6 +140,50 @@ fn cursor_at(table: usize, key: &[u8]) -> Cursor {
     }
 }
 
+/// A page may exceed its budget only for a single oversized row. Resume
+/// at the last change sent, including when a merge stopped mid-window.
+struct Builder {
+    changes: Vec<RowChange>,
+    remaining: usize,
+}
+
+impl Builder {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            changes: Vec::new(),
+            remaining: max_bytes,
+        }
+    }
+
+    fn push(&mut self, table: SnapshotTable, key: &[u8], value: Option<&[u8]>) -> bool {
+        let size = key.len().saturating_add(value.map_or(0, <[u8]>::len));
+        if !self.changes.is_empty() && size > self.remaining {
+            return false;
+        }
+        self.changes.push(RowChange {
+            table,
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+        });
+        self.remaining = self.remaining.saturating_sub(size);
+        self.remaining > 0
+    }
+
+    fn finish(self, more: bool) -> Page {
+        let next = if more {
+            self.changes
+                .last()
+                .map(|row| cursor_at(row.table.slot(), &row.key))
+        } else {
+            None
+        };
+        Page {
+            changes: self.changes,
+            next,
+        }
+    }
+}
+
 /// A page of `db`'s moving rows in `read`, as puts, from `cursor` (the
 /// start when `None`), holding at most `max_bytes` of keys and values
 /// (at least one row).
@@ -157,51 +194,54 @@ pub fn export_page(
     max_bytes: usize,
 ) -> Result<Page> {
     let stay = group_rows(db)?;
-    let start = cursor.cloned().unwrap_or(Cursor {
-        table: 0,
-        after: None,
-    });
-    let mut changes = Vec::new();
-    let mut bytes = 0usize;
-    let mut table_index = start.table;
-    let mut after = decode_after(&start)?;
-    while let Some(&table) = SnapshotTable::ALL.get(table_index) {
-        let rows = read.scan_db_raw_page(table, db, after.as_deref(), PAGE_ROWS)?;
-        let full = rows.len() == PAGE_ROWS;
-        for (key, value) in rows {
-            if !moves_with_database(&stay, table, &key) {
-                after = Some(key);
-                continue;
+    let mut page = Builder::new(max_bytes);
+    let mut after = cursor.map(decode_after).transpose()?.flatten();
+    for &table in SnapshotTable::ALL
+        .iter()
+        .skip(cursor.map_or(0, |c| c.table))
+    {
+        let mut more = false;
+        read.walk_db_raw_from(table, db, after.as_deref(), |key, value| {
+            if moves_with_database(&stay, table, key) {
+                more = !page.push(table, key, Some(value));
             }
-            bytes = bytes.saturating_add(key.len() + value.len());
-            after = Some(key.clone());
-            changes.push(RowChange {
-                table,
-                key,
-                value: Some(value),
-            });
-            if bytes >= max_bytes {
-                return Ok(Page {
-                    changes,
-                    next: Some(cursor_at(table_index, after.as_deref().unwrap_or_default())),
-                });
-            }
+            Ok(!more)
+        })?;
+        if more {
+            return Ok(page.finish(true));
         }
-        if !full {
-            table_index += 1;
-            after = None;
-        }
+        after = None;
     }
-    Ok(Page {
-        changes,
-        next: None,
-    })
+    Ok(page.finish(false))
 }
 
-/// A page of the difference from `base` to `current` for `db`: puts of
-/// every moving row `current` holds that `base` lacks or holds
-/// otherwise, deletes of every one `base` holds that `current` lacks,
-/// from `cursor`, holding at most `max_bytes`.
+/// Each side of the merge has its own byte and row budget. A stopped
+/// walk proves coverage only through its last key, even with few rows.
+fn window(
+    read: &ReadTxn,
+    table: SnapshotTable,
+    db: &[u8],
+    after: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<(Vec<Row>, Option<Vec<u8>>)> {
+    let mut rows = Vec::new();
+    let mut remaining = max_bytes;
+    let mut bound = None;
+    read.walk_db_raw_from(table, db, after, |key, value| {
+        remaining = remaining
+            .saturating_sub(key.len())
+            .saturating_sub(value.len());
+        rows.push((key.to_vec(), value.to_vec()));
+        if remaining == 0 || rows.len() == PAGE_ROWS {
+            bound = Some(key.to_vec());
+        }
+        Ok(bound.is_none())
+    })?;
+    Ok((rows, bound))
+}
+
+/// A page of differences from `base` to `current`, subject to the same
+/// byte budget and single-row exception as [`export_page`].
 pub fn diff_page(
     base: &ReadTxn,
     current: &ReadTxn,
@@ -210,107 +250,51 @@ pub fn diff_page(
     max_bytes: usize,
 ) -> Result<Page> {
     let stay = group_rows(db)?;
-    let start = cursor.cloned().unwrap_or(Cursor {
-        table: 0,
-        after: None,
-    });
-    let mut changes = Vec::new();
-    let mut bytes = 0usize;
-    let mut table_index = start.table;
-    let mut after = decode_after(&start)?;
-    while let Some(&table) = SnapshotTable::ALL.get(table_index) {
-        let now = current.scan_db_raw_page(table, db, after.as_deref(), PAGE_ROWS)?;
-        let then = base.scan_db_raw_page(table, db, after.as_deref(), PAGE_ROWS)?;
-        // Both windows cover keys up to the smaller of their last keys
-        // when full; a short window covers the rest of the table.
-        let bound = match (now.len() == PAGE_ROWS, then.len() == PAGE_ROWS) {
-            (false, false) => None,
-            (true, false) => now.last().map(|(key, _)| key.clone()),
-            (false, true) => then.last().map(|(key, _)| key.clone()),
-            (true, true) => {
-                let a = now.last().map(|(key, _)| key.clone());
-                let b = then.last().map(|(key, _)| key.clone());
-                a.min(b)
-            }
-        };
-        let within = |key: &[u8]| bound.as_deref().is_none_or(|bound| key <= bound);
-        let (mut i, mut j) = (0, 0);
-        let now: Vec<_> = now.into_iter().filter(|(key, _)| within(key)).collect();
-        let then: Vec<_> = then.into_iter().filter(|(key, _)| within(key)).collect();
-        while i < now.len() || j < then.len() {
-            let change = match (now.get(i), then.get(j)) {
-                (Some((key, value)), Some((old_key, old))) if key == old_key => {
-                    i += 1;
-                    j += 1;
-                    (value != old).then(|| RowChange {
-                        table,
-                        key: key.clone(),
-                        value: Some(value.clone()),
-                    })
-                }
-                (Some((key, value)), Some((old_key, _))) if key < old_key => {
-                    i += 1;
-                    Some(RowChange {
-                        table,
-                        key: key.clone(),
-                        value: Some(value.clone()),
-                    })
-                }
-                (Some((key, value)), None) => {
-                    i += 1;
-                    Some(RowChange {
-                        table,
-                        key: key.clone(),
-                        value: Some(value.clone()),
-                    })
-                }
-                (_, Some((old_key, _))) => {
-                    j += 1;
-                    Some(RowChange {
-                        table,
-                        key: old_key.clone(),
-                        value: None,
-                    })
-                }
-                (None, None) => unreachable!("the loop guard holds one"),
-            };
-            if let Some(change) =
-                change.filter(|change| moves_with_database(&stay, change.table, &change.key))
-            {
-                bytes = bytes
-                    .saturating_add(change.key.len() + change.value.as_ref().map_or(0, Vec::len));
-                changes.push(change);
-            }
-        }
-        match bound {
-            Some(bound) => {
-                after = Some(bound);
-                if bytes >= max_bytes {
-                    return Ok(Page {
-                        changes,
-                        next: Some(cursor_at(table_index, after.as_deref().unwrap_or_default())),
-                    });
+    let mut page = Builder::new(max_bytes);
+    let mut after = cursor.map(decode_after).transpose()?.flatten();
+    for &table in SnapshotTable::ALL
+        .iter()
+        .skip(cursor.map_or(0, |c| c.table))
+    {
+        loop {
+            let (now, now_bound) = window(current, table, db, after.as_deref(), max_bytes)?;
+            let (then, then_bound) = window(base, table, db, after.as_deref(), max_bytes)?;
+            // Never infer a deletion past the shorter window's coverage.
+            let bound = now_bound.into_iter().chain(then_bound).min();
+            let within = |(key, _): &&Row| bound.as_ref().is_none_or(|end| key <= end);
+            let mut now = now.iter().take_while(within).peekable();
+            let mut then = then.iter().take_while(within).peekable();
+            while now.peek().is_some() || then.peek().is_some() {
+                let (key, value) = match (now.peek().copied(), then.peek().copied()) {
+                    (Some((key, value)), Some((old_key, old))) if key == old_key => {
+                        now.next();
+                        then.next();
+                        if value == old {
+                            continue;
+                        }
+                        (key, Some(value.as_slice()))
+                    }
+                    (Some((key, value)), other) if other.is_none_or(|(old, _)| key < old) => {
+                        now.next();
+                        (key, Some(value.as_slice()))
+                    }
+                    (_, Some((key, _))) => {
+                        then.next();
+                        (key, None)
+                    }
+                    _ => unreachable!("one of the windows has a row"),
+                };
+                if moves_with_database(&stay, table, key) && !page.push(table, key, value) {
+                    return Ok(page.finish(true));
                 }
             }
-            None => {
-                table_index += 1;
-                after = None;
-                if bytes >= max_bytes && table_index < SnapshotTable::ALL.len() {
-                    return Ok(Page {
-                        changes,
-                        next: Some(Cursor {
-                            table: table_index,
-                            after: None,
-                        }),
-                    });
-                }
+            after = bound;
+            if after.is_none() {
+                break;
             }
         }
     }
-    Ok(Page {
-        changes,
-        next: None,
-    })
+    Ok(page.finish(false))
 }
 
 /// Encode changes for a log entry: a compact binary run, LZ4-packed.
@@ -432,6 +416,63 @@ mod tests {
         let write = store.begin_write().unwrap();
         write.put_record(db, collection, key, value).unwrap();
         write.commit().unwrap();
+    }
+
+    #[test]
+    fn byte_limits_resume_asymmetric_windows_without_skipping_changes() {
+        let source = test_store("move-budget");
+        let store = &source.store;
+        let db = b"db";
+        let write = store.begin_write().unwrap();
+        for n in 0..100u8 {
+            write
+                .put_receipt(db, &[n], &vec![n; if n % 5 == 0 { 350 } else { 23 }])
+                .unwrap();
+        }
+        write.commit().unwrap();
+        let base = store.begin_read().unwrap();
+        let write = store.begin_write().unwrap();
+        for n in 0..120u8 {
+            match n % 4 {
+                0 => {
+                    write.delete_receipt(db, &[n]).unwrap();
+                }
+                1 => write.put_receipt(db, &[n], &[n; 200]).unwrap(),
+                2 => write.put_receipt(db, &[n], &[n; 7]).unwrap(),
+                _ => {}
+            }
+        }
+        write.commit().unwrap();
+        let current = store.begin_read().unwrap();
+        for delta in [false, true] {
+            let get = |cursor: Option<&Cursor>, budget| {
+                if delta {
+                    diff_page(&base, &current, db, cursor, budget).unwrap()
+                } else {
+                    export_page(&current, db, cursor, budget).unwrap()
+                }
+            };
+            let expected = get(None, usize::MAX).changes;
+            for budget in [0, 1, 64, 256, 511] {
+                let mut cursor = None;
+                let mut rows = Vec::new();
+                loop {
+                    let page = get(cursor.as_ref(), budget);
+                    let size: usize = page
+                        .changes
+                        .iter()
+                        .map(|r| r.key.len() + r.value.as_ref().map_or(0, Vec::len))
+                        .sum();
+                    assert!(size <= budget || page.changes.len() == 1);
+                    rows.extend(page.changes);
+                    assert!(rows.len() <= expected.len());
+                    let Some(next) = page.next else { break };
+                    assert_ne!(cursor.as_ref(), Some(&next));
+                    cursor = Some(next);
+                }
+                assert_eq!(rows, expected);
+            }
+        }
     }
 
     #[test]

@@ -574,8 +574,9 @@ fn scan_records_in<T: Rows>(
     let rows = scan_prefix(table, &prefix, lower, upper, limit, reverse, |key| {
         decode_record_suffix(key, prefix.len())
     })?;
+    let mut decoder = fields::Decoder::for_scan(fields, db);
     rows.into_iter()
-        .map(|(key, packed)| Ok((key, fields.unpack_record(db, &packed)?)))
+        .map(|(key, packed)| Ok((key, decoder.unpack(&packed)?)))
         .collect()
 }
 
@@ -651,6 +652,38 @@ fn dependents_in<T: Rows>(
             decode_dependent(&key[skip + consumed..])
         })
         .collect()
+}
+
+/// Range keys begin with the kind and the collection or index ID.
+/// Walk distinct prefixes in storage order, including empty ranges in
+/// speculative read sets. Decode each dependency once, borrowing its row.
+fn matching_dependents_in<T: Rows>(
+    table: &T,
+    db: &[u8],
+    prefixes: &std::collections::BTreeSet<(u8, u32)>,
+    matches: impl Fn(&keys::DepKey) -> bool,
+) -> Result<Vec<DerivedInstance>> {
+    let mut prefix = encode_db(db)?;
+    let skip = prefix.len();
+    let mut matched = Vec::new();
+    for &(tag, id) in prefixes {
+        prefix.truncate(skip);
+        prefix.push(tag);
+        prefix.extend_from_slice(&id.to_be_bytes());
+        table.walk(
+            &prefix,
+            prefix_end(&prefix).as_deref(),
+            false,
+            &mut |key, _| {
+                let (dep, consumed) = decode_dep_key(&key[skip..])?;
+                if matches(&dep) {
+                    matched.push(decode_dependent(&key[skip + consumed..])?);
+                }
+                Ok(true)
+            },
+        )?;
+    }
+    Ok(matched)
 }
 
 /// Every dependency edge of one database: `(dependency key, (definition
@@ -855,6 +888,7 @@ impl ReadTxn {
     ) -> Result<Option<Vec<Row>>> {
         let scope = record_prefix(db, collection)?;
         let end = prefix_end(&scope);
+        let mut decoder = fields::Decoder::for_scan(self, db);
         with_table!(self, SnapshotTable::Records, |table| {
             let mut rows = Vec::new();
             let mut used = 0usize;
@@ -878,7 +912,7 @@ impl ReadTxn {
                 }
                 rows.push((
                     decode_record_suffix(key, scope.len())?,
-                    self.unpack_record(db, packed)?,
+                    decoder.unpack(packed)?,
                 ));
                 Ok(true)
             })?;
@@ -1071,9 +1105,18 @@ impl ReadTxn {
         )
     }
 
-    /// Scan every dependency edge of one database: `(dependency key,
-    /// (definition ID, args))` pairs. Range invalidation matches bounds in
-    /// memory over this scan.
+    pub(crate) fn matching_dependents(
+        &self,
+        db: &[u8],
+        prefixes: &std::collections::BTreeSet<(u8, u32)>,
+        matches: impl Fn(&keys::DepKey) -> bool,
+    ) -> Result<Vec<DerivedInstance>> {
+        with_table!(self, SnapshotTable::DepEdges, |table| {
+            matching_dependents_in(&table, db, prefixes, matches)
+        })
+    }
+
+    /// Scan every dependency edge of one database.
     pub fn scan_dep_edges(&self, db: &[u8]) -> Result<Vec<DepEdge>> {
         with_table!(self, SnapshotTable::DepEdges, |table| scan_dep_edges_in(
             &table, db
@@ -1166,13 +1209,36 @@ impl ReadTxn {
         db: &[u8],
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let start = encode_db(db)?;
+        self.walk_db_raw_from(table, db, None, |key, value| {
+            visit(key, value)?;
+            Ok(true)
+        })
+    }
+
+    /// Resume strictly past a full key. Stop before fetching another row
+    /// as soon as the caller has enough portable bytes.
+    pub(crate) fn walk_db_raw_from(
+        &self,
+        table: SnapshotTable,
+        db: &[u8],
+        after: Option<&[u8]>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let mut start = encode_db(db)?;
         let end = prefix_end(&start);
+        if let Some(after) = after {
+            if !after.starts_with(&start) {
+                return Err(Error::corrupt("scan lower bound outside scope"));
+            }
+            start.clear();
+            start.extend_from_slice(after);
+            start.push(0);
+        }
+        let mut decoder = fields::Decoder::for_scan(self, db);
         with_table!(self, table, |handle| {
             handle.walk(&start, end.as_deref(), false, &mut |key, value| {
-                let portable = self.portable(table, key, value)?;
-                visit(key, portable.as_deref().unwrap_or(value))?;
-                Ok(true)
+                let portable = decoder.portable(table, value)?;
+                visit(key, portable.as_deref().unwrap_or(value))
             })
         })
     }
@@ -1214,26 +1280,12 @@ impl ReadTxn {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let prefix = encode_db(db)?;
-        // The least key greater than `after`.
-        let lower = after.map(|after| {
-            let mut next = after.to_vec();
-            next.push(0);
-            next
-        });
-        let mut rows = with_table!(self, table, |handle| scan_prefix(
-            &handle,
-            &prefix,
-            lower.as_deref(),
-            None,
-            Some(limit),
-            false,
-            |key| Ok(key.to_vec())
-        ))?;
-        for (key, value) in &mut rows {
-            if let Some(portable) = self.portable(table, key, value)? {
-                *value = portable;
-            }
+        let mut rows = Vec::new();
+        if limit != 0 {
+            self.walk_db_raw_from(table, db, after, |key, value| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(rows.len() < limit)
+            })?;
         }
         Ok(rows)
     }
@@ -1728,6 +1780,15 @@ impl WriteTxn {
     pub fn dependents(&self, db: &[u8], dependency_prefix: &[u8]) -> Result<Vec<DerivedInstance>> {
         let table = self.table(DEP_EDGES)?;
         dependents_in(&table, db, dependency_prefix)
+    }
+
+    pub(crate) fn matching_dependents(
+        &self,
+        db: &[u8],
+        prefixes: &std::collections::BTreeSet<(u8, u32)>,
+        matches: impl Fn(&keys::DepKey) -> bool,
+    ) -> Result<Vec<DerivedInstance>> {
+        matching_dependents_in(&self.table(DEP_EDGES)?, db, prefixes, matches)
     }
 
     /// Every dependency edge of one database inside the write
@@ -2455,6 +2516,57 @@ mod tests {
         assert_eq!(reversed.len(), 3);
         assert_eq!(reversed[0].1, b"pk3".to_vec());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn range_reads_observe_only_affected_prefixes_including_absent_edges() {
+        use keys::{
+            DEP_COLLECTION_RANGE, DEP_RANGE, RangeDep, encode_collection_range_dep,
+            encode_range_dep,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("edges.redb")).unwrap();
+        let db = b"db";
+        let range = RangeDep::default();
+        let index = encode_range_dep(7, &range).unwrap();
+        let collection = encode_collection_range_dep(7, &range).unwrap();
+        let unrelated = encode_range_dep(8, &range).unwrap();
+        let empty = encode_collection_range_dep(9, &range).unwrap();
+        let write = store.begin_write().unwrap();
+        for (n, dep) in [(1, &collection), (2, &index), (3, &unrelated)] {
+            write
+                .replace_edges(db, n, b"args", std::slice::from_ref(dep))
+                .unwrap();
+        }
+        let prefixes = [
+            (DEP_COLLECTION_RANGE, 7),
+            (DEP_RANGE, 7),
+            (DEP_COLLECTION_RANGE, 9),
+        ]
+        .into();
+        let expected = vec![(2, b"args".to_vec()), (1, b"args".to_vec())];
+        assert_eq!(
+            write.matching_dependents(db, &prefixes, |_| true).unwrap(),
+            expected
+        );
+        write.commit().unwrap();
+        let read = store
+            .begin_overlay(Arc::default(), Some(Arc::default()))
+            .unwrap();
+        assert_eq!(
+            read.matching_dependents(db, &prefixes, |_| true).unwrap(),
+            expected
+        );
+        let reads = read.observed().unwrap();
+        for (dep, touched) in [
+            (index, true),
+            (collection, true),
+            (empty, true),
+            (unrelated, false),
+        ] {
+            let key = encode_dep_edge(db, &dep, &encode_derived_dep(5, b"other").unwrap()).unwrap();
+            assert_eq!(reads.touched_by(SnapshotTable::DepEdges, &key), touched);
+        }
     }
 
     #[test]

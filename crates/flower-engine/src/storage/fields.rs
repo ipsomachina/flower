@@ -3,10 +3,14 @@
 //! Patches, overlays, moves and backups carry portable values, so members
 //! can migrate independently and replay does not depend on allocation order.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::Entry};
+
 use super::{
     Error, GroupStore, RECORDS, ReadTxn, Result, STORE, STORE_CONTRACT, SnapshotTable, Source,
-    WriteTxn, codec, encode_db, keys::Reader, pack_value, storage, table_get, table_put,
-    unpack_value,
+    WriteTxn, codec,
+    keys::{Reader, push_sized},
+    pack_value, storage, table_get, table_put, unpack_value,
 };
 use redb::ReadableTable;
 
@@ -22,8 +26,9 @@ const PAGE_BYTES: usize = 4 << 20;
 const PAGE_ROWS: usize = 2048;
 
 fn key(kind: u8, db: &[u8], suffix: &[u8]) -> Result<Vec<u8>> {
-    let mut key = vec![kind];
-    key.extend_from_slice(&encode_db(db)?);
+    let mut key = Vec::with_capacity(1 + 4 + db.len() + suffix.len());
+    key.push(kind);
+    push_sized(&mut key, db)?;
     key.extend_from_slice(suffix);
     Ok(key)
 }
@@ -128,6 +133,69 @@ pub(super) trait Fields {
     fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
 
     fn unpack_record(&self, db: &[u8], packed: &[u8]) -> Result<Vec<u8>> {
+        // One-off reads do not need a cache allocation.
+        Decoder {
+            fields: self,
+            db,
+            names: None,
+        }
+        .unpack(packed)
+    }
+
+    fn portable(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
+        if table != SnapshotTable::Records || !value.starts_with(TAG) {
+            return Ok(None);
+        }
+        let db = Reader::new(key).sized()?;
+        Ok(Some(pack_value(&self.unpack_record(&db, value)?)))
+    }
+}
+
+/// A dictionary belongs to one database in one transaction. Reuse names
+/// across a scan, never across snapshots or a staged write's lifetime.
+pub(super) struct Decoder<'a, F: ?Sized> {
+    fields: &'a F,
+    db: &'a [u8],
+    names: Option<HashMap<u16, Vec<u8>>>,
+}
+
+impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
+    pub(super) fn for_scan(fields: &'a F, db: &'a [u8]) -> Self {
+        Self {
+            fields,
+            db,
+            names: Some(HashMap::new()),
+        }
+    }
+
+    fn name(&mut self, bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+        let lookup = || {
+            self.fields
+                .lookup(&key(b'I', self.db, bytes)?)?
+                .ok_or_else(|| Error::corrupt("unknown field ID"))
+        };
+        let Some(names) = &mut self.names else {
+            return lookup().map(Cow::Owned);
+        };
+        let name = match names.entry(id(bytes)?) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(lookup()?),
+        };
+        Ok(Cow::Borrowed(name))
+    }
+
+    pub(super) fn portable(
+        &mut self,
+        table: SnapshotTable,
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        if table != SnapshotTable::Records || !value.starts_with(TAG) {
+            return Ok(None);
+        }
+        Ok(Some(pack_value(&self.unpack(value)?)))
+    }
+
+    pub(super) fn unpack(&mut self, packed: &[u8]) -> Result<Vec<u8>> {
         let Some(body) = packed.strip_prefix(TAG) else {
             return unpack_value(packed);
         };
@@ -140,9 +208,7 @@ pub(super) trait Fields {
             let bytes = rest
                 .get(at + 1..at + 3)
                 .ok_or_else(|| Error::corrupt("truncated field ID"))?;
-            let name = self
-                .lookup(&key(b'I', db, bytes)?)?
-                .ok_or_else(|| Error::corrupt("unknown field ID"))?;
+            let name = self.name(bytes)?;
             if name.len() > MAX_NAME || json.len().saturating_add(name.len()) >= expected {
                 return Err(Error::corrupt("invalid field length"));
             }
@@ -157,14 +223,6 @@ pub(super) trait Fields {
             ));
         }
         Ok(json)
-    }
-
-    fn portable(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
-        if table != SnapshotTable::Records || !value.starts_with(TAG) {
-            return Ok(None);
-        }
-        let db = Reader::new(key).sized()?;
-        Ok(Some(pack_value(&self.unpack_record(&db, value)?)))
     }
 }
 
@@ -280,6 +338,32 @@ mod tests {
     use super::*;
     use crate::storage::keys::encode_record_key;
     const ROW: &[u8] = br#"{"long_field_name":{"escaped\"field":null},"also_long_field_name":[{"long_field_name":17}],"note":"a \"quoted\": value"}"#;
+
+    #[test]
+    fn scans_resolve_each_field_once_per_database_and_read() {
+        struct Count(std::cell::Cell<usize>);
+        impl Fields for Count {
+            fn lookup(&self, encoded: &[u8]) -> Result<Option<Vec<u8>>> {
+                self.0.set(self.0.get() + 1);
+                Ok(Some(if encoded == key(b'I', b"a", &[0, 1])? {
+                    br#""a""#.to_vec()
+                } else {
+                    br#""b""#.to_vec()
+                }))
+            }
+        }
+        let fields = Count(std::cell::Cell::new(0));
+        let mut packed = TAG.to_vec();
+        packed.extend_from_slice(&7u32.to_be_bytes());
+        packed.extend_from_slice(&pack_value(&[b'{', REFERENCE, 0, 1, b'1', b'}']));
+        for (db, expected) in [(b"a", br#"{"a":1}"#), (b"b", br#"{"b":1}"#)] {
+            let mut decoder = Decoder::for_scan(&fields, db);
+            for _ in 0..100 {
+                assert_eq!(decoder.unpack(&packed).unwrap(), expected);
+            }
+        }
+        assert_eq!(fields.0.get(), 2);
+    }
 
     #[test]
     fn migration_resumes_without_changing_logical_rows_or_revisions() {
