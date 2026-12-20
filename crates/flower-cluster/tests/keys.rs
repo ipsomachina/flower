@@ -399,8 +399,9 @@ async fn point_in_time_recovery_replays_catalog_changes() {
         .await
         .unwrap();
     let expected = sign(&node, b"m").unwrap();
-    let target = node.status().last_applied.unwrap();
-    driver.archive_now().await.unwrap();
+    // The applied write can reply before OpenRaft publishes its metrics.
+    // Restore through the archive cut taken from the state machine.
+    let target = driver.archive_now().await.unwrap().to;
     registry.unregister(1);
     node.shutdown().await.unwrap();
 
@@ -677,8 +678,9 @@ async fn point_in_time_recovery_drops_derived_values_with_key_changes() {
     .await
     .unwrap();
     assert_eq!(key_readers(&*node.engine().lock().await), 0);
-    let target = node.status().last_applied.unwrap();
-    driver.archive_now().await.unwrap();
+    // The applied write can reply before OpenRaft publishes its metrics.
+    // Restore through the archive cut taken from the state machine.
+    let target = driver.archive_now().await.unwrap().to;
     registry.unregister(1);
     node.shutdown().await.unwrap();
 
