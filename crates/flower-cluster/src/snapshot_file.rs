@@ -125,19 +125,45 @@ pub(crate) struct Images {
     dir: PathBuf,
     next: AtomicU64,
     sync: AtomicBool,
-    pub(crate) compress: bool,
+    pub(crate) format: StorageFormat,
 }
 
-/// A legacy rollback window keeps both local records and images readable.
-pub(crate) fn compact_storage() -> io::Result<bool> {
-    match std::env::var("FLOWER_STORAGE_FORMAT") {
-        Ok(value) if value == "legacy" => Ok(false),
-        Ok(value) if value == "compact" => Ok(true),
-        Err(std::env::VarError::NotPresent) => Ok(true),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "FLOWER_STORAGE_FORMAT must be compact or legacy",
-        )),
+/// The wire 9 preview already uses compact records and images. Keep
+/// those in place with JSON logs until all wire 10 voters are healthy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageFormat {
+    Legacy,
+    Wire9,
+    Compact,
+}
+
+impl StorageFormat {
+    pub(crate) fn configured() -> io::Result<Self> {
+        match std::env::var("FLOWER_STORAGE_FORMAT") {
+            Err(std::env::VarError::NotPresent) => Ok(Self::Compact),
+            Ok(value) => Self::parse(&value),
+            Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
+    }
+
+    fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "wire9" => Ok(Self::Wire9),
+            "compact" => Ok(Self::Compact),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FLOWER_STORAGE_FORMAT must be compact, wire9 or legacy",
+            )),
+        }
+    }
+
+    pub(crate) fn compact_records_and_images(self) -> bool {
+        self != Self::Legacy
+    }
+
+    pub(crate) fn compact_log(self) -> bool {
+        self == Self::Compact
     }
 }
 
@@ -152,9 +178,9 @@ impl Images {
                 next = next.max(number + 1);
             }
         }
-        let compress = compact_storage()?;
+        let format = StorageFormat::configured()?;
         Ok(Images {
-            compress,
+            format,
             dir,
             next: AtomicU64::new(next),
             sync: AtomicBool::new(true),
@@ -640,6 +666,20 @@ where
 mod tests {
     use super::*;
     use crate::sync::SyncSnapshotFile;
+
+    #[test]
+    fn rollback_storage_matches_the_previous_release() {
+        for (name, records_and_images, log) in [
+            ("legacy", false, false),
+            ("wire9", true, false),
+            ("compact", true, true),
+        ] {
+            let format = StorageFormat::parse(name).unwrap();
+            assert_eq!(format.compact_records_and_images(), records_and_images);
+            assert_eq!(format.compact_log(), log);
+        }
+        assert!(StorageFormat::parse("unknown").is_err());
+    }
 
     fn view(db: &[u8], payload: Vec<u8>) -> SyncDbSnapshot {
         SyncDbSnapshot {

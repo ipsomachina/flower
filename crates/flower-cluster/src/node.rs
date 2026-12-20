@@ -1073,10 +1073,13 @@ impl Node {
             .map_err(NodeError::engine)?;
         compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
-        let compact = crate::snapshot_file::compact_storage()
+        let format = crate::snapshot_file::StorageFormat::configured()
             .map_err(|error| NodeError::coded("snapshot", error))?;
         store
-            .migrate_record_fields(compat::storage_contract(), compact)
+            .migrate_record_fields(
+                compat::storage_contract(),
+                format.compact_records_and_images(),
+            )
             .map_err(NodeError::engine)?;
         let mut engine = Engine::new(store);
         StateMachine::recover(&mut engine, runtimes)

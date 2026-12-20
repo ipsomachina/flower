@@ -139,6 +139,8 @@ cargo flower membership \
 
 <p>New Raft images use Zstandard and bounded delta-encoded Parquet batches for collections. A replacement needs room beside the current image until it is durable. Existing JSON images stay readable. To keep the option of an immediate downgrade, start every new member with <code>FLOWER_STORAGE_FORMAT=legacy</code>. After verifying the cluster, roll members one at a time with the default <code>compact</code>. Before serving, each member rewrites existing records with local field IDs and retained Raft entries with CBOR and Zstandard. Both rewrites resume after interruption and preserve revisions and log positions.</p>
 
+<p>On this state-machine-12 release, <code>FLOWER_STORAGE_FORMAT=wire9</code> preserves compact records and images with JSON logs. Use it when switching from a wire 9 cluster that already uses compact images, then roll each voter to <code>compact</code> after verifying quorum. Reverse the log migration with <code>wire9</code> before returning to that release.</p>
+
 <p>Upgrade device clients with the servers. The <code>/v1/sync</code> endpoint now serves binary batches and snapshots. While members are on mixed releases, a client can receive an incompatible response. A device can still finish installing a snapshot from its old local journal.</p>
 
 <p>The default retention is 10,000 entries behind the latest snapshot, plus newer writes and any backup hold. Compare <code>log_purge.oldest_proposed_ms</code> in <code>/v1/metrics</code> with the current time to measure the retained history. A log file can keep reusable pages after a purge or rewrite.</p>

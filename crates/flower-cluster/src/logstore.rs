@@ -585,7 +585,7 @@ impl LogStore {
             .and_then(|image| image.path.file_name())
             .and_then(|name| name.to_str());
         store.inner.images.retain(keep);
-        if !store.inner.images.compress
+        if !store.inner.images.format.compact_records_and_images()
             && let Some(image) = current
             && crate::snapshot_file::compressed(&image.path)
         {
@@ -1113,7 +1113,9 @@ impl LogStore {
     /// A new image file for a build or a transfer to write, in the
     /// store's image directory.
     pub(crate) fn image_part(&self) -> std::io::Result<(PathBuf, std::fs::File)> {
-        self.inner.images.part(self.inner.images.compress)
+        self.inner
+            .images
+            .part(self.inner.images.format.compact_records_and_images())
     }
 
     /// Sync image files and their directory (the default) or leave
@@ -1306,7 +1308,7 @@ impl LogStore {
         };
         write.commit().map_err(write_logs)?;
         if claimed.is_ok() {
-            self.migrate_entries(contract, self.inner.images.compress)?;
+            self.migrate_entries(contract, self.inner.images.format.compact_log())?;
         }
         Ok(claimed)
     }
@@ -1937,7 +1939,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 EntryPayload::Blank => blank = true,
                 EntryPayload::Normal(_) => {}
             }
-            let bytes = entries::encode(&entry, self.inner.images.compress).map_err(write_logs)?;
+            let bytes = entries::encode(&entry, self.inner.images.format.compact_log())
+                .map_err(write_logs)?;
             trace.bytes(bytes.len());
             rows.push((entry.log_id.index, bytes));
         }
