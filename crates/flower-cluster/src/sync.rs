@@ -33,7 +33,7 @@ use crate::types::{ClusterWrite, NodeId};
 pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
 
 /// Fencing metadata for one database snapshot.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SyncDbMeta {
     /// Database identifier bytes.
     pub db: Vec<u8>,
