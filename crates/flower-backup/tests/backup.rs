@@ -51,6 +51,13 @@ async fn single_node(
 async fn backup_restore_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let engine = fixture(dir.path());
+    // A single row larger than the channel's chunks exercises both the
+    // buffered tail and direct writes that bypass the encoder's buffer.
+    let large = noise(3 * flower_engine::snapshot::SNAPSHOT_CHUNK_LEN + 1, 7);
+    let write = engine.store().begin_write().unwrap();
+    write.set_meta(b"db", b"large", large.as_bytes()).unwrap();
+    write.commit().unwrap();
+    let (_, payload) = flower_engine::snapshot::encode_snapshot(engine.store(), b"db").unwrap();
     let store = Arc::new(InMemory::new());
     let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
     let driver = Driver::new(
@@ -67,7 +74,7 @@ async fn backup_restore_roundtrip() {
     assert_eq!(summary.objects, 1);
     // A plain engine has no group position.
     assert_eq!(summary.covered_index, 0);
-    assert!(summary.plaintext_bytes > 0);
+    assert_eq!(summary.plaintext_bytes, payload.len() as u64);
     assert!(summary.ciphertext_bytes > 0);
 
     // Every stored object is ciphertext under an opaque name: no
@@ -105,6 +112,10 @@ async fn backup_restore_roundtrip() {
     assert_eq!(manifest.objects[0].db, b"db");
     assert_eq!(manifest.objects[0].revision, 2);
     assert_eq!(manifest.objects[0].key_version, 1);
+    assert_eq!(
+        manifest.objects[0].plaintext_sha256,
+        flower_crypto::hash::sha256(&payload)
+    );
 
     // Restore to a fresh file and read the data back.
     let restored = dir.path().join("restored.redb");
@@ -114,6 +125,10 @@ async fn backup_restore_roundtrip() {
     let read = store.begin_read().unwrap();
     assert_eq!(read.meta_u64(b"db", meta::APPLIED_LOG).unwrap(), 0);
     assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);
+    assert_eq!(
+        read.meta(b"db", b"large").unwrap().unwrap(),
+        large.as_bytes()
+    );
     drop(read);
     let engine = Engine::new(store);
     assert_eq!(
@@ -2373,18 +2388,13 @@ async fn continuous_backup_refuses_a_store_in_another_format() {
 /// keep the parts of an upload nothing completes, which no listing shows.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_dropped_midway_aborts() {
-    use flower_engine::engine::MutationOptions;
     let dir = tempfile::tempdir().unwrap();
-    let mut engine = fixture(dir.path());
-    engine
-        .invoke_mutation(
-            b"db",
-            "app",
-            "put",
-            &obj(vec![("key", s(&k("big"))), ("title", s(&noise(20_000, 7)))]),
-            &MutationOptions::default(),
-        )
-        .unwrap();
+    let engine = fixture(dir.path());
+    // Enough to stall the uploader while the bounded producer is still writing.
+    let large = noise(10 * flower_engine::snapshot::SNAPSHOT_CHUNK_LEN, 7);
+    let write = engine.store().begin_write().unwrap();
+    write.set_meta(b"db", b"large", large.as_bytes()).unwrap();
+    write.commit().unwrap();
     let store = Arc::new(Hooked::default());
     store.stall_parts.store(true, SeqCst);
     let driver = Driver::new(

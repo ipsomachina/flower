@@ -49,7 +49,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,14 +58,14 @@ use flower_cluster::logstore::LogStore;
 use flower_cluster::statemachine::{Chain as BatchChain, StateMachine};
 use flower_cluster::types::ClusterWrite;
 use flower_crypto::aead;
-use flower_crypto::hash::{Hasher, sha256};
+use flower_crypto::hash::Hasher;
 use flower_engine::batch::Head;
 use flower_engine::engine::{Activation, Engine};
 use flower_engine::json::parse_value;
 use flower_engine::runtime::Runtime;
-use flower_engine::snapshot::{SnapshotMeta, apply_snapshot, encode_snapshot_in};
+use flower_engine::snapshot::{SNAPSHOT_CHUNK_LEN, Snapshot, SnapshotMeta, apply_snapshot_from};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
-use flower_engine::storage::GroupStore;
+use flower_engine::storage::{GroupStore, ReadTxn};
 use flower_sdk::Value;
 use futures::TryStreamExt;
 use object_store::path::Path as ObjPath;
@@ -643,9 +643,8 @@ impl Driver {
     /// the group position it records), then encode every replicated
     /// database from that read on the blocking pool, one at a time, and
     /// compress, seal and upload each in parts as it goes, then the
-    /// manifest. Applies go on meanwhile, one database's view is in
-    /// memory at a time, and the views, the covered index, the expiry
-    /// clock, the incarnation and the head form one cut because they
+    /// manifest. Applies go on meanwhile. The views, covered index,
+    /// expiry clock, incarnation and head form one cut because they
     /// come from one read. `$cluster` never backs up: a fresh ordering
     /// rebuilds it from the restored registry and the manifest's clock.
     pub async fn backup_now(&self) -> Result<BackupSummary, BackupError> {
@@ -669,29 +668,11 @@ impl Driver {
         let mut plaintext_bytes = 0u64;
         let mut ciphertext_bytes = 0u64;
         for db in dbs {
-            let (pinned, encoded) = tokio::task::spawn_blocking(move || {
-                let encoded = encode_snapshot_in(&read, &db);
-                (read, encoded)
-            })
-            .await
-            .map_err(|error| BackupError::Engine(error.to_string()))?;
+            let (pinned, object, len) = self.put_view(read, db).await?;
             read = pinned;
-            let (meta, payload) = encoded.map_err(BackupError::engine)?;
-            plaintext_bytes += payload.len() as u64;
-            let name = object_name("obj");
-            let uploaded = self.put_object(&name, true, &payload).await?;
-            ciphertext_bytes += uploaded.stored;
-            objects.push(ManifestObject {
-                name,
-                db: meta.db,
-                revision: meta.revision,
-                applied_log: meta.applied_log,
-                incarnation: meta.incarnation,
-                key_version: uploaded.version,
-                plaintext_sha256: sha256(&payload).to_vec(),
-                compressed_len: uploaded.sealed_input,
-                ciphertext_len: uploaded.stored,
-            });
+            plaintext_bytes += len;
+            ciphertext_bytes += object.ciphertext_len;
+            objects.push(object);
         }
         drop(read);
         let views = objects.len();
@@ -2201,10 +2182,9 @@ impl Driver {
             txn.commit().map_err(BackupError::engine)?;
         }
         let mut dbs = Vec::with_capacity(views.len());
-        for SpooledView { meta, mut file } in views {
-            let mut payload = Vec::new();
-            file.read_to_end(&mut payload).map_err(io_error)?;
-            apply_snapshot(&store, &meta, &payload).map_err(BackupError::engine)?;
+        for SpooledView { meta, file } in views {
+            apply_snapshot_from(&store, &meta, BufReader::new(file))
+                .map_err(BackupError::engine)?;
             StateMachine::register_database(&store, &meta.db).map_err(BackupError::engine)?;
             dbs.push(meta.db);
         }
@@ -2453,6 +2433,60 @@ impl Driver {
         aead::peek_stream_version(&bytes).map_err(BackupError::Crypto)
     }
 
+    /// Upload one snapshot and return the pinned read for the next database.
+    async fn put_view(
+        &self,
+        read: ReadTxn,
+        db: Vec<u8>,
+    ) -> Result<(ReadTxn, ManifestObject, u64), BackupError> {
+        let name = object_name("obj");
+        let mut upload =
+            Upload::begin(self.store.as_ref(), &self.key, &name, self.part_bytes, true)?;
+        // Backpressure keeps a slow upload from queuing an entire view.
+        // Dropping the receiver also stops the encoder on cancellation.
+        let (send, mut chunks) = tokio::sync::mpsc::channel(1);
+        let encoder = tokio::task::spawn_blocking(move || {
+            let snapshot = Snapshot::new(&read, &db).map_err(BackupError::engine)?;
+            let mut out = BufWriter::with_capacity(SNAPSHOT_CHUNK_LEN, SnapshotChunks(send));
+            snapshot.write_to(&mut out).map_err(BackupError::engine)?;
+            out.flush().map_err(io_error)?;
+            let meta = snapshot.meta().clone();
+            Ok::<_, BackupError>((read, meta))
+        });
+        let mut digest = Hasher::default();
+        let mut plaintext_bytes = 0;
+        while let Some(chunk) = chunks.recv().await {
+            digest.update(&chunk);
+            plaintext_bytes += chunk.len() as u64;
+            upload.write(&chunk).await?;
+        }
+        // Never complete a partial upload if encoding failed or panicked.
+        let encoded = encoder
+            .await
+            .map_err(|error| BackupError::Engine(error.to_string()))
+            .and_then(|result| result);
+        let (pinned, meta) = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                upload.abort().await;
+                return Err(error);
+            }
+        };
+        let uploaded = upload.finish().await?;
+        let object = ManifestObject {
+            name,
+            db: meta.db,
+            revision: meta.revision,
+            applied_log: meta.applied_log,
+            incarnation: meta.incarnation,
+            key_version: uploaded.version,
+            plaintext_sha256: digest.finish().to_vec(),
+            compressed_len: uploaded.sealed_input,
+            ciphertext_len: uploaded.stored,
+        };
+        Ok((pinned, object, plaintext_bytes))
+    }
+
     /// Seal and upload an object, compressed first when `compress`, in
     /// parts once it outgrows one.
     async fn put_object(
@@ -2675,6 +2709,24 @@ fn plan_chain(spans: &[Span], covered: u64) -> Chain<'_> {
 struct SpooledView {
     meta: SnapshotMeta,
     file: std::fs::File,
+}
+
+/// Bridge the blocking encoder to the async uploader. BufWriter batches
+/// small writes but passes large rows straight through, so cap those too.
+struct SnapshotChunks(tokio::sync::mpsc::Sender<Vec<u8>>);
+
+impl Write for SnapshotChunks {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let len = bytes.len().min(SNAPSHOT_CHUNK_LEN);
+        self.0.blocking_send(bytes[..len].to_vec()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "snapshot upload stopped")
+        })?;
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Writes a view's payload to its spool file, hashing it on the way.
