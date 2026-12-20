@@ -25,8 +25,8 @@
 //! without one). With [`PeerConfig::tls`] the connection is TLS first
 //! ([`crate::tls`]) and everything above runs inside it unchanged.
 //!
-//! Requests and responses then alternate as length-prefixed JSON
-//! frames. Bodies are read incrementally as bytes arrive, never
+//! Frames are length-prefixed JSON except for snapshot requests, which
+//! carry a binary header and raw segment. Bodies are read incrementally, never
 //! pre-allocated from the claimed length, and capped at
 //! [`PeerConfig::max_frame`]; reads and writes run under per-connection
 //! deadlines, and the listener serves at most
@@ -1399,6 +1399,25 @@ impl std::io::Write for Capped {
     }
 }
 
+// A zero byte cannot start a JSON request. Only the small metadata
+// tuple goes through Postcard. The rest of the frame is the exact file
+// segment, including any zero bytes.
+const SNAPSHOT_FRAME: u8 = 0;
+
+fn decode_request(bytes: &[u8]) -> Option<TcpRequest> {
+    if let Some((&SNAPSHOT_FRAME, body)) = bytes.split_first() {
+        let ((vote, meta, offset, done), data) = postcard::take_from_bytes(body).ok()?;
+        return Some(TcpRequest::InstallSnapshot(InstallSnapshotRequest {
+            vote,
+            meta,
+            offset,
+            done,
+            data: data.to_vec(),
+        }));
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
 /// Encode a request within the frame cap.
 fn encode(request: &TcpRequest, cap: u64) -> Result<Vec<u8>, Failure> {
     let mut body = Capped {
@@ -1406,6 +1425,19 @@ fn encode(request: &TcpRequest, cap: u64) -> Result<Vec<u8>, Failure> {
         cap,
         exceeded: false,
     };
+    if let TcpRequest::InstallSnapshot(rpc) = request {
+        let header = (&rpc.vote, &rpc.meta, rpc.offset, rpc.done);
+        let write = (|| -> std::io::Result<()> {
+            body.write_all(&[SNAPSHOT_FRAME])?;
+            postcard::to_io(&header, &mut body).map_err(std::io::Error::other)?;
+            body.write_all(&rpc.data)
+        })();
+        return match write {
+            Ok(()) => Ok(body.bytes),
+            Err(_) if body.exceeded => Err(Failure::TooLarge(cap.saturating_add(1))),
+            Err(error) => Err(Failure::Exchange(error.to_string())),
+        };
+    }
     match serde_json::to_writer(&mut body, request) {
         Ok(()) => {
             body.flush()
@@ -2528,7 +2560,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(Ok(body)) => body,
                     _ => return,
                 };
-                let Ok(request) = serde_json::from_slice::<TcpRequest>(&body) else {
+                let Some(request) = decode_request(&body) else {
                     return;
                 };
                 drop(body);
@@ -2602,6 +2634,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_segments_are_raw_bounded_and_round_trip() {
+        let data: Vec<u8> = (0..=255).cycle().take(128 * 1024).collect();
+        let request = TcpRequest::InstallSnapshot(InstallSnapshotRequest {
+            vote: Vote::new_committed(3, 5),
+            meta: openraft::SnapshotMeta {
+                last_log_id: Some(LogId::new(CommittedLeaderId::new(3, 5), 71)),
+                last_membership: Default::default(),
+                snapshot_id: "3-71-abcd".into(),
+            },
+            offset: 1 << 35,
+            data: data.clone(),
+            done: true,
+        });
+        let cap = data.len() as u64 + 128;
+        let bytes = encode(&request, cap).unwrap();
+        assert!(bytes.ends_with(&data));
+        let Some(TcpRequest::InstallSnapshot(decoded)) = decode_request(&bytes) else {
+            panic!("expected a snapshot segment")
+        };
+        assert_eq!(decoded.data, data);
+        assert_eq!(decoded.offset, 1 << 35);
+        assert!(decoded.done);
+        assert_eq!(decoded.meta.snapshot_id, "3-71-abcd");
+        assert!(matches!(
+            encode(&request, bytes.len() as u64 - 1),
+            Err(Failure::TooLarge(_))
+        ));
+        assert!(decode_request(&bytes[..2]).is_none());
+    }
+
+    #[test]
     fn constant_time_eq_compares_whole_secrets() {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreT"));
@@ -2649,7 +2712,7 @@ mod tests {
                                 return;
                             };
                             let body = read_body(&mut socket, len, u64::MAX).await.unwrap();
-                            let request: TcpRequest = serde_json::from_slice(&body).unwrap();
+                            let request = decode_request(&body).unwrap();
                             if received.fetch_add(1, Ordering::SeqCst) == 0 {
                                 tokio::time::sleep(delay).await;
                             }
@@ -2735,7 +2798,7 @@ mod tests {
                             return;
                         };
                         let body = read_body(&mut socket, len, u64::MAX).await.unwrap();
-                        let _: TcpRequest = serde_json::from_slice(&body).unwrap();
+                        let _ = decode_request(&body).unwrap();
                         served.fetch_add(1, Ordering::SeqCst);
                         let response = serde_json::to_vec(&forwarded()).unwrap();
                         if write_frame(&mut socket, &response).await.is_err() {

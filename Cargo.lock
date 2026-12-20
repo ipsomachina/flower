@@ -1353,6 +1353,7 @@ dependencies = [
  "foldhash",
  "libc",
  "opentelemetry",
+ "postcard",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -1363,6 +1364,7 @@ dependencies = [
  "tracing-opentelemetry",
  "windows-sys 0.61.2",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
