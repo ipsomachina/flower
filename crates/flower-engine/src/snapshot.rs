@@ -24,13 +24,14 @@
 //! The wipe and the write share one transaction: installs never
 //! partially apply.
 //!
-//! One database's payload lives in memory during its encode and its
-//! install; callers stream a group's databases one at a time (the
-//! cluster's snapshot files do), so a group image never needs to fit.
+//! [`Snapshot`] streams borrowed rows directly from a pinned read.
+//! Callers that need an owned payload can use [`encode_snapshot_in`].
+
+use std::io::{self, Read, Write};
 
 use crate::error::{Error, Result};
 use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
-use crate::storage::{GroupStore, ReadTxn, Row, SnapshotTable, meta};
+use crate::storage::{GroupStore, ReadTxn, SnapshotTable, meta};
 
 /// Snapshot payload tag.
 const SNAPSHOT_TAG: u8 = 0x01;
@@ -63,34 +64,73 @@ pub fn encode_snapshot(store: &GroupStore, db: &[u8]) -> Result<(SnapshotMeta, V
 /// encoded from one read shares its moment, however long the encoding
 /// takes and whatever commits meanwhile.
 pub fn encode_snapshot_in(read: &ReadTxn, db: &[u8]) -> Result<(SnapshotMeta, Vec<u8>)> {
-    let revision = read.meta_u64(db, meta::REVISION)?;
-    let applied_log = read.meta_u64(db, meta::APPLIED_LOG)?;
-    let incarnation = read.meta_u64(db, meta::HISTORY_INCARNATION)?;
+    let snapshot = Snapshot::new(read, db)?;
     let mut payload = Vec::new();
-    payload.push(SNAPSHOT_TAG);
-    push_sized(&mut payload, db)?;
-    push_u64(&mut payload, revision);
-    push_u64(&mut payload, applied_log);
-    push_u64(&mut payload, incarnation);
-    push_count(&mut payload, SnapshotTable::ALL.len())?;
-    for table in SnapshotTable::ALL {
-        payload.push(table.tag());
-        let rows = read.scan_db_raw(table, db)?;
-        push_count(&mut payload, rows.len())?;
-        for (key, value) in &rows {
-            push_sized(&mut payload, key)?;
-            push_sized(&mut payload, value)?;
-        }
-    }
-    Ok((
-        SnapshotMeta {
+    snapshot.write_to(&mut payload)?;
+    Ok((snapshot.meta, payload))
+}
+
+/// A database view whose fencing metadata and payload share one pinned read.
+pub struct Snapshot<'a> {
+    read: &'a ReadTxn,
+    meta: SnapshotMeta,
+}
+
+impl<'a> Snapshot<'a> {
+    /// Capture the header before writing any rows.
+    pub fn new(read: &'a ReadTxn, db: &[u8]) -> Result<Self> {
+        let meta = SnapshotMeta {
             db: db.to_vec(),
-            revision,
-            applied_log,
-            incarnation,
-        },
-        payload,
-    ))
+            revision: read.meta_u64(db, meta::REVISION)?,
+            applied_log: read.meta_u64(db, meta::APPLIED_LOG)?,
+            incarnation: read.meta_u64(db, meta::HISTORY_INCARNATION)?,
+        };
+        Ok(Self { read, meta })
+    }
+
+    /// The fencing metadata for this view.
+    pub fn meta(&self) -> &SnapshotMeta {
+        &self.meta
+    }
+
+    /// Stream the original payload format to a possibly non-seekable writer.
+    /// Each table's count precedes its rows, so walk the same immutable
+    /// range twice to avoid buffering it or backpatching the output.
+    pub fn write_to(&self, mut out: impl Write) -> Result<()> {
+        let meta = &self.meta;
+        let mut header = vec![SNAPSHOT_TAG];
+        push_sized(&mut header, &meta.db)?;
+        push_u64(&mut header, meta.revision);
+        push_u64(&mut header, meta.applied_log);
+        push_u64(&mut header, meta.incarnation);
+        push_count(&mut header, SnapshotTable::ALL.len())?;
+        out.write_all(&header).map_err(output_error)?;
+        for table in SnapshotTable::ALL {
+            let mut count = 0u32;
+            self.read.walk_db_raw(table, &meta.db, |_, _| {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corrupt("count too long"))?;
+                Ok(())
+            })?;
+            out.write_all(&[table.tag()]).map_err(output_error)?;
+            out.write_all(&count.to_be_bytes()).map_err(output_error)?;
+            self.read.walk_db_raw(table, &meta.db, |key, value| {
+                for bytes in [key, value] {
+                    let len = u32::try_from(bytes.len())
+                        .map_err(|_| Error::corrupt("component too long"))?;
+                    out.write_all(&len.to_be_bytes()).map_err(output_error)?;
+                    out.write_all(bytes).map_err(output_error)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn output_error(error: io::Error) -> Error {
+    Error::storage(format!("writing snapshot: {error}"))
 }
 
 /// Frame a payload as a checksummed chunk file for streaming.
@@ -167,136 +207,108 @@ pub fn decode_snapshot_file(bytes: &[u8]) -> Result<(SnapshotMeta, Vec<u8>)> {
 /// transaction. The header metadata must match the payload's `meta`
 /// rows.
 pub fn apply_snapshot(store: &GroupStore, meta: &SnapshotMeta, payload: &[u8]) -> Result<()> {
-    let tables = decode_snapshot_payload(payload)?;
-    if tables.db != meta.db
-        || tables.revision != meta.revision
-        || tables.applied_log != meta.applied_log
-        || tables.incarnation != meta.incarnation
-    {
-        return Err(Error::corrupt(
-            "snapshot header disagrees with its payload".to_string(),
-        ));
+    apply_snapshot_from(store, meta, payload)
+}
+
+/// Install from a stream with one reusable row buffer. All checks, including
+/// the end of the stream and the restored fencing values, precede commit.
+pub fn apply_snapshot_from(
+    store: &GroupStore,
+    meta: &SnapshotMeta,
+    payload: impl Read,
+) -> Result<()> {
+    let mut reader = PayloadReader(payload);
+    if reader.fixed::<1>()? != [SNAPSHOT_TAG] {
+        return Err(Error::corrupt("unknown snapshot tag"));
     }
-    let read = store.begin_read()?;
-    let local_incarnation = read.meta_u64(&meta.db, meta::HISTORY_INCARNATION)?;
-    let local_applied = read.meta_u64(&meta.db, meta::APPLIED_LOG)?;
-    drop(read);
-    // Within one incarnation a position names exactly one state, so
-    // reinstalling the same position is a harmless no-op while older
-    // positions never overwrite newer local state.
+    let mut key = Vec::new();
+    let mut value = Vec::new();
+    reader.sized(&mut key)?;
+    if key != meta.db
+        || u64::from_be_bytes(reader.fixed()?) != meta.revision
+        || u64::from_be_bytes(reader.fixed()?) != meta.applied_log
+        || u64::from_be_bytes(reader.fixed()?) != meta.incarnation
+    {
+        return Err(Error::corrupt("snapshot header disagrees with its payload"));
+    }
+    let write = store.begin_write()?;
+    let local_incarnation = write.meta_u64(&meta.db, meta::HISTORY_INCARNATION)?;
+    let local_applied = write.meta_u64(&meta.db, meta::APPLIED_LOG)?;
     if meta.incarnation == local_incarnation && meta.applied_log < local_applied {
         return Err(Error::corrupt(format!(
             "snapshot at {} is behind local {}",
             meta.applied_log, local_applied
         )));
     }
-    let write = store.begin_write()?;
+    let scope = crate::storage::keys::encode_db(&meta.db)?;
     write.clear_database(&meta.db)?;
-    for (table, rows) in &tables.tables {
-        for (key, value) in rows {
-            write.put_db_raw(*table, key, value)?;
-        }
-    }
-    write.commit()?;
-    Ok(())
-}
-
-/// A decoded snapshot payload: header values plus table rows.
-struct DecodedSnapshot {
-    db: Vec<u8>,
-    revision: u64,
-    applied_log: u64,
-    incarnation: u64,
-    tables: Vec<(SnapshotTable, Vec<Row>)>,
-}
-
-/// Decode a payload, verifying its header values against its `meta`
-/// rows so a truncated payload cannot install under a valid header.
-fn decode_snapshot_payload(payload: &[u8]) -> Result<DecodedSnapshot> {
-    let mut reader = Reader::new(payload);
-    match reader.byte()? {
-        SNAPSHOT_TAG => {}
-        _ => return Err(Error::corrupt("unknown snapshot tag".to_string())),
-    }
-    let db = reader.sized()?;
-    let revision = reader.u64()?;
-    let applied_log = reader.u64()?;
-    let incarnation = reader.u64()?;
-    let count = reader.u32()? as usize;
-    let mut tables = Vec::with_capacity(count.min(16));
-    for _ in 0..count {
-        let table = SnapshotTable::from_tag(reader.byte()?)?;
-        let rows = reader.u32()? as usize;
-        let mut pairs = Vec::with_capacity(rows.min(1024));
-        for _ in 0..rows {
-            pairs.push((reader.sized()?, reader.sized()?));
-        }
-        tables.push((table, pairs));
-    }
-    if reader.pos() != payload.len() {
-        return Err(Error::corrupt("trailing snapshot bytes".to_string()));
-    }
-    let decoded = DecodedSnapshot {
-        db,
-        revision,
-        applied_log,
-        incarnation,
-        tables,
-    };
-    decoded.verify_scope()?;
-    decoded.verify_header()?;
-    Ok(decoded)
-}
-
-impl DecodedSnapshot {
-    /// Every row must lie inside the snapshot's database key range: the
-    /// install wipes and rewrites one database, so a foreign key would
-    /// overwrite another database's rows.
-    fn verify_scope(&self) -> Result<()> {
-        let scope = crate::storage::keys::encode_db(&self.db)?;
-        for (_, rows) in &self.tables {
-            if rows.iter().any(|(key, _)| !key.starts_with(&scope)) {
-                return Err(Error::corrupt(
-                    "snapshot row lies outside its database".to_string(),
-                ));
+    for _ in 0..reader.u32()? {
+        let table = SnapshotTable::from_tag(reader.fixed::<1>()?[0])?;
+        for _ in 0..reader.u32()? {
+            reader.sized(&mut key)?;
+            if !key.starts_with(&scope) {
+                return Err(Error::corrupt("snapshot row lies outside its database"));
             }
+            if table == SnapshotTable::Meta {
+                // Metadata names are themselves length-prefixed.
+                let mut name = Reader::new(&key[scope.len()..]);
+                let len = name.u32()?;
+                name.skip(len as usize)?;
+            }
+            reader.sized(&mut value)?;
+            write.put_db_raw(table, &key, &value)?;
+        }
+    }
+    if reader.0.read(&mut [0]).map_err(input_error)? != 0 {
+        return Err(Error::corrupt("trailing snapshot bytes"));
+    }
+    // Read back the exact rows that would commit, including the usual
+    // zero default for missing scalars.
+    for (name, expected) in [
+        (meta::REVISION, meta.revision),
+        (meta::APPLIED_LOG, meta.applied_log),
+        (meta::HISTORY_INCARNATION, meta.incarnation),
+    ] {
+        if write.meta_u64(&meta.db, name)? != expected {
+            return Err(Error::corrupt(
+                "snapshot header disagrees with its meta rows",
+            ));
+        }
+    }
+    write.commit()
+}
+
+/// Do not reserve a claimed component length before its bytes arrive.
+struct PayloadReader<R>(R);
+
+impl<R: Read> PayloadReader<R> {
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut bytes = [0; N];
+        self.0.read_exact(&mut bytes).map_err(input_error)?;
+        Ok(bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.fixed()?))
+    }
+
+    fn sized(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+        let len = u64::from(self.u32()?);
+        buf.clear();
+        let mut bytes = self.0.by_ref().take(len);
+        bytes.read_to_end(buf).map_err(input_error)?;
+        if bytes.limit() != 0 {
+            return Err(Error::corrupt("truncated encoding"));
         }
         Ok(())
     }
+}
 
-    /// The payload's `meta` rows must carry the header's fencing
-    /// values, defaulting missing rows to zero like live reads.
-    fn verify_header(&self) -> Result<()> {
-        let mut values = std::collections::HashMap::new();
-        for (table, rows) in &self.tables {
-            if *table != SnapshotTable::Meta {
-                continue;
-            }
-            let skip = crate::storage::keys::encode_db(&self.db)?.len();
-            for (key, value) in rows {
-                if key.len() < skip {
-                    return Err(Error::corrupt("short snapshot meta key".to_string()));
-                }
-                let mut reader = Reader::new(&key[skip..]);
-                values.insert(reader.sized()?, value.clone());
-            }
-        }
-        for (name, expected) in [
-            (meta::REVISION, self.revision),
-            (meta::APPLIED_LOG, self.applied_log),
-            (meta::HISTORY_INCARNATION, self.incarnation),
-        ] {
-            let actual = match values.get(name) {
-                None => 0,
-                Some(bytes) => crate::storage::codec::decode_u64(bytes)?,
-            };
-            if actual != expected {
-                return Err(Error::corrupt(
-                    "snapshot header disagrees with its meta rows".to_string(),
-                ));
-            }
-        }
-        Ok(())
+fn input_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => Error::corrupt("truncated encoding"),
+        io::ErrorKind::InvalidData => Error::corrupt(error.to_string()),
+        _ => Error::storage(format!("reading snapshot: {error}")),
     }
 }
 
@@ -396,6 +408,84 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn encoding_writes_borrowed_rows_in_the_original_format() {
+        let path = temp_path("stream");
+        let store = GroupStore::create(&path).unwrap();
+        let write = store.begin_write().unwrap();
+        for db in [b"db", b"dc"] {
+            for id in 0..4 {
+                write.put_record(db, 1, &[id], &[id; 32]).unwrap();
+            }
+        }
+        write.commit().unwrap();
+        let read = store.begin_read().unwrap();
+        let mut expected = vec![SNAPSHOT_TAG];
+        push_sized(&mut expected, b"db").unwrap();
+        for _ in 0..3 {
+            push_u64(&mut expected, 0);
+        }
+        push_count(&mut expected, SnapshotTable::ALL.len()).unwrap();
+        for table in SnapshotTable::ALL {
+            expected.push(table.tag());
+            let rows = read.scan_db_raw(table, b"db").unwrap();
+            push_count(&mut expected, rows.len()).unwrap();
+            for (key, value) in rows {
+                push_sized(&mut expected, &key).unwrap();
+                push_sized(&mut expected, &value).unwrap();
+            }
+        }
+        assert_eq!(
+            read.scan_db_raw(SnapshotTable::Records, b"db")
+                .unwrap()
+                .len(),
+            4
+        );
+        let snapshot = Snapshot::new(&read, b"db").unwrap();
+        let mut actual = Vec::new();
+        snapshot.write_to(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+        // A sink that fills mid-view must fail the build.
+        assert!(
+            snapshot
+                .write_to(&mut actual[..expected.len() - 1])
+                .is_err()
+        );
+        drop(read);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn late_stream_errors_roll_back_the_wipe_and_rows() {
+        let path = temp_path("rollback");
+        let store = GroupStore::create(&path).unwrap();
+        let write = store.begin_write().unwrap();
+        write.put_record(b"db", 1, b"k", b"new").unwrap();
+        write.set_meta_u64(b"db", meta::REVISION, 3).unwrap();
+        write.commit().unwrap();
+        let (mut meta, mut payload) = encode_snapshot(&store, b"db").unwrap();
+        let write = store.begin_write().unwrap();
+        write.put_record(b"db", 1, b"k", b"old").unwrap();
+        write.set_meta_u64(b"db", meta::REVISION, 2).unwrap();
+        write.commit().unwrap();
+        let check = |meta: &SnapshotMeta, bytes: &[u8]| {
+            assert!(apply_snapshot_from(&store, meta, bytes).is_err());
+            let read = store.begin_read().unwrap();
+            assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);
+            assert_eq!(read.get_record(b"db", 1, b"k").unwrap().unwrap(), b"old");
+        };
+        check(&meta, &payload[..payload.len() - 1]);
+        check(&meta, &[payload.as_slice(), b"!"].concat());
+        // Change both copies of the header, leaving the meta row behind.
+        meta.revision += 1;
+        let offset = 1 + crate::storage::keys::encode_db(&meta.db).unwrap().len();
+        payload[offset..offset + 8].copy_from_slice(&meta.revision.to_be_bytes());
+        check(&meta, &payload);
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
