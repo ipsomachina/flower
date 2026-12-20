@@ -1475,13 +1475,12 @@ struct ServeArgs {
     /// Largest encoded effects one transaction may commit (its
     /// replicated entry), in bytes; larger ones fail
     /// `transaction_too_large` (HTTP 413) before anything is proposed.
-    /// Must fit the peer frame with its JSON encoding (four times it):
-    /// this member's, checked at startup, and every peer's, checked when
-    /// a peer refuses a dial whose entries its frames cannot carry.
+    /// Four times this limit plus 1 MiB must fit the peer frame on
+    /// every member. Checked at startup and when peers connect.
     #[arg(long, env = "FLOWER_MAX_TRANSACTION_BYTES", default_value_t = flower_engine::patch::DEFAULT_MAX_TRANSACTION_BYTES)]
     max_transaction_bytes: usize,
-    /// Largest Raft peer frame, in bytes: above the JSON encoding of
-    /// the largest deployment entry (about 4x its Wasm bundle).
+    /// Largest Raft peer frame in bytes. Both the compressed frame
+    /// and the decoded data append must fit.
     #[arg(long, env = "FLOWER_RAFT_MAX_FRAME_BYTES", default_value_t = 256 * 1024 * 1024)]
     raft_max_frame_bytes: u64,
     /// Most concurrent inbound Raft peer connections, every hosted

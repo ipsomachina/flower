@@ -44,7 +44,7 @@ const HEAD_ROW: &[u8] = b"group_head";
 pub const STALE_BATCH: &str = "stale_batch";
 
 /// Store opaque payloads as byte strings in binary formats. Keep the
-/// existing sequence representation for JSON peers and backup archives.
+/// existing sequence representation for legacy JSON logs and backup archives.
 #[doc(hidden)]
 pub fn binary_bytes<S: serde::Serializer>(
     bytes: &[u8],
