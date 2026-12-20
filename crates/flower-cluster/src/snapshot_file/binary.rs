@@ -1,5 +1,5 @@
 //! A single checksummed Zstandard stream containing a version tag, a
-//! length-prefixed Postcard header and length-prefixed engine payloads.
+//! length-prefixed Postcard header and framed engine payloads.
 //! Raft seeks and retries in the compressed file. Only a legacy sync
 //! response or an explicit downgrade translates payload bytes to JSON.
 
@@ -13,7 +13,11 @@ use super::{
     FileHeader, FileWriter, NodeId, SYNC_SNAPSHOT_VERSION, SyncDbMeta, ViewsError, payload,
 };
 
-const MAGIC: &[u8; 8] = b"FLRSNP02";
+mod columns;
+mod frames;
+
+const MAGIC: &[u8; 8] = b"FLRSNP03";
+const BINARY_V2: &[u8; 8] = b"FLRSNP02";
 const LEVEL: i32 = 1;
 const MAX_HEADER: usize = 64 << 20;
 const BUFFER: usize = 128 << 10;
@@ -72,7 +76,12 @@ impl<W: Write> BinaryWriter<W> {
     pub(crate) fn snapshot(&mut self, view: &Snapshot<'_>) -> io::Result<()> {
         match self {
             Self::Legacy(writer) => writer.snapshot(view),
-            Self::Binary(writer) => view.write_sized_to(writer).map_err(io::Error::other),
+            Self::Binary(writer) => {
+                let mut out = frames::Frames::new(writer, &view.meta().db);
+                view.write_with_records(&mut out, |out, key, value| out.record(key, value))
+                    .map_err(io::Error::other)?;
+                out.finish()
+            }
         }
     }
 
@@ -89,13 +98,13 @@ pub(super) fn is_binary(reader: &mut impl BufRead) -> io::Result<bool> {
     Ok(reader.fill_buf()?.first() == Some(&0x28))
 }
 
-fn open(reader: impl BufRead) -> io::Result<(FileHeader, impl Read)> {
+fn open(reader: impl BufRead) -> io::Result<(FileHeader, bool, impl Read)> {
     let mut decoder = zstd::Decoder::with_buffer(reader)?;
     decoder.window_log_max(MAX_WINDOW_LOG)?;
     let mut reader = BufReader::with_capacity(BUFFER, decoder);
     let mut magic = [0; MAGIC.len()];
     reader.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    if &magic != MAGIC && &magic != BINARY_V2 {
         return Err(invalid("unknown binary snapshot version"));
     }
     let mut size = [0; 4];
@@ -110,15 +119,24 @@ fn open(reader: impl BufRead) -> io::Result<(FileHeader, impl Read)> {
     if !rest.is_empty() || header.version != SYNC_SNAPSHOT_VERSION {
         return Err(invalid("invalid binary snapshot header"));
     }
-    Ok((header, reader))
+    Ok((header, &magic == MAGIC, reader))
 }
 
 fn visit<E>(
     mut reader: impl Read,
+    framed: bool,
     header: &FileHeader,
     mut consume: impl FnMut(&SyncDbMeta, &mut dyn Read) -> Result<(), E>,
 ) -> Result<(), ViewsError<E>> {
     for meta in &header.dbs {
+        if framed {
+            let mut payload = frames::Payload::new(&mut reader);
+            consume(meta, &mut payload).map_err(ViewsError::Install)?;
+            if payload.read(&mut [0]).map_err(decode)? != 0 {
+                return Err(decode(invalid("unconsumed snapshot payload")));
+            }
+            continue;
+        }
         let mut size = [0; 8];
         reader.read_exact(&mut size).map_err(decode)?;
         let mut payload = reader.by_ref().take(u64::from_be_bytes(size));
@@ -145,8 +163,8 @@ fn as_io(error: ViewsError<io::Error>) -> io::Error {
 }
 
 pub(super) fn check(reader: impl BufRead) -> io::Result<FileHeader> {
-    let (header, reader) = open(reader)?;
-    visit(reader, &header, |_, payload| {
+    let (header, framed, reader) = open(reader)?;
+    visit(reader, framed, &header, |_, payload| {
         io::copy(payload, &mut io::sink()).map(|_| ())
     })
     .map_err(as_io)?;
@@ -162,11 +180,11 @@ pub(crate) fn for_each_payload<E>(
     if !is_binary(&mut reader).map_err(decode)? {
         return payload::for_each_payload(reader, expected, install);
     }
-    let (header, reader) = open(reader).map_err(decode)?;
+    let (header, framed, reader) = open(reader).map_err(decode)?;
     if header != *expected {
         return Err(decode(invalid("snapshot header changed")));
     }
-    visit(reader, &header, install)
+    visit(reader, framed, &header, install)
 }
 
 pub(crate) fn to_sync_json(reader: impl Read, mut out: impl Write) -> io::Result<()> {
@@ -175,9 +193,9 @@ pub(crate) fn to_sync_json(reader: impl Read, mut out: impl Write) -> io::Result
         io::copy(&mut reader, &mut out)?;
         return Ok(());
     }
-    let (header, reader) = open(reader)?;
+    let (header, framed, reader) = open(reader)?;
     let mut writer = FileWriter::begin(out, &header.applied, &header.membership)?;
-    visit(reader, &header, |meta, payload| {
+    visit(reader, framed, &header, |meta, payload| {
         writer.payload(meta, |out| io::copy(payload, out).map(|_| ()))
     })
     .map_err(as_io)?;

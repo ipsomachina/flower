@@ -49,7 +49,8 @@ pub fn unpack_value(packed: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Validate a record's expansion size without allocating its decoded payload.
-pub(crate) fn unpacked_size(packed: &[u8]) -> Result<usize> {
+/// Validate the LZ4 length without allocating a row.
+pub fn unpacked_size(packed: &[u8]) -> Result<usize> {
     let (size, payload) = lz4_flex::block::uncompressed_size(packed)
         .map_err(|error| Error::corrupt(format!("record lz4 payload rejected: {error}")))?;
     if size > payload.len().saturating_mul(LZ4_MAX_RATIO) {

@@ -1065,7 +1065,7 @@ impl Node {
         std::fs::create_dir_all(dir).map_err(|error| NodeError::coded("io", error))?;
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
-        let store =
+        let mut store =
             GroupStore::from_database(group, Some(&group_path)).map_err(NodeError::engine)?;
         // Files another contract wrote never open (see `crate::compat`).
         let claimed = store
@@ -1073,6 +1073,11 @@ impl Node {
             .map_err(NodeError::engine)?;
         compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        let compact = crate::snapshot_file::compact_storage()
+            .map_err(|error| NodeError::coded("snapshot", error))?;
+        store
+            .migrate_record_fields(compat::storage_contract(), compact)
+            .map_err(NodeError::engine)?;
         let mut engine = Engine::new(store);
         StateMachine::recover(&mut engine, runtimes)
             .map_err(|message| NodeError::coded("recover", message))?;

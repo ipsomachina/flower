@@ -243,9 +243,8 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
     let mut wire = Vec::new();
     built.snapshot.read_to_end(&mut wire).await.unwrap();
     let raw = zstd::decode_all(wire.as_slice()).unwrap();
-    assert!(raw.starts_with(b"FLRSNP02"));
-    assert!(raw.len() > 800_000);
-    assert!(wire.len() < raw.len());
+    assert!(raw.starts_with(b"FLRSNP03"));
+    assert!(raw.windows(4).any(|window| window == b"PAR1"));
     let images: Vec<_> = std::fs::read_dir(dir.path().join("leader/snapshots"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

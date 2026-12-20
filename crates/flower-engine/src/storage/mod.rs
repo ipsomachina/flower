@@ -4,18 +4,20 @@
 //! ten-table layout from the storage contract: `meta`, `intern_id`,
 //! `intern_name`, `records`, `index_entries`, `derived`, `dep_edges`,
 //! `dependent_edges`, `receipts` and `code`. An eleventh, `store`, is
-//! the file's own: the contract it was written under
-//! ([`GroupStore::claim_contract`]), which no snapshot carries. [`GroupStore`] opens the file
+//! local to the file. It holds the storage contract, field dictionary
+//! and migration cursor, which no snapshot carries.
+//! [`GroupStore`] opens the file
 //! and hands out [`ReadTxn`] and [`WriteTxn`]; [`keys`] owns key codecs,
 //! [`codec`] owns value codecs, and [`compact`] gives the file's free
 //! space back online while readers hold snapshots.
 //!
 //! Engine identifiers are interned per database to 32-bit IDs allocated
-//! monotonically from a `meta` counter and never reused. Record values are
-//! lz4-packed canonical JSON; reads return decompressed bytes.
+//! monotonically from a `meta` counter and never reused. Record values use
+//! LZ4 with optional field IDs. Reads always return canonical JSON.
 
 pub mod codec;
 pub mod compact;
+mod fields;
 pub mod keys;
 pub mod overlay;
 
@@ -31,6 +33,7 @@ use codec::{
     encode_edge_list, encode_floors, encode_outcome, encode_u64, pack_value, unpack_value,
 };
 use compact::Compactor;
+use fields::Fields;
 use keys::{
     HASH_LEN, Reader, decode_dep_key, decode_dependent, decode_index_entry, decode_record_suffix,
     encode_code_key, encode_db, encode_dep_edge, encode_derived_dep, encode_derived_key,
@@ -295,6 +298,7 @@ pub fn database_builder() -> redb::Builder {
 
 /// One group's durable store: a single redb file.
 pub struct GroupStore {
+    field_ids: bool,
     db: Arc<redb::Database>,
     /// Compacts the file online; absent without a file path to measure.
     compactor: Option<Compactor>,
@@ -321,12 +325,14 @@ impl GroupStore {
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
-        let store = GroupStore {
+        let mut store = GroupStore {
+            field_ids: false,
             compactor: path.map(|path| Compactor::hooked(db.clone(), path, hook.clone())),
             db,
             hook,
         };
         store.ensure_tables()?;
+        store.field_ids = store.fields_on_disk()?;
         Ok(store)
     }
 
@@ -376,7 +382,11 @@ impl GroupStore {
                 .map_err(storage)?
                 .map(|row| String::from_utf8_lossy(row.value()).into_owned());
             match stored {
-                Some(stored) if stored == contract => Ok(()),
+                Some(stored)
+                    if stored == contract || fields::matches_contract(&stored, contract) =>
+                {
+                    Ok(())
+                }
                 Some(stored) => Err(Some(stored)),
                 None => {
                     let meta = txn.open_table(META).map_err(storage)?;
@@ -398,6 +408,7 @@ impl GroupStore {
     fn ensure_tables(&self) -> Result<()> {
         let txn = self.db.begin_write().map_err(storage)?;
         for table in [
+            STORE,
             META,
             INTERN_ID,
             INTERN_NAME,
@@ -442,6 +453,7 @@ impl GroupStore {
     /// Begin a write transaction: commit or abort on drop.
     pub fn begin_write(&self) -> Result<WriteTxn> {
         Ok(WriteTxn {
+            field_ids: self.field_ids,
             txn: self.db.begin_write().map_err(storage)?,
             scratch: false,
             deferred: DEFERRING.with(Cell::get),
@@ -553,7 +565,7 @@ fn scan_prefix<T: Rows>(
 
 /// One collection's records in key order: `(key bytes, canonical JSON)`.
 fn scan_records_in<T: Rows>(
-    table: &T,
+    (table, fields): (&T, &impl Fields),
     db: &[u8],
     collection: u32,
     lower: Option<&[u8]>,
@@ -566,7 +578,7 @@ fn scan_records_in<T: Rows>(
         decode_record_suffix(key, prefix.len())
     })?;
     rows.into_iter()
-        .map(|(key, packed)| Ok((key, unpack_value(&packed)?)))
+        .map(|(key, packed)| Ok((key, fields.unpack_record(db, &packed)?)))
         .collect()
 }
 
@@ -807,7 +819,7 @@ impl ReadTxn {
             SnapshotTable::Records,
             |table| match get_bytes(&table, &full)? {
                 None => Ok(None),
-                Some(packed) => Ok(Some(unpack_value(&packed)?)),
+                Some(packed) => Ok(Some(self.unpack_record(db, &packed)?)),
             }
         )
     }
@@ -825,7 +837,13 @@ impl ReadTxn {
         reverse: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         with_table!(self, SnapshotTable::Records, |table| scan_records_in(
-            &table, db, collection, lower, upper, limit, reverse
+            (&table, self),
+            db,
+            collection,
+            lower,
+            upper,
+            limit,
+            reverse
         ))
     }
 
@@ -852,7 +870,7 @@ impl ReadTxn {
                     exhausted = true;
                     return Ok(false);
                 }
-                let size = codec::unpacked_size(packed)?;
+                let size = fields::size(packed)?;
                 used = used
                     .saturating_add(key.len())
                     .saturating_add(size)
@@ -863,7 +881,7 @@ impl ReadTxn {
                 }
                 rows.push((
                     decode_record_suffix(key, scope.len())?,
-                    unpack_value(packed)?,
+                    self.unpack_record(db, packed)?,
                 ));
                 Ok(true)
             })?;
@@ -888,10 +906,10 @@ impl ReadTxn {
             let mut row = None;
             let mut exhausted = false;
             table.walk(&full, Some(&end), false, &mut |_, packed| {
-                if codec::unpacked_size(packed)? > bytes {
+                if fields::size(packed)? > bytes {
                     exhausted = true;
                 } else {
-                    row = Some(unpack_value(packed)?);
+                    row = Some(self.unpack_record(db, packed)?);
                 }
                 Ok(false)
             })?;
@@ -945,7 +963,12 @@ impl ReadTxn {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         with_table!(self, SnapshotTable::Records, |table| scan_with_key_prefix(
-            &table, db, collection, key_prefix, after, limit
+            (&table, self),
+            db,
+            collection,
+            key_prefix,
+            after,
+            limit
         ))
     }
 
@@ -1125,6 +1148,22 @@ impl ReadTxn {
         }
     }
 
+    /// Count without decoding record fields or building an owned range.
+    pub(crate) fn count_db_rows(&self, table: SnapshotTable, db: &[u8]) -> Result<u32> {
+        let start = encode_db(db)?;
+        let end = prefix_end(&start);
+        let mut count = 0u32;
+        with_table!(self, table, |handle| {
+            handle.walk(&start, end.as_deref(), false, &mut |_, _| {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corrupt("count too long"))?;
+                Ok(true)
+            })?;
+        });
+        Ok(count)
+    }
+
     /// Walk a database's raw table range without copying out its rows.
     pub(crate) fn walk_db_raw(
         &self,
@@ -1136,7 +1175,8 @@ impl ReadTxn {
         let end = prefix_end(&start);
         with_table!(self, table, |handle| {
             handle.walk(&start, end.as_deref(), false, &mut |key, value| {
-                visit(key, value)?;
+                let portable = self.portable(table, key, value)?;
+                visit(key, portable.as_deref().unwrap_or(value))?;
                 Ok(true)
             })
         })
@@ -1186,7 +1226,7 @@ impl ReadTxn {
             next.push(0);
             next
         });
-        with_table!(self, table, |handle| scan_prefix(
+        let mut rows = with_table!(self, table, |handle| scan_prefix(
             &handle,
             &prefix,
             lower.as_deref(),
@@ -1194,7 +1234,13 @@ impl ReadTxn {
             Some(limit),
             false,
             |key| Ok(key.to_vec())
-        ))
+        ))?;
+        for (key, value) in &mut rows {
+            if let Some(portable) = self.portable(table, key, value)? {
+                *value = portable;
+            }
+        }
+        Ok(rows)
     }
 
     /// At most `limit` raw `(key, value)` pairs of one table whose full
@@ -1214,7 +1260,7 @@ impl ReadTxn {
             next.push(0);
             next
         });
-        with_table!(self, table, |handle| scan_prefix(
+        let mut rows = with_table!(self, table, |handle| scan_prefix(
             &handle,
             prefix,
             lower.as_deref(),
@@ -1222,7 +1268,13 @@ impl ReadTxn {
             Some(limit),
             false,
             |key| Ok(key.to_vec())
-        ))
+        ))?;
+        for (key, value) in &mut rows {
+            if let Some(portable) = self.portable(table, key, value)? {
+                *value = portable;
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -1267,7 +1319,7 @@ fn receipts_page_in<T: Rows>(
 /// Scan the records of one collection whose stored key bytes start with
 /// `key_prefix` (see [`ReadTxn::scan_records_with_key_prefix`]).
 fn scan_with_key_prefix<T: Rows>(
-    table: &T,
+    (table, fields): (&T, &impl Fields),
     db: &[u8],
     collection: u32,
     key_prefix: &[u8],
@@ -1294,7 +1346,7 @@ fn scan_with_key_prefix<T: Rows>(
         let upper = prefix_end(&start);
         let wanted = (limit - rows.len()).saturating_add(1);
         for (key, value) in scan_records_in(
-            table,
+            (table, fields),
             db,
             collection,
             Some(&lower),
@@ -1412,6 +1464,7 @@ fn decode_u32(bytes: &[u8]) -> Result<u32> {
 
 /// Write transaction over the group file: commit or abort on drop.
 pub struct WriteTxn {
+    field_ids: bool,
     txn: redb::WriteTransaction,
     /// Begun by [`GroupStore::begin_scratch`]: never commits.
     scratch: bool,
@@ -1495,7 +1548,12 @@ impl StagedWrite {
             }
             let handle = self.txn.table(table.def())?;
             for key in keys {
-                let value = table_get(&handle, &key)?;
+                let mut value = table_get(&handle, &key)?;
+                if let Some(current) = &value
+                    && let Some(portable) = self.txn.portable(table, &key, current)?
+                {
+                    value = Some(portable);
+                }
                 overlay.set(table, key, value);
             }
         }
@@ -1616,7 +1674,7 @@ impl WriteTxn {
         let full = encode_record_key(db, collection, key)?;
         match table_get(&table, &full)? {
             None => Ok(None),
-            Some(packed) => Ok(Some(unpack_value(&packed)?)),
+            Some(packed) => Ok(Some(self.unpack_record(db, &packed)?)),
         }
     }
 
@@ -1632,7 +1690,7 @@ impl WriteTxn {
         reverse: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let table = self.table(RECORDS)?;
-        scan_records_in(&table, db, collection, lower, upper, limit, reverse)
+        scan_records_in((&table, self), db, collection, lower, upper, limit, reverse)
     }
 
     /// Read one derived outcome inside the write transaction.
@@ -1900,7 +1958,7 @@ impl WriteTxn {
         std::str::from_utf8(json).map_err(|_| Error::corrupt("record value is not UTF-8"))?;
         let mut table = self.table(RECORDS)?;
         let full = encode_record_key(db, collection, key)?;
-        let packed = pack_value(json);
+        let packed = self.pack_record(db, json)?;
         self.put_row(&mut table, &full, &packed)
     }
 
@@ -2112,13 +2170,21 @@ impl WriteTxn {
     /// table keys, values verbatim.
     pub fn put_db_raw(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<()> {
         let mut handle = self.table(table.def())?;
+        if self.field_ids && table == SnapshotTable::Records {
+            let db = Reader::new(key).sized()?;
+            let packed = self.pack_record(&db, &unpack_value(value)?)?;
+            return self.put_row(&mut handle, key, &packed);
+        }
         self.put_row(&mut handle, key, value)
     }
 
     /// The raw value under a full table key, if any.
     pub fn get_db_raw(&self, table: SnapshotTable, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let handle = self.table(table.def())?;
-        table_get(&handle, key)
+        let Some(value) = table_get(&handle, key)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.portable(table, key, &value)?.unwrap_or(value)))
     }
 
     /// Raw delete of a full table key; whether it existed.
