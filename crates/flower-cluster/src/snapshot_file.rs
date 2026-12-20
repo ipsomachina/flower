@@ -128,6 +128,19 @@ pub(crate) struct Images {
     pub(crate) compress: bool,
 }
 
+/// A legacy rollback window keeps both local records and images readable.
+pub(crate) fn compact_storage() -> io::Result<bool> {
+    match std::env::var("FLOWER_STORAGE_FORMAT") {
+        Ok(value) if value == "legacy" => Ok(false),
+        Ok(value) if value == "compact" => Ok(true),
+        Err(std::env::VarError::NotPresent) => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FLOWER_STORAGE_FORMAT must be compact or legacy",
+        )),
+    }
+}
+
 impl Images {
     /// Open (creating) the directory and number past what it holds.
     pub(crate) fn open(dir: PathBuf) -> io::Result<Self> {
@@ -139,17 +152,7 @@ impl Images {
                 next = next.max(number + 1);
             }
         }
-        let compress = match std::env::var("FLOWER_SNAPSHOT_COMPRESSION") {
-            Ok(value) if value == "off" => false,
-            Ok(value) if value == "zstd" => true,
-            Err(std::env::VarError::NotPresent) => true,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "FLOWER_SNAPSHOT_COMPRESSION must be zstd or off",
-                ));
-            }
-        };
+        let compress = compact_storage()?;
         Ok(Images {
             compress,
             dir,

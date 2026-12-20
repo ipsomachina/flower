@@ -22,9 +22,11 @@ redb = { package = "flower-redb", version = "=4.4.0-flower.1" }
 # `fs`: snapshot images are files that OpenRaft streams segment by segment.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-zstd = "0.13"
+serde_json = { version = "1", features = ["raw_value"] }
+zstd = "0.14"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+parquet = { version = "60.2", default-features = false, features = ["zstd"] }
+bytes = "1"
 # Leader-chosen queue claim tokens.
 rand = "0.9"
 # Peer TLS: rustls with the AWS-LC provider (needs clang to build on Windows

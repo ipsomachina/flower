@@ -1062,7 +1062,8 @@ async fn compact_log(node: &Node, upto: u64) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_transfer_longer_than_the_election_timeout_starts_no_election() {
     let snapshots = SnapshotSettings {
-        chunk_bytes: 1024,
+        // The compressed fixture must span several delayed segments.
+        chunk_bytes: 128,
         ..SnapshotSettings::default()
     };
     // A lease longer than OpenRaft's 500 ms reconnect backoff, so the
@@ -1134,6 +1135,7 @@ async fn a_snapshot_transfer_longer_than_the_election_timeout_starts_no_election
 
     // The transfer outlasted the follower's lease plus its longest
     // election timeout, and nobody campaigned.
+    assert!(chunks >= 3, "the fixture needs multiple delayed segments");
     assert!(
         transfer > longest,
         "the transfer took {transfer:?}, not over {longest:?}"
