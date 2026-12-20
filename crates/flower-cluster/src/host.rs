@@ -185,6 +185,7 @@ pub struct Host {
     directory: PeerDirectory,
     admission: Admission,
     settings: HostSettings,
+    storage_cache_bytes: usize,
     groups: RwLock<BTreeMap<Arc<str>, Hosted>>,
     /// Serializes opening and closing groups.
     changing: AsyncMutex<()>,
@@ -222,6 +223,26 @@ impl Host {
         transport: Transport,
         settings: HostSettings,
     ) -> Result<Host, NodeError> {
+        Self::open_with_storage_cache(
+            id,
+            dir,
+            runtimes,
+            transport,
+            settings,
+            flower_engine::storage::DEFAULT_STORAGE_CACHE_BYTES,
+        )
+        .await
+    }
+
+    /// Open a host with a page cache budget per group file and per Raft log.
+    pub async fn open_with_storage_cache(
+        id: NodeId,
+        dir: &Path,
+        runtimes: Arc<dyn RuntimeFactory>,
+        transport: Transport,
+        settings: HostSettings,
+        storage_cache_bytes: usize,
+    ) -> Result<Host, NodeError> {
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -231,6 +252,7 @@ impl Host {
             directory: PeerDirectory::new(id),
             admission: Admission::new(settings.admission.clone()),
             settings,
+            storage_cache_bytes,
             groups: RwLock::new(BTreeMap::new()),
             changing: AsyncMutex::new(()),
             events,
@@ -461,13 +483,14 @@ impl Host {
             Some(build) => build(group).map_err(|message| NodeError::coded("runtimes", message))?,
             None => self.runtimes.clone(),
         };
-        let node = Node::open_with_durability(
+        let node = Node::open_with_storage(
             self.id,
             dir,
             self.settings.raft.clone(),
             factory,
             runtimes,
             self.settings.durability.clone(),
+            self.storage_cache_bytes,
         )
         .await?
         .with_flush(self.settings.flush)

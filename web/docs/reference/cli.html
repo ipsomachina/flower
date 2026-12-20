@@ -224,6 +224,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--wasm-pool-slots</code></td><td>1000</td><td>Live guest instances, process-wide.</td></tr>
     <tr><td><code>--wasm-keep-resident-bytes</code></td><td>1 MiB</td><td>Guest memory a released slot keeps resident (Linux 6.7+).</td></tr>
     <tr><td><code>--image-cache-bytes</code>, <code>--code-cache-bytes</code></td><td>512 MiB, 64 MiB</td><td>Compiled module caches.</td></tr>
+    <tr><td><code>--storage-cache-bytes</code></td><td>64 MiB</td><td>Page cache per redb file. Each group has two files, one for state and one for the Raft log. Raise this for larger hot working sets.</td></tr>
     <tr><td><code>--query-cache-bytes</code>, <code>--query-flight-bytes</code></td><td>16 MiB, 512 KiB</td><td>Query result cache; joining identical queries in flight. 0 disables.</td></tr>
     <tr><td><code>--decision-memo-bytes</code></td><td>4 MiB</td><td>Authorization decision memo. 0 runs the hook on every call.</td></tr>
   </tbody>
