@@ -1109,19 +1109,32 @@ impl ReadTxn {
         }
     }
 
+    /// Walk a database's raw table range without copying out its rows.
+    pub(crate) fn walk_db_raw(
+        &self,
+        table: SnapshotTable,
+        db: &[u8],
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let start = encode_db(db)?;
+        let end = prefix_end(&start);
+        with_table!(self, table, |handle| {
+            handle.walk(&start, end.as_deref(), false, &mut |key, value| {
+                visit(key, value)?;
+                Ok(true)
+            })
+        })
+    }
+
     /// Raw `(key, value)` pairs below one database prefix in one table,
     /// for snapshots. Keys are full table keys.
     pub fn scan_db_raw(&self, table: SnapshotTable, db: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let prefix = encode_db(db)?;
-        with_table!(self, table, |handle| scan_prefix(
-            &handle,
-            &prefix,
-            None,
-            None,
-            None,
-            false,
-            |key| Ok(key.to_vec())
-        ))
+        let mut rows = Vec::new();
+        self.walk_db_raw(table, db, |key, value| {
+            rows.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Raw `(name, value)` meta pairs whose name starts with `prefix`.
