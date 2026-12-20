@@ -1,7 +1,7 @@
 //! A single checksummed Zstandard stream containing a version tag, a
 //! length-prefixed Postcard header and framed engine payloads.
-//! Raft seeks and retries in the compressed file. Only a legacy sync
-//! response or an explicit downgrade translates payload bytes to JSON.
+//! Raft seeks and retries in the compressed file. Only an explicit
+//! downgrade translates payload bytes to JSON.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -13,8 +13,7 @@ use super::{
     FileHeader, FileWriter, NodeId, SYNC_SNAPSHOT_VERSION, SyncDbMeta, ViewsError, payload,
 };
 
-mod columns;
-mod frames;
+use flower_engine::snapshot::transport::{self, frames};
 
 const MAGIC: &[u8; 8] = b"FLRSNP03";
 const BINARY_V2: &[u8; 8] = b"FLRSNP02";
@@ -201,4 +200,64 @@ pub(crate) fn to_sync_json(reader: impl Read, mut out: impl Write) -> io::Result
     .map_err(as_io)?;
     writer.finish()?;
     Ok(())
+}
+
+/// Convert the outer Raft header to device metadata. Preserve the
+/// compressed Parquet frames. Legacy files are streamed into raw frames.
+pub(crate) fn device_image(
+    mut file: std::fs::File,
+    meta: &crate::logstore::RaftSnapshotMeta,
+) -> io::Result<Vec<u8>> {
+    use super::{Checksum, Checksummed};
+    use std::io::Seek;
+    let compact = is_binary(&mut BufReader::new(&file))?;
+    file.rewind()?;
+    let legacy = if compact {
+        None
+    } else {
+        let header = super::read_header(&mut file)?;
+        file.rewind()?;
+        Some(header)
+    };
+    let mut source = Checksummed::new(file);
+    let (header, framed, mut body): (_, Option<bool>, Box<dyn Read + '_>) =
+        if let Some(header) = legacy {
+            (header, None, Box::new(BufReader::new(&mut source)))
+        } else {
+            let (header, framed, body) = open(BufReader::new(&mut source))?;
+            (header, Some(framed), Box::new(body))
+        };
+    if header.applied != meta.last_log_id || header.membership != meta.last_membership {
+        return Err(invalid("snapshot metadata disagrees with log"));
+    }
+    let views: Vec<_> = header
+        .dbs
+        .iter()
+        .map(|view| SnapshotMeta {
+            db: view.db.clone(),
+            revision: view.revision,
+            applied_log: view.applied_log,
+            incarnation: view.incarnation,
+        })
+        .collect();
+    let index = header.applied.map_or(0, |id| id.index);
+    let bytes = transport::image(index, &views, |out| {
+        let mut raw = |meta: &SyncDbMeta, input: &mut dyn Read| {
+            let mut chunks = frames::Frames::new(&mut *out, &meta.db);
+            io::copy(input, &mut chunks)?;
+            chunks.finish()
+        };
+        match framed {
+            Some(true) => io::copy(&mut body, out).map(|_| ()),
+            Some(false) => visit(&mut body, false, &header, raw).map_err(as_io),
+            None => payload::for_each_payload(&mut body, &header, &mut raw).map_err(as_io),
+        }
+    })?;
+    drop(body);
+    if let Some(expected) = Checksum::named_in(&meta.snapshot_id)
+        && expected != source.checksum()
+    {
+        return Err(invalid("invalid device snapshot checksum"));
+    }
+    Ok(bytes)
 }

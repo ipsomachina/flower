@@ -14,13 +14,13 @@ use flower_cluster::logstore::LogStore;
 use flower_cluster::network::{InProcessFactory, PeerConfig, Registry, TcpFactory};
 use flower_cluster::node::{FireReport, Node, NodeError};
 use flower_cluster::statemachine::{RuntimeFactory, StateMachine};
-use flower_cluster::sync::{SyncSnapshotFile, serve_since};
+use flower_cluster::sync::serve_since;
 use flower_cluster::types::{ClusterWrite, ResponseOutcome};
 use flower_engine::engine::{CallOptions, Engine, MultiStep, MutationOptions};
 use flower_engine::placement::PlacementCommand;
 use flower_engine::retry::{IDEMPOTENCY_TTL_MS, UNSCOPED_PREFIX};
 use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
-use flower_engine::snapshot::{SnapshotMeta, apply_snapshot};
+use flower_engine::snapshot::{apply_snapshot_from, transport};
 use flower_engine::storage::GroupStore;
 use flower_engine::timer::TimerState;
 use flower_sdk::abi::HostOp;
@@ -960,20 +960,16 @@ async fn sync_serves_entries_then_snapshot() {
     assert!(batch.entries.is_empty());
     let snap = batch.snapshot.expect("snapshot fallback");
     assert_eq!(snap.last_index, last.index);
-    let file: SyncSnapshotFile = serde_json::from_slice(&snap.bytes).unwrap();
-    assert_eq!(file.dbs.len(), 2);
-
-    // Install the snapshot into a fresh engine: the device loop.
+    assert_eq!(batch.current, last.index);
+    let raw = zstd::decode_all(snap.bytes.as_slice()).unwrap();
+    assert!(raw.starts_with(b"FLDSNP02"));
+    assert!(raw.windows(4).any(|window| window == b"PAR1"));
     let fresh = GroupStore::create(dir.path().join("fresh.redb")).unwrap();
-    for db in &file.dbs {
-        let meta = SnapshotMeta {
-            db: db.meta.db.clone(),
-            revision: db.meta.revision,
-            applied_log: db.meta.applied_log,
-            incarnation: db.meta.incarnation,
-        };
-        apply_snapshot(&fresh, &meta, &db.payload).unwrap();
-    }
+    let views = transport::visit::<std::io::Error>(&snap.bytes, last.index, |meta, payload| {
+        apply_snapshot_from(&fresh, meta, payload).map_err(std::io::Error::other)
+    })
+    .unwrap();
+    assert_eq!(views.len(), 2);
     let mut engine = Engine::new(fresh);
     let read = engine.store().begin_read().unwrap();
     let rows = read

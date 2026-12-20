@@ -37,8 +37,10 @@ pub enum ClusterWrite {
     /// An accepted mutation patch for one database.
     Patch {
         /// Database identifier bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         db: Vec<u8>,
         /// Encoded patch bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         patch: Vec<u8>,
         /// Leader proposal time in ms since epoch. Agreed by all
         /// members as part of the entry, this is the PITR cutoff
@@ -50,6 +52,7 @@ pub enum ClusterWrite {
     /// participant, committed all-or-nothing at one log position.
     MultiPatch {
         /// Encoded multi-patch bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         patches: Vec<u8>,
         /// Leader proposal time in ms since epoch, as for patches.
         #[serde(default)]
@@ -58,12 +61,15 @@ pub enum ClusterWrite {
     /// A staged deployment awaiting activation on every member.
     Deploy {
         /// Database identifier bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         db: Vec<u8>,
         /// Module name.
         module: String,
         /// Wasm bundle bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         wasm: Vec<u8>,
         /// Canonical manifest JSON bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         manifest: Vec<u8>,
         /// Target code identity.
         identity: [u8; 32],
@@ -109,6 +115,7 @@ pub enum ClusterWrite {
     /// time through later batch items.
     Remove {
         /// Database identifier bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         db: Vec<u8>,
         /// Module name.
         module: String,
@@ -122,8 +129,10 @@ pub enum ClusterWrite {
     /// deterministically on every member (see [`crate::keys`]).
     Keys {
         /// Database identifier bytes.
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         db: Vec<u8>,
         /// Encoded [`flower_crypto::catalog::CatalogChange`].
+        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
         change: Vec<u8>,
         /// Leader proposal time in ms since epoch, as for patches.
         #[serde(default)]

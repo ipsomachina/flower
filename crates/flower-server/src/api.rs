@@ -1365,10 +1365,6 @@ struct SyncParams {
     limit: Option<u64>,
 }
 
-type SyncEntryDto = flower_protocol::SyncEntry<serde_json::Value>;
-type SyncSnapshotDto = flower_protocol::SyncSnapshot;
-type SyncDto = flower_protocol::SyncBatch<serde_json::Value>;
-
 /// A watch: a query's call fields, plus whether the client applies
 /// `patch` events.
 type WatchRequest = flower_protocol::request::WatchRequest;
@@ -1486,31 +1482,41 @@ fn hub_event(
 async fn get_sync(
     State(state): State<AppState>,
     Query(params): Query<SyncParams>,
-) -> Result<Json<SyncDto>, ApiError> {
-    use base64::Engine;
-    let batch = state
-        .node
-        .sync_since(params.since, params.limit.unwrap_or(512))
-        .map_err(ApiError::node)?;
-    let mut entries = Vec::with_capacity(batch.entries.len());
-    for entry in &batch.entries {
-        entries.push(SyncEntryDto {
-            index: entry.index,
-            write: serde_json::to_value(&entry.write).map_err(render_failure)?,
-        });
-    }
-    let snapshot = batch.snapshot.map(|snapshot| SyncSnapshotDto {
-        last_index: snapshot.last_index,
-        bytes_b64: base64::prelude::BASE64_STANDARD.encode(&snapshot.bytes),
-    });
-    Ok(Json(SyncDto {
-        version: flower_protocol::VERSION,
-        since: batch.since,
-        entries,
-        current: batch.current,
-        snapshot,
-        incarnation: batch.incarnation,
-    }))
+) -> Result<Response, ApiError> {
+    use flower_engine::snapshot::transport;
+    let (prefix, image) = tokio::task::spawn_blocking(move || {
+        let batch = state
+            .node
+            .sync_since(params.since, params.limit.unwrap_or(512))
+            .map_err(ApiError::node)?;
+        let dto = flower_protocol::SyncBatch {
+            version: flower_protocol::VERSION,
+            since: batch.since,
+            entries: batch
+                .entries
+                .into_iter()
+                .map(|entry| flower_protocol::SyncEntry {
+                    index: entry.index,
+                    write: entry.write,
+                })
+                .collect(),
+            current: batch.current,
+            snapshot: batch.snapshot.map(|s| flower_protocol::SyncSnapshot {
+                last_index: s.last_index,
+                bytes: s.bytes,
+            }),
+            incarnation: batch.incarnation,
+        };
+        let prefix = transport::batch_prefix(&dto).map_err(render_failure)?;
+        Ok::<_, ApiError>((prefix, dto.snapshot.map(|s| s.bytes)))
+    })
+    .await
+    .map_err(render_failure)??;
+    let parts = std::iter::once(prefix)
+        .chain(image)
+        .map(Ok::<_, std::convert::Infallible>);
+    let body = axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    Ok(([(axum::http::header::CONTENT_TYPE, transport::MIME)], body).into_response())
 }
 
 /// Raft status on the wire.
@@ -1689,6 +1695,7 @@ fn log_purge_json(logs: &LogStore) -> serde_json::Value {
         "deleted": stats.deleted,
         "most_per_transaction": stats.most,
         "first_retained": logs.first_index_from(0).ok().flatten(),
+        "oldest_proposed_ms": logs.oldest_proposed_ms().ok().flatten(),
         "hold": {
             "enabled": hold.enabled,
             "released": hold.released,

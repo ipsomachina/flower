@@ -734,9 +734,9 @@ async fn every_process_routes_a_partition_to_its_group() {
             .iter()
             .any(|entry| entry["write"]["Deploy"]["db"] == serde_json::json!(b"acme".to_vec()))
     };
-    let east = get_json(&http, format!("{one}/v1/sync?since=0&limit=100&group=east")).await;
+    let east = get_sync(&http, format!("{one}/v1/sync?since=0&limit=100&group=east")).await;
     assert!(deployed(&east), "{east}");
-    let root = get_json(&http, format!("{one}/v1/sync?since=0&limit=100")).await;
+    let root = get_sync(&http, format!("{one}/v1/sync?since=0&limit=100")).await;
     assert!(!deployed(&root), "{root}");
     cluster.stop().await;
 }
@@ -857,10 +857,10 @@ async fn a_partition_removes_and_purges_its_modules_in_its_own_group() {
                     })
         })
     };
-    let east_log = get_json(&http, format!("{one}/v1/sync?since=0&limit=200&group=east")).await;
+    let east_log = get_sync(&http, format!("{one}/v1/sync?since=0&limit=200&group=east")).await;
     assert!(carries(&east_log, "Remove"), "{east_log}");
     assert!(carries(&east_log, "Purge"), "{east_log}");
-    let root_log = get_json(&http, format!("{one}/v1/sync?since=0&limit=200")).await;
+    let root_log = get_sync(&http, format!("{one}/v1/sync?since=0&limit=200")).await;
     assert!(!carries(&root_log, "Remove") && !carries(&root_log, "Purge"));
     // The root's database keeps its module.
     let (headers, counted) = post_ok(
@@ -892,4 +892,20 @@ async fn a_partition_removes_and_purges_its_modules_in_its_own_group() {
     .await;
     assert_eq!(read["value"].as_f64(), Some(0.0));
     cluster.stop().await;
+}
+
+async fn get_sync(http: &reqwest::Client, url: String) -> serde_json::Value {
+    let response = http
+        .get(url)
+        .bearer_auth("secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let batch = flower_engine::snapshot::transport::decode_batch::<
+        flower_cluster::types::ClusterWrite,
+    >(response.bytes().await.unwrap().to_vec())
+    .unwrap();
+    serde_json::to_value(batch).unwrap()
 }

@@ -324,14 +324,10 @@
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 18446744073709551615
-                },
-                "bytes_b64": {
-                  "type": "string"
                 }
               },
               "required": [
-                "last_index",
-                "bytes_b64"
+                "last_index"
               ]
             },
             {

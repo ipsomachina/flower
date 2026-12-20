@@ -1400,7 +1400,7 @@ async fn pull_batch(base: &str, since: u64) -> flower_client::sync::WireBatch {
         .await
         .unwrap();
     assert_eq!(response.status, 200);
-    serde_json::from_slice(&response.body).unwrap()
+    flower_engine::snapshot::transport::decode_batch(response.body).unwrap()
 }
 
 async fn seed_rows(client: &FlowerClient, rows: &[(&str, &str)]) {
@@ -1506,7 +1506,6 @@ async fn sync_refuses_out_of_order_batch() {
 
 #[tokio::test]
 async fn sync_resumes_interrupted_snapshot_install() {
-    use base64::Engine as _;
     use std::sync::atomic::AtomicBool;
     let (dir, served) = serve_node(true).await;
     let client = admin_client(&served.base);
@@ -1519,33 +1518,22 @@ async fn sync_resumes_interrupted_snapshot_install() {
         .await
         .unwrap()
         .current;
-    let file = {
+    let encoded = {
         let source = source.lock().await;
         let (meta, payload) =
             flower_engine::snapshot::encode_snapshot(source.store(), b"db").unwrap();
-        serde_json::json!({
-            "version": 1,
-            "dbs": [{
-                "meta": {
-                    "db": meta.db,
-                    "revision": meta.revision,
-                    "applied_log": meta.applied_log,
-                    "incarnation": meta.incarnation
-                },
-                "payload": payload
-            }]
-        })
+        device_image(reached, &meta, &payload)
     };
-    let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
-    let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
+    let mut batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
         "version": 1,
         "since": 0,
         "incarnation": 0,
         "entries": [],
         "current": reached,
-        "snapshot": {"last_index": reached, "bytes_b64": encoded}
+        "snapshot": {"last_index": reached}
     }))
     .unwrap();
+    batch.snapshot.as_mut().unwrap().bytes = encoded;
 
     // The install fails after the view landed: runtimes cannot load.
     let unavailable = Arc::new(AtomicBool::new(true));
@@ -2182,7 +2170,6 @@ async fn sync_drops_derived_values_that_resolved_a_key() {
 
 #[tokio::test]
 async fn sync_adopts_the_server_incarnation_with_its_first_write() {
-    use base64::Engine as _;
     let (dir, served) = serve_node(true).await;
     let client = admin_client(&served.base);
     seed_rows(&client, &[("a", "first")]).await;
@@ -2209,35 +2196,24 @@ async fn sync_adopts_the_server_incarnation_with_its_first_write() {
     batch.since = reached;
     replica.apply_batch(&batch).await.unwrap();
     assert_eq!(replica.incarnation().await.unwrap(), 0);
-    let file = {
+    let encoded = {
         let fresh = fresh.lock().await;
         let (meta, payload) =
             flower_engine::snapshot::encode_snapshot(fresh.store(), b"db").unwrap();
-        serde_json::json!({
-            "version": 1,
-            "dbs": [{
-                "meta": {
-                    "db": meta.db,
-                    "revision": meta.revision,
-                    "applied_log": meta.applied_log,
-                    "incarnation": meta.incarnation
-                },
-                "payload": payload
-            }]
-        })
+        device_image(reached, &meta, &payload)
     };
-    let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
-    let snapshot: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
+    let mut snapshot: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
         "version": 1,
         "since": 0,
         "incarnation": 0,
         "entries": [],
         "current": reached,
-        "snapshot": {"last_index": reached, "bytes_b64": encoded},
+        "snapshot": {"last_index": reached},
         "incarnation": 9,
         "since": reached
     }))
     .unwrap();
+    snapshot.snapshot.as_mut().unwrap().bytes = encoded;
     replica.apply_batch(&snapshot).await.unwrap();
     assert_eq!(replica.incarnation().await.unwrap(), 9);
 }
@@ -2727,36 +2703,24 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
         device_query(&early, "bulk", "f1").await.unwrap(),
         obj(vec![("title", s("t1"))])
     );
-    use base64::Engine as _;
     let reached = replica.position().await.unwrap();
-    let file = {
+    let encoded = {
         let device = device.lock().await;
         let (meta, payload) =
             flower_engine::snapshot::encode_snapshot(device.store(), b"db").unwrap();
-        serde_json::json!({
-            "version": 1,
-            "dbs": [{
-                "meta": {
-                    "db": meta.db,
-                    "revision": meta.revision,
-                    "applied_log": meta.applied_log,
-                    "incarnation": meta.incarnation
-                },
-                "payload": payload
-            }]
-        })
+        device_image(reached, &meta, &payload)
     };
-    let encoded = base64::prelude::BASE64_STANDARD.encode(serde_json::to_vec(&file).unwrap());
-    let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
+    let mut batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
         "version": 1,
         "since": 0,
                 "entries": [],
         "current": reached,
-        "snapshot": {"last_index": reached, "bytes_b64": encoded},
+        "snapshot": {"last_index": reached},
         "incarnation": late.incarnation().await.unwrap(),
         "since": late.position().await.unwrap(),
     }))
     .unwrap();
+    batch.snapshot.as_mut().unwrap().bytes = encoded;
     assert!(late.apply_batch(&batch).await.unwrap().snapshot);
     assert!(device_query(&early, "bulk", "f1").await.is_err());
     assert_eq!(
@@ -2764,4 +2728,75 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
         obj(vec![("title", s("kept"))])
     );
     assert!(module_keys(&early, "bulk").await.is_empty());
+}
+
+fn device_image(
+    index: u64,
+    meta: &flower_engine::snapshot::SnapshotMeta,
+    payload: &[u8],
+) -> Vec<u8> {
+    use flower_engine::snapshot::transport::{frames::Frames, image};
+    use std::io::Write;
+    image(index, std::slice::from_ref(meta), |out| {
+        let mut frames = Frames::new(out, &meta.db);
+        frames.write_all(payload)?;
+        frames.finish()
+    })
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_installs_the_binary_http_snapshot_then_resumes_from_entries() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    served.node.establish_incarnation().await.unwrap();
+    seed_rows(&client, &[("a", "first"), ("b", "second")]).await;
+    let upto = served.node.status().last_applied.unwrap();
+    let raft = served.node.raft();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        raft.trigger().snapshot().await.unwrap();
+        while raft.metrics().borrow().snapshot.map(|id| id.index) < Some(upto) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        raft.trigger().purge_log(upto).await.unwrap();
+        while raft.metrics().borrow().purged.map(|id| id.index) < Some(upto) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let engine = device_engine(dir.path(), "snapshot.redb");
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    let mut broken = pull_batch(&served.base, 0).await;
+    let image = broken.snapshot.as_mut().unwrap();
+    assert_eq!(image.last_index, upto);
+    assert!(image.bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+    image.bytes.pop();
+    assert!(sync.apply_batch(&broken).await.is_err());
+    assert_eq!(sync.position().await.unwrap(), 0);
+    let installed = sync.sync_once(64).await.unwrap();
+    assert!(installed.snapshot);
+    assert_eq!(installed.current, upto);
+    assert_eq!(
+        device_get(&engine, "a").await,
+        obj(vec![("title", s("first"))])
+    );
+    client
+        .mutate_value(
+            "db",
+            "app",
+            "put",
+            &serde_json::json!({"key":k("c"),"title":"later"}),
+            &MutationOptions::default(),
+        )
+        .await
+        .unwrap();
+    let delta = sync.sync_once(64).await.unwrap();
+    assert!(!delta.snapshot);
+    assert!(delta.current > upto);
+    assert_eq!(
+        device_get(&engine, "c").await,
+        obj(vec![("title", s("later"))])
+    );
 }

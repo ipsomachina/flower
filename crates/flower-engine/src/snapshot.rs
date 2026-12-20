@@ -27,6 +27,9 @@
 //! [`Snapshot`] streams borrowed rows directly from a pinned read.
 //! Callers that need an owned payload can use [`encode_snapshot_in`].
 
+#[cfg(feature = "snapshot-transport")]
+pub mod transport;
+
 use std::io::{self, Read, Write};
 
 use crate::error::{Error, Result};
@@ -42,7 +45,7 @@ pub const SNAPSHOT_CHUNK_LEN: usize = 64 * 1024;
 
 /// A snapshot's fencing metadata, duplicated from its payload `meta`
 /// rows so receivers fence before decoding the body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnapshotMeta {
     /// Database identifier bytes.
     pub db: Vec<u8>,

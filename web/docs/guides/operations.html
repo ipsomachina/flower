@@ -137,9 +137,13 @@ cargo flower membership \
   <li><strong>Storage change.</strong> A different state machine, snapshot or value version prevents reopening the old files (<code>incompatible_store</code>). Follow the release migration instructions and <a href="backups.html#restore">restore</a> a compatible backup into fresh directories. Preserve the old directories until verification finishes.</li>
 </ul>
 
-<p>New Raft images use Zstandard and bounded delta-encoded Parquet batches for collections. A replacement needs room beside the current image until it is durable. Existing JSON images stay readable. To keep the option of an immediate downgrade, start every new member with <code>FLOWER_STORAGE_FORMAT=legacy</code>. After verifying the cluster, roll members one at a time with the default <code>compact</code>. Each member rewrites existing records with local field IDs in resumable batches before serving, without changing application revisions.</p>
+<p>New Raft images use Zstandard and bounded delta-encoded Parquet batches for collections. A replacement needs room beside the current image until it is durable. Existing JSON images stay readable. To keep the option of an immediate downgrade, start every new member with <code>FLOWER_STORAGE_FORMAT=legacy</code>. After verifying the cluster, roll members one at a time with the default <code>compact</code>. Before serving, each member rewrites existing records with local field IDs and retained Raft entries with CBOR and Zstandard. Both rewrites resume after interruption and preserve revisions and log positions.</p>
 
-<p>Older releases cannot read compact images. For a later downgrade, allow space for an expanded JSON copy, restart the new release with <code>FLOWER_STORAGE_FORMAT=legacy</code> on every member, wait for the reverse migration to finish and verify all current images have returned to plain <code>&lt;n&gt;.snapshot</code> names. Then perform the coordinated wire change. Never delete the current snapshot to make space.</p>
+<p>Upgrade device clients with the servers. The <code>/v1/sync</code> endpoint now serves binary batches and snapshots. While members are on mixed releases, a client can receive an incompatible response. A device can still finish installing a snapshot from its old local journal.</p>
+
+<p>The default retention is 10,000 entries behind the latest snapshot, plus newer writes and any backup hold. Compare <code>log_purge.oldest_proposed_ms</code> in <code>/v1/metrics</code> with the current time to measure the retained history. A log file can keep reusable pages after a purge or rewrite.</p>
+
+<p>Older releases cannot read compact images, records or logs. For a later downgrade, allow space for an expanded JSON copy, restart the new release with <code>FLOWER_STORAGE_FORMAT=legacy</code> on every member, wait for the reverse migration to finish and verify all current images have returned to plain <code>&lt;n&gt;.snapshot</code> names. Then perform the coordinated wire change. Never delete the current snapshot to make space.</p>
 
 <p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves.</p>
 

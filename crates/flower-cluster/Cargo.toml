@@ -10,7 +10,7 @@ description = "Flower replication layer: Raft ordering, sync serving and intent 
 
 [dependencies]
 flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
-flower-engine = { version = "0.0.20261105", path = "../flower-engine" }
+flower-engine = { version = "0.0.20261105", path = "../flower-engine", features = ["snapshot-transport"] }
 flower-crypto = { version = "0.0.20261105", path = "../flower-crypto" }
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1", default-features = false, features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
@@ -22,11 +22,10 @@ redb = { package = "flower-redb", version = "=4.4.0-flower.1" }
 # `fs`: snapshot images are files that OpenRaft streams segment by segment.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = "1"
 zstd = "0.14"
+ciborium = "0.2"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
-parquet = { version = "60.2", default-features = false, features = ["zstd"] }
-bytes = "1"
 # Leader-chosen queue claim tokens.
 rand = "0.10"
 # Peer TLS: rustls with the AWS-LC provider (needs clang to build on Windows

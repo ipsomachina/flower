@@ -573,7 +573,7 @@ async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
         Ok(MemberResponse::Forward(response)) => {
             // The owner's refusal code, for the dispatcher's retry.
             let code = (response.status == StatusCode::SERVICE_UNAVAILABLE.as_u16())
-                .then(|| serde_json::from_str::<serde_json::Value>(&response.body).ok())
+                .then(|| serde_json::from_slice::<serde_json::Value>(&response.body).ok())
                 .flatten()
                 .and_then(|body| body.get("code")?.as_str().map(str::to_string));
             let mut relayed = crate::forward::relay(response);

@@ -16,10 +16,12 @@
     <tr><td><span class="method">POST</span><a href="#queues"><code>/v1/queue/…</code></a></td><td>worker</td><td>Claim, renew and report queue jobs.</td></tr>
     <tr><td><span class="method">GET</span><a href="#timers"><code>/v1/timer/…</code></a></td><td>admin</td><td>Inspect and maintain timers.</td></tr>
     <tr><td><span class="method">POST</span><a href="#admin"><code>/v1/deploy</code></a>, <code>/v1/admin/…</code>, <code>/v1/metrics</code></td><td>admin</td><td>Operator endpoints.</td></tr>
-    <tr><td><span class="method">GET</span><code>/v1/sync</code></td><td>sync</td><td>Log sync for device replicas (internal format).</td></tr>
+    <tr><td><span class="method">GET</span><code>/v1/sync</code></td><td>sync</td><td>Binary sync for device replicas (<code>application/vnd.flower.sync.v2</code>).</td></tr>
     <tr><td><span class="method">GET</span><code>/admin</code></td><td>none²</td><td>The admin dashboard.</td></tr>
   </tbody>
 </table>
+
+<p>Upgrade device clients and servers together. Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a CBOR batch. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
 
 <p>¹ The module's authorization component decides; see <a href="#credentials">credentials</a>. ² The page itself is static; it asks for the admin token to call the API.</p>
 

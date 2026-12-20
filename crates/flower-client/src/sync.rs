@@ -59,7 +59,7 @@ use flower_engine::patch::Patch;
 use flower_engine::placement::PlacementEffect;
 use flower_engine::retry::{Outcome, Receipt};
 use flower_engine::runtime::Runtime;
-use flower_engine::snapshot::{SnapshotMeta, apply_snapshot};
+use flower_engine::snapshot::{SnapshotMeta, apply_snapshot, apply_snapshot_from, transport};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
 use flower_engine::storage::{WriteTxn, meta};
 use flower_sdk::{Value, fail};
@@ -189,36 +189,17 @@ pub enum WireWrite {
 pub type WireSnapshot = flower_protocol::SyncSnapshot;
 pub type WireBatch = flower_protocol::SyncBatch<WireWrite>;
 
-/// One database inside a snapshot file.
-#[derive(serde::Deserialize, Clone, Debug)]
-struct WireDb {
-    /// Fencing metadata for the payload.
-    meta: WireDbMeta,
-    /// Encoded engine snapshot payload.
+// A crash can leave a pre-upgrade JSON journal on the device. Only
+// locally persisted installs may use this format.
+#[derive(serde::Deserialize)]
+struct LegacyDb {
+    meta: SnapshotMeta,
     payload: Vec<u8>,
 }
-
-/// Fencing metadata for one database snapshot.
-#[derive(serde::Deserialize, Clone, Debug)]
-struct WireDbMeta {
-    /// Database identifier bytes.
-    db: Vec<u8>,
-    /// Committed revision the view was taken at.
-    revision: u64,
-    /// Applied log position the view was taken at.
-    applied_log: u64,
-    /// History incarnation the view belongs to.
-    incarnation: u64,
-}
-
-/// A snapshot file: every database at one position. Membership and
-/// Raft framing decode-and-ignore: devices track data only.
-#[derive(serde::Deserialize, Clone, Debug)]
-struct WireSnapshotFile {
-    /// Wire version, must match [`SNAPSHOT_VERSION`].
+#[derive(serde::Deserialize)]
+struct LegacyJournal {
     version: u32,
-    /// One view per database.
-    dbs: Vec<WireDb>,
+    dbs: Vec<LegacyDb>,
 }
 
 /// One sync run's progress.
@@ -310,7 +291,7 @@ impl SyncClient {
             self.timeout,
         )
         .await?;
-        let batch: WireBatch = serde_json::from_slice(&body)
+        let batch: WireBatch = transport::decode_batch(body)
             .map_err(|error| FlowerError::Decode(format!("sync batch: {error}")))?;
         self.apply_batch(&batch).await
     }
@@ -688,21 +669,22 @@ impl SyncClient {
         snapshot: &WireSnapshot,
         adopt: u64,
     ) -> Result<(), FlowerError> {
-        use base64::Engine;
-        let bytes = base64::prelude::BASE64_STANDARD
-            .decode(snapshot.bytes_b64.as_bytes())
-            .map_err(|error| FlowerError::Decode(format!("snapshot base64: {error}")))?;
-        let file = decode_snapshot_file(&bytes)?;
+        let bytes = snapshot.bytes.as_slice();
+        transport::visit(bytes, snapshot.last_index, |_, payload| {
+            std::io::copy(payload, &mut std::io::sink()).map(|_| ())
+        })
+        .map_err(sync_decode)?;
         let mut journal = Vec::with_capacity(16 + bytes.len());
         journal.extend_from_slice(&snapshot.last_index.to_be_bytes());
         journal.extend_from_slice(&adopt.to_be_bytes());
-        journal.extend_from_slice(&bytes);
+        journal.extend_from_slice(bytes);
         let write = engine.store().begin_write().map_err(engine_err)?;
         write
             .set_meta(SYNC_DB, SYNC_INSTALL, &journal)
             .map_err(engine_err)?;
         write.commit().map_err(engine_err)?;
-        self.finish_install(engine, snapshot.last_index, adopt, &file)
+        drop(journal);
+        self.finish_install(engine, snapshot.last_index, adopt, bytes)
     }
 
     /// Finish an install a crash or error interrupted, if any.
@@ -716,12 +698,11 @@ impl SyncClient {
         let truncated = || FlowerError::Decode("truncated snapshot journal".to_string());
         let (index, rest) = journal.split_first_chunk::<8>().ok_or_else(truncated)?;
         let (adopt, bytes) = rest.split_first_chunk::<8>().ok_or_else(truncated)?;
-        let file = decode_snapshot_file(bytes)?;
         self.finish_install(
             engine,
             u64::from_be_bytes(*index),
             u64::from_be_bytes(*adopt),
-            &file,
+            bytes,
         )
     }
 
@@ -736,28 +717,38 @@ impl SyncClient {
         engine: &mut Engine,
         last_index: u64,
         adopt: u64,
-        file: &WireSnapshotFile,
+        bytes: &[u8],
     ) -> Result<(), FlowerError> {
-        for db in &file.dbs {
-            let meta = SnapshotMeta {
-                db: db.meta.db.clone(),
-                revision: db.meta.revision,
-                applied_log: db.meta.applied_log,
-                incarnation: db.meta.incarnation,
-            };
-            apply_snapshot(engine.store(), &meta, &db.payload).map_err(engine_err)?;
-            // Modules the old rows deployed (one removed since, say)
-            // must not outlive them, as on members.
-            engine.forget_modules(&db.meta.db);
-            self.reload_db(engine, &db.meta.db)?;
+        let views = if bytes.first() == Some(&b'{') {
+            let journal: LegacyJournal = serde_json::from_slice(bytes)
+                .map_err(|error| FlowerError::Decode(format!("snapshot journal: {error}")))?;
+            if journal.version != SNAPSHOT_VERSION {
+                return Err(FlowerError::Decode("unsupported snapshot journal".into()));
+            }
+            let mut views = Vec::new();
+            for db in journal.dbs {
+                apply_snapshot(engine.store(), &db.meta, &db.payload).map_err(engine_err)?;
+                views.push(db.meta);
+            }
+            views
+        } else {
+            transport::visit(bytes, last_index, |meta, payload| {
+                apply_snapshot_from(engine.store(), meta, payload)
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            })
+            .map_err(sync_decode)?
+        };
+        for view in &views {
+            engine.forget_modules(&view.db);
+            self.reload_db(engine, &view.db)?;
         }
         let write = engine.store().begin_write().map_err(engine_err)?;
         if adopt != 0 {
             flower_engine::replication::establish(&write, adopt).map_err(engine_err)?;
         }
-        for db in &file.dbs {
-            if db.meta.db != CLUSTER_DB {
-                flower_engine::replication::register(&write, &db.meta.db).map_err(engine_err)?;
+        for view in &views {
+            if view.db != CLUSTER_DB {
+                flower_engine::replication::register(&write, &view.db).map_err(engine_err)?;
             }
         }
         let followed = write
@@ -890,17 +881,8 @@ fn check_batch(batch: &WireBatch, position: u64) -> Result<(), FlowerError> {
     batch.validate(position).map_err(FlowerError::Decode)
 }
 
-/// Decode and version-check a snapshot file.
-fn decode_snapshot_file(bytes: &[u8]) -> Result<WireSnapshotFile, FlowerError> {
-    let file: WireSnapshotFile = serde_json::from_slice(bytes)
-        .map_err(|error| FlowerError::Decode(format!("snapshot file: {error}")))?;
-    if file.version != SNAPSHOT_VERSION {
-        return Err(FlowerError::Decode(format!(
-            "snapshot version {} is not {SNAPSHOT_VERSION}",
-            file.version
-        )));
-    }
-    Ok(file)
+fn sync_decode(error: std::io::Error) -> FlowerError {
+    FlowerError::Decode(format!("snapshot file: {error}"))
 }
 
 /// Record the revision at which a patch's receipts arrived.

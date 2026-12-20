@@ -33,7 +33,7 @@ tempfile = { version = "3", optional = true }
 
 [features]
 default = []
-replica = ["dep:flower-engine"]
+replica = ["dep:flower-engine", "flower-engine/snapshot-transport"]
 conformance = ["dep:axum", "dep:rcgen", "dep:tempfile", "tokio/net", "tokio/rt-multi-thread"]
 
 [[test]]

@@ -1265,17 +1265,17 @@ async fn sync_status_and_metrics() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let batch: serde_json::Value = response.json().await.unwrap();
-    assert!(batch["entries"].as_array().unwrap().len() >= 2);
-    let current = batch["current"].as_u64().unwrap();
+    let batch = sync_response(response).await;
+    assert!(batch.entries.len() >= 2);
+    let current = batch.current;
     assert!(current >= 1);
     let response = http
         .get(format!("{}/v1/sync?since={current}", served.base))
         .send()
         .await
         .unwrap();
-    let batch: serde_json::Value = response.json().await.unwrap();
-    assert!(batch["entries"].as_array().unwrap().is_empty());
+    let batch = sync_response(response).await;
+    assert!(batch.entries.is_empty());
 
     let response = http
         .get(format!("{}/v1/status", served.base))
@@ -1374,16 +1374,13 @@ async fn credentials_gate_operator_worker_and_sync_surfaces() {
     assert_eq!(status_with(metrics(), Some("secret")).await, 200);
 
     // The sync batch echoes the position it continues from.
-    let batch: serde_json::Value = http
+    let response = http
         .get(format!("{base}/v1/sync?since=0&limit=1000000"))
         .header("authorization", "Bearer device")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(batch["since"], 0);
+    assert_eq!(sync_response(response).await.since, 0);
 
     // Deploy bodies are capped, not unlimited.
     let oversized = http
@@ -1786,4 +1783,14 @@ async fn an_api_backup_finishes_after_its_client_gives_up() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+async fn sync_response(
+    response: reqwest::Response,
+) -> flower_protocol::SyncBatch<flower_cluster::types::ClusterWrite> {
+    use flower_engine::snapshot::transport;
+    assert_eq!(response.headers()["content-type"], transport::MIME);
+    let bytes = response.bytes().await.unwrap().to_vec();
+    assert!(bytes.starts_with(b"FLSYNC02"));
+    transport::decode_batch(bytes).unwrap()
 }

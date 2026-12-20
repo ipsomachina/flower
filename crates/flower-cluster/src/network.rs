@@ -1449,6 +1449,40 @@ fn encode(request: &TcpRequest, cap: u64) -> Result<Vec<u8>, Failure> {
     }
 }
 
+// A forwarded sync response is opaque binary. Keep its header small
+// and carry the HTTP body verbatim, as for snapshot request segments.
+const BINARY_FORWARD: u8 = 0;
+
+fn encode_response(response: &TcpResponse) -> Result<Vec<u8>, String> {
+    if let TcpResponse::Member(Ok(MemberResponse::Forward(reply))) = response
+        && reply.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value == flower_engine::snapshot::transport::MIME
+        })
+    {
+        let mut bytes = vec![BINARY_FORWARD];
+        postcard::to_io(&(reply.status, &reply.headers), &mut bytes).map_err(|e| e.to_string())?;
+        bytes.extend_from_slice(&reply.body);
+        return Ok(bytes);
+    }
+    serde_json::to_vec(response).map_err(|error| error.to_string())
+}
+
+fn decode_response(bytes: &[u8]) -> Result<TcpResponse, String> {
+    if let Some((&BINARY_FORWARD, body)) = bytes.split_first() {
+        let ((status, headers), bytes) =
+            postcard::take_from_bytes(body).map_err(|error| error.to_string())?;
+        return Ok(TcpResponse::Member(Ok(MemberResponse::Forward(
+            ForwardedResponse {
+                status,
+                headers,
+                body: bytes.to_vec(),
+            },
+        ))));
+    }
+    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+}
+
 /// Write one request frame and read its response frame.
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -1465,7 +1499,7 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     let bytes = read_body(stream, len, max)
         .await
         .map_err(|error| SendError::Broken(error.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|error| SendError::Broken(error.to_string()))
+    decode_response(&bytes).map_err(SendError::Broken)
 }
 
 /// Factory for TCP connections to member addresses.
@@ -2205,7 +2239,8 @@ fn forward_overloaded() -> ForwardedResponse {
             "message": FORWARDS_EXHAUSTED,
             "retry_after_ms": retry.as_millis() as u64,
         })
-        .to_string(),
+        .to_string()
+        .into_bytes(),
     }
 }
 
@@ -2574,7 +2609,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 } else {
                     route(service, request).await
                 };
-                let Ok(bytes) = serde_json::to_vec(&response) else {
+                let Ok(bytes) = encode_response(&response) else {
                     return;
                 };
                 let written =
@@ -2599,7 +2634,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 TcpResponse::Busy
             }
         };
-        let Ok(bytes) = serde_json::to_vec(&response) else {
+        let Ok(bytes) = encode_response(&response) else {
             return;
         };
         match tokio::time::timeout(config.io_timeout, write_frame(socket, &bytes)).await {
@@ -2760,7 +2795,7 @@ mod tests {
         TcpResponse::Member(Ok(MemberResponse::Forward(ForwardedResponse {
             status: 200,
             headers: Vec::new(),
-            body: "{}".to_string(),
+            body: b"{}".to_vec(),
         })))
     }
 

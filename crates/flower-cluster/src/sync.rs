@@ -55,9 +55,8 @@ pub struct SyncDbSnapshot {
 }
 
 /// A sync snapshot file: every replicated database plus the group
-/// position and membership the views were taken at. This is the
-/// client-visible wire contract. Serving a compact Raft image converts
-/// it to this format for catching-up replicas.
+/// position and membership the views were taken at. This representation
+/// is retained only for old files and explicit downgrades.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SyncSnapshotFile {
     /// Wire version, always [`SYNC_SNAPSHOT_VERSION`].
@@ -85,7 +84,7 @@ pub struct SyncSnapshot {
     /// Last log index the snapshot covers: the replica continues
     /// after this position once installed.
     pub last_index: u64,
-    /// Encoded [`SyncSnapshotFile`] bytes.
+    /// Compressed device snapshot bytes.
     pub bytes: Vec<u8>,
 }
 
@@ -149,7 +148,7 @@ pub fn serve_since(
         return Ok(SyncBatch {
             since,
             entries: Vec::new(),
-            current: since,
+            current: last_index,
             snapshot: Some(SyncSnapshot {
                 last_index,
                 bytes: stored.bytes,
