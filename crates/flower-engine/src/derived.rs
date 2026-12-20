@@ -24,9 +24,8 @@
 //! drop committed outcomes instead and keep pins as invalidated outcomes that
 //! re-evaluate on their next read. A module's own outcomes go stale when it
 //! activates through its code era instead (see [`crate::staging::code_era`]).
-//! Range matching scans the whole edge table once per batch and tests bounds
-//! in memory: invalidation cost scales with dependent count, and a future
-//! per-index edge prefix can narrow the scan without changing the contract.
+//! Range matching seeks the edge prefix of each changed collection and
+//! index, preserving stored edge order and testing bounds as rows arrive.
 //!
 //! Aggregates (derived definitions with an `aggregate` member) are not
 //! rebuilt when invalidation reaches a cached value of theirs: the value
@@ -37,7 +36,7 @@
 //! the value's edges. A reducer that cannot maintain the value leaves it
 //! dropped, to build from its rows.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use flower_sdk::error::codes;
@@ -49,14 +48,15 @@ use crate::host::{FUEL_CALL, Host, OpError, OpResult};
 use crate::json::{parse_value, render};
 use crate::runtime::{CallKind, HostCall, Runtime};
 use crate::session::{CallerKind, StagedOp, Timing};
+use crate::storage::WriteTxn;
 use crate::storage::codec::{
     DerivedOutcome, OutcomeBody, OutcomeTime, decode_outcome, encode_outcome,
 };
 use crate::storage::keys::{
-    DepKey, collection_range_matches, decode_dep_key, decode_derived_key, encode_derived_dep,
-    encode_derived_key, encode_record_dep, encode_record_key, index_range_matches,
+    DEP_COLLECTION_RANGE, DEP_RANGE, DepKey, collection_range_matches, decode_dep_key,
+    decode_derived_key, encode_derived_dep, encode_derived_key, encode_record_dep,
+    encode_record_key, index_range_matches,
 };
-use crate::storage::{DepEdge, WriteTxn};
 
 /// Deepest derived evaluation nesting.
 pub const MAX_DERIVED_DEPTH: usize = 16;
@@ -598,7 +598,7 @@ impl Host<'_> {
     }
 
     /// Dependents whose range bounds match the changed keys or entries,
-    /// resolved over one edge-table scan plus the staged edges.
+    /// resolved over the affected range prefixes plus the staged edges.
     fn range_dependents(
         &self,
         records: &[RecordChange],
@@ -607,11 +607,21 @@ impl Host<'_> {
         if records.is_empty() && indexes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut edges = self.read.scan_dep_edges(&self.session.db)?;
+        let db = &self.session.db;
+        let changes = RangeChanges::new(db, records, indexes)?;
+        let mut matched = self
+            .read
+            .matching_dependents(db, &changes.prefixes, |dep| changes.matches(dep))?;
         for (dep, key) in self.session.staged.staged_edges() {
-            edges.push((dep, decode_derived_key(&self.session.db, &key)?));
+            let (decoded, consumed) = decode_dep_key(&dep)?;
+            if consumed != dep.len() {
+                return Err(Error::corrupt("trailing dependency bytes").into());
+            }
+            if changes.matches(&decoded) {
+                matched.push(decode_derived_key(db, &key)?);
+            }
         }
-        Ok(range_matches(&self.session.db, &edges, records, indexes)?)
+        Ok(matched)
     }
 
     /// Split a derived definition ID back into module and definition names.
@@ -917,38 +927,54 @@ impl HostCall for NoContext {
     }
 }
 
-/// Dependents among `edges` whose range bounds match the changed record
-/// keys or index entries.
-fn range_matches(
-    db: &[u8],
-    edges: &[DepEdge],
-    records: &[RecordChange],
-    indexes: &[IndexChange],
-) -> crate::error::Result<Vec<(u32, Vec<u8>)>> {
-    let mut full_keys = Vec::with_capacity(records.len());
-    for (collection, key, _) in records {
-        full_keys.push((*collection, encode_record_key(db, *collection, key)?));
-    }
-    let mut matched = Vec::new();
-    for (dep_bytes, dependent) in edges {
-        let (decoded, consumed) = decode_dep_key(dep_bytes)?;
-        if consumed != dep_bytes.len() {
-            return Err(Error::corrupt("trailing dependency bytes"));
+/// Prefixes sort just like their encoded keys. Keeping this order matters
+/// when invalidated pins re-evaluate and publish their own dependencies.
+struct RangeChanges<'a> {
+    prefixes: BTreeSet<(u8, u32)>,
+    records: HashMap<u32, Vec<Vec<u8>>>,
+    indexes: HashMap<u32, Vec<&'a IndexChange>>,
+}
+
+impl<'a> RangeChanges<'a> {
+    fn new(
+        db: &[u8],
+        records: &[RecordChange],
+        indexes: &'a [IndexChange],
+    ) -> crate::error::Result<Self> {
+        let mut changes = Self {
+            prefixes: BTreeSet::new(),
+            records: HashMap::new(),
+            indexes: HashMap::new(),
+        };
+        for (collection, key, _) in records {
+            changes.prefixes.insert((DEP_COLLECTION_RANGE, *collection));
+            changes
+                .records
+                .entry(*collection)
+                .or_default()
+                .push(encode_record_key(db, *collection, key)?);
         }
-        let hit = match decoded {
-            DepKey::CollectionRange { collection, range } => full_keys
-                .iter()
-                .any(|(id, full)| *id == collection && collection_range_matches(&range, full)),
-            DepKey::Range { index, range } => indexes.iter().any(|(id, components, primary)| {
-                *id == index && index_range_matches(&range, components, primary)
+        for change in indexes {
+            changes.prefixes.insert((DEP_RANGE, change.0));
+            changes.indexes.entry(change.0).or_default().push(change);
+        }
+        Ok(changes)
+    }
+
+    fn matches(&self, dependency: &DepKey) -> bool {
+        match dependency {
+            DepKey::CollectionRange { collection, range } => self
+                .records
+                .get(collection)
+                .is_some_and(|keys| keys.iter().any(|key| collection_range_matches(range, key))),
+            DepKey::Range { index, range } => self.indexes.get(index).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(_, components, primary)| index_range_matches(range, components, primary))
             }),
             DepKey::Record { .. } | DepKey::Derived { .. } => false,
-        };
-        if hit {
-            matched.push(dependent.clone());
         }
     }
-    Ok(matched)
 }
 
 /// Invalidate committed derived outcomes inside a write transaction,
@@ -970,8 +996,8 @@ pub(crate) fn invalidate_committed(
     for (collection, key, _) in records {
         seeds.extend(write.dependents(db, &encode_record_dep(*collection, key)?)?);
     }
-    let edges = write.scan_dep_edges(db)?;
-    seeds.extend(range_matches(db, &edges, records, indexes)?);
+    let changes = RangeChanges::new(db, records, indexes)?;
+    seeds.extend(write.matching_dependents(db, &changes.prefixes, |dep| changes.matches(dep))?);
     drop_committed_closure(write, db, seeds)
 }
 
