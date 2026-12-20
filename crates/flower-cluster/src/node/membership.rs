@@ -215,7 +215,7 @@ impl Node {
             if !compatibility().compatible_with(&peer.compatibility) {
                 return Err(refused(format!(
                     "node {id} runs contract {} (build {}), this member {} (build {}): \
-                     members must share the wire, state machine, snapshot, value and guest runtime versions",
+                     members must share the wire, state machine, snapshot and value versions",
                     peer.compatibility.contract(),
                     peer.compatibility.build,
                     compatibility().contract(),

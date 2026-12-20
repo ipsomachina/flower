@@ -2911,7 +2911,7 @@ fn print_membership(view: &MembershipView) {
     }
     let compatibility = &view.compatibility;
     println!(
-        "compatibility=wire{}-state{}-snapshot{}-value{}-{} build={}",
+        "compatibility=wire{}-state{}-snapshot{}-value{} runtime={} build={}",
         compatibility.raft_wire,
         compatibility.state_machine,
         compatibility.snapshot_format,

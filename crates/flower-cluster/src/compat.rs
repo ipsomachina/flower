@@ -42,8 +42,8 @@ pub struct Compatibility {
     pub snapshot_format: u32,
     /// Stored values, patches and multi-patches.
     pub value_format: u32,
-    /// The Wasm runtime that validates deployed modules when their entry
-    /// applies: another version may accept or refuse different modules.
+    /// Wasm runtime version for diagnostics. Changes to guest acceptance
+    /// or replicated execution must bump the state machine contract.
     pub guest_runtime: String,
     /// The package version. Diagnostic only: never compared.
     pub build: String,
@@ -53,17 +53,13 @@ impl Compatibility {
     /// The compared fields as one string, as hellos carry it.
     pub fn contract(&self) -> String {
         format!(
-            "wire{}-state{}-snapshot{}-value{}-{}",
-            self.raft_wire,
-            self.state_machine,
-            self.snapshot_format,
-            self.value_format,
-            self.guest_runtime
+            "wire{}-state{}-snapshot{}-value{}",
+            self.raft_wire, self.state_machine, self.snapshot_format, self.value_format,
         )
     }
 
     /// Whether a member advertising `other` may join this member's
-    /// group: every field but the build matches.
+    /// group: all protocol and storage fields match.
     pub fn compatible_with(&self, other: &Self) -> bool {
         self.contract() == other.contract()
     }
@@ -131,7 +127,9 @@ pub fn compatibility() -> &'static Compatibility {
         // database's keys; a cross-group transaction's prepare carries what
         // is left of its caller's deadline instead of a fuel override. 7:
         // resize and preferred-leader catalog control requests.
-        raft_wire: 7,
+        // 8: the guest runtime package version is diagnostic. Peers still
+        // compare the state machine, including deployment validation.
+        raft_wire: 8,
         // 2: `ClusterWrite::Batch` entries, and every data entry records
         // the group head batches check (`flower_engine::batch`);
         // `ClusterWrite::Keys` catalog entries; manifests with exports,
@@ -229,8 +227,7 @@ pub fn compatibility() -> &'static Compatibility {
         // 4: the time follows the code identity with no flag, and the
         // decoder refuses format 3's flag as corrupt.
         value_format: 4,
-        // flower-engine pins wasmtime exactly: bump with it.
-        guest_runtime: "wasmtime-49.0.0".to_string(),
+        guest_runtime: "wasmtime-49.0.7".to_string(),
         build: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
@@ -246,13 +243,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_differing_only_in_version_are_compatible() {
+    fn build_and_runtime_versions_are_diagnostic() {
         let current = compatibility().clone();
         let bugfix = Compatibility {
             build: "9.9.9".to_string(),
             ..current.clone()
         };
         assert!(current.compatible_with(&bugfix));
+        let next_runtime = Compatibility {
+            guest_runtime: "wasmtime-50.0.0".to_string(),
+            ..current.clone()
+        };
+        assert!(current.compatible_with(&next_runtime));
+        assert_eq!(current.contract(), next_runtime.contract());
         for changed in [
             Compatibility {
                 raft_wire: current.raft_wire + 1,
@@ -268,10 +271,6 @@ mod tests {
             },
             Compatibility {
                 value_format: current.value_format + 1,
-                ..current.clone()
-            },
-            Compatibility {
-                guest_runtime: "wasmtime-50.0.0".to_string(),
                 ..current.clone()
             },
         ] {
@@ -291,7 +290,7 @@ mod tests {
             assert!(!current.compatible_with(&previous));
             assert_ne!(current.stored(), previous.stored());
         }
-        assert_eq!((current.raft_wire, current.value_format), (7, 4));
+        assert_eq!((current.raft_wire, current.value_format), (8, 4));
     }
 
     #[test]
@@ -354,23 +353,5 @@ mod tests {
         ] {
             assert_ne!(changed.stored(), current.stored(), "{changed:?}");
         }
-    }
-
-    #[test]
-    fn the_contract_names_the_pinned_wasm_runtime() {
-        // A wasmtime upgrade must bump `guest_runtime`.
-        let manifest = include_str!("../../flower-engine/Cargo.toml");
-        let pinned = manifest
-            .lines()
-            .find(|line| line.starts_with("wasmtime = "))
-            .expect("flower-engine depends on wasmtime");
-        let version = compatibility()
-            .guest_runtime
-            .strip_prefix("wasmtime-")
-            .unwrap();
-        assert!(
-            pinned.contains(&format!("\"={version}\"")),
-            "flower-engine pins {pinned}, the contract says {version}"
-        );
     }
 }

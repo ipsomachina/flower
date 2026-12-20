@@ -127,13 +127,14 @@ cargo flower membership \
 
 <h2 id="upgrades">Upgrading Flower</h2>
 
-<p>Every member carries a <strong>compatibility contract</strong>: how entries apply, how snapshots and values encode, how peers frame messages, and the Wasm engine. <code>cargo flower membership</code> prints each member's:</p>
+<p>Members compare a <strong>compatibility contract</strong> covering how entries apply, how snapshots and values encode, and how peers frame messages. <code>cargo flower membership</code> also reports the runtime and build versions for diagnostics.</p>
 
-<pre><code class="language-console">compatibility=wire7-state17-snapshot1-value4-wasmtime-49.0.0 build=0.0.20261105</code></pre>
+<pre><code class="language-console">compatibility=wire8-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261105</code></pre>
 
 <ul>
-  <li><strong>Same contract, new build</strong> (a bugfix release): roll the cluster one member at a time — move leadership away, stop the member, start the new binary on the same directory, wait for it to be ready. Members of one contract join each other whatever their build.</li>
-  <li><strong>Another contract</strong>: members of different contracts refuse each other's connections, and a member refuses at start to open files another contract wrote (<code>incompatible_store</code>, naming both contracts). There is no in-place upgrade across a contract change: take a backup with the old build, stop every member, and <a href="backups.html#restore">restore</a> it with the new build into fresh directories.</li>
+  <li><strong>Same contract.</strong> Move leadership away from the member, stop it, start the new binary on the same directory, and wait for readiness and catch-up before proceeding to the next member. This also applies to a runtime upgrade that preserves Flower’s guest validation and execution rules.</li>
+  <li><strong>Wire change only.</strong> Different wire versions refuse each other’s connections. Take a backup, stop writes, wait for the replicas to catch up, stop all members and restart them together on their existing directories. The transition from wire 7 to 8 removes the Wasmtime version from the peer check.</li>
+  <li><strong>Storage change.</strong> A different state machine, snapshot or value version prevents reopening the old files (<code>incompatible_store</code>). Follow the release migration instructions and <a href="backups.html#restore">restore</a> a compatible backup into fresh directories. Preserve the old directories until verification finishes.</li>
 </ul>
 
 <p>Read the release notes for a contract change before upgrading, and keep the old binary until the new cluster serves.</p>
