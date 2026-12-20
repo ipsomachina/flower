@@ -647,11 +647,12 @@ async fn gc_spares_views_of_a_backup_in_progress() {
     store.resume.notify_one();
     let summary = running.await.unwrap().unwrap();
 
-    let restored = collector
-        .restore_latest(&restore_target(dir.path(), "r"))
+    // Two bases can share a millisecond and sort by random ID. Restore
+    // the one whose views were exposed to collection.
+    collector
+        .restore_backup(&restore_target(dir.path(), "r"), &summary.manifest)
         .await
         .unwrap();
-    assert_eq!(restored.manifest, summary.manifest);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
