@@ -79,7 +79,11 @@ fn file_error(error: std::io::Error) -> FlowerError {
 async fn receive(mut stream: ByteStream) -> Result<Download, FlowerError> {
     // A buffered transport already owns the whole response. Move its
     // single chunk straight into the reader without another allocation.
-    let mut bytes = stream.next().await.transpose()?.unwrap_or_default();
+    let mut bytes = stream
+        .next()
+        .await
+        .transpose()?
+        .ok_or_else(|| FlowerError::Decode("empty sync response".into()))?;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if bytes.len().saturating_add(chunk.len()) <= MEMORY {
@@ -119,6 +123,16 @@ mod tests {
     use flower_protocol::{SyncBatch, SyncSnapshot};
     use futures_util::stream;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn empty_response_does_not_poll_past_the_end() {
+        // unfold panics if polled again after returning None.
+        let empty = stream::unfold((), |_| async { None });
+        assert!(matches!(
+            receive(empty.boxed()).await,
+            Err(FlowerError::Decode(_))
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn buffered_transports_keep_deadlines_credentials_and_http_errors() {
