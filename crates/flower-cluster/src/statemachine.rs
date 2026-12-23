@@ -346,6 +346,7 @@ impl StateMachine {
                 }
                 flower_engine::staging::check_indexes(&read, &db).map_err(fail_map_read)?;
             }
+            flower_engine::txn::check_prepared_indexes(engine.store()).map_err(fail_map_read)?;
             if applied.is_none() || logs.last_purged()? == applied {
                 logs.finish_sync_upgrade()?;
                 return Ok(None);

@@ -2108,15 +2108,9 @@ mod tests {
         assert_eq!(logs.read_entries(1, 2).unwrap().len(), 1);
     }
 
-    #[tokio::test]
-    async fn a_wire_ten_index_mismatch_cannot_mark_even_an_empty_log_upgraded() {
+    fn indexed_group(dir: &tempfile::TempDir) -> (flower_engine::GroupStore, u32, u32) {
         use crate::statemachine::StateMachine;
-        use flower_engine::{GroupStore, engine::Engine, staging::code_identity_key};
-        let dir = tempfile::tempdir().unwrap();
-        let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
-        logs.claim_contract(crate::compat::storage_contract())
-            .unwrap()
-            .unwrap();
+        use flower_engine::{GroupStore, staging::code_identity_key};
         let group = GroupStore::create(dir.path().join("group.redb")).unwrap();
         StateMachine::register_database(&group, b"db").unwrap();
         let write = group.begin_write().unwrap();
@@ -2137,6 +2131,21 @@ mod tests {
         }"#,
             )
             .unwrap();
+        write.commit().unwrap();
+        (group, collection, index)
+    }
+
+    #[tokio::test]
+    async fn a_wire_ten_index_mismatch_cannot_mark_even_an_empty_log_upgraded() {
+        use crate::statemachine::StateMachine;
+        use flower_engine::engine::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        logs.claim_contract(crate::compat::storage_contract())
+            .unwrap()
+            .unwrap();
+        let (group, collection, index) = indexed_group(&dir);
+        let write = group.begin_write().unwrap();
         let key = br#""row""#;
         write
             .put_record(b"db", collection, key, br#"{"v":1.0000000000000007}"#)
@@ -2166,6 +2175,89 @@ mod tests {
         write.commit().unwrap();
         machine.upgrade_sync().await.unwrap();
         assert!(!logs.needs_sync_upgrade().unwrap());
+    }
+
+    #[tokio::test]
+    async fn upgrade_checks_prepared_indexes_without_finishing_the_transaction() {
+        use crate::statemachine::StateMachine;
+        use flower_engine::engine::Engine;
+        use flower_engine::patch::{IndexWrite, Patch, RecordWrite, encode_multi_patch};
+        use flower_engine::txn::{self, PlacedDb, PreparedRecord, TxnCommand};
+
+        for (component, valid) in [("1.0000000000000009", false), ("1.0000000000000007", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+            let (group, collection, index) = indexed_group(&dir);
+            let engine = Engine::new(group);
+            let key = br#""row""#;
+            let patch = Patch {
+                failed: false,
+                db: b"db".to_vec(),
+                versions: vec![("app".into(), [1; 32])],
+                records: vec![RecordWrite {
+                    collection,
+                    key: key.to_vec(),
+                    value: Some(br#"{"v":1.0000000000000007}"#.to_vec()),
+                }],
+                indexes: vec![IndexWrite {
+                    index,
+                    components: vec![component.as_bytes().to_vec()],
+                    primary: key.to_vec(),
+                    present: true,
+                }],
+                derived: vec![],
+                drops: vec![],
+                receipts: vec![],
+                result: b"null".to_vec(),
+                expected_revision: None,
+                base_revision: 0,
+            };
+            let record = PreparedRecord {
+                id: "ab".repeat(16),
+                coordinator: "west".into(),
+                coordinator_uid: 1,
+                dbs: vec![PlacedDb {
+                    db: "db".into(),
+                    epoch: 0,
+                    steps: vec![0],
+                }],
+                patch: flower_engine::hex::encode(&encode_multi_patch(&[patch]).unwrap()),
+                results: vec![(0, "null".into())],
+                prepared_ms: 1,
+                reads: None,
+            };
+            let prepare = TxnCommand::Prepare {
+                record: record.clone(),
+            };
+            let staged = engine.store().begin_staged().unwrap();
+            engine
+                .commit_txn(&staged, &prepare, 1, 1, &mut |_| true)
+                .unwrap()
+                .0
+                .unwrap();
+            staged.commit().unwrap();
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let mut machine = StateMachine::new(
+                engine.clone(),
+                logs.clone(),
+                Arc::new(crate::wasm::WasmFactory::default()),
+                tokio::sync::broadcast::channel(8).0,
+            );
+            let result = machine.upgrade_sync().await;
+            if valid {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("app.cells.by_v") && error.contains(&record.id),
+                    "{error}"
+                );
+            }
+            assert_eq!(logs.needs_sync_upgrade().unwrap(), !valid);
+            let read = engine.lock().await.store().begin_read().unwrap();
+            assert_eq!(read.get_record(b"db", collection, key).unwrap(), None);
+            assert_eq!(txn::prepared(&read, &record.id).unwrap(), Some(record));
+        }
     }
 
     async fn swept(store: &LogStore) {

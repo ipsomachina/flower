@@ -419,14 +419,9 @@ pub(crate) fn install_derived(
     Ok(())
 }
 
-/// Apply a patch's journal to an open write transaction without
-/// committing it: records and index entries, then derived maintenance.
-/// Invalidation re-runs against the committed edges first, then the
-/// patch's evictions apply; its derived outcomes install only when
-/// `fresh` (the database still sits at the patch's base revision) and
-/// otherwise drop, keeping pins. Receipts, revisions and positions are
-/// the caller's.
-pub(crate) fn apply_journal(write: &WriteTxn, patch: &Patch, fresh: bool) -> Result<()> {
+/// Stage exactly the rows and indexes a commit would publish. Upgrade
+/// checks also use this on a scratch copy of a prepared transaction.
+pub(crate) fn apply_rows_and_indexes(write: &WriteTxn, patch: &Patch) -> Result<()> {
     let db = patch.db.as_slice();
     let staged = crate::staging::StagedIndexes::load(write, db)?;
     for record in &patch.records {
@@ -444,6 +439,19 @@ pub(crate) fn apply_journal(write: &WriteTxn, patch: &Patch, fresh: bool) -> Res
             entry.present,
         )?;
     }
+    Ok(())
+}
+
+/// Apply a patch's journal to an open write transaction without
+/// committing it: records and index entries, then derived maintenance.
+/// Invalidation re-runs against the committed edges first, then the
+/// patch's evictions apply; its derived outcomes install only when
+/// `fresh` (the database still sits at the patch's base revision) and
+/// otherwise drop, keeping pins. Receipts, revisions and positions are
+/// the caller's.
+pub(crate) fn apply_journal(write: &WriteTxn, patch: &Patch, fresh: bool) -> Result<()> {
+    apply_rows_and_indexes(write, patch)?;
+    let db = patch.db.as_slice();
     // Queue, timer and task rows are never read through dependency-
     // recording operations, so they invalidate nothing: planned queue,
     // timer and task patches skip the edge scan entirely.

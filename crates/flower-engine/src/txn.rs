@@ -464,6 +464,29 @@ pub fn prepared_records(read: &ReadTxn) -> Result<Vec<PreparedRecord>> {
         .collect()
 }
 
+/// A durable prepare can outlive a decoder upgrade. Its precomputed index
+/// keys are invisible to a scan of committed rows until the participant
+/// receives the decision. Check the commit case without resolving it.
+pub fn check_prepared_indexes(store: &crate::storage::GroupStore) -> Result<()> {
+    for record in prepared_records(&store.begin_read()?)? {
+        let bytes = crate::hex::decode(&record.patch)
+            .ok_or_else(|| Error::corrupt("prepared patch is not hex"))?;
+        let scratch = store.begin_scratch()?;
+        for patch in crate::patch::decode_multi_patch(&bytes)? {
+            crate::patch::apply_rows_and_indexes(scratch.write(), &patch)?;
+            crate::staging::check_indexes(&scratch.read(), &patch.db).map_err(
+                |error| match error {
+                    Error::Corrupt(message) => {
+                        Error::corrupt(format!("prepared transaction `{}`: {message}", record.id))
+                    }
+                    other => other,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Why a participant database cannot prepare at `epoch`, if it cannot:
 /// it must serve here at exactly that epoch (zero: unplaced), and no
 /// transaction may hold it.
