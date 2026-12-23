@@ -276,7 +276,7 @@ When redelivery recovers a scoped business refusal, Flower returns its original 
 A guest can also return an error code that Flower uses for routing or admission. A current node identifies a durably recorded refusal with `receipt_recorded: true` and its commit coordinates. The queue can then display the business refusal and its details on the first response as well as on replay. Without this evidence or a matching duplicate receipt, reserved codes retain their conservative recovery semantics.
 
 ```ts
-const checked = await app.query("delivery_proof", { intent });
+const checked = await app.query("delivery_evidence", { intent });
 const pending = await queue.get("mark_delivered", saved.id);
 const history =
   checked.ok && checked.readToken
@@ -298,7 +298,7 @@ if (
     state: "confirmed",
     value: checked.value,
     readToken: checked.readToken,
-    source: `routes.delivery_proof/${intent}`,
+    source: `routes.delivery_evidence/${intent}`,
   });
 }
 ```
@@ -368,7 +368,9 @@ The action list displays local gestures and “En attente de confirmation” bes
 
 If the receipt arrives before the route refresh, the screen hides the confirmed parcel even on an offline restart. A later assignment can put it back on the route. Use “Classer sans livraison” to release a blocked parcel when the gesture was never sent or Flower established that it did not execute. “Effacer du journal” frees space by deleting a selected settled entry after confirmation. For successful deliveries, the screen checks that the displayed and saved routes cover the receipt’s revision in the same database history. A restore starts a new history, so receipts from the previous history stay protected. If a tab misses both a confirmation and its removal, the next journal poll checks for a newer saved route in the same history. Pending and uncertain actions remain protected.
 
-Deploy the routes guest, screen and browser model together. Each delivery records the driver. To resolve an uncertain delivery, sign in and look up its proof. The screen checks the driver, parcel, intent and database history before accepting the proof.
+Deploy the routes guest, screen and browser model together. To resolve an uncertain delivery, sign in and look up its proof. The screen checks the driver, parcel, intent and database history before accepting the proof.
+
+The `delivery_evidence` query reads the original proof and the current assignment in one snapshot. Its read token gives the revision at lookup time. If the dispatcher already assigned the parcel back to this driver, `assigned_here` is true. The screen saves that flag with the proof and keeps the stop visible on the saved route, even after an offline restart. The original `delivery_proof` query remains available for callers that only need the delivery record.
 
 A locally signed-in tab without credentials can reopen the saved route without making anonymous watch or proof requests. It follows updates saved by another tab even when the route has no parcels. Call `screen.credentialsChanged()` when credentials become available or change. Await `screen.logout()` on the active screen before aborting the login or switching account. This locks the journal, clears the personal view and detaches the DOM. Closing an ordinary screen retains its cache for the next visit.
 

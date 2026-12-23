@@ -231,10 +231,10 @@ for (const incident of ["expired", "revoked"]) {
     await screen.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
     await screen.getByText(/Livraison vérifiée/).waitFor();
     const reconciled = await until(screen, action.id, ["confirmed"]);
-    assert.equal(reconciled.proof, `routes.delivery_proof/${intent}`);
+    assert.equal(reconciled.proof, `routes.delivery_evidence/${intent}`);
     assert.equal(reconciled.proofToken.database, "sdk");
     assert.equal(BigInt(reconciled.proofToken.incarnation), BigInt(`0x${key.split(":")[1]}`));
-    assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent });
+    assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent, assigned_here: true });
     await screen.getByRole("button", { name: "Effacer du journal" }).waitFor();
     await screen
       .locator("main > ul")
@@ -790,6 +790,71 @@ test("reassigning both the parcel and the same login cannot transfer an offline 
   assert.ok((await call(routes(credentials), "query", "my_route", {})).includes(parcel));
 });
 
+for (const reassigned of [false, true]) {
+  const expected = reassigned ? "keeps a reassigned stop" : "hides a delivered stop";
+  test(`a proof ${expected} without a watch, including an offline restart`, {
+    timeout: 45_000,
+  }, async (t) => {
+    const { browser, proxy, parcel } = await fixture(t);
+    const first = browser.page;
+    await mountExample(first);
+    await first.getByText("Tournée confirmée par Flower").waitFor();
+    await first.getByRole("searchbox").fill(parcel);
+    proxy.disconnect();
+    const lost = proxy.dropNextMutation(tokens.actionAlice);
+    await first.getByRole("button", { name: "Marquer livré" }).click();
+    assert.ok((await lost).reply.ok);
+    proxy.offline(true);
+    await browser.close();
+    await expireReceipts();
+    if (reassigned) {
+      await assign(parcel);
+      proxy.reconnect();
+    }
+
+    proxy.offline(false);
+    const page = await browser.open();
+    await mountExample(page);
+    if (reassigned) {
+      // Save the real reassignment, then lose the stream before the proof.
+      await page.getByText("Tournée confirmée par Flower").waitFor();
+      proxy.disconnect();
+    }
+    await page.getByText(/Dernière tournée enregistrée/).waitFor();
+    await page
+      .locator("main > ul")
+      .last()
+      .getByText(/epoch_retired/)
+      .waitFor();
+    // Both saved routes now contain the parcel. The proof lookup is newer
+    // than either route, even when the delivery predates the reassignment.
+    await assign(randomUUID(), "archive");
+    await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
+    const check = async (tab) => {
+      await tab.getByText(/Livraison vérifiée/).waitFor();
+      await tab.getByRole("searchbox").fill(parcel);
+      await tab
+        .getByText(`À livrer : ${Number(reassigned)} · En attente : 0`, { exact: true })
+        .waitFor();
+      assert.equal(
+        await tab.getByRole("button", { name: "Marquer livré" }).count(),
+        Number(reassigned),
+      );
+    };
+    await check(page);
+    const offline = await browser.open(true);
+    await mountExample(offline);
+    await check(offline);
+    if (!reassigned) await assign(parcel);
+    proxy.reconnect();
+    await offline.context().setOffline(false);
+    await offline.evaluate(() => window.screenHandle.credentialsChanged());
+    await offline.getByText("Tournée confirmée par Flower").waitFor();
+    await offline.getByRole("button", { name: "Marquer livré" }).waitFor();
+    assert.equal(await count(parcel), 1);
+  });
+}
+
 test("delivery proof lookup waits for credentials and sends the checked snapshot", async (t) => {
   const { browser, proxy, action } = await loseCommitted(t);
   await expireReceipts();
@@ -801,7 +866,7 @@ test("delivery proof lookup waits for credentials and sends the checked snapshot
   page.on("request", (request) => {
     if (new URL(request.url()).pathname !== "/a/v1/query") return;
     const body = request.postDataJSON();
-    if (body.name === "delivery_proof") queries.push(body.credentials === renewed.credentials);
+    if (body.name === "delivery_evidence") queries.push(body.credentials === renewed.credentials);
   });
   const { account, organization } = sessionAlice;
   await mountExample(page, { account, organization });

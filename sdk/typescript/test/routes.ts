@@ -3,6 +3,7 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface Queries {
   "delivery_count": { args: { "parcel": string; "driver": string; }; result: number; errors: Json };
+  "delivery_evidence": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; "assigned_here": boolean; } | null); errors: Json };
   "delivery_proof": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; } | null); errors: Json };
   "driver_count": { args: { "driver": string; }; result: number; errors: Json };
   "my_route": { args: {  }; result: Array<string>; errors: Json };

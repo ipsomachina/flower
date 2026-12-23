@@ -190,6 +190,34 @@ pub fn delivery_proof(ctx: &mut QueryCtx<'_, '_>, intent: String) -> Result<Opti
     Proofs::get(ctx, &(driver.subject, intent))
 }
 
+#[derive(FlowerType)]
+pub struct DeliveryEvidence {
+    pub parcel: String,
+    pub intent: String,
+    pub driver: String,
+    pub assigned_here: bool,
+}
+
+// The query token dates this read. It can be much newer than the delivery,
+// so also read the current assignment in the same authenticated snapshot.
+#[query(http)]
+pub fn delivery_evidence(
+    ctx: &mut QueryCtx<'_, '_>,
+    intent: String,
+) -> Result<Option<DeliveryEvidence>> {
+    let Some(proof) = delivery_proof(ctx, intent)? else {
+        return Ok(None);
+    };
+    let assigned_here = Assignments::get(ctx, &proof.parcel)?
+        .is_some_and(|assignment| assignment.driver == proof.driver);
+    Ok(Some(DeliveryEvidence {
+        parcel: proof.parcel,
+        intent: proof.intent,
+        driver: proof.driver,
+        assigned_here,
+    }))
+}
+
 // Low-level guest failures can share a code with Flower's routing advice.
 #[mutation(http)]
 pub fn refuse_transfer(ctx: &mut MutationCtx<'_, '_>, parcel: String) -> Result<()> {
@@ -309,6 +337,7 @@ static APP: App = App::new(&[
     &ASSIGN_BATCH,
     &MARK_DELIVERED,
     &DELIVERY_PROOF,
+    &DELIVERY_EVIDENCE,
     &REFUSE_TRANSFER,
     &DELIVERY_COUNT,
     &DRIVER_COUNT,

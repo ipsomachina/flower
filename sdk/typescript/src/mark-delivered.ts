@@ -9,6 +9,7 @@ import type { SavedViewSubscription } from "./offline-watch.js";
 // Public subset of the routes guest. The pack test checks this signature against
 // the generated manifest. A production app imports its own generated contract.
 type Delivery = { parcel: string; intent: string; driver: string };
+type DeliveryEvidence = Delivery & { assigned_here: boolean };
 type Route = { driver: string; parcels: string[]; complete: boolean };
 type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
 type PageArgs = { limit: number; after?: string | null; expected_driver?: string | null };
@@ -35,6 +36,7 @@ export interface DeliveryQueries {
   route_page: { args: PageArgs; result: RoutePage; errors: Json };
   search_route: { args: Search; result: RouteResult; errors: Json };
   delivery_proof: { args: { intent: string }; result: Delivery | null; errors: Json };
+  delivery_evidence: { args: { intent: string }; result: DeliveryEvidence | null; errors: Json };
 }
 
 type Action = ListedAction<DeliveryMutations>;
@@ -248,8 +250,8 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   let incarnation: string | undefined;
   let group: string | undefined;
   let revision = 0n;
-  // Keep the fence for this view even if a more up-to-date tab clears its journal.
-  const delivered = new Map<string, bigint>();
+  // Keep the latest known assignment even if a more up-to-date tab clears its journal.
+  const assignments = new Map<string, { at: bigint; assigned: boolean }>();
   let page: Action[] = [];
   let heads: ReadonlyMap<string, Action | undefined> = new Map();
   let stopHeads: (() => void) | undefined;
@@ -281,7 +283,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     const { parcel, intent, driver } = args;
     return { parcel, intent, driver };
   }
-  function matchesGesture(value: Delivery | null, gesture: Gesture): value is Delivery {
+  function matchesGesture(value: Delivery | null | undefined, gesture: Gesture): value is Delivery {
     return (
       !!value &&
       value.parcel === gesture.parcel &&
@@ -314,7 +316,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!active() || !gesture) return;
     notice.textContent = "";
     const result = await app.queryWithCredentials(
-      "delivery_proof",
+      "delivery_evidence",
       { intent: gesture.intent },
       signal,
     );
@@ -335,7 +337,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       return;
     }
     const proof = result.value;
-    if (!matchesGesture(proof, gesture)) {
+    if (!matchesGesture(proof, gesture) || typeof proof.assigned_here !== "boolean") {
       notice.textContent = "Aucune preuve de livraison disponible pour ce geste.";
       return;
     }
@@ -344,7 +346,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       state: "confirmed",
       value: proof,
       readToken: result.readToken,
-      source: `routes.delivery_proof/${proof.intent}`,
+      source: `routes.delivery_evidence/${proof.intent}`,
     });
   }
   function observeRoute() {
@@ -367,10 +369,18 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
           // only a saved destination route can release that receipt.
           if (!confirmedHere(row) && !(row.metadata?.readToken && sameHistory(row))) continue;
           const at = confirmedRevision(row);
-          if (at <= (delivered.get(gesture.parcel) ?? revision)) continue;
-          delivered.set(gesture.parcel, at);
-          // A proof query can postdate a real reassignment. Unrelated writes
-          // don't wake the route watch, so request one fresh baseline per proof.
+          if (at <= (assignments.get(gesture.parcel)?.at ?? revision)) continue;
+          // A receipt dates the delivery. A proof token dates the later lookup,
+          // which can already see this parcel assigned back to the driver.
+          const value = row.receipt?.state === "confirmed" ? row.receipt.value : undefined;
+          const assigned =
+            !!row.proofToken &&
+            matchesGesture(value, gesture) &&
+            "assigned_here" in value &&
+            value.assigned_here === true;
+          assignments.set(gesture.parcel, { at, assigned });
+          // Unrelated writes don't wake the route watch. A fresh baseline
+          // also lets the driver retire the proof once that view is saved.
           if (row.proofToken) refresh = true;
         }
         render();
@@ -415,8 +425,11 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       summary.textContent = `Lecture du journal local…${partial}`;
       return;
     }
-    const route = delivered.size
-      ? { ...snapshot, parcels: snapshot.parcels.filter((parcel) => !delivered.has(parcel)) }
+    const route = assignments.size
+      ? {
+          ...snapshot,
+          parcels: snapshot.parcels.filter((parcel) => assignments.get(parcel)?.assigned !== false),
+        }
       : snapshot;
     if (!model) {
       summary.textContent =
@@ -425,7 +438,12 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     }
     const outstanding: { sequence: number; gesture: Gesture }[] = [];
     for (const [parcel, row] of heads) {
-      if (!row || delivered.has(parcel) || row.status === "blocked" || row.status === "verify")
+      if (
+        !row ||
+        assignments.get(parcel)?.assigned === false ||
+        row.status === "blocked" ||
+        row.status === "verify"
+      )
         continue;
       const gesture = gestureOf(row);
       if (gesture?.parcel !== parcel || gesture.driver !== snapshot.driver || !sameHistory(row))
@@ -635,10 +653,11 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             history?.incarnation !== incarnation ||
             history?.group !== group
           ) {
-            delivered.clear();
+            assignments.clear();
             route.replaceChildren();
           } else {
-            for (const [parcel, at] of delivered) if (at <= revision) delivered.delete(parcel);
+            for (const [parcel, { at }] of assignments)
+              if (at <= revision) assignments.delete(parcel);
           }
           incarnation = history?.incarnation;
           group = history?.group;
@@ -664,7 +683,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     modelLifetime.abort();
     model = undefined;
     snapshot = undefined;
-    delivered.clear();
+    assignments.clear();
     heads = new Map();
     page = [];
     queue.lock();
