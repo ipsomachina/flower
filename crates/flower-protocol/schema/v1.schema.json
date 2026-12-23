@@ -332,7 +332,7 @@
       "type": "object",
       "properties": {
         "version": {
-          "enum": [1, 2]
+          "const": 22822
         },
         "since": {
           "type": "integer",
@@ -394,21 +394,7 @@
         "current",
         "incarnation",
         "entries"
-      ],
-      "if": {
-        "properties": {
-          "version": {
-            "const": 1
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "entries": {
-            "maxItems": 0
-          }
-        }
-      }
+      ]
     },
     "WatchSnapshot": {
       "type": "object",
@@ -687,6 +673,70 @@
             }
           },
           "required": []
+        }
+      ]
+    },
+    "SqlPageRequest": {
+      "allOf": [
+        {"$ref": "#/$defs/QueryRequest"},
+        {
+          "required": ["mode", "page_size"],
+          "properties": {"page_size": {"type": "integer", "minimum": 1, "maximum": 256}},
+          "oneOf": [
+            {
+              "required": ["page"],
+              "properties": {
+                "mode": {"const": "numbered"},
+                "page": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "cursor": {"type": "null"}
+              }
+            },
+            {
+              "properties": {
+                "mode": {"enum": ["moving", "export"]},
+                "page": {"type": "null"},
+                "cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 16384}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "SqlPageWatchRequest": {
+      "allOf": [
+        {"$ref": "#/$defs/SqlPageRequest"},
+        {"$ref": "#/$defs/WatchRequest"},
+        {"properties": {"mode": {"const": "numbered"}}}
+      ]
+    },
+    "SqlWindow": {
+      "type": "object",
+      "required": ["rows", "total", "page_count", "page", "page_size", "has_previous", "has_next"],
+      "properties": {
+        "rows": {"type": "array", "maxItems": 256},
+        "total": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "page_count": {"type": "integer", "minimum": 0},
+        "page": {"type": "integer", "minimum": 1},
+        "page_size": {"type": "integer", "minimum": 1, "maximum": 256},
+        "has_previous": {"type": "boolean"},
+        "has_next": {"type": "boolean"}
+      }
+    },
+    "SqlPageReply": {
+      "type": "object", "required": ["history", "revision"],
+      "properties": {
+        "history": {"$ref": "#/$defs/WatchHistory"},
+        "revision": {"type": "integer", "minimum": 0}
+      },
+      "oneOf": [
+        {"$ref": "#/$defs/SqlWindow"},
+        {
+          "required": ["rows", "done", "cursor"],
+          "properties": {"rows": {"type": "array", "maxItems": 256}},
+          "oneOf": [
+            {"properties": {"done": {"const": true}, "cursor": {"type": "null"}}},
+            {"properties": {"done": {"const": false}, "cursor": {"type": "string", "minLength": 1, "maxLength": 16384}}}
+          ]
         }
       ]
     },

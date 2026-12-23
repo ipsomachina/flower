@@ -578,6 +578,9 @@ impl<'a> Host<'a> {
 
     /// Resolve an index to its ID plus arity.
     fn index_id(&self, module: &str, collection: &str, index: &str) -> OpResult<(u32, usize)> {
+        if index.starts_with(crate::pagination::INTERNAL) {
+            return Err(fail(codes::INVALID_VALUE, "private SQL index").into());
+        }
         let qualified = qualify_index(module, collection, index);
         let id = self
             .read
@@ -1508,6 +1511,37 @@ impl<'a> Host<'a> {
             else {
                 continue;
             };
+            if index.name.starts_with(crate::pagination::INTERNAL) {
+                let previous = old
+                    .as_deref()
+                    .map(|image| index_components(image, &index.fields))
+                    .transpose()?
+                    .flatten();
+                let next = new
+                    .map(|image| index_components(image, &index.fields))
+                    .transpose()?
+                    .flatten();
+                if let Some(fields) = &next {
+                    // Reject oversized or incompatible keys before the patch
+                    // reaches replication. Every applier can reproduce its edit.
+                    crate::pagination::total_key(
+                        fields
+                            .last()
+                            .ok_or_else(|| Error::corrupt("missing ranked sort field"))?,
+                        key,
+                    )?;
+                }
+                if previous != next {
+                    for (parts, present) in [(previous, false), (next, true)] {
+                        if let Some(parts) = parts {
+                            self.session
+                                .staged
+                                .stage_index(id, parts, key.to_vec(), present);
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(old) = old.as_ref()
                 && let Some(components) = index_components(old, &index.fields)?
             {
@@ -2366,7 +2400,12 @@ impl<'a> Host<'a> {
 
     /// The invocation timestamp without polling: the guest declares
     /// with `changes_at` when its result next depends on it.
-    fn op_clock(&self) -> Value {
+    fn op_clock(&mut self) -> Value {
+        // A guest-provided transition is a scheduling hint. For pagination
+        // the host observes the actual clock read, even without that hint.
+        if self.session.page_proof != crate::session::PageProof::Ordinary {
+            self.session.poll_time();
+        }
         Value::Number(self.session.timestamp_ms as f64)
     }
 
@@ -2457,6 +2496,12 @@ pub(crate) fn index_components(
     fields: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
     let value = parse_value(json)?;
+    if let Some(marker) = fields
+        .first()
+        .and_then(|f| f.strip_prefix(crate::pagination::INTERNAL))
+    {
+        return crate::pagination::index_parts(&value, marker, &fields[1..], render);
+    }
     let map = match value {
         Value::Object(map) => map,
         // A nullable object has no indexed fields while its value is NULL.

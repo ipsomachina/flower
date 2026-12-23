@@ -9,6 +9,8 @@
     <tr><td><span class="method">POST</span><a href="#query"><code>/v1/query</code></a></td><td>none¹</td><td>Run a query.</td></tr>
     <tr><td><span class="method">POST</span><a href="#mutate"><code>/v1/mutate</code></a></td><td>none¹</td><td>Run a mutation.</td></tr>
     <tr><td><span class="method">POST</span><a href="#transaction"><code>/v1/transaction</code></a></td><td>none¹</td><td>Run mutations in several databases atomically.</td></tr>
+    <tr><td><span class="method">POST</span><a href="#sql-pages"><code>/v1/page</code></a></td><td>none¹</td><td>Read a numbered SQL window or continue a moving traversal or export.</td></tr>
+    <tr><td><span class="method">POST</span><a href="#watch-page"><code>/v1/watch-page</code></a></td><td>none¹</td><td>Subscribe to a numbered SQL window over server-sent events.</td></tr>
     <tr><td><span class="method">POST</span><a href="#watch"><code>/v1/watch</code></a></td><td>none¹</td><td>Watch a query (server-sent events).</td></tr>
     <tr><td><span class="method">GET</span><a href="#retry"><code>/v1/retry</code></a></td><td>none</td><td>The database's retry identity, for scoped request IDs.</td></tr>
     <tr><td><span class="method">POST</span><a href="#retry"><code>/v1/retry/session</code></a></td><td>none¹</td><td>Open, inspect, acknowledge and close retry sessions.</td></tr>
@@ -21,7 +23,7 @@
   </tbody>
 </table>
 
-<p>Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a version 2 CBOR batch. The batch version is independent of HTTP discovery. Updated clients accept version 1 snapshots and empty ranges. They refuse version 1 batches containing writes because the JSON decoding rules changed. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
+<p>Upgrade device clients and servers together. Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a CBOR batch. Its <code>version</code> must match the device’s state machine (22822 in the ranked preview). HTTP discovery remains at version 1. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
 
 <p>¹ The module's authorization component decides; see <a href="#credentials">credentials</a>. ² The page itself is static; it asks for the admin token to call the API.</p>
 
@@ -97,9 +99,10 @@
 <pre><code class="language-http">server-timing: admission;dur=0.0, queue;dur=0.0, eval;dur=0.6, commit;dur=2.3, append;dur=1.7, replicate;dur=1.8, apply;dur=0.2, total;dur=3.0, node;desc=1, leader;desc=1</code></pre>
 
 <h2 id="protocol">Version and capabilities</h2>
-<p><code>GET /v1/protocol</code> returns <code>{"version":1,"capabilities":["read_tokens","scoped_commands","watch_history","sync_since","causal_read_ack"]}</code>. Responses report <code>x-flower-protocol-version</code>. Check optional capabilities explicitly. Clients refuse unknown required versions.</p>
+<p><code>GET /v1/protocol</code> returns <code>{"version":1,"capabilities":["read_tokens","scoped_commands","watch_history","sync_since","causal_read_ack","sql_pagination"]}</code>. Responses report <code>x-flower-protocol-version</code>. Check optional capabilities explicitly. Clients refuse unknown required versions.</p>
 <p>Servers advertising <code>read_tokens</code> can issue <code>x-flower-read-token</code> on queries and <code>read_token</code> in mutation envelopes. Successful queries also report <code>x-flower-consistency</code>. Token counters are canonical decimal strings. Never compare a database revision with a group log position.</p>
 <p>For bounded queries, also require <code>causal_read_ack</code>. Send the opaque read token in <code>x-flower-at-least</code>. A successful response echoes this exact header after the server validates the token's history and counters. Wire 10 servers omit the echo. Wrong-history read tokens answer 409 and malformed tokens 400.</p>
+<p>For SQL pages, check <code>sql_pagination</code>. Both <code>/v1/page</code> and <code>/v1/watch-page</code> reject <code>x-flower-at-least</code>. SQL windows report revision and history without a causal log position.</p>
 <p>Error bodies and terminal watch errors include a <code>problem</code> extension with <code>status</code>, <code>code</code>, <code>message</code>, <code>details?</code>, <code>origin</code>, <code>execution</code>, <code>retryable</code> and <code>retry_after_ms?</code>. Retry advice and outcome certainty are separate. Watch snapshots include <code>history</code> when established. Sync batches require <code>version</code>, <code>since</code> and their covered position.</p>
 <h2 id="calls">Calls</h2>
 
@@ -161,6 +164,20 @@
 422 {"ok":false,"revision":4,"position":0,"code":"TASK_NOT_FOUND","message":"no task has this ID","details":"zzz","duplicate":false}</code></pre>
 
 <p>A failing step answers 422 with that step's failure; nothing committed. See <a href="../concepts/transactions.html">Transactions</a>.</p>
+
+<h3 id="sql-pages"><span class="method">POST</span> /v1/page</h3>
+<p>Use the HTTP name of a declared SELECT with an eligible indexed total order. All three modes take <code>db</code>, <code>module</code>, <code>name</code>, <code>args</code>, <code>page_size</code> (1–256) and any credentials required by the module. The SQL <code>LIMIT</code> bounds the entire traversal. In <code>numbered</code> mode, supply the one-based <code>page</code>. This request uses the environment printed by the dispatch example and reads Alice’s last page.</p>
+<pre><code class="language-bash">jq -nc \
+  '{db:"dispatch",module:"parcels",name:"route",args:{org:"north",driver:"Alice"},
+    credentials:(env.FLOWER_CREDENTIALS | fromjson),mode:"numbered",page:9,page_size:25}' |
+  curl -fsS -H 'content-type: application/json' --data-binary @- "$FLOWER_ENDPOINT/v1/page"</code></pre>
+<pre><code class="language-json">{"rows":[{"id":"P000201","label":"Parcel 201","priority":67}],"total":201,"page_count":9,"page":9,"page_size":25,"has_previous":true,"has_next":false,"history":{"group":"root","incarnation":"16908198650947131552"},"revision":10}</code></pre>
+<p>History and revision identify the read that supplied every field. The incarnation differs between databases and restorations. An empty result has <code>page: 1</code>, <code>page_count: 0</code> and both navigation flags false.</p>
+<p>For <code>moving</code> or <code>export</code>, omit <code>page</code>. Continue with the opaque <code>cursor</code> from the preceding response, keeping the query, credentials and page size. Each response includes <code>rows</code>, <code>done</code>, <code>cursor</code>, <code>history</code> and <code>revision</code>. Only the final successful export page certifies the whole attempt. Retry a lost continuation response with the same input cursor and write its bytes at the saved offset. See <a href="../guides/sql.html#pages">SQL pagination</a> and <a href="errors.html#sql-page-errors">page errors</a>.</p>
+
+<h3 id="watch-page"><span class="method">POST</span> /v1/watch-page</h3>
+<p>Send the same <code>numbered</code> request to a member hosting the serving group. Add <code>deltas: true</code> to accept patches. The first snapshot carries the complete window under <code>value</code>, with <code>id</code>, <code>history</code> and <code>revision</code> on the envelope. Apply each patch to its verified base as one update, including totals and buttons. A reconnect starts with a full snapshot.</p>
+<p>When the requested page disappears, consume the clamped window and subscribe at its effective page. Both SDKs do this automatically. A retryable <code>page_resync</code> at opening or in a terminal frame clears the current view and requires a fresh subscription. A known access refusal takes precedence over any queued window. See <a href="../concepts/watches.html#when-a-watch-wakes">watch authorization and delivery</a>.</p>
 
 <h3 id="watch"><span class="method">POST</span> /v1/watch</h3>
 

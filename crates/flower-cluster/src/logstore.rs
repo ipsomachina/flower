@@ -574,7 +574,7 @@ impl LogStore {
             {
                 return Err(read_logs(std::io::Error::other(
                     "unsupported embedded Raft snapshot. Create a fresh binary snapshot \
-                     with a compatible wire 10 build in compact mode before upgrading",
+                     with the previous ranked build in compact mode before upgrading",
                 )));
             }
             let current = image_in(&snapshots)?;
@@ -2087,7 +2087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wire_ten_tail_must_be_applied_before_upgrading() {
+    async fn an_unmarked_tail_must_be_applied_before_upgrading() {
         use crate::statemachine::StateMachine;
         use flower_engine::{GroupStore, engine::Engine};
         let dir = tempfile::tempdir().unwrap();
@@ -2101,7 +2101,7 @@ mod tests {
             tokio::sync::broadcast::channel(8).0,
         );
         let error = machine.upgrade_sync().await.unwrap_err();
-        assert!(error.to_string().contains("unapplied wire 10"), "{error}");
+        assert!(error.to_string().contains("unapplied ranked"), "{error}");
         assert!(logs.needs_sync_upgrade().unwrap());
         assert_eq!(logs.last_purged().unwrap(), None);
         assert!(logs.current_image().unwrap().is_none());

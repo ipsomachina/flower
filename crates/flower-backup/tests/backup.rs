@@ -160,6 +160,64 @@ async fn backup_restore_roundtrip() {
     // the PITR suite; here the stored rows prove the install.
 }
 
+#[tokio::test]
+async fn incompatible_backup_never_replaces_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = fixture(dir.path());
+    let (_, mut payload) = flower_engine::snapshot::encode_snapshot(engine.store(), b"db").unwrap();
+    let memory = Arc::new(InMemory::new());
+    let keys = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        memory.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("source.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    let key = BackupKey::open(&keys, kek()).unwrap();
+    let (name, mut manifest) = stored_manifests(&*memory, &key).await.pop().unwrap();
+    let target = restore_target(dir.path(), "destination");
+    let logs = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&logs, b"existing log").unwrap();
+
+    // A previous manifest and a current manifest carrying an older payload
+    // must both fail before install_views removes the group or Raft file.
+    payload[0] = 1;
+    let object = &mut manifest.objects[0];
+    object.plaintext_sha256 = flower_crypto::hash::sha256(&payload).to_vec();
+    let compressed = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+    let (_, sealed) = key.seal_current(&compressed).unwrap();
+    object.compressed_len = compressed.len() as u64;
+    object.ciphertext_len = sealed.len() as u64;
+    memory
+        .put(&ObjPath::from(object.name.as_str()), sealed.into())
+        .await
+        .unwrap();
+
+    for version in [1, 26, flower_backup::manifest::MANIFEST_VERSION] {
+        manifest.version = version;
+        let (_, sealed) = key
+            .seal_current(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        memory
+            .put(&ObjPath::from(name.as_str()), sealed.into())
+            .await
+            .unwrap();
+        let error = driver.restore_backup(&target, &name).await.unwrap_err();
+        if version != flower_backup::manifest::MANIFEST_VERSION {
+            assert!(matches!(error, BackupError::Format(_)), "{error}");
+        } else {
+            assert!(matches!(error, BackupError::Refused(_)), "{error}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing group");
+        assert_eq!(std::fs::read(&logs).unwrap(), b"existing log");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rotation_reencrypt_retire() {
     let dir = tempfile::tempdir().unwrap();

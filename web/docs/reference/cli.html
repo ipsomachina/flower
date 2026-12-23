@@ -39,6 +39,7 @@ cargo flower status</code></pre>
 cargo flower contract diff --from OLD --to NEW
 cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
 
+<p>Inspect shows a ranked SQL index as <code>index by_route (ranked): org, driver, priority</code>. Diff reports rank capability changes on that public name. Deployment preflight, contract inspection and <code>sql-explain</code> enforce unique index names within a collection. Collection and index names reserve NUL as the storage namespace separator.</p>
 <p>For a browser example that imports the generated types, see <a href="../guides/browser-client.html#connect">Connect a typed client</a>.</p>
 
 <p><code>inspect</code> prints collections, indexes, references, definitions and triggers. <code>diff</code> marks lines <code>+</code> added, <code>-</code> removed, <code>~</code> changed and <code>!</code> incompatible; it always exits 0.</p>
@@ -64,7 +65,7 @@ cargo flower contract typescript --manifest M --out contracts.ts</code></pre>
   <thead><tr><th>Subcommand</th><th>Flags</th><th></th></tr></thead>
   <tbody>
     <tr><td><code>stage</code></td><td><code>--wasm</code>, <code>--manifest</code> (both required), <code>--identity</code>, <code>--bind</code>, <code>--bindings</code></td><td>Stage without activating.</td></tr>
-    <tr><td><code>advance</code></td><td><code>--max-records N</code> (server default 4096)</td><td>Build more backfill, then derived roots.</td></tr>
+    <tr><td><code>advance</code></td><td><code>--max-records N</code> (server default 4096)</td><td>Bound the number of records or graph roots built. Zero reports the current staging without advancing it. The limit still holds if the last scanned record has been deleted.</td></tr>
     <tr><td><code>status</code></td><td></td><td>Print the staging.</td></tr>
     <tr><td><code>activate</code></td><td></td><td>Activate a ready staging.</td></tr>
     <tr><td><code>cancel</code></td><td></td><td>Abandon it.</td></tr>
@@ -175,7 +176,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
 <pre><code class="language-bash">cargo flower serve --dir data --id 1 --bootstrap 1 --admin-token secret</code></pre>
 
 <div class="callout warning">
-<p><span class="callout-title">Upgrades across a compatibility contract</span> A member's files record the storage contract they were written under (how entries apply, how snapshots and values encode). A build whose contract differs refuses to open them at start (<code>incompatible_store</code>), naming both, and refuses peers of another contract. There is no in-place migration: across a contract change, take a backup, then restore it into a fresh directory under the new build. Builds that keep the contract roll one member at a time.</p>
+<p><span class="callout-title">Upgrades across a compatibility contract</span> Members check the storage contract when opening files and the peer contract before joining a group. Use a fresh directory for the ranked preview. A store from a different contract reports <code>incompatible_store</code>. See the <a href="../guides/operations.html#upgrades">upgrade and restore procedure</a>.</p>
 </div>
 
 <h3 id="serve-node">Node, listeners and TLS</h3>
@@ -222,6 +223,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--guest-invocation-memory-bytes</code></td><td>1 GiB</td><td>Memory across an invocation's nested instances.</td></tr>
     <tr><td><code>--guest-table-elements</code></td><td>65536</td><td>Table elements per instance.</td></tr>
     <tr><td><code>--max-transaction-bytes</code></td><td>32 MiB</td><td>Largest encoded effects one mutation or transaction may commit; larger ones fail <code>transaction_too_large</code> (413) before anything is proposed. Four times this limit plus 1 MiB must fit <code>--raft-max-frame-bytes</code> on every peer.</td></tr>
+    <tr><td><code>--sql-cursor-key-file FILE</code></td><td>Random key per process</td><td>Read 32 raw secret bytes for SQL continuations. Set the same key on compatible members for retries across restarts or members. The environment equivalent is <code>FLOWER_SQL_CURSOR_KEY_FILE</code>. Rotating it requires opening a new traversal.</td></tr>
     <tr><td><code>--deploy-max-bytes</code></td><td>64 MiB</td><td>Largest deployment request.</td></tr>
     <tr><td><code>--wasm-pool-slots</code></td><td>1000</td><td>Live guest instances, process-wide.</td></tr>
     <tr><td><code>--wasm-keep-resident-bytes</code></td><td>1 MiB</td><td>Guest memory a released slot keeps resident (Linux 6.7+).</td></tr>

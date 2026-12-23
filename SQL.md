@@ -253,8 +253,8 @@ LIMIT positive_integer_or_named_parameter
   parameters, rather than referring to projection aliases.
 - Keywords ignore case. Collection names, wire fields and parameters retain
   their exact case. Quoted identifiers and SQL comments are not supported.
-- The total `LIMIT` is mandatory and lies in `1..=10_000`. There is no `OFFSET`.
-  The result is a complete `Vec<R>` at one snapshot; there is no cursor.
+- Bounded reads require a total `LIMIT` in `1..=10_000`. Named paginated reads also accept `LIMIT ALL`. There is no `OFFSET`.
+  A bounded `run` returns a complete `Vec<R>` at one snapshot.
 - Parameters form a closed object, with required members; nullable members may
   carry explicit `NULL`. Use `()` when a plan has no parameters. Unknown,
   omitted, mistyped or out-of-range parameters fail before collection scanning.
@@ -315,7 +315,7 @@ deployment if it would leave a required indexed plan without a safe path.
 
 ## Logical types and order
 
-Stored index order remains canonical-JSON **length then bytes**, and still omits
+The ordinary native index order remains canonical-JSON **length then bytes**, and still omits
 missing and null components. It is not SQL order. SQL's executor uses its own
 logical comparisons, including for `_key` and deterministic ties:
 
@@ -369,7 +369,7 @@ component proves coverage: a redacted predicate field cannot become `TRUE`, and
 missing/NULL fields cannot satisfy the equality. Hidden sort/projection fields
 do not suppress otherwise visible rows. This preserves scan/filter/sort results
 without relying on the native range operation's extra index-field visibility
-guard. Logical range ordering and incomplete index prefixes remain scan paths.
+guard. The ordinary bounded evaluator scans for logical range ordering and incomplete index prefixes. Ranked page invocations have their own order proof.
 
 The same rule excludes automatic reuse of definer-maintained aggregates. Matching
 `GROUP BY` columns is insufficient: input predicates, row policies, field
@@ -432,31 +432,240 @@ Implementation locations: `flower-sdk/src/sql.rs` declares handles and manifests
 `flower-sql` parses, binds, explains and evaluates; `flower-engine/src/host/sql.rs`
 executes reads; the engine manifest loader rebinds at deployment.
 
+## Page a declared SELECT
+
+A public query can opt in by calling `SqlQuery::page(ctx, &params)` and
+returning its projected rows. The query's regular method authorization and
+guest code still run. The server checks its captured plan, bindings and
+returned rows. A plan name alone grants no HTTP access. Existing bounded
+`run` calls and request-time SQL endpoints retain their original semantics.
+
+Declare a ranked composite index on the equality partition and the ordered
+field. The primary key is the final tie breaker.
+
+```rust
+#[collection(name = "parcels", key = String, value = Parcel,
+    index(name = "by_route", fields(org, driver, priority), ranked))]
+pub struct Parcels;
+```
+
+The operator CLI reports the rank capability on the declared index in
+`contract inspect` and `contract diff`. Each index name must be unique
+within its collection on a new deployment. Collection and index names reserve
+NUL as their storage namespace separator.
+
+```sql
+SELECT _key AS id, priority, label FROM parcels
+WHERE org = :org AND driver = :driver
+ORDER BY priority ASC, _key ASC LIMIT 10000
+```
+
+The example checks the requested organization and courier against the
+authenticated principal before evaluating SQL. The public method must authorize
+the entire requested result. A guest check such as `rows.iter().all(is_mine)`
+sees only one window and cannot establish access to other matching rows or
+their count. The engine verifies that the guest returns the captured SQL page
+unchanged, including row order and field values. Collection read rules and
+field masks still apply.
+
+Each ranked index has up to seven String or enum equality fields followed by
+one ordered field. The plan needs a required equality on each partition field.
+A NULL equality has no matches. The ordered field can be a string, enum,
+boolean, integer, finite binary64 number, `DecimalI64` or `DecimalU64`.
+Missing and NULL sort values come first in ascending order and last in
+descending order. Signed numeric zeros tie. The decoded String primary key
+breaks each tie. Both columns independently support ASC and DESC. Omitting
+the key from ORDER BY implies an ascending tie breaker, including after a
+descending sort. The supported ORDER BY list contains exactly the indexed
+sort field, optionally followed by `_key`. [Deployed example](examples/sql-pagination/guest/src/lib.rs)
+
+### Choose the read contract
+
+| Call | What the answer means | State between calls |
+| --- | --- | --- |
+| Moving keyset | Rows strictly after the previous total key on the newest fenced read, up to the remaining SQL limit | Encrypted client continuation |
+| Numbered read or watch | Page N of the **current** authorized and globally limited result, with exact count | A live watch retains the active window and connection state |
+| Optimistic export | Every page of a successful attempt belongs to the opening result | Encrypted client continuation and a provisional client sink |
+
+The sequential cursor stores an exclusive position in query order and still
+works after that record is deleted. A delivered row that moves after the saved
+key can appear again. A pending row moved to or before the key can be skipped.
+The SQL LIMIT bounds the whole traversal and the page size bounds each call.
+Named single-collection plans can use `LIMIT ALL` for more than 10,000 rows.
+It requires a paginated invocation.
+
+**Numbered pages.** The planner needs proof that the bound WHERE equalities,
+collection policy and visibility of the partition fields account for every
+member of the indexed range. The sort field must preserve its indexed value.
+Conditional masks on projected fields still apply. The number of results is
+the smaller of the partition's transactional count and the SQL LIMIT.
+A rank lookup descends by subtree counts to the first requested row. A
+short last page is complete when fewer than the requested number of rows
+remain. Numbered responses require a total at most 2⁵³ − 1 so clients can
+represent all counts and page numbers exactly. A residual predicate or row
+policy lacking this whole-range proof makes exact numbered pagination
+unavailable.
+
+**Sequential pages.** If the physical order is proven, a residual WHERE or a
+row/key-dependent policy can still be evaluated candidate by candidate. For
+matching directions, the engine seeks by key without requesting a total and
+walks successive leaves using a branch stack local to that read. A new
+request seeks again from its exclusive continuation. With mixed directions it uses internal counts to locate the boundary and
+fetch ordered windows. A sparse filter can require several such windows.
+After filling a residual page, the engine checks visibility and the predicate
+until it finds one more match, reaches the physical end, or exhausts a
+budget. It skips this check when the SQL LIMIT has been reached. The check
+does not project the next row or advance the returned cursor past the last
+delivered row. A final sequential page can therefore be full. A refusal to
+prove completion or continuation delivers no partial page. Joins have no
+paginated plan. [Execution costs](crates/flower-bench/pagination/README.md)
+
+POST `/v1/page` accepts the ordinary call fields (`db`, `module`, HTTP alias
+`name`, `args` and credentials). Supply `mode` ("moving", "export" or
+"numbered"), `page_size` (1–256) and either an optional opaque `cursor` for a
+sequential call or a one-based `page` up to 2⁵³ − 1 for a numbered call. Each
+successful page includes `history`, `revision` and `rows`. Sequential replies
+include `done` and `cursor`. Only the final successful export response validates
+publication. An HTTP failure carries no page. A trusted operator can request
+`x-flower-page-explain: 1` for the plan, rank eligibility and actual examined
+candidate, node and byte counters. Diagnostics are omitted from ordinary
+tenant responses. The `pagination` flag in the static `sql-explain` report
+refers to the ordinary bounded evaluator. The page endpoint establishes the
+actual capability using the deployed index, its readiness and the caller's
+visibility in the same read as the result. [Protocol schema](crates/flower-protocol/schema/v1.schema.json)
+
+`/v1/watch-page` accepts a numbered request through the watch SSE protocol.
+A full snapshot establishes the baseline. A negotiated patch applies to that
+whole baseline, including `total`, `page_count`, `page`, `page_size`,
+`has_previous`, `has_next` and ordered rows. On a missing base or reconnect the
+receiver opens a fresh subscription for a full window. The displayed revision
+identifies the read that last established or visibly changed this model.
+The watch tracks membership and order across the indexed partition and
+observes the records read for the window. An off-screen move or count change
+can replace the window even when none of its earlier rows were edited.
+Unchanged models produce no revision-only events. Each subscriber presents
+its own credentials again before delivery, including when a shared evaluation
+serves several subscribers. Clock and key-catalog changes can end a stream
+between business writes. A known refusal discards the initial snapshot and
+queued frames still awaiting delivery. Network bytes already in flight were
+authorized at their read revision. With zero results the
+effective page is 1, the page count is 0 and both buttons are disabled.
+
+The authority is the Raft group serving the database. A read barrier proves
+the local member has applied the leader's read fence, including writes completed
+before the read. An SSE client connects to a member hosting the serving group.
+A nonhosting member returns a retryable refusal for a page stream. The page and
+all metadata use one pinned view after that barrier. A concurrent commit can
+linearize on either side of the read. The serving hub also fences its idle page
+streams against the quorum. Loss of authority ends the stream so the SDK can
+resynchronize. Commit, delivery and browser paint are
+distinct instants. [Authority and execution](examples/sql-pagination/ARCHITECTURE.md)
+
+A navigation gesture captures an absolute target from the delivered screen.
+Open that target on the newest authorized read. On a shrink, clamp to the last
+effective page and remember it even if the result grows again. On a page-size
+change, restart at page one. Changing the query, filter, order or identity
+starts a new subscription. The SDK retires old callbacks; applications switching
+identities clear the previous screen before opening a new one. There is no
+persistent offline page cache in this API.
+
+### Export validation and resource limits
+
+A successful export contains every occurrence of the authorized, ordered SQL
+result at the opening read, through its global LIMIT. Every page, including a
+replay or the final page, uses a short pinned view to reauthorize the caller,
+check the opening history and revision, and verify the bound plan. Equal
+revision covers inserts, deletes, projected field edits, policy data and key
+moves throughout the database, including rows on either side of the cursor.
+The sequential SQL read records one dependency covering its source collection.
+A sparse predicate can examine thousands of rows without adding an edge per
+candidate. Reads performed elsewhere by the guest and its authorization hook
+retain their own dependencies.
+The authorization hook runs afresh on the same view. An explicit guest
+`clock()` or `now()` read in the hook, wrapper or projection precludes a
+successful export, even when the guest declares its next change. This also
+applies to a declared derived value read through `get_derived` because stored
+outcomes cannot certify every guest clock read that produced them. Managed
+keys and reads of external state without a certificate also preclude export.
+These refusals precede delivery of rows or totals. A current access denial still
+returns an authorization failure. Numbered and moving pages may use those
+dependencies. They re-evaluate derived inputs in the short page read and
+treat every guest clock read as time-dependent. Ordinary queries and
+watches keep their existing declared-transition contract.
+
+Any intervening commit advancing the database revision requires a new
+attempt, even if it touched only another partition. Export does not use a
+journal interval to accept changed revisions. Repeated writes can prevent
+completion indefinitely. Success establishes equivalence at the final
+validation instant. Writes after that instant can change the live result.
+Neither sequential mode keeps a read transaction, result copy or dedicated
+export history between calls. The node releases the read before network delivery.
+
+The AEAD continuation binds its original 10-minute lifetime, principal scope,
+history, request, arguments, order/index and deployment generation, remaining
+limit, mode, size and exclusive position. The default key belongs to a serving
+process. Configure the same 32-byte binary secret with
+`--sql-cursor-key-file` on members that should accept each other's tokens.
+After verifying the principal scope, expiry returns `cursor_expired`. A changed history or incompatible plan
+requires a new attempt. Revocation returns an authorization failure and a
+different authorized principal cannot reuse the old scope. Data and totals
+are private to the reauthorized call. The engine applies the declared candidate,
+byte and expression-work budgets and the invocation's fuel and deadline.
+Page evaluation caps its byte budget at 8 MiB, including counted index nodes
+and candidate records read even during lookahead. A request exceeding a budget
+fails as a whole. The wire caps a complete page at 256 KiB
+and the encoded cursor at 16 KiB. Live numbered pages reserve room for the
+largest snapshot envelope within the frame limit. Reduce page size after a size refusal.
+A single oversized row needs a smaller projection. The serving member and
+any forwarding member charge the unary HTTP response body against their
+query byte budget until the last reference to that buffer is released.
+HTTP framing and socket buffers have separate transport limits.
+
+Page errors retain their origin on HTTP and SSE. A host refusal for a plan or
+resource budget and a guest-declared error can both use HTTP 422. SDK callers
+can check the origin before deciding whether to show a business error or change
+the request. Authorization failures clear the visible window.
+
+An application writes each page to private staging, persists a matching byte
+offset and input for the next page, and publishes only after validated completion.
+Replay a lost response using its original input. Never append two replies to
+the same input. On restart or expiry discard that attempt before opening a new
+one. Bound attempts and back off with cancellation. [Rust and browser usage](examples/sql-pagination/README.md)
+
 ## Compatibility and deployment
 
-Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
-Every cluster member validates and executes plans and must use the same
-state-machine version. The peer protocol is **raft_wire 11**, the stored
-value format is **4**, and the snapshot format is **1**. To upgrade across
-a storage-contract change, back up the database and restore it into a fresh
-directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
+Read plans use host operation 35 and scoped endpoints use operation 36.
+The ranked preview uses state machine `0x5926`, Raft wire 13, snapshot framing
+1 and value format 26. All members and native replicas must agree. Each
+sync batch identifies the state machine (22822). Database snapshot payloads
+carry value format 26. Stored rows and SQL results use correctly rounded
+binary64 decoding. Rank nodes travel in the index entry table, including
+during snapshot transfer and backup.
+
+Use fresh directories and a separate backup location for this preview.
+For an existing ranked cluster with the same storage contract, follow the
+[wire upgrade procedure](web/docs/guides/operations.html#upgrades).
+Members and standalone replicas refuse incompatible stores without changing
+their markers. Backup manifests and archive segments use the same state
+machine version, 22822. Restore checks every view’s payload tag before
+replacing any local files. Only restore a backup from a matching build into
+a fresh directory. Keep the original binary and its data for rollback.
+Moving an application across incompatible formats requires a logical
+export and import under the application's own migration rules.
+
+New deployments reject duplicate index names within a collection and NUL in
+a collection or index name. Existing durable manifests and log entries keep
+their replay semantics. Newly proposed build steps process at most the
+requested record count, even if the record at the saved cursor was deleted.
+[Staging and replay](examples/sql-pagination/ARCHITECTURE.md#backfill-and-compatibility)
 
 ## Next increments and acceptance conditions
 
-1. **Value-ordered indexes and native typed bounds.** Add opt-in index order;
-   preserve every existing legacy definition and ID. Define escaped variable
-   components, exact decimal codecs, nullable coverage, tuple/key behavior,
-   dependency comparisons and staged maintenance together. Require a new index
-   name and bounded backfill. Specify member compatibility, snapshot transfer,
-   backup/replay and cancellation before changing the stored value format.
-   Extend the implemented complete-equality paths to proven value-order ranges.
-2. **Incremental execution and cursors.** Distinguish the total SQL limit from
-   page size. A later-snapshot keyset cursor permits omissions/duplicates when
-   rows move; snapshot-stable paging needs a retained snapshot/history contract.
-   Bind continuation to plan/version, parameters, authority, schema/index
-   generation, database identity and history. Carry no readable secret sort
-   values; choose authenticated opaque or server-held state with explicit expiry.
+1. **Additional total orders.** Extend ranked plan matching to more ordered
+   columns, primary-key types and visibility proofs.
+2. **More precise optimistic validation.** A certificate must cover the whole
+   result, including unvisited rows and every projected field. An incomplete
+   journal interval requires a new attempt.
 3. **Joins beyond a declared reference to a primary key.** Prove the inner access path and cap candidates, distinct
    lookups, probes, bytes and intermediates. Nonunique equality buckets are not
    bounded. Coalesce dependencies conservatively or fall back to a broader

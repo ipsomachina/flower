@@ -217,7 +217,9 @@ fn run_query_with(
             } else {
                 None
             };
-            commit_query_caches(store, &mut host, current);
+            if !host.session.ephemeral() {
+                commit_query_caches(store, &mut host, current);
+            }
             Ok((value, observation))
         }
         // Failed top levels commit nothing, caches included.

@@ -103,7 +103,7 @@ fn validate_image_name(name: &str) -> io::Result<()> {
         .is_some_and(|stem| stem.parse::<u64>().is_ok())
     {
         format!(
-            "unsupported JSON Raft snapshot {name:?}. Create a compact snapshot with a wire 10 build before upgrading"
+            "unsupported JSON Raft snapshot {name:?}. Create a compact snapshot with the previous ranked build before upgrading"
         )
     } else {
         format!("recorded snapshot image {name:?} is not an image name")

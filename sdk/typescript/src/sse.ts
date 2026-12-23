@@ -57,6 +57,8 @@ class ByteBuffer {
 /** Buffer just the current block. Recognize CR, LF and CRLF before decoding so
  * split UTF-8 characters and a CRLF spanning two reads both survive intact. */
 class EventParser {
+  constructor(private readonly onHeartbeat?: () => void) {}
+
   private readonly buffer = new ByteBuffer();
   private lineStart = 0;
   private afterCR = false;
@@ -92,6 +94,7 @@ class EventParser {
     } catch {
       throw new InvalidEventStream("Watch event contains invalid UTF-8");
     }
+    this.onHeartbeat?.();
   }
 
   *push(chunk: Uint8Array): Generator<EventFrame> {
@@ -155,8 +158,12 @@ async function* readChunks(body: ReadableStream<Uint8Array>, signal: AbortSignal
   }
 }
 
-export async function* readEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
-  const parser = new EventParser();
+export async function* readEvents(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onHeartbeat?: () => void,
+) {
+  const parser = new EventParser(onHeartbeat);
   for await (const chunk of readChunks(body, signal)) {
     if (signal.aborted) return;
     for (const frame of parser.push(chunk)) {
@@ -166,10 +173,18 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal: Abor
   }
 }
 
-export async function readErrorText(body: ReadableStream<Uint8Array> | null, signal: AbortSignal) {
+export async function readErrorText(
+  body: ReadableStream<Uint8Array> | null,
+  signal: AbortSignal,
+  limit = MAX_EVENT_BYTES,
+) {
   if (!body) return "";
   const buffer = new ByteBuffer();
-  for await (const chunk of readChunks(body, signal)) buffer.append(chunk);
+  for await (const chunk of readChunks(body, signal)) {
+    if (chunk.length > limit - buffer.length)
+      throw new InvalidEventStream("Response exceeds its byte limit");
+    buffer.append(chunk);
+  }
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buffer.take());
   } catch {

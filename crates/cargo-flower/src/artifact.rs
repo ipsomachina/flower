@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use flower_engine::descriptors::{DefKind, ModuleDef, load_module};
+use flower_engine::descriptors::{DefKind, ModuleDef, load_deployment_module};
 use flower_engine::runtime::wasm::WasmBackend;
 use serde::Deserialize;
 use sha2::Digest;
@@ -282,7 +282,8 @@ pub fn embedded_manifest(name: &str, wasm: &[u8]) -> Result<serde_json::Value, S
 pub fn check_manifest(manifest: &serde_json::Value) -> Result<ModuleDef, String> {
     let text = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
     let value = flower_engine::json::parse_value(&text).map_err(|error| error.to_string())?;
-    let module = load_module(&value).map_err(|error| format!("invalid manifest: {error}"))?;
+    let module =
+        load_deployment_module(&value).map_err(|error| format!("invalid manifest: {error}"))?;
     for trigger in &module.triggers {
         if module.def_kinds.get(&trigger.name) != Some(&DefKind::Mutation) {
             return Err(format!(

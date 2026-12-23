@@ -179,9 +179,26 @@ export function decimalCounter(value: unknown): string {
   return value;
 }
 
+export function watchHistory(value: unknown): { group: string; incarnation: string } | null {
+  if (value === null) return null;
+  const h = object(value);
+  if (
+    !Object.hasOwn(h, "group") ||
+    typeof h.group !== "string" ||
+    !h.group ||
+    !Object.hasOwn(h, "incarnation")
+  ) {
+    throw new TypeError("Watch history requires a group and an incarnation");
+  }
+  const incarnation = decimalCounter(h.incarnation);
+  if (incarnation === "0") throw new TypeError("Watch history has zero incarnation");
+  return { group: h.group, incarnation };
+}
+
 export function counter(body: WireObject, key: string): bigint {
   const value = body[key];
-  if (typeof value !== "number") throw new TypeError(`Expected numeric ${key}`);
+  if (!Object.hasOwn(body, key) || typeof value !== "number")
+    throw new TypeError(`Expected numeric ${key}`);
   const raw = numberSources.get(body)?.get(key);
   if (raw !== undefined) return BigInt(decimalCounter(raw));
   if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) {
@@ -489,6 +506,16 @@ export function decodeFailure<E>(
     };
   }
   return { ...info, kind: "server" };
+}
+
+export function identityChanged(execution: "not_started" | "unknown"): CallError<never> {
+  return {
+    kind: "authorization",
+    code: "client_identity_changed",
+    message: "This request belongs to a previous credential context",
+    execution,
+    retryable: false,
+  };
 }
 
 export function transportError(

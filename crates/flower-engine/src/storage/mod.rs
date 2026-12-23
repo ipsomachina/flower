@@ -20,6 +20,7 @@ pub mod compact;
 mod fields;
 pub mod keys;
 pub mod overlay;
+pub(crate) mod rank;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -291,6 +292,26 @@ impl SnapshotTable {
     }
 }
 
+/// Replicated execution semantics shared by members and standalone replicas.
+pub use flower_protocol::STATE_MACHINE_VERSION;
+
+/// A store may only be read under the contract that populated it.
+pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
+    format!("state{state_machine}-snapshot{snapshot}-value{value}")
+}
+
+/// The same marker gates standalone, restored and replicated files.
+pub fn current_storage_contract() -> &'static str {
+    static CONTRACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        storage_contract(
+            STATE_MACHINE_VERSION,
+            flower_protocol::SYNC_SNAPSHOT_VERSION,
+            u32::from(flower_protocol::VALUE_FORMAT),
+        )
+    })
+}
+
 /// Page cache budget per file. A Raft group opens two files and a host
 /// can run many groups. Leave cold pages to the OS after a full scan.
 pub const DEFAULT_STORAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -329,6 +350,20 @@ impl GroupStore {
     /// backend, creating any missing tables. `path` names its file, for
     /// online compaction; without one the store never compacts.
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
+        Self::from_database_checked(db, path)?.map_err(|other| {
+            Error::Storage(format!(
+                "incompatible store: found {}, expected {}",
+                other.as_deref().unwrap_or("an unmarked populated store"),
+                current_storage_contract()
+            ))
+        })
+    }
+
+    /// Open under this build's contract, returning the original marker on mismatch.
+    pub fn from_database_checked(
+        db: redb::Database,
+        path: Option<&Path>,
+    ) -> Result<std::result::Result<Self, Option<String>>> {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
         let mut store = GroupStore {
@@ -337,9 +372,11 @@ impl GroupStore {
             db,
             hook,
         };
-        store.ensure_tables()?;
-        store.field_ids = store.fields_on_disk()?;
-        Ok(store)
+        let claimed = store.claim_contract(current_storage_contract())?;
+        if claimed.is_ok() {
+            store.field_ids = store.fields_on_disk()?;
+        }
+        Ok(claimed.map(|()| store))
     }
 
     /// Run `hook` before every later durable commit of this file, the
@@ -395,41 +432,23 @@ impl GroupStore {
                 }
                 Some(stored) => Err(Some(stored)),
                 None => {
-                    let meta = txn.open_table(META).map_err(storage)?;
-                    if ReadableTable::first(&meta).map_err(storage)?.is_some() {
-                        Err(None)
-                    } else {
-                        table
-                            .insert(STORE_CONTRACT, contract.as_bytes())
-                            .map_err(storage)?;
-                        Ok(())
+                    // Initialize every table atomically with the file marker.
+                    // A standalone store may have records but no metadata.
+                    for name in SnapshotTable::ALL {
+                        let data = txn.open_table(name.def()).map_err(storage)?;
+                        if ReadableTable::first(&data).map_err(storage)?.is_some() {
+                            return Ok(Err(None));
+                        }
                     }
+                    table
+                        .insert(STORE_CONTRACT, contract.as_bytes())
+                        .map_err(storage)?;
+                    Ok(())
                 }
             }
         };
         txn.commit().map_err(storage)?;
         Ok(claimed)
-    }
-
-    fn ensure_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write().map_err(storage)?;
-        for table in [
-            STORE,
-            META,
-            INTERN_ID,
-            INTERN_NAME,
-            RECORDS,
-            INDEX_ENTRIES,
-            DERIVED,
-            DEP_EDGES,
-            DEPENDENT_EDGES,
-            RECEIPTS,
-            CODE,
-        ] {
-            txn.open_table(table).map_err(storage)?;
-        }
-        txn.commit().map_err(storage)?;
-        Ok(())
     }
 
     /// Begin a read transaction: a pinned snapshot.
@@ -824,6 +843,12 @@ impl ReadTxn {
     /// Where a table of this read records what it observes.
     fn recording(&self, table: SnapshotTable) -> Option<(&Mutex<ReadSet>, SnapshotTable)> {
         self.reads.as_deref().map(|set| (set, table))
+    }
+
+    pub(super) fn rank_node(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        with_table!(self, SnapshotTable::IndexEntries, |table| get_bytes(
+            &table, key
+        ))
     }
 
     /// Whether this is a plain pinned snapshot of committed state that

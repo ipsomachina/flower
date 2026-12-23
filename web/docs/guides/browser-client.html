@@ -18,6 +18,8 @@ npm ci
 npx --no-install playwright-core install chromium
 bash integration/run.sh --sql</code></pre>
 
+<p>For a numbered SQL result, <code>watchPage</code> delivers the current page, its authorized total and navigation controls together. See <a href="sql.html#pages">Page a courier's route</a> for the live screen and streaming export.</p>
+
 <h2 id="open-a-view">Display a saved query</h2>
 <p>Give the signed-in account a stable local ID and include an organization ID when it changes which data the account can see. For example, pass <code>{ account: session.localAccountId, organization: session.localOrganizationId }</code> as the scope. Omit <code>organization</code> for an account-wide view. Keep the bearer token in the credentials provider. Choose query arguments and returned fields that the device may retain. The SDK also keys the view by database, module, query alias, arguments and the version you supply. Change the version when the meaning or shape of the result changes.</p>
 

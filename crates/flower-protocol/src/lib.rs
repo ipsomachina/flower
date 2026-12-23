@@ -1,15 +1,23 @@
 //! Runtime-independent wire contracts shared by clients and servers.
 //! Additive fields are allowed; versions and required fields are validated.
 pub mod json;
+pub mod pagination;
 pub mod request;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
-/// Device sync has its own apply contract. Version 2 requires literal JSON
-/// keys and round-tripping floats, including in patch results and indexes.
-pub const SYNC_VERSION: u32 = 2;
+/// Stored rows carried in transfer batches and database snapshot payloads.
+/// The ranked preview adds counted nodes to index_entries.
+pub const VALUE_FORMAT: u8 = 26;
+/// Framing of the group's sync snapshot, which contains per-database snapshots.
+pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
+/// Members and device replicas must apply the same writes identically.
+/// Sync batches carry this version independently of HTTP discovery.
+pub const STATE_MACHINE_VERSION: u32 = 0x5926;
+/// Ranked replicas require counted index nodes, including on the first pull.
+pub const SYNC_VERSION: u32 = STATE_MACHINE_VERSION;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -19,6 +27,7 @@ pub const CAPABILITIES: &[&str] = &[
     "watch_history",
     "sync_since",
     "causal_read_ack",
+    "sql_pagination",
 ];
 pub const ACK_LIMIT: u64 = 256;
 
@@ -32,6 +41,7 @@ pub enum Capability {
     SyncSince,
     /// Successful queries echo the exact validated `x-flower-at-least` bound.
     CausalReadAck,
+    SqlPagination,
 }
 impl Capability {
     pub const fn as_str(self) -> &'static str {
@@ -41,6 +51,7 @@ impl Capability {
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
             Self::CausalReadAck => "causal_read_ack",
+            Self::SqlPagination => "sql_pagination",
         }
     }
     pub const ALL: &'static [Self] = &[
@@ -49,6 +60,7 @@ impl Capability {
         Self::WatchHistory,
         Self::SyncSince,
         Self::CausalReadAck,
+        Self::SqlPagination,
     ];
 }
 
@@ -284,14 +296,6 @@ impl Problem {
             details: json.get("details").cloned(),
             retry_after_ms: retry_after_ms.or_else(|| json["retry_after_ms"].as_u64()),
         };
-        if let Some(value) = json.get("problem")
-            && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
-            && explicit.validate().is_ok()
-            && explicit.status == status
-        {
-            problem = explicit;
-            problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
-        }
         let recorded_refusal = decided
             && json["receipt_recorded"] == true
             && json["revision"].as_u64().is_some()
@@ -302,6 +306,14 @@ impl Problem {
             problem.origin = Origin::Admission;
             problem.execution = Execution::NotStarted;
         }
+        if let Some(value) = json.get("problem")
+            && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
+            && explicit.validate().is_ok()
+            && explicit.status == status
+        {
+            problem = explicit;
+            problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
+        }
         problem
     }
 }
@@ -309,6 +321,7 @@ impl Problem {
 /// Stable pagination coverage, shared even when a sync payload is opaque.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncBatch<W> {
+    /// State machine required to install this snapshot or replay these entries.
     pub version: u32,
     pub since: u64,
     pub entries: Vec<SyncEntry<W>>,
@@ -329,11 +342,9 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
-    /// Version 1 snapshots and empty ranges require no entry replay.
-    /// Replaying version 1 writes under the current JSON rules can build
-    /// different indexes from the same rows.
+    /// Standard versions 1 and 2 cannot transfer the ranked index layout.
     pub fn supported_version(&self) -> bool {
-        self.version == SYNC_VERSION || (self.version == 1 && self.entries.is_empty())
+        self.version == SYNC_VERSION
     }
 
     pub fn validate(&self, position: u64) -> Result<(), String> {

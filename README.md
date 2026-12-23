@@ -20,6 +20,12 @@ endpoints accept single-collection SQL through ordinary module queries.
 See [SQL semantics and limits](SQL.md) and the
 [working example](examples/sql-queries/src/lib.rs).
 
+Declared SQL queries with an indexed total order support moving cursors, live
+numbered pages with exact authorized totals, and streaming exports validated
+against their opening result. The dispatch and inventory examples exercise all
+three APIs on a real node. [Run both examples](examples/sql-pagination/README.md)
+· [Pagination contract](SQL.md#page-a-declared-select)
+
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
 [dependency forks](vendor/) the [Bodoni Moda font](web/fonts/OFL.txt) and the

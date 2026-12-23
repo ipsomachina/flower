@@ -17,10 +17,28 @@ import {
   startOfflineWatch,
 } from "./offline-watch.js";
 import {
+  type CursorOptions,
+  type CursorPage,
+  cursorRead,
+  type ExportOptions,
+  exportPages,
+  type NumberedOptions,
+  type NumberedPage,
+  navigate,
+  numberedRead,
+  type PageNavigation,
+  type PageRead,
+  type PageState,
+  type PageVersion,
+  pageSize,
+  receivePage,
+} from "./pagination.js";
+import {
   type CallError,
   type CallResult,
   decodeCall,
   encodeReadBound,
+  identityChanged,
   invalidResponse,
   type ReadToken,
   transportError,
@@ -112,7 +130,33 @@ export type Args<C extends Contract<C>, K extends Alias<C>> = {
   ? A
   : never;
 
+type Row<Result> = Result extends readonly (infer T)[] ? T : never;
+type ListAlias<C extends Contract<C>> = {
+  [K in Alias<C>]: C[K]["result"] extends readonly unknown[] ? K : never;
+}[Alias<C>];
+
 export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
+  cursorPage<K extends ListAlias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: CursorOptions,
+  ): Promise<CallResult<CursorPage<Row<Q[K]["result"]>>, Q[K]["errors"]>>;
+  numberedPage<K extends ListAlias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: NumberedOptions,
+  ): Promise<CallResult<NumberedPage<Row<Q[K]["result"]>>, Q[K]["errors"]>>;
+  watchPage<K extends ListAlias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: NumberedOptions,
+    observe: (state: PageState<Row<Q[K]["result"]>, Q[K]["errors"]>) => void,
+  ): PageNavigation;
+  exportSql<K extends ListAlias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: ExportOptions<Row<Q[K]["result"]>>,
+  ): Promise<PageVersion>;
   /** Cancel pending requests, clear watches and retire prepared intents when switching accounts. */
   invalidateIdentity(): void;
   watch<K extends Alias<Q>>(
@@ -262,7 +306,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
   }
 
   function post(
-    path: "query" | "mutate" | "watch",
+    path: "query" | "mutate" | "watch" | "page" | "watch-page",
     payload: string,
     signal?: AbortSignal,
     atLeast?: string,
@@ -272,7 +316,8 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       headers: {
         "content-type": "application/json",
         ...(atLeast && { "x-flower-at-least": atLeast }),
-        accept: path === "watch" ? "text/event-stream" : "application/json",
+        accept:
+          path === "watch" || path === "watch-page" ? "text/event-stream" : "application/json",
       },
       redirect: "error",
       body: payload,
@@ -286,16 +331,6 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     response?: Response,
   ): CallError<never> {
     return { ...transportError(signal.reason, execution, response), retryable: false };
-  }
-
-  function identityChanged(execution: "not_started" | "unknown"): CallError<never> {
-    return {
-      kind: "authorization",
-      code: "client_identity_changed",
-      message: "This request belongs to a previous credential context",
-      execution,
-      retryable: false,
-    };
   }
 
   function call<T, E>(
@@ -453,7 +488,98 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     );
   }
 
+  function verifyPageOwner(owner: AbortSignal) {
+    try {
+      currentCredentials();
+    } catch {
+      return false;
+    }
+    return !owner.aborted;
+  }
+
+  function readPage<T, E>(
+    request: ReturnType<typeof body>,
+    read: PageRead<T>,
+    signal?: AbortSignal,
+  ) {
+    return receivePage<T, E>(
+      (extra, signal) =>
+        post("page", `${request.payload.slice(0, -1)},${serialize(extra).slice(1)}`, signal),
+      read,
+      AbortSignal.any(signal ? [request.owner, signal] : [request.owner]),
+      () => verifyPageOwner(request.owner),
+    );
+  }
+
   return {
+    cursorPage<K extends ListAlias<Q>>(name: K, args: NoInfer<Args<Q, K>>, options: CursorOptions) {
+      type T = Row<Q[K]["result"]>;
+      return readPage<CursorPage<T>, Q[K]["errors"]>(
+        body(name, args),
+        cursorRead<T>(options),
+        options.signal,
+      );
+    },
+    numberedPage<K extends ListAlias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: NumberedOptions,
+    ) {
+      type T = Row<Q[K]["result"]>;
+      return readPage<NumberedPage<T>, Q[K]["errors"]>(
+        body(name, args),
+        numberedRead<T>(options),
+        options.signal,
+      );
+    },
+    watchPage<K extends ListAlias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: NumberedOptions,
+      observe: (state: PageState<Row<Q[K]["result"]>, Q[K]["errors"]>) => void,
+    ) {
+      const prepared = body(name, args);
+      return navigate<Row<Q[K]["result"]>, Q[K]["errors"]>(
+        (page, size, signal) => {
+          currentCredentials();
+          signal.throwIfAborted();
+          prepared.owner.throwIfAborted();
+          const extra = serialize({
+            mode: "numbered",
+            page,
+            page_size: size,
+            deltas: false,
+          });
+          return post("watch-page", `${prepared.payload.slice(0, -1)},${extra.slice(1)}`, signal);
+        },
+        prepared.owner,
+        options,
+        () => verifyPageOwner(prepared.owner),
+        observe,
+      );
+    },
+    exportSql<K extends ListAlias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: ExportOptions<Row<Q[K]["result"]>>,
+    ) {
+      const prepared = body(name, args);
+      const source = options.signal;
+      const signal = AbortSignal.any(source ? [source, prepared.owner] : [prepared.owner]);
+      const size = pageSize(options.pageSize);
+      type T = Row<Q[K]["result"]>;
+      return exportPages<T, Q[K]["errors"]>(
+        (cursor) =>
+          readPage<CursorPage<T>, Q[K]["errors"]>(
+            prepared,
+            cursorRead<T>({ mode: "export", pageSize: size, ...(cursor !== null && { cursor }) }),
+            signal,
+          ),
+        signal,
+        options,
+        () => verifyPageOwner(prepared.owner),
+      );
+    },
     invalidateIdentity,
     watch<K extends Alias<Q>>(
       name: K,

@@ -2,6 +2,8 @@ use super::*;
 use crate::access::{Folded, Rows};
 use crate::storage::SQL_ENTRY_OVERHEAD;
 
+mod page;
+
 struct SqlInput {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     bytes: usize,
@@ -109,6 +111,20 @@ impl Host<'_> {
                     "SQL plan is not declared by the calling module",
                 ))
             })?;
+        if matches!(&args[2], Value::String(mode) if mode=="page") {
+            if let Some(request) = self.session.page_request.clone() {
+                let result = self.execute_page(plan, name, &args[1], request);
+                // Keep a successful page pinned if the wrapper attempts another
+                // page call. A caught refusal must never enable a second success.
+                if let Err(error) = &result
+                    && self.session.page_result.as_ref().is_none_or(Result::is_err)
+                {
+                    self.session.page_result = Some(Err(error.failure.clone()));
+                }
+                return result;
+            }
+            return self.execute_sql(plan, &args[1]);
+        }
         let explain = match args[2] {
             Value::Bool(explain) => explain,
             _ => {
@@ -209,6 +225,13 @@ impl Host<'_> {
     }
 
     fn execute_sql(&mut self, plan: &flower_sql::Plan, params: &Value) -> OpResult<Value> {
+        if plan.requires_pagination() {
+            return Err(fail(
+                "SQL_PAGE_REQUIRED",
+                "LIMIT ALL requires a paginated invocation",
+            )
+            .into());
+        }
         let access = plan.access(params)?;
         let module = self.session.module.clone();
         let name = plan.collection();

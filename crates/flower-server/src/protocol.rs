@@ -13,6 +13,13 @@ pub async fn decorate(request: Request, next: Next) -> Response {
         "x-flower-protocol-version",
         axum::http::HeaderValue::from_static("1"),
     );
+    if response
+        .extensions()
+        .get::<crate::watch::error::EncodedProblem>()
+        .is_some()
+    {
+        return response;
+    }
     let status = response.status().as_u16();
     let inspect = status >= 400
         || operation.starts_with("/v1/queue/")

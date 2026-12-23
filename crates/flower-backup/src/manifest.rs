@@ -13,11 +13,10 @@
 use flower_cluster::types::ClusterWrite;
 use flower_engine::batch::Head;
 
-/// Manifest wire version.
-pub const MANIFEST_VERSION: u32 = 1;
-/// Segment wire version: 2 names segments by range and drops the
-/// re-encryption `prev` chain.
-pub const SEGMENT_VERSION: u32 = 2;
+/// The ranked preview carries counted nodes and different replay semantics.
+/// Older restore tools must refuse the manifest before replacing any files.
+pub const MANIFEST_VERSION: u32 = flower_engine::storage::STATE_MACHINE_VERSION;
+pub const SEGMENT_VERSION: u32 = flower_engine::storage::STATE_MACHINE_VERSION;
 
 /// One database view inside a backup.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

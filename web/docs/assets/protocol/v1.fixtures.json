@@ -396,7 +396,7 @@
     "since": 12,
     "valid": true,
     "payload": {
-      "version": 1,
+      "version": 22822,
       "since": 12,
       "entries": [],
       "current": 15,
@@ -424,10 +424,40 @@
     }
   },
   {
-    "name": "sync-version-two",
+    "name": "legacy-sync-cannot-seed-a-new-replica",
+    "kind": "sync",
+    "since": 0,
+    "valid": false,
+    "payload": {
+      "version": 1,
+      "since": 0,
+      "entries": [],
+      "current": 15,
+      "snapshot": null,
+      "incarnation": 9
+    }
+  },
+  {
+    "name": "standard-v1-snapshot-cannot-seed-a-ranked-replica",
+    "kind": "sync",
+    "since": 0,
+    "valid": false,
+    "payload": {
+      "version": 1,
+      "since": 0,
+      "entries": [],
+      "current": 15,
+      "snapshot": {
+        "last_index": 15
+      },
+      "incarnation": 9
+    }
+  },
+  {
+    "name": "standard-sync-cannot-seed-a-ranked-replica",
     "kind": "sync",
     "since": 12,
-    "valid": true,
+    "valid": false,
     "payload": {
       "version": 2,
       "since": 12,
@@ -448,7 +478,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 1,
+      "version": 22822,
       "since": 11,
       "entries": [],
       "current": 15,
@@ -462,7 +492,7 @@
     "since": 12,
     "valid": false,
     "payload": {
-      "version": 2,
+      "version": 22822,
       "since": 12,
       "entries": [
         {
@@ -477,6 +507,22 @@
       "current": 15,
       "snapshot": null,
       "incarnation": 9
+    }
+  },
+  {
+    "name": "ranked-discovery-with-causal-ack",
+    "kind": "discovery",
+    "valid": true,
+    "payload": {
+      "version": 1,
+      "capabilities": [
+        "read_tokens",
+        "scoped_commands",
+        "watch_history",
+        "sync_since",
+        "causal_read_ack",
+        "sql_pagination"
+      ]
     }
   },
   {

@@ -642,6 +642,40 @@ async fn every_process_routes_a_partition_to_its_group() {
         serde_json::json!({"operation": "create", "partition": "acme", "group": "east"}),
     )
     .await;
+    // Explicit group routing still enforces the call body limit at the gateway.
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let address = one.strip_prefix("http://").unwrap();
+        let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+        // Expect/continue lets the gateway reject the declared size before the
+        // client writes a body or races a peer closing the TCP connection.
+        let headers = format!(
+            "POST /v1/page HTTP/1.1\r\nHost: {address}\r\n{GROUP_HEADER}: east\r\nContent-Length: 2097153\r\nExpect: 100-continue\r\n\r\n"
+        );
+        connection.write_all(headers.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(connection).read_line(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.starts_with("HTTP/1.1 413 "), "{status}");
+    }
+    let unavailable = post(
+        &http,
+        format!("{one}/v1/watch-page"),
+        serde_json::json!({"db":"acme","module":"app","name":"get","args":{"key":"a"},
+            "mode":"numbered","page":1,"page_size":25}),
+    )
+    .await;
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(unavailable.headers()[GROUP_HEADER], "east");
+    assert_eq!(
+        unavailable.json::<serde_json::Value>().await.unwrap()["code"],
+        "page_group_unavailable"
+    );
     // Deploying and calling through node 1: forwarded to east's leader.
     post_ok(
         &http,

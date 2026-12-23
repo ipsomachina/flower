@@ -352,7 +352,7 @@ mod tests {
 
     fn batch<W>(index: u64, bytes: Vec<u8>) -> flower_protocol::SyncBatch<W> {
         flower_protocol::SyncBatch {
-            version: flower_protocol::SYNC_VERSION,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: 0,
             current: index,
             incarnation: 11,
@@ -415,20 +415,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_sync_versions_cannot_seed_a_fresh_replica() {
+    async fn incompatible_sync_cannot_seed_a_fresh_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let mut client = device(&dir);
-        for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
-            incompatible.version = flower_protocol::SYNC_VERSION + 1;
-            assert!(matches!(
-                client.apply_batch(&incompatible).await,
-                Err(FlowerError::Unsupported(_))
-            ));
-            assert_eq!(client.position().await.unwrap(), 0);
-            assert_eq!(client.incarnation().await.unwrap(), 0);
-            let read = client.engine.lock().await.store().begin_read().unwrap();
-            assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+        let snapshot = image(&source, &[b"one"], 9, false);
+        // State machine 17 advertised protocol version 1 for both kinds
+        // of sync response. A fresh replica cannot rely on history checks.
+        // The first ranked preview sent the value format (26) even when
+        // the replica could not safely replay the same writes.
+        for version in [1, 2, 18, 26, flower_protocol::STATE_MACHINE_VERSION + 1] {
+            for with_snapshot in [false, true] {
+                let mut header = batch::<()>(9, Vec::new());
+                header.version = version;
+                if !with_snapshot {
+                    header.snapshot = None;
+                }
+                let mut body = transport::batch_prefix(&header).unwrap();
+                if with_snapshot {
+                    body.extend_from_slice(&snapshot);
+                }
+                client.transport = MockTransport::scripted([MockReply {
+                    body: MockBody::Full(body),
+                    ..MockReply::ok(serde_json::Value::Null)
+                }]);
+                assert!(matches!(
+                    client.sync_once(32).await,
+                    Err(FlowerError::Unsupported(_))
+                ));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert_eq!(client.incarnation().await.unwrap(), 0);
+                let read = client.engine.lock().await.store().begin_read().unwrap();
+                assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+            }
         }
         client.transport = replacement(&source, &[b"one"], 9);
         assert!(client.sync_once(32).await.unwrap().snapshot);
@@ -437,16 +456,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_version_one_snapshot_can_continue_with_version_two_deltas() {
+    async fn ranked_snapshots_can_continue_with_matching_deltas() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let client = device(&dir);
-        let mut snapshot = batch(7, image(&source, &[b"one"], 7, false));
-        snapshot.version = 1;
+        let snapshot = batch(7, image(&source, &[b"one"], 7, false));
         client.apply_batch(&snapshot).await.unwrap();
         let mut next = delta();
         next.since = 7;
-        assert_eq!(next.version, 2);
+        assert_eq!(next.version, flower_protocol::SYNC_VERSION);
         assert_eq!(client.apply_batch(&next).await.unwrap().current, 9);
         assert_eq!(client.position().await.unwrap(), 9);
         assert_eq!(client.incarnation().await.unwrap(), 11);

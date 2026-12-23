@@ -185,6 +185,7 @@ struct SseParser {
 enum Wire {
     /// A whole value: `snapshot`, or `reset` with `reset` set.
     Value {
+        history: Option<flower_protocol::WatchHistory>,
         reset: bool,
         revision: u64,
         /// Its identity, for patches; servers without deltas send none.
@@ -320,28 +321,6 @@ impl SseParser {
             return;
         }
         data.pop();
-        if matches!(kind.as_slice(), b"snapshot" | b"reset") {
-            let history = flower_protocol::json::parse_json(&data)
-                .ok()
-                .and_then(|v| v.get("history").cloned())
-                .filter(|v| !v.is_null());
-            if let Some(history) = history {
-                match serde_json::from_value::<flower_protocol::WatchHistory>(history) {
-                    Ok(history) => {
-                        if let Err(error) = history.validate() {
-                            self.ready.push_back(Err(FlowerError::Decode(error)));
-                            return;
-                        }
-                        self.history = Some(history);
-                    }
-                    Err(error) => {
-                        self.ready
-                            .push_back(Err(FlowerError::Decode(error.to_string())));
-                        return;
-                    }
-                }
-            }
-        }
         let event = match kind.as_slice() {
             b"error" => Err(stream_error(&data)),
             b"snapshot" => decode_value(&data, false),
@@ -398,7 +377,17 @@ fn number(
 /// Decode a `snapshot` or `reset` event's JSON data.
 fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
     let mut fields = payload(data)?;
+    let history = fields
+        .remove("history")
+        .filter(|h| !h.is_null())
+        .map(serde_json::from_value::<flower_protocol::WatchHistory>)
+        .transpose()
+        .map_err(|error| FlowerError::Decode(error.to_string()))?;
+    if let Some(history) = &history {
+        history.validate().map_err(FlowerError::Decode)?;
+    }
     Ok(Wire::Value {
+        history,
         reset,
         revision: number(&fields, "revision")?,
         id: fields.get("id").and_then(serde_json::Value::as_u64),
@@ -505,7 +494,8 @@ fn apply_patch(
 }
 
 /// One step of a watch connection.
-enum Frame {
+pub(crate) enum Frame {
+    Resynchronizing(u32),
     /// A dispatched event, or a decode or transport failure.
     Event(Result<WatchEvent, FlowerError>),
     /// Bytes arrived without completing an event: heartbeats,
@@ -514,12 +504,17 @@ enum Frame {
 }
 
 /// What reopening a watch connection needs.
+pub(crate) enum WatchArgs {
+    Json(serde_json::Value),
+    Page(crate::pagination::PageRequest),
+}
+
 struct Reopen {
     client: FlowerClient,
     db: String,
     module: String,
     name: String,
-    args: serde_json::Value,
+    args: std::sync::Arc<WatchArgs>,
     options: WatchOptions,
 }
 
@@ -589,11 +584,15 @@ impl DeltaStream {
         }
     }
 
+    pub(crate) fn history(&self) -> Option<&flower_protocol::WatchHistory> {
+        self.parser.history.as_ref()
+    }
+
     /// Poll one step: a buffered event, else the next chunk read.
     /// Cancel-safe while reading: a dropped poll loses no bytes. A
     /// resync dropped mid-reconnect keeps the old connection without a
     /// value, so its next patch resyncs again.
-    async fn next_frame(&mut self) -> Option<Frame> {
+    pub(crate) async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
             return match self.absorb(wire) {
                 Ok(event) => Some(Frame::Event(Ok(event))),
@@ -606,8 +605,18 @@ impl DeltaStream {
                     }
                     Some(Frame::Event(Err(error)))
                 }
+                // Page navigation owns the replacement request so cancellation,
+                // clamping and credential changes can retire it before polling.
+                Err(Gap::Resync(_))
+                    if self
+                        .reopen
+                        .as_ref()
+                        .is_some_and(|r| matches!(&*r.args, WatchArgs::Page(_))) =>
+                {
+                    Some(Frame::Resynchronizing(self.gaps.saturating_add(1)))
+                }
                 Err(Gap::Resync(reason)) => match self.resync(&reason).await {
-                    Ok(()) => Some(Frame::Activity),
+                    Ok(()) => Some(Frame::Resynchronizing(self.gaps)),
                     Err(error) => {
                         self.finished = true;
                         Some(Frame::Event(Err(error)))
@@ -618,7 +627,14 @@ impl DeltaStream {
         if self.finished {
             return None;
         }
-        match self.stream.next().await {
+        let chunk = loop {
+            let chunk = self.stream.next().await;
+            if !matches!(&chunk, Some(Ok(bytes)) if bytes.is_empty()) {
+                break chunk;
+            }
+            tokio::task::yield_now().await;
+        };
+        match chunk {
             None => {
                 self.finished = true;
                 None
@@ -645,11 +661,15 @@ impl DeltaStream {
                 Err(Gap::Event(error))
             }
             Ok(Wire::Value {
+                history,
                 reset,
                 revision,
                 id,
                 value,
             }) => {
+                // Several frames can arrive in one chunk. Attach each history
+                // only when the matching value reaches its consumer.
+                self.parser.history = history;
                 self.current = Some((id, value.clone()));
                 let reset = reset || std::mem::take(&mut self.resynced);
                 Ok(if reset {
@@ -857,7 +877,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                 }
             };
             let event = match frame {
-                Some(Frame::Activity) => continue,
+                Some(Frame::Activity | Frame::Resynchronizing(_)) => continue,
                 None => {
                     // Clean EOF (a lagged drop or server close):
                     // reconnect immediately for a fresh snapshot.
@@ -982,8 +1002,29 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<DeltaStream, FlowerError> {
+        self.open_delta_stream(
+            db,
+            module,
+            name,
+            std::sync::Arc::new(WatchArgs::Json(args.clone())),
+            options,
+            0,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_delta_stream(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: std::sync::Arc<WatchArgs>,
+        options: &WatchOptions,
+        gaps: u32,
+    ) -> Result<DeltaStream, FlowerError> {
+        let deltas = gaps < MAX_GAPS;
         let stream = self
-            .open_watch(db, module, name, args, options, true)
+            .open_watch(db, module, name, &args, options, deltas)
             .await?;
         let reopen = Reopen {
             client: self.clone(),
@@ -993,7 +1034,9 @@ impl FlowerClient {
             args: args.clone(),
             options: options.clone(),
         };
-        Ok(DeltaStream::new(stream, Some(reopen), true))
+        let mut stream = DeltaStream::new(stream, Some(reopen), deltas);
+        stream.gaps = gaps;
+        Ok(stream)
     }
 
     /// Open one watch connection's body, asking for deltas when
@@ -1003,16 +1046,20 @@ impl FlowerClient {
         db: &str,
         module: &str,
         name: &str,
-        args: &serde_json::Value,
+        args: &WatchArgs,
         options: &WatchOptions,
         deltas: bool,
     ) -> Result<ByteStream, FlowerError> {
-        let body = watch_body(db, module, name, args, deltas)?;
+        let (path, body) = match args {
+            WatchArgs::Json(value) => ("/v1/watch", watch_body(db, module, name, value, deltas)?),
+            WatchArgs::Page(page) => ("/v1/watch-page", page.encode(Some(deltas))?),
+        };
         let timeout = options.timeout.unwrap_or(self.timeout);
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
+        let start = tokio::time::Instant::now();
         let request = tokio::time::timeout(
             timeout,
-            self.transport.post_stream("/v1/watch", &body, credentials),
+            self.transport.post_stream(path, &body, credentials),
         );
         let response = if let Some(cancel) = &options.cancel {
             tokio::select! {biased;()=cancel.cancelled()=>return Err(FlowerError::Cancelled),response=request=>response}
@@ -1020,7 +1067,33 @@ impl FlowerClient {
             request.await
         };
         let response = response.map_err(|_| FlowerError::Timeout)??;
-        stream_body(response).await
+        let status = response.status;
+        if status == 200 {
+            return Ok(response.body);
+        }
+        // A refusal is already authoritative. A broken or stalled detail
+        // body cannot turn lost authorization into a transport retry.
+        let details = tokio::time::timeout(
+            timeout.saturating_sub(start.elapsed()),
+            stream_body(response),
+        );
+        let result = if let Some(cancel) = &options.cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(FlowerError::Cancelled),
+                result = details => result,
+            }
+        } else {
+            details.await
+        };
+        match result {
+            Ok(Err(
+                err @ (FlowerError::Http(_)
+                | FlowerError::Forward { .. }
+                | FlowerError::Business { .. }),
+            )) => Err(err),
+            _ => Err(crate::client::status_error(status, &[])),
+        }
     }
 
     /// Open one typed watch: yields decoded values until it ends.
@@ -1317,7 +1390,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            Ok(Wire::Value { reset: true, revision: 6, id: None, value })
+            Ok(Wire::Value { reset: true, revision: 6, id: None, value, .. })
                 if *value == serde_json::json!([1])
         ));
         // Comment-only blocks and data-less events dispatch nothing.

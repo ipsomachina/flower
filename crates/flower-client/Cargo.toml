@@ -19,7 +19,7 @@ reqwest = { version = "0.13", default-features = false, features = ["http2", "ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4"] }
 futures-util = "0.3"
 base64 = "0.23.1"
@@ -35,6 +35,10 @@ tempfile = { version = "3", optional = true }
 default = []
 replica = ["dep:flower-engine", "flower-engine/snapshot-transport", "dep:tempfile", "tokio/fs", "tokio/io-util"]
 conformance = ["dep:axum", "dep:rcgen", "dep:tempfile", "tokio/net", "tokio/rt-multi-thread"]
+
+[[example]]
+name = "inventory_export"
+test = true
 
 [[test]]
 name = "conformance"
@@ -54,7 +58,7 @@ flower-cluster = { path = "../flower-cluster" }
 flower-backup = { path = "../flower-backup" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 async-trait = "0.1"
-tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "test-util"] }
+tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "test-util", "signal"] }
 # A local TLS and HTTP/2 server for the transport tests.
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }

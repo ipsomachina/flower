@@ -25,7 +25,7 @@ use flower_server::watch::Hub;
 mod app {
     use flower_sdk::auth::{Access, Authentication, Authorization, BearerKey, JwtBearer};
     use flower_sdk::crypto::jwt::{Algorithm, KeyFormat};
-    use flower_sdk::{App, Component, MethodCtx, QueryCtx, Value, query};
+    use flower_sdk::{App, Component, MethodCtx, Principal, QueryCtx, ReadCtx, Value, query};
 
     pub const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 
@@ -42,8 +42,44 @@ mod app {
         authenticate: Authentication::Typed(&BEARER),
         default: Access::Authenticated,
         sessions: Access::Authenticated,
-        methods: &[],
+        methods: &[("parcels", Access::Check(parcel_access))],
     };
+
+    fn parcel_access(
+        ctx: &mut QueryCtx<'_, '_>,
+        principal: Option<&Principal>,
+        _: &Value,
+    ) -> flower_sdk::Result<bool> {
+        let until = principal
+            .and_then(|p| p.claims.as_ref())
+            .and_then(Value::as_object)
+            .and_then(|claims| claims.get("parcel_until"));
+        if let Some(Value::Number(until)) = until {
+            ctx.changes_at(Some(*until))?;
+            return Ok(ctx.clock()? < *until);
+        }
+        Ok(principal.is_some())
+    }
+
+    #[derive(flower_sdk::FlowerType)]
+    pub struct Parcel {
+        pub priority: u32,
+    }
+
+    #[flower_sdk::collection(name = "parcels", key = String, value = Parcel,
+        index(name = "by_priority", fields(priority), ranked))]
+    pub struct Parcels;
+
+    static ORDER: flower_sdk::SqlQuery<(), Parcel> = flower_sdk::SqlQuery::new(
+        "ordered_parcels",
+        "SELECT priority FROM parcels ORDER BY priority, _key LIMIT 100",
+        flower_sdk::SqlBudget::new(100, 1_000_000, 1_000_000),
+    );
+
+    #[query(http)]
+    fn parcels(ctx: &mut QueryCtx<'_, '_>) -> flower_sdk::Result<Vec<Parcel>> {
+        ORDER.page(ctx, &())
+    }
 
     /// Who the call runs as.
     #[query(http)]
@@ -53,7 +89,7 @@ mod app {
             .map_or(Value::Null, |principal| Value::String(principal.subject)))
     }
 
-    static DEFS: [&dyn flower_sdk::Component; 1] = [&WHOAMI];
+    static DEFS: [&dyn flower_sdk::Component; 4] = [&WHOAMI, &Parcels, &ORDER, &PARCELS];
     static USES: [&dyn Component; 1] = [&AUTH];
 
     pub static APP: App = App::new(&[&USES, &DEFS]);
@@ -80,18 +116,24 @@ fn token(subject: &str, secret: &[u8]) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let claims = serde_json::json!({"sub": subject, "aud": "api", "exp": now + 3600});
+    signed(
+        &serde_json::json!({"sub": subject, "aud": "api", "exp": now + 3600}),
+        secret,
+    )
+}
+
+fn signed(claims: &serde_json::Value, secret: &[u8]) -> String {
     let options = SignOptions {
         algorithm: Algorithm::HS256,
         key_format: KeyFormat::Raw,
         kid: None,
         typ: None,
     };
-    flower_crypto::jwt::sign(&claims, secret, &options).unwrap()
+    flower_crypto::jwt::sign(claims, secret, &options).unwrap()
 }
 
 /// An initialized single node with the app deployed, served over HTTP.
-async fn serve_node() -> (tempfile::TempDir, String) {
+async fn serve_node() -> (tempfile::TempDir, Arc<Node>, String) {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new();
     let node = Node::open(
@@ -128,12 +170,12 @@ async fn serve_node() -> (tempfile::TempDir, String) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    (dir, base)
+    (dir, node, base)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bearer_header_authenticates_calls_and_watches() {
-    let (_dir, base) = serve_node().await;
+    let (_dir, _node, base) = serve_node().await;
     let http = reqwest::Client::new();
     let query = |bearer: String| {
         http.post(format!("{base}/v1/query"))
@@ -186,4 +228,63 @@ async fn a_bearer_header_authenticates_calls_and_watches() {
         decisions["budget_bytes"],
         flower_engine::decisions::DEFAULT_DECISION_MEMO_BYTES
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_pages_respect_jwt_and_policy_expiry_before_the_next_clock_poll() {
+    use futures_util::StreamExt as _;
+    use tower::ServiceExt as _;
+
+    let (_dir, node, _) = serve_node().await;
+    node.establish_incarnation().await.unwrap();
+    // Hold each HTTP body unpolled. Leave the hub pump stopped so neither a
+    // periodic poll nor a scheduled renewal can invalidate the pending frame.
+    let router = flower_server::api::router(AppState::new(node).with_sql_cursor_key([41; 32]));
+    let request = |route: &str, mode: &str, token: &str| {
+        let mut call = serde_json::json!({"db":"db","module":"app","name":"parcels","args":{},"mode":mode,"page_size":1});
+        if mode == "numbered" {
+            call["page"] = serde_json::json!(1);
+        }
+        router.clone().oneshot(
+            axum::http::Request::post(route)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from(call.to_string()))
+                .unwrap(),
+        )
+    };
+    let cutoff = flower_cluster::exec::now_ms() / 1000 + 3;
+    let mut pending = Vec::new();
+    for (jwt_until, policy_until) in [(cutoff, cutoff + 60), (cutoff + 60, cutoff)] {
+        let token = signed(
+            &serde_json::json!({"sub":"ada","aud":"api","exp":jwt_until,"parcel_until":policy_until * 1000}),
+            app::SECRET,
+        );
+        let export = request("/v1/page", "export", &token).await.unwrap();
+        assert_eq!(export.status(), 422);
+        let opened = request("/v1/watch-page", "numbered", &token).await.unwrap();
+        assert_eq!(opened.status(), 200);
+        pending.push((token, opened));
+    }
+    tokio::time::sleep(Duration::from_millis(
+        (cutoff * 1000).saturating_sub(flower_cluster::exec::now_ms()) + 1,
+    ))
+    .await;
+    for (token, opened) in pending {
+        let mut body = opened.into_body().into_data_stream();
+        let frame = body.next().await.unwrap().unwrap();
+        let wire = std::str::from_utf8(&frame).unwrap();
+        assert!(
+            wire.contains("event: error") && wire.contains("page_resync"),
+            "{wire}"
+        );
+        assert!(!wire.contains("event: snapshot"));
+        assert_eq!(
+            request("/v1/page", "export", &token)
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
 }

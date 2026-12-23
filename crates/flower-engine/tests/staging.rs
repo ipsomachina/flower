@@ -1963,3 +1963,79 @@ fn members_mint_the_same_code_eras_through_a_snapshot_install() {
     teardown(leader, leader_path);
     teardown(member, member_path);
 }
+
+#[test]
+fn deployment_admission_preserves_historical_index_descriptors() {
+    use flower_engine::descriptors::{load_deployment_module, load_module};
+    for (name, indexes) in [
+        (
+            "tasks",
+            vec![index("by_v", vec!["v"]), index("by_v", vec!["v"])],
+        ),
+        ("tasks\0archive", vec![index("by_v", vec!["v"])]),
+        ("tasks", vec![index("archive\0by_v", vec!["v"])]),
+        ("tasks", vec![index("", vec!["v"])]),
+    ] {
+        let target = manifest(
+            vec![collection(
+                name,
+                str_schema(),
+                object_schema(vec![field("v", num_schema(), false)]),
+                indexes,
+            )],
+            vec![],
+        );
+        assert!(
+            load_module(&target).is_ok(),
+            "an old entry can still replay"
+        );
+        assert!(load_deployment_module(&target).is_err());
+    }
+}
+
+#[test]
+fn deleted_cursor_keeps_historical_replay_and_new_step_budgets() {
+    use flower_engine::staging::{StagingCommand, decode_state};
+    let (mut original, original_path, mut current, current_path) = two_members("deleted-cursor");
+    for (member, old) in [(&mut original, true), (&mut current, false)] {
+        seed_cells(member, &[("t3", 3.0)]);
+        let identity = [2; 32];
+        let stage = member
+            .prepare_stage(b"db", "app", identity, b"v2", &cells_manifest(true))
+            .unwrap()
+            .unwrap();
+        apply_steps(member, &[stage])[0].as_ref().unwrap();
+        let module = "app".to_string();
+        let advance = if old {
+            StagingCommand::Advance {
+                module,
+                identity,
+                records: 1,
+            }
+        } else {
+            StagingCommand::AdvanceBounded {
+                module,
+                identity,
+                records: 1,
+            }
+        };
+        let step = || {
+            let answers = apply_steps(member, std::slice::from_ref(&advance));
+            answers[0].as_ref().unwrap().as_object().unwrap()["scanned"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(step(), 1.0);
+        let cursor = decode_state(&staging_row(member, "app").unwrap()).unwrap();
+        let write = member.store().begin_write().unwrap();
+        assert!(
+            write
+                .delete_record(b"db", cursor.plan[cursor.plan_pos].id, &cursor.key_cursor)
+                .unwrap()
+        );
+        write.commit().unwrap();
+        assert_eq!(step(), if old { 2.0 } else { 1.0 });
+    }
+    teardown(original, original_path);
+    teardown(current, current_path);
+}

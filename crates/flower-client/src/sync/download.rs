@@ -168,7 +168,7 @@ mod tests {
     #[tokio::test]
     async fn read_across_both_frames_after_spilling() {
         let batch = SyncBatch::<()> {
-            version: 1,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: 0,
             current: 7,
             incarnation: 1,
@@ -341,7 +341,7 @@ mod incremental_tests {
     }
 
     #[tokio::test]
-    async fn v1_writes_are_refused_before_buffered_or_incremental_apply() {
+    async fn v1_ranges_are_refused_before_buffered_or_incremental_apply() {
         let mut db = vec![0; super::MEMORY];
         fastrand::Rng::with_seed(42).fill(&mut db);
         let mut legacy = delta(
@@ -365,7 +365,7 @@ mod incremental_tests {
         let blanks = transport::batch_prefix(&legacy).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let sync = device(&dir, [large, compressed, small, blanks]);
-        for _ in 0..3 {
+        for _ in 0..4 {
             assert!(matches!(
                 sync.sync_once(32).await,
                 Err(FlowerError::Unsupported(_))
@@ -373,10 +373,6 @@ mod incremental_tests {
             assert_eq!(sync.position().await.unwrap(), 0);
             assert_eq!(sync.incarnation().await.unwrap(), 0);
         }
-        let progress = sync.sync_once(32).await.unwrap();
-        assert_eq!(progress.applied, 0);
-        assert_eq!(progress.current, 5);
-        assert_eq!(sync.incarnation().await.unwrap(), 7);
     }
 
     #[tokio::test]

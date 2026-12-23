@@ -49,7 +49,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, BufWriter, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1091,6 +1091,9 @@ impl Driver {
         target_ms: u64,
     ) -> Result<PitrSummary, BackupError> {
         let views = self.download_views(&base, group_path).await?;
+        let segments = self
+            .load_segments_after(base.incarnation, base.covered_index)
+            .await?;
         let mut engine = self.install_views(
             group_path,
             views,
@@ -1098,9 +1101,6 @@ impl Driver {
             base.head,
             Some(base.incarnation),
         )?;
-        let segments = self
-            .load_segments_after(base.incarnation, base.covered_index)
-            .await?;
         let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
             entry.proposed_ms > target_ms
         })?;
@@ -2171,11 +2171,6 @@ impl Driver {
             }
         }
         let store = GroupStore::create(group_path).map_err(BackupError::engine)?;
-        // The member that opens it checks what it was written under.
-        store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?
-            .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
         if let Some(incarnation) = replay {
             // Registering labels each database with it.
             let txn = store.begin_write().map_err(BackupError::engine)?;
@@ -2397,6 +2392,15 @@ impl Driver {
             let mut file = file
                 .into_inner()
                 .map_err(|error| io_error(error.into_error()))?;
+            file.rewind().map_err(io_error)?;
+            // Reject mixed payloads before install_views can replace any file.
+            let mut tag = [0];
+            file.read_exact(&mut tag).map_err(io_error)?;
+            if u32::from(tag[0]) != flower_cluster::compat::compatibility().value_format {
+                return Err(BackupError::Refused(
+                    "incompatible snapshot payload in backup".into(),
+                ));
+            }
             file.rewind().map_err(io_error)?;
             views.push(SpooledView {
                 meta: SnapshotMeta {

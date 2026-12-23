@@ -313,7 +313,7 @@ impl StateMachine {
         self.accounting.clone()
     }
 
-    /// Establish a snapshot boundary before any wire 11 replay, including
+    /// Establish a snapshot boundary before replaying any unmarked log, including
     /// Raft startup and newly joining followers. Old staging entries can
     /// build different indexes when replayed with the new JSON decoder.
     pub(crate) async fn upgrade_sync(&mut self) -> Result<(), StorageError<NodeId>> {
@@ -326,7 +326,7 @@ impl StateMachine {
             let position = applied.map(|id| id.index);
             if logs.last_log_index()? > position || logs.committed()? > applied {
                 return Err(poison(
-                    "unapplied wire 10 log entries. Let all members catch up on wire 10 \
+                    "unapplied ranked log entries. Let all members catch up on the previous build \
                      before upgrading"
                         .into(),
                 ));
@@ -1674,6 +1674,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         for item in items {
                             if let BatchItem::Placement { db, .. } = item {
                                 keys.publish(db, Self::key_catalog(engine, db).map_err(fail_read)?);
+                                // Placement and managed keys can change without a database
+                                // revision. Watches must recheck the committed authority.
+                                let _ =
+                                    commits.send(CommitNotice::keys(db.clone(), response.position));
                             }
                         }
                     }
@@ -1692,6 +1696,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 for mut notice in notices {
                     changed += notice.puts + notice.deletes;
                     notice.batch = batch.clone();
+                    // Join a local apply to SDK/renderer observations by revision.
+                    tracing::trace!(target: "flower::commit_notice", revision = notice.revision,
+                        position = notice.position, "applied");
                     let _ = commits.send(notice);
                 }
                 Ok((response, changed))

@@ -1126,13 +1126,9 @@ impl Node {
             .transpose()?;
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
-        let mut store =
-            GroupStore::from_database(group, Some(&group_path)).map_err(NodeError::engine)?;
-        // Files another contract wrote never open (see `crate::compat`).
-        let claimed = store
-            .claim_contract(compat::storage_contract())
+        let claimed = GroupStore::from_database_checked(group, Some(&group_path))
             .map_err(NodeError::engine)?;
-        compat::check_store(&group_path, claimed)
+        let mut store = compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
         let compact =
             compat::compact_storage().map_err(|error| NodeError::coded("snapshot", error))?;
@@ -1675,22 +1671,7 @@ impl Node {
         // a committed entry that fails there would halt each of them on
         // every replay: validate first, so a broken module never reaches
         // the log.
-        let (check_db, check_module, check_wasm, check_manifest) = (
-            db.to_vec(),
-            module.to_string(),
-            wasm.to_vec(),
-            manifest.clone(),
-        );
-        let runtimes = self.runtimes.clone();
-        tokio::task::spawn_blocking(move || {
-            runtimes.build(&check_db, &check_module, &check_wasm, &check_manifest)
-        })
-        .await
-        .map_err(|error| NodeError::Fatal(error.to_string()))?
-        .map_err(|message| NodeError::Failure {
-            code: "invalid_module".to_string(),
-            message,
-        })?;
+        self.validate_module(db, module, wasm, manifest).await?;
         // A deployment replaces the module's open staging: a replicated
         // one through the log, so every member abandons it alike.
         let open = self.staged_status(db, module).await?;

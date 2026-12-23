@@ -119,6 +119,7 @@ async function consume<T, E>(
   response: Response,
   signal: AbortSignal,
   deliver: (update: WatchSnapshot<T>) => void,
+  onHeartbeat?: () => void,
 ): Promise<CallError<E>> {
   try {
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
@@ -146,14 +147,17 @@ async function consume<T, E>(
     }
     let first = true;
     let history: WatchSnapshot<T>["history"];
-    for await (const frame of readEvents(response.body, signal)) {
+    for await (const frame of readEvents(response.body, signal, onHeartbeat)) {
       let update: WatchSnapshot<T>;
       try {
         switch (frame.type) {
           case "error":
             return eventError<E>(frame.data, response.headers);
           case "patch":
-            return invalidResponse("Unexpected patch on a snapshot-only watch", response);
+            return {
+              ...invalidResponse("Unexpected patch on a snapshot-only watch", response),
+              code: "unexpected_patch",
+            };
           case "snapshot":
           case "reset":
             update = snapshot<T>(frame.data, first || frame.type === "reset");
@@ -204,7 +208,7 @@ const defaultRetry = { retryDelayMs: 250, maxRetryDelayMs: 10_000 };
 
 /** End the attempt at its deadline even when an injected fetch settles late.
  * A late successful response still owns a body that must be closed. */
-function waitForHeaders(pending: Promise<Response>, request: AbortController) {
+export function waitForHeaders(pending: Promise<Response>, request: AbortController) {
   const { signal } = request;
   return new Promise<Response>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -252,6 +256,7 @@ export function startWatch<T, E>(
   options: WatchOptions<T, E>,
   onAccessRefused?: () => void,
   { retryDelayMs, maxRetryDelayMs } = defaultRetry,
+  onHeartbeat?: () => void,
 ): WatchSubscription<T> {
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
@@ -326,12 +331,17 @@ export function startWatch<T, E>(
           latest = undefined;
           onAccessRefused?.();
         }
-        error = await consume<T, E>(response, request.signal, (update) => {
-          if (signal.aborted) return;
-          latest = update;
-          delay = retryDelayMs;
-          notify((listener) => listener.onSnapshot(update));
-        });
+        error = await consume<T, E>(
+          response,
+          request.signal,
+          (update) => {
+            if (signal.aborted) return;
+            latest = update;
+            delay = retryDelayMs;
+            notify((listener) => listener.onSnapshot(update));
+          },
+          onHeartbeat,
+        );
       } catch (cause) {
         error = transportError(cause);
       } finally {

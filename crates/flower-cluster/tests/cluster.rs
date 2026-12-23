@@ -268,11 +268,11 @@ async fn open_single_node(dir: &std::path::Path, registry: &Registry) -> Node {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn literal_json_fix_reopens_existing_state_17_files() {
+async fn ranked_preview_reopens_matching_files() {
     let dir = tempfile::tempdir().unwrap();
-    // Pin the contract written by the previous build independently of
+    // Pin the contract written by the ranked preview independently of
     // the version reported by the reader under test.
-    let contract = "state17-snapshot1-value4";
+    let contract = "state22822-snapshot1-value26";
     let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
     store.claim_contract(contract).unwrap().unwrap();
     let write = store.begin_write().unwrap();
@@ -299,7 +299,7 @@ async fn literal_json_fix_reopens_existing_state_17_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wire_ten_entries_cross_the_upgrade_only_as_a_snapshot() {
+async fn unmarked_entries_cross_the_upgrade_only_as_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("n1");
     let registry = Registry::new();
@@ -327,7 +327,7 @@ async fn wire_ten_entries_cross_the_upgrade_only_as_a_snapshot() {
     registry.unregister(1);
     node.shutdown().await.unwrap();
     {
-        // Wire 10 uses the same files without the sync upgrade marker.
+        // An earlier ranked build used the same files without the sync upgrade marker.
         let db = flower_engine::storage::database_builder()
             .open(path.join("raft.redb"))
             .unwrap();
@@ -435,30 +435,40 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        // Different state machine, same snapshot and value formats.
-        let other = "state16-snapshot1-value4";
-        let claimed = if file == "group.redb" {
-            GroupStore::create(path.join(file))
+        let other = "state17-snapshot1-value4";
+        if file == "group.redb" {
+            let db = redb::Database::create(path.join(file)).unwrap();
+            let write = db.begin_write().unwrap();
+            let table = redb::TableDefinition::<&[u8], &[u8]>::new("store");
+            write
+                .open_table(table)
                 .unwrap()
-                .claim_contract(other)
-                .unwrap()
+                .insert(b"contract".as_slice(), other.as_bytes())
+                .unwrap();
+            write.commit().unwrap();
         } else {
             LogStore::open(&path.join(file))
                 .unwrap()
                 .claim_contract(other)
                 .unwrap()
-        };
-        claimed.unwrap();
+                .unwrap();
+        }
         refused(open(name).await.err().unwrap(), other);
     }
 
     let legacy = dir.path().join("legacy");
     std::fs::create_dir_all(&legacy).unwrap();
-    let store = GroupStore::create(legacy.join("group.redb")).unwrap();
-    let write = store.begin_write().unwrap();
-    write.set_meta_u64(b"db", b"revision", 1).unwrap();
+    // A pre-contract member wrote metadata but no file marker.
+    let db = redb::Database::create(legacy.join("group.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    let table = redb::TableDefinition::<&[u8], &[u8]>::new("meta");
+    write
+        .open_table(table)
+        .unwrap()
+        .insert(b"legacy".as_slice(), b"row".as_slice())
+        .unwrap();
     write.commit().unwrap();
-    drop(store);
+    drop(db);
     refused(
         open("legacy").await.err().unwrap(),
         "recorded no storage contract",

@@ -412,16 +412,10 @@ impl SyncClient {
             snapshot: false,
         };
         if !batch.supported_version() {
-            if batch.version == 1 {
-                return Err(FlowerError::Unsupported(
-                    "version 1 sync writes require the old JSON decoder. Retry from the saved \
-                     position after the server upgrades to wire 11"
-                        .into(),
-                ));
-            }
             return Err(FlowerError::Unsupported(format!(
-                "sync version {}",
-                batch.version
+                "sync state machine version {}, expected {}",
+                batch.version,
+                flower_protocol::STATE_MACHINE_VERSION
             )));
         }
         let before = read_position(engine)?;

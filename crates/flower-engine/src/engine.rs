@@ -37,7 +37,9 @@ use crate::auth::{
 };
 use crate::certificate::{Anchor, Certificate, ChangeJournal, ChangeSet, KeySequence, Validity};
 use crate::decisions::{DecisionMemo, DecisionMemoStats};
-use crate::descriptors::{DefKind, ModuleDef, ReadConsistency, load_module};
+use crate::descriptors::{
+    DefKind, ModuleDef, ReadConsistency, load_deployment_module, load_module,
+};
 use crate::error::{Error, HostResult};
 use crate::history::{EmptyHistory, HistoryProvider};
 use crate::host::{Env, PermissivePolicy, Policy};
@@ -1454,6 +1456,18 @@ impl ReadView {
             .map_err(Failure::from)
     }
 
+    /// Verify that this group serves the database on this exact snapshot.
+    pub fn serving(&self, db: &[u8]) -> HostResult<()> {
+        serving(&self.read, db)
+    }
+
+    /// The database's history incarnation on this same snapshot, zero until established.
+    pub fn incarnation(&self, db: &[u8]) -> HostResult<u64> {
+        self.read
+            .meta_u64(db, meta::HISTORY_INCARNATION)
+            .map_err(Failure::from)
+    }
+
     /// The declared read consistency of the query a call names, in the
     /// catalog this view captured (see [`EngineReader::call_consistency`]).
     pub fn call_consistency(
@@ -1514,7 +1528,84 @@ impl ReadView {
             name,
             args,
             &options.presented(timestamp),
+            crate::session::PageProof::Ordinary,
         )
+    }
+
+    /// Re-evaluate a numbered or moving page's authorization, observing every
+    /// guest clock read, including reads inside a derived authorization input.
+    pub fn authorize_page_certified(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+    ) -> HostResult<(Authorized, Certificate)> {
+        self.authorize_page(
+            db,
+            module,
+            name,
+            args,
+            options,
+            crate::session::PageProof::Live,
+        )
+    }
+
+    /// Obtain the fresh, separately certified decision for an export page.
+    pub fn authorize_export_certified(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+    ) -> HostResult<(Authorized, Certificate)> {
+        self.authorize_page(
+            db,
+            module,
+            name,
+            args,
+            options,
+            crate::session::PageProof::Export,
+        )
+    }
+
+    fn authorize_page(
+        &self,
+        db: &[u8],
+        module: &str,
+        name: &str,
+        args: &Value,
+        options: &CallOptions,
+        proof: crate::session::PageProof,
+    ) -> HostResult<(Authorized, Certificate)> {
+        let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
+        let (decision, certificate) = authorize_certified(
+            None,
+            &self.read,
+            &self.catalog.env(db),
+            db,
+            module,
+            name,
+            args,
+            &options.presented(timestamp),
+            proof,
+        )?;
+        self.check_page_keys(certificate.reads_keys())?;
+        Ok((decision, certificate))
+    }
+
+    /// A managed key is published outside the database transaction. A live
+    /// page that consulted one needs a settled catalog spanning its read view.
+    pub fn check_page_keys(&self, reads_keys: bool) -> HostResult<()> {
+        if reads_keys && !self.shared.keys.settled(self.mark.keys) {
+            return Err(flower_sdk::fail(
+                "page_resync",
+                "the key catalog changed during the page read; reopen the page",
+            ));
+        }
+        Ok(())
     }
 
     /// Evaluate a query as `authorized`, a decision made on this view,
@@ -1550,6 +1641,166 @@ impl ReadView {
         let (answer, certificate) =
             run_authorized(&captured, db, authorized, args, options, Output::Value)?;
         Ok((answer.into_value()?, certificate))
+    }
+
+    /// Execute an explicitly pageable query on this pinned, authorized read.
+    /// The caller sets private navigation state; the guest still checks arguments
+    /// and identity and must return the actual SQL page unchanged.
+    pub fn sql_page(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> HostResult<(crate::pagination::SqlPage, Arc<Certificate>)> {
+        self.sql_page_checked(db, authorized, args, options, request)
+            .map_err(|error| match error {
+                crate::pagination::SqlPageError::Host(failure)
+                | crate::pagination::SqlPageError::Application(failure) => failure,
+            })
+    }
+
+    /// Keep a guest's application error distinct from a host refusal even when
+    /// both use the same code. Network cursors rely on this distinction.
+    pub fn sql_page_checked(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> std::result::Result<
+        (crate::pagination::SqlPage, Arc<Certificate>),
+        crate::pagination::SqlPageError,
+    > {
+        self.sql_page_with_proof(
+            db,
+            authorized,
+            args,
+            options,
+            request,
+            crate::session::PageProof::Live,
+        )
+    }
+
+    /// Read an export page with host-observed time and derived dependencies.
+    pub fn sql_export_page(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+    ) -> std::result::Result<
+        (crate::pagination::SqlPage, Arc<Certificate>),
+        crate::pagination::SqlPageError,
+    > {
+        self.sql_page_with_proof(
+            db,
+            authorized,
+            args,
+            options,
+            request,
+            crate::session::PageProof::Export,
+        )
+    }
+
+    fn sql_page_with_proof(
+        &self,
+        db: &[u8],
+        authorized: &Authorized,
+        args: &Value,
+        options: &CallOptions,
+        request: crate::pagination::SqlPageRequest,
+        proof: crate::session::PageProof,
+    ) -> std::result::Result<
+        (crate::pagination::SqlPage, Arc<Certificate>),
+        crate::pagination::SqlPageError,
+    > {
+        use crate::pagination::SqlPagePosition;
+        if !(1..=256).contains(&request.size)
+            || matches!(request.position, SqlPagePosition::Numbered(0))
+            || matches!(&request.position, SqlPagePosition::After{key:Some(key),..} if key.len()>crate::pagination::KEY_BYTES)
+        {
+            return Err(flower_sdk::fail(
+                flower_sdk::error::codes::INVALID_ARGUMENT,
+                "invalid SQL page request",
+            )
+            .into());
+        }
+        serving(&self.read, db)?;
+        let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
+        let mut session = begin_invocation(
+            self.catalog
+                .modules(db)
+                .descriptors
+                .get(authorized.module()),
+            authorized.definition(),
+            options.deadline,
+            |fuel| {
+                Invocation::new(
+                    authorized.module().to_string(),
+                    db.to_vec(),
+                    CallerKind::Query,
+                    authorized.principal().cloned(),
+                    None,
+                    timestamp,
+                    fuel,
+                )
+            },
+        );
+        session.page_request = Some(request);
+        session.page_proof = proof;
+        session.set_ephemeral(true);
+        let target = Target {
+            kind: CallKind::Query,
+            module: authorized.module(),
+            name: authorized.definition(),
+            args,
+        };
+        let result = lane::run_query_certified(
+            &self.shared.store,
+            &self.read,
+            &mut session,
+            &self.catalog.env(db),
+            target,
+            &|| self.shared.current(&self.catalog) && self.shared.keys.settled(self.mark.keys),
+        );
+        if proof == crate::session::PageProof::Export
+            && (session.time_polled() || session.read_volatile() || session.read_managed_keys)
+        {
+            return Err(flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "query has no stable export proof",
+            )
+            .into());
+        }
+        self.check_page_keys(
+            session.read_managed_keys || result.as_ref().is_ok_and(|(_, cert)| cert.reads_keys()),
+        )?;
+        let (value, cert) = result.map_err(|failure| match &session.page_result {
+            Some(Err(host)) if host == &failure => crate::pagination::SqlPageError::Host(failure),
+            _ => crate::pagination::SqlPageError::Application(failure),
+        })?;
+        let page = session.page_result.transpose()?.ok_or_else(|| {
+            flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "query did not run a pageable SQL plan",
+            )
+        })?;
+        // Compare the rendered result as well as length: a wrapper which filters,
+        // reorders, masks, or changes the sign of a Number cannot expose native rows.
+        if render(&value).map_err(Failure::from)?
+            != render(&Value::Array(page.rows.clone())).map_err(Failure::from)?
+        {
+            return Err(flower_sdk::fail(
+                "SQL_PAGE_UNSUPPORTED",
+                "pageable query changed its SQL result",
+            )
+            .into());
+        }
+        Ok((page, Arc::new(cert)))
     }
 
     /// Where an evaluation of `db` on this view sits in the change
@@ -1965,7 +2216,7 @@ impl Engine {
         if module.is_empty() || module.contains('\0') || module.starts_with('$') {
             return Err(Error::Manifest("invalid module identity".to_string()).into());
         }
-        let target = load_module(manifest).map_err(Failure::from)?;
+        let target = load_deployment_module(manifest).map_err(Failure::from)?;
         Self::check_triggers(&target)?;
         crate::contracts::check_links(&self.modules(db).descriptors, module, &target)?;
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
@@ -2082,7 +2333,8 @@ impl Engine {
         {
             return Err(Error::corrupt("staged code is missing").into());
         }
-        let scanned = staged::drain_in(&write, db, &mut state, budget).map_err(Failure::from)?;
+        let scanned =
+            staged::drain_in(&write, db, &mut state, budget, false).map_err(Failure::from)?;
         put_staging(&write, db, module, Some(&state)).map_err(Failure::from)?;
         write.commit().map_err(Failure::from)?;
         Ok(StagingProgress {

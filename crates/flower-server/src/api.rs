@@ -49,6 +49,8 @@
 //! `x-flower-timeout-ms` deadline. A hook sees an
 //! asserted principal as its request's `principal`, and decides.
 
+pub(crate) mod pagination;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -119,6 +121,7 @@ pub(crate) enum Role {
 /// Shared handler state.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) cursor_key: Arc<pagination::CursorKey>,
     /// The cluster node serving calls.
     pub node: Arc<Node>,
     /// Watch hub sharing query evaluation across subscribers.
@@ -153,6 +156,7 @@ impl AppState {
     /// Share a node with no backup driver and no credentials.
     pub fn new(node: Arc<Node>) -> Self {
         AppState {
+            cursor_key: Arc::default(),
             hub: Arc::new(crate::watch::Hub::new(node.clone())),
             node,
             backup: None,
@@ -167,6 +171,13 @@ impl AppState {
             admin_ui: true,
             host: None,
         }
+    }
+
+    /// Accept SQL page continuations sealed under this deployment's dedicated
+    /// secret. Replacing the key invalidates outstanding continuations.
+    pub fn with_sql_cursor_key(mut self, secret: [u8; 32]) -> Self {
+        self.cursor_key = Arc::new(pagination::CursorKey::from_secret(secret));
+        self
     }
 
     /// Serve as one group of `host`.
@@ -376,6 +387,8 @@ pub fn router(state: AppState) -> Router {
     };
     Router::new()
         .route("/v1/query", post(post_query))
+        .route("/v1/page", post(pagination::post_page))
+        .route("/v1/watch-page", post(post_watch_page))
         .route("/v1/mutate", post(post_mutate))
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
@@ -673,6 +686,19 @@ pub(crate) fn own_failure(code: &str) -> bool {
 /// unknown: another attempt, or another member, can serve the request. A
 /// call's own failure is 422. Other host failures are 500.
 fn failure_status(code: &str) -> StatusCode {
+    match code {
+        "cursor_restart" => return StatusCode::CONFLICT,
+        "cursor_expired" => return StatusCode::GONE,
+        "cursor_scope" => return StatusCode::FORBIDDEN,
+        "page_group_unavailable"
+        | "page_history_unavailable"
+        | crate::watch::PAGE_RESYNC
+        | crate::watch::SCOPE_CHANGED => {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        "page_budget" | "page_unsupported" => return StatusCode::UNPROCESSABLE_ENTITY,
+        _ => {}
+    }
     if code == "invalid_read_token" {
         return StatusCode::BAD_REQUEST;
     }
@@ -1409,99 +1435,189 @@ async fn post_watch(
     State(state): State<AppState>,
     headers: HeaderMap,
     TimedJson(body): TimedJson<WatchRequest>,
-) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
-{
-    let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let options = body.call.call_options(&state.trust(&headers))?;
-    let call = &body.call;
-    let (initial, rx) = state
+) -> Result<Response, ApiError> {
+    watch_response(state, headers, body, None).await
+}
+
+async fn post_watch_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<flower_protocol::request::PageRequest>,
+) -> Result<Response, ApiError> {
+    pagination::check_read_headers(&headers)?;
+    let window = pagination::Window::from_fields(&body.fields)?;
+    let watch = WatchRequest {
+        call: body.call,
+        deltas: body.deltas,
+    };
+    watch_response(state, headers, watch, Some(window)).await
+}
+
+async fn watch_response(
+    state: AppState,
+    headers: HeaderMap,
+    body: WatchRequest,
+    page: Option<pagination::Window>,
+) -> Result<Response, ApiError> {
+    let deltas = body.deltas;
+    let body = body.call;
+    let options = body.call_options(&state.trust(&headers))?;
+    let args = args_from_json(&body.args)?.unwrap_or(Value::Null);
+    let opened = state
         .hub
-        .subscribe_with(
-            call.db.as_bytes(),
-            &call.module,
-            &call.name,
+        .subscribe_view(
+            body.db.as_bytes(),
+            &body.module,
+            &body.name,
             &args,
             &options,
-            body.deltas,
+            deltas,
+            page,
         )
-        .await
-        .map_err(ApiError::node)?;
-    let history = state
-        .node
-        .read_token(call.db.as_bytes(), initial.revision, 0)
-        .await
-        .map_err(ApiError::node)?
-        .map(|token| flower_protocol::WatchHistory {
-            group: token.group,
-            incarnation: token.incarnation,
-        });
-    let first = tokio_stream::once(Ok::<_, std::convert::Infallible>(snapshot_event(
-        &initial,
-        history.as_ref(),
-    )));
+        .await;
+    let (initial, rx) = match opened {
+        Ok(stream) => stream,
+        Err(error) if page.is_some() => return pagination::page_error(&state.node, error),
+        Err(ref error @ NodeError::Call { ref code, .. })
+            if crate::groups::placement_status(code).is_none() =>
+        {
+            return watch_problem(error, crate::watch::error::HTTP_LIMIT, None);
+        }
+        Err(error) => return Err(ApiError::node(error)),
+    };
+    let group = state.node.group().to_string();
     // Counted as a live watch from its first snapshot until the stream
     // drops, however it ends.
     let watched = state
         .activity
-        .watch(&call.db, &call.module, &call.name, initial.revision);
-    let rest = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |message| {
-        if let HubMessage::Snapshot(event) = &message {
-            watched.update(event.revision);
+        .watch(&body.db, &body.module, &body.name, initial.revision);
+    let initial_id = initial.id;
+    let stream = rx.with_initial(initial).map(move |message| {
+        match &message {
+            HubMessage::Snapshot(event) if event.id != initial_id => watched.update(event.revision),
+            HubMessage::Delta(delta) => watched.update(delta.revision),
+            HubMessage::Snapshot(_) | HubMessage::Error { .. } => {}
         }
-        hub_event(message, history.as_ref())
+        hub_event(message, &group)
     });
-    Ok(Sse::new(first.chain(rest)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("watching"),
-    ))
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("watching"),
+        )
+        .into_response();
+    if page.is_some() {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+
+    Ok(response)
+}
+
+fn watch_problem(
+    error: &NodeError,
+    limit: usize,
+    page_node: Option<&Node>,
+) -> Result<Response, ApiError> {
+    let HubMessage::Error {
+        status,
+        origin,
+        code,
+        message,
+        details,
+    } = HubMessage::problem(error, limit, page_node.is_some())
+    else {
+        unreachable!()
+    };
+    let json = crate::watch::error::with_origin(
+        status,
+        &code,
+        &message,
+        details.as_deref(),
+        limit,
+        origin,
+    );
+    let status = StatusCode::from_u16(status).expect("valid watch status");
+    let headers = [(axum::http::header::CONTENT_TYPE, "application/json")];
+    let mut response = if let Some(node) = page_node {
+        let bytes = pagination::page_output(node.admission(), status, json.into_bytes())
+            .map_err(ApiError::node)?;
+        let mut response = (status, headers, bytes).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        response
+    } else {
+        (status, headers, json).into_response()
+    };
+    response
+        .extensions_mut()
+        .insert(crate::watch::error::EncodedProblem);
+    Ok(response)
+}
+
+/// Write directly into axum's SSE buffer, without an intermediate copy of
+/// the complete value or patch for each subscriber.
+fn value_event(kind: &str, data: std::fmt::Arguments<'_>) -> Event {
+    use std::fmt::Write as _;
+
+    let mut writer = Event::default().event(kind).into_data_writer();
+    writer.write_fmt(data).expect("SSE buffer is infallible");
+    writer.into_event()
 }
 
 /// Render a hub event as a snapshot SSE event.
-fn snapshot_event(
-    event: &crate::watch::HubEvent,
-    history: Option<&flower_protocol::WatchHistory>,
-) -> Event {
-    let data = format!(
-        "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
-        event.revision,
-        event.id,
-        serde_json::to_string(&history).expect("history serializes"),
-        String::from_utf8_lossy(&event.value)
-    );
-    Event::default().event("snapshot").data(data)
+fn snapshot_event(event: &crate::watch::HubEvent, group: &str) -> Event {
+    let history = (event.incarnation != 0).then(|| flower_protocol::WatchHistory {
+        group: group.to_owned(),
+        incarnation: flower_protocol::Incarnation(event.incarnation),
+    });
+    value_event(
+        "snapshot",
+        format_args!(
+            "{{\"revision\":{},\"id\":{},\"history\":{},\"value\":{}}}",
+            event.revision,
+            event.id,
+            serde_json::to_string(&history).expect("history serializes"),
+            String::from_utf8_lossy(&event.value)
+        ),
+    )
 }
 
 /// Map a hub message into an infallible SSE result.
-fn hub_event(
+pub(super) fn hub_event(
     message: HubMessage,
-    history: Option<&flower_protocol::WatchHistory>,
+    group: &str,
 ) -> Result<Event, std::convert::Infallible> {
     Ok(match message {
-        HubMessage::Snapshot(event) => snapshot_event(&event, history),
-        HubMessage::Delta(delta) => Event::default().event("patch").data(format!(
-            "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
-            delta.revision, delta.id, delta.base, delta.patch
-        )),
+        HubMessage::Snapshot(event) => snapshot_event(&event, group),
+        HubMessage::Delta(delta) => value_event(
+            "patch",
+            format_args!(
+                "{{\"revision\":{},\"id\":{},\"base\":{},\"patch\":{}}}",
+                delta.revision, delta.id, delta.base, delta.patch
+            ),
+        ),
         HubMessage::Error {
             status,
+            origin,
             code,
             message,
             details,
         } => {
-            let mut body = serde_json::json!({"ok": false, "code": code, "message": message});
-            if let Some(details) =
-                details.and_then(|json| flower_protocol::json::parse_json(json.as_bytes()).ok())
-            {
-                body["details"] = details;
-            }
-            let problem = flower_protocol::Problem::from_body(
+            let json = crate::watch::error::with_origin(
                 status,
-                &serde_json::to_vec(&body).expect("error serializes"),
-                None,
+                &code,
+                &message,
+                details.as_deref(),
+                crate::watch::error::SSE_LIMIT,
+                origin,
             );
-            body["problem"] = serde_json::to_value(problem).expect("problem serializes");
-            Event::default().event("error").data(body.to_string())
+            Event::default().event("error").data(json)
         }
     })
 }
@@ -1518,7 +1634,7 @@ async fn get_sync(
             .open_sync(params.since, params.limit.unwrap_or(512))
             .map_err(ApiError::node)?;
         let dto = flower_protocol::SyncBatch {
-            version: flower_protocol::SYNC_VERSION,
+            version: flower_protocol::STATE_MACHINE_VERSION,
             since: batch.since,
             entries: batch
                 .entries
@@ -1887,6 +2003,7 @@ fn queries_json(state: &AppState) -> serde_json::Value {
             "budget_bytes": flights.budget,
         },
         "watch_evaluations": state.hub.evaluations(),
+        "watch_reserved_bytes": state.hub.reserved_bytes(),
     })
 }
 
@@ -2390,12 +2507,13 @@ mod tests {
     async fn watch_application_failures_preserve_their_origin_and_details() {
         let event = hub_event(
             HubMessage::Error {
+                origin: None,
                 status: 422,
                 code: "task_locked".into(),
                 message: "task is locked".into(),
                 details: Some(r#"{"owner":"ada"}"#.into()),
             },
-            None,
+            "group",
         );
         let response = Sse::new(tokio_stream::once(event)).into_response();
         let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)

@@ -37,7 +37,7 @@ use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
 use crate::storage::{GroupStore, ReadTxn, SnapshotTable, WriteTxn, meta};
 
 /// Snapshot payload tag.
-const SNAPSHOT_TAG: u8 = 0x01;
+const SNAPSHOT_TAG: u8 = flower_protocol::VALUE_FORMAT;
 /// Snapshot file framing tag.
 const FILE_TAG: u8 = 0x01;
 /// Default chunk payload length.
@@ -241,8 +241,11 @@ pub fn apply_snapshot_from(
 /// Discard the whole transaction on any error.
 pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Read) -> Result<()> {
     let mut reader = PayloadReader(payload);
-    if reader.fixed::<1>()? != [SNAPSHOT_TAG] {
-        return Err(Error::corrupt("unknown snapshot tag"));
+    let [format] = reader.fixed()?;
+    if format != SNAPSHOT_TAG {
+        return Err(Error::corrupt(format!(
+            "unsupported snapshot value format {format}"
+        )));
     }
     let mut key = Vec::new();
     let mut value = Vec::new();

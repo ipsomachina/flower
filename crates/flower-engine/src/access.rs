@@ -900,6 +900,69 @@ impl Folded {
         }
     }
 
+    /// Whether this physical partition is wholly visible. A pure row filter
+    /// can still drive keyset traversal. Clocks, lookups and masks need a
+    /// separate whole-result order and validity proof.
+    pub(crate) fn rank_visibility(
+        &self,
+        fields: &[String],
+        values: &[&Value],
+        sort: &str,
+    ) -> Option<bool> {
+        fn term(t: &Term) -> bool {
+            matches!(t, Term::Value(_) | Term::Ref(Root::Row | Root::Key, _))
+        }
+        fn pure(c: &Check) -> bool {
+            match c {
+                Check::Const(_) => true,
+                Check::All(cs) | Check::Any(cs) => cs.iter().all(pure),
+                Check::Not(c) => pure(c),
+                Check::Compare(_, a, b) => term(a) && term(b),
+                Check::Exists(a) => term(a),
+                _ => false,
+            }
+        }
+        fn implies(c: &Check, fields: &[String], values: &[&Value]) -> bool {
+            match c {
+                Check::Const(b) => *b,
+                Check::All(cs) => cs.iter().all(|c| implies(c, fields, values)),
+                Check::Any(cs) => cs.iter().any(|c| implies(c, fields, values)),
+                Check::Compare(Op::Eq, Term::Ref(Root::Row, path), Term::Value(v))
+                | Check::Compare(Op::Eq, Term::Value(v), Term::Ref(Root::Row, path)) => {
+                    path.len() == 1
+                        && *v != Value::Null
+                        && fields
+                            .iter()
+                            .zip(values)
+                            .any(|(f, w)| f == &path[0] && v == *w)
+                }
+                _ => false,
+            }
+        }
+        if !pure(&self.read) {
+            return None;
+        }
+        let mut exact = implies(&self.read, fields, values);
+        for field in &self.fields {
+            let Some(rule) = &field.read else {
+                continue;
+            };
+            if !pure(rule) {
+                return None;
+            }
+            if implies(rule, fields, values) {
+                continue;
+            }
+            if field.name == sort {
+                return None;
+            }
+            if fields.contains(&field.name) {
+                exact = false;
+            }
+        }
+        Some(exact)
+    }
+
     fn field(&self, name: &str) -> Option<&FieldCheck> {
         self.fields.iter().find(|field| field.name == name)
     }

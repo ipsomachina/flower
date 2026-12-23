@@ -642,8 +642,20 @@ impl Timing {
     }
 }
 
+/// Runtime proof required by the SQL page surface. Ordinary queries and
+/// watches continue to use explicitly declared clock transitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageProof {
+    Ordinary,
+    Live,
+    Export,
+}
+
 /// One guest invocation's session.
 pub struct Invocation {
+    pub(crate) page_proof: PageProof,
+    pub(crate) page_request: Option<crate::pagination::SqlPageRequest>,
+    pub(crate) page_result: Option<crate::error::HostResult<crate::pagination::SqlPage>>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -670,6 +682,8 @@ pub struct Invocation {
     pub budget: crate::runtime::wasm::Budget,
     poisoned: Option<Failure>,
     time_polled: bool,
+    /// Retained even for a failed page whose projected result has no certificate.
+    pub(crate) read_managed_keys: bool,
     /// Whether anything it read named no dependency
     /// ([`Invocation::record_volatile`]).
     volatile: bool,
@@ -699,6 +713,9 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
+            page_proof: PageProof::Ordinary,
+            page_request: None,
+            page_result: None,
             module,
             db,
             kind,
@@ -715,6 +732,7 @@ impl Invocation {
             budget: crate::runtime::wasm::Budget::default(),
             poisoned: None,
             time_polled: false,
+            read_managed_keys: false,
             volatile: false,
             writable: true,
             ephemeral: false,
@@ -985,6 +1003,7 @@ impl Invocation {
     /// Record resolving a managed key: a certificate of this scope, and
     /// a derived outcome it computes, depend on the key catalog.
     pub fn record_keys(&mut self) {
+        self.read_managed_keys = true;
         self.record_dep(crate::certificate::keys_dep());
     }
 
