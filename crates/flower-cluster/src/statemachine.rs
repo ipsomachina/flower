@@ -331,6 +331,21 @@ impl StateMachine {
                         .into(),
                 ));
             }
+            // Even a fully purged group may contain keys computed by the old
+            // decoder. Check before publishing any image or marking the upgrade.
+            let read = engine.store().begin_read().map_err(fail_map_read)?;
+            for db in registered(&read).map_err(fail_map_read)? {
+                if matches!(
+                    flower_engine::placement::read(&read, &db).map_err(fail_map_read)?,
+                    Some(flower_engine::placement::Placement::Importing { .. })
+                ) {
+                    return Err(poison(format!(
+                        "finish importing database `{}` on wire 10 before upgrading",
+                        String::from_utf8_lossy(&db)
+                    )));
+                }
+                flower_engine::staging::check_indexes(&read, &db).map_err(fail_map_read)?;
+            }
             if applied.is_none() || logs.last_purged()? == applied {
                 logs.finish_sync_upgrade()?;
                 return Ok(None);

@@ -240,6 +240,59 @@ pub fn deployed_versions(
     Ok(versions)
 }
 
+/// Check that every index which can still serve agrees with the current
+/// JSON decoder before crossing a replication format boundary. Use the
+/// stored declarations even when no runtimes have been loaded. A removed
+/// module can reuse its indexes on redeployment unless it was purged.
+pub fn check_indexes(read: &ReadTxn, db: &[u8]) -> Result<()> {
+    let check = |module: &str, collection: &CollectionPlan, through: Option<&[u8]>| {
+        for index in &collection.added {
+            if !read.index_matches(db, collection.id, index.id, through, |json| {
+                index_components(json, &index.fields)
+            })? {
+                return Err(Error::corrupt(format!(
+                    "index `{module}.{}.{}` in database `{}` disagrees with the current JSON decoder",
+                    collection.name,
+                    index.name,
+                    String::from_utf8_lossy(db)
+                )));
+            }
+        }
+        Ok(())
+    };
+    let mut versions = deployed_versions(read, db)?;
+    versions.extend(crate::purge::removed(read, db)?);
+    for (module, identity) in versions {
+        let target = read
+            .with_code(db, &identity, |_, manifest| {
+                crate::descriptors::load_module(&crate::json::parse_value(manifest)?)
+            })?
+            .ok_or_else(|| Error::corrupt(format!("code missing for `{module}`")))??;
+        // With no previous definition the backfill plan lists every index.
+        let (plan, _) = diff_plan(
+            None,
+            &target,
+            &|name| read.intern_id(db, name.as_bytes()),
+            &|collection| crate::host::qualify_collection(&module, collection),
+            &|collection, index| crate::host::qualify_index(&module, collection, index),
+        )?;
+        for collection in &plan {
+            check(&module, collection, None)?;
+        }
+    }
+    for (module, state) in open_stagings(read.scan_meta_prefix(db, STAGING_PREFIX)?)? {
+        for (i, collection) in state.plan.iter().enumerate() {
+            let through = match i.cmp(&state.plan_pos) {
+                std::cmp::Ordering::Less => None,
+                std::cmp::Ordering::Equal => Some(state.key_cursor.as_slice()),
+                std::cmp::Ordering::Greater => Some(&[][..]),
+            };
+            check(&module, collection, through)?;
+        }
+    }
+    Ok(())
+}
+
 /// One added index to backfill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddedIndex {

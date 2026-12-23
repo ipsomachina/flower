@@ -1236,8 +1236,8 @@ impl LogStore {
                     } else {
                         meta.insert(CONTRACT_KEY, contract.as_bytes())
                             .map_err(write_logs)?;
-                        meta.insert(SYNC_V2_KEY, b"1".as_slice())
-                            .map_err(write_logs)?;
+                        // A fresh Raft file can accompany a restored group.
+                        // Mark sync v2 only after checking that group's indexes.
                         Ok(())
                     }
                 }
@@ -2106,6 +2106,66 @@ mod tests {
         assert_eq!(logs.last_purged().unwrap(), None);
         assert!(logs.current_image().unwrap().is_none());
         assert_eq!(logs.read_entries(1, 2).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wire_ten_index_mismatch_cannot_mark_even_an_empty_log_upgraded() {
+        use crate::statemachine::StateMachine;
+        use flower_engine::{GroupStore, engine::Engine, staging::code_identity_key};
+        let dir = tempfile::tempdir().unwrap();
+        let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        logs.claim_contract(crate::compat::storage_contract())
+            .unwrap()
+            .unwrap();
+        let group = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        StateMachine::register_database(&group, b"db").unwrap();
+        let write = group.begin_write().unwrap();
+        let collection = write.intern(b"db", b"app\0cells").unwrap();
+        let index = write.intern(b"db", b"app\0cells\0by_v").unwrap();
+        write
+            .set_meta(b"db", &code_identity_key("app"), &[1; 32])
+            .unwrap();
+        write
+            .put_code(
+                b"db",
+                &[1; 32],
+                b"wasm",
+                br#"{
+            "collections":[{"name":"cells","key":{"type":"string"},"value":{"type":"json"},
+                "indexes":[{"name":"by_v","fields":["v"]}],"references":[]}],
+            "definitions":[],"triggers":[]
+        }"#,
+            )
+            .unwrap();
+        let key = br#""row""#;
+        write
+            .put_record(b"db", collection, key, br#"{"v":1.0000000000000007}"#)
+            .unwrap();
+        write
+            .put_index_entry(b"db", index, &[b"1.0000000000000009"], key)
+            .unwrap();
+        write.commit().unwrap();
+        let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(group)));
+        let mut machine = StateMachine::new(
+            engine.clone(),
+            logs.clone(),
+            Arc::new(crate::wasm::WasmFactory::default()),
+            tokio::sync::broadcast::channel(8).0,
+        );
+        let error = machine.upgrade_sync().await.unwrap_err();
+        assert!(error.to_string().contains("app.cells.by_v"), "{error}");
+        assert!(logs.needs_sync_upgrade().unwrap());
+        assert!(logs.current_image().unwrap().is_none());
+        let write = engine.lock().await.store().begin_write().unwrap();
+        write
+            .delete_index_entry(b"db", index, &[b"1.0000000000000009"], key)
+            .unwrap();
+        write
+            .put_index_entry(b"db", index, &[b"1.0000000000000007"], key)
+            .unwrap();
+        write.commit().unwrap();
+        machine.upgrade_sync().await.unwrap();
+        assert!(!logs.needs_sync_upgrade().unwrap());
     }
 
     async fn swept(store: &LogStore) {

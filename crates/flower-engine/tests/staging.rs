@@ -315,6 +315,86 @@ fn a_collection_re_added_without_new_indexes_survives_collection() {
 }
 
 #[test]
+fn upgrade_checks_indexes_before_and_after_activation_and_removal() {
+    let (mut engine, path) = setup("upgrade");
+    let check = |engine: &Engine| {
+        flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db")
+    };
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1; 32],
+            b"v1",
+            &cells_manifest(false),
+            Box::new(versioned_runtime("v1")),
+        )
+        .unwrap();
+    // Length-prefixed keys put "z" before "aa" even though it sorts later.
+    let number = 1.0000000000000007;
+    seed_cells(
+        &mut engine,
+        &[("z", number), ("aa", number), ("bb", number)],
+    );
+    engine
+        .deploy_staged(b"db", "app", [2; 32], b"v2", &cells_manifest(true))
+        .unwrap();
+    check(&engine).unwrap();
+    engine.staging_drain(b"db", "app", 1).unwrap();
+    check(&engine).unwrap();
+    let index = engine
+        .store()
+        .begin_read()
+        .unwrap()
+        .intern_id(b"db", &qualify_index("app", "cells", "by_v").into_bytes())
+        .unwrap()
+        .unwrap();
+    let change = |engine: &Engine, primary: &str, value: &[u8], insert: bool| {
+        let write = engine.store().begin_write().unwrap();
+        if insert {
+            write
+                .put_index_entry(b"db", index, &[value], k(primary).as_bytes())
+                .unwrap();
+        } else {
+            assert!(
+                write
+                    .delete_index_entry(b"db", index, &[value], k(primary).as_bytes())
+                    .unwrap()
+            );
+        }
+        write.commit().unwrap();
+    };
+    let exact = b"1.0000000000000007";
+    let rounded = b"1.0000000000000009";
+    change(&engine, "z", exact, false);
+    assert!(check(&engine).is_err());
+    change(&engine, "z", exact, true);
+    // Dual writes beyond the cursor are optional, but must be accurate.
+    change(&engine, "aa", rounded, true);
+    assert!(check(&engine).is_err());
+    change(&engine, "aa", rounded, false);
+    change(&engine, "aa", exact, true);
+    check(&engine).unwrap();
+    engine.staging_drain(b"db", "app", 10).unwrap();
+    engine
+        .activate(b"db", "app", Box::new(versioned_runtime("v2")))
+        .unwrap();
+    check(&engine).unwrap();
+    change(&engine, "z", rounded, true);
+    assert!(check(&engine).is_err()); // Correct key plus an extra stale one.
+    change(&engine, "z", exact, false);
+    assert!(
+        check(&engine)
+            .unwrap_err()
+            .to_string()
+            .contains("app.cells.by_v")
+    );
+    engine.remove_module(b"db", "app", false).unwrap().unwrap();
+    assert!(check(&engine).is_err());
+    teardown(engine, path);
+}
+
+#[test]
 fn instant_deploy_backfills_added_index() {
     let (mut engine, path) = setup("backfill");
     engine

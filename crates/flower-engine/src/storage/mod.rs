@@ -919,17 +919,56 @@ impl ReadTxn {
         &self,
         db: &[u8],
         collection: u32,
-        mut visit: impl FnMut(&[u8]) -> Result<()>,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
         let prefix = record_prefix(db, collection)?;
         let end = prefix_end(&prefix);
         let mut decoder = fields::Decoder::for_scan(self, db);
         with_table!(self, SnapshotTable::Records, |table| {
             table.walk(&prefix, end.as_deref(), false, &mut |key, packed| {
-                keys::record_suffix(key, prefix.len())?;
-                visit(&decoder.unpack(packed)?)?;
+                let primary = keys::record_suffix(key, prefix.len())?;
+                visit(primary, &decoder.unpack(packed)?)?;
                 Ok(true)
             })
+        })
+    }
+
+    /// Verify a complete index or a backfill through an inclusive cursor.
+    /// Dual writes may also have indexed rows beyond the cursor. Count every
+    /// matching key, even there, so an extra obsolete key cannot go unnoticed.
+    pub(crate) fn index_matches(
+        &self,
+        db: &[u8],
+        collection: u32,
+        index: u32,
+        through: Option<&[u8]>,
+        components: impl Fn(&[u8]) -> Result<Option<Vec<Vec<u8>>>>,
+    ) -> Result<bool> {
+        let prefix = index_prefix(db, index, &[])?;
+        let end = prefix_end(&prefix);
+        with_table!(self, SnapshotTable::IndexEntries, |entries| {
+            let mut matched = 0u64;
+            let mut missing = false;
+            self.visit_records(db, collection, |primary, json| {
+                if let Some(parts) = components(json)? {
+                    let refs: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+                    let key = encode_index_key(db, index, &refs, primary)?;
+                    if entries.get(&key)?.is_some() {
+                        matched += 1;
+                    } else if through.is_none_or(|cursor| {
+                        !cursor.is_empty() && keys::component_cmp(primary, cursor).is_le()
+                    }) {
+                        missing = true;
+                    }
+                }
+                Ok(())
+            })?;
+            let mut actual = 0u64;
+            entries.walk(&prefix, end.as_deref(), false, &mut |_, _| {
+                actual += 1;
+                Ok(actual <= matched)
+            })?;
+            Ok(!missing && actual == matched)
         })
     }
 

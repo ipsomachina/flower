@@ -17,6 +17,9 @@ use super::{
 };
 
 const SYNC_INSTALL: &[u8] = b"install";
+// Device-local. A device exactly at the upgrade boundary can receive a
+// delta without ever installing the upgraded group's snapshot.
+const CHECKED_INDEXES: &[u8] = b"wire11_indexes";
 /// Index and incarnation (big-endian u64 each), then this tag and the
 /// list of installed database names. Older journals carry the full
 /// binary image in place of the tag and names.
@@ -85,6 +88,20 @@ fn check_image(read: &ReadTxn, dbs: &[Vec<u8>], adopt: u64) -> Result<(), Flower
     Ok(())
 }
 
+fn check_legacy_indexes(read: &ReadTxn, dbs: &[Vec<u8>]) -> Result<(), FlowerError> {
+    for db in dbs {
+        // An import may have received its manifest but not the code or
+        // records yet. Wire 11 requires the group to finish it on wire 10.
+        if !matches!(
+            flower_engine::placement::read(read, db).map_err(image_error)?,
+            Some(flower_engine::placement::Placement::Importing { .. })
+        ) {
+            flower_engine::staging::check_indexes(read, db).map_err(image_error)?;
+        }
+    }
+    Ok(())
+}
+
 impl SyncClient {
     pub(super) async fn position_for_pull(&self) -> Result<u64, FlowerError> {
         let mut engine = self.engine.clone().lock_owned().await;
@@ -123,6 +140,18 @@ impl SyncClient {
             let read = engine.store().begin_read().map_err(engine_err)?;
             let dbs = replication::registered(&read).map_err(engine_err)?;
             check_names(&dbs)?;
+            if read
+                .meta(SYNC_DB, CHECKED_INDEXES)
+                .map_err(engine_err)?
+                .is_none()
+            {
+                check_legacy_indexes(&read, &dbs)?;
+                let write = engine.store().begin_write().map_err(engine_err)?;
+                write
+                    .set_meta(SYNC_DB, CHECKED_INDEXES, b"1")
+                    .map_err(engine_err)?;
+                write.commit().map_err(engine_err)?;
+            }
             let modules = self.prepare_modules(&read, &dbs, Some(engine))?;
             engine.exclusive(|engine| {
                 for db in dbs {
@@ -143,6 +172,7 @@ impl SyncClient {
         index: u64,
         adopt: u64,
         image: impl BufRead,
+        legacy: bool,
     ) -> Result<(), FlowerError> {
         // A direct apply or a concurrent pull can arrive before a
         // previous install finished reloading. Never go backwards.
@@ -160,7 +190,7 @@ impl SyncClient {
             ));
         }
         drop(read);
-        self.install_image(engine, index, adopt, image)
+        self.install_image(engine, index, adopt, image, legacy)
     }
 
     fn install_image(
@@ -169,6 +199,7 @@ impl SyncClient {
         index: u64,
         adopt: u64,
         image: impl BufRead,
+        legacy: bool,
     ) -> Result<(), FlowerError> {
         let staged = engine.store().begin_staged().map_err(engine_err)?;
         let views = transport::visit_from(image, index, |meta, payload| {
@@ -179,6 +210,10 @@ impl SyncClient {
             Err(error) => sync_decode(error),
         })?;
         let dbs = views.into_iter().map(|view| view.db).collect::<Vec<_>>();
+        if legacy {
+            check_names(&dbs)?;
+            check_legacy_indexes(&staged.read(), &dbs)?;
+        }
         self.publish(engine, Some(staged), index, adopt, &dbs)
             .map_err(Into::into)
     }
@@ -306,7 +341,7 @@ impl SyncClient {
                 result => result?,
             }
         } else {
-            self.install_image(engine, index, adopt, bytes)?;
+            self.install_image(engine, index, adopt, bytes, true)?;
         }
         Ok(())
     }
@@ -332,6 +367,9 @@ impl SyncClient {
         }
         let mut adopt = (followed == 0 && adopt != 0).then_some(adopt);
         record_position(write, index, &mut adopt)?;
+        write
+            .set_meta(SYNC_DB, CHECKED_INDEXES, b"1")
+            .map_err(engine_err)?;
         write
             .delete_meta(SYNC_DB, SYNC_INSTALL)
             .map_err(engine_err)?;
@@ -450,6 +488,74 @@ mod tests {
         assert_eq!(client.apply_batch(&next).await.unwrap().current, 9);
         assert_eq!(client.position().await.unwrap(), 9);
         assert_eq!(client.incarnation().await.unwrap(), 11);
+    }
+
+    #[tokio::test]
+    async fn incompatible_legacy_indexes_block_install_and_a_delta_at_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let write = source.begin_write().unwrap();
+        replication::register(&write, b"one").unwrap();
+        write
+            .set_meta_u64(SYNC_DB, crate::sync::SYNC_POS, 7)
+            .unwrap();
+        write
+            .set_meta(b"one", &crate::sync::code_identity_key("app"), &[7; 32])
+            .unwrap();
+        write
+            .put_code(
+                b"one",
+                &[7; 32],
+                b"wasm",
+                br#"{
+            "collections":[{"name":"cells","key":{"type":"string"},"value":{"type":"json"},
+                "indexes":[{"name":"by_v","fields":["v"]}],"references":[]}],
+            "definitions":[],"triggers":[]
+        }"#,
+            )
+            .unwrap();
+        let collection = write.intern(b"one", b"app\0cells").unwrap();
+        let index = write.intern(b"one", b"app\0cells\0by_v").unwrap();
+        let key = br#""row""#;
+        write
+            .put_record(b"one", collection, key, br#"{"v":1.0000000000000007}"#)
+            .unwrap();
+        write
+            .put_index_entry(b"one", index, &[b"1.0000000000000009"], key)
+            .unwrap();
+        write.commit().unwrap();
+
+        let mut snapshot = batch(7, image(&source, &[b"one"], 7, false));
+        snapshot.version = 1;
+        let fresh = device(&dir);
+        let at_boundary = SyncClient::test_device(source);
+        let mut next = delta();
+        next.since = 7;
+        let upgraded = GroupStore::create(dir.path().join("upgraded.redb")).unwrap();
+        for (client, incoming, position) in [(&fresh, snapshot, 0), (&at_boundary, next, 7)] {
+            let err = client.apply_batch(&incoming).await.unwrap_err();
+            assert!(
+                matches!(err, FlowerError::Decode(ref message) if message.contains("app.cells.by_v")),
+                "{err}"
+            );
+            assert_eq!(client.position().await.unwrap(), position);
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            assert!(read.meta(SYNC_DB, CHECKED_INDEXES).unwrap().is_none());
+            assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());
+            assert_eq!(
+                read.get_record(b"one", collection, key).unwrap().is_some(),
+                position != 0
+            );
+            drop(read);
+            // A covering wire 11 image can replace either rejected state.
+            let mut replacement = batch(10, image(&upgraded, &[b"one"], 10, false));
+            replacement.since = position;
+            assert!(client.apply_batch(&replacement).await.unwrap().snapshot);
+            assert_eq!(client.position().await.unwrap(), 10);
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            assert!(read.meta(SYNC_DB, CHECKED_INDEXES).unwrap().is_some());
+            assert!(read.get_record(b"one", collection, key).unwrap().is_none());
+        }
     }
 
     #[tokio::test]

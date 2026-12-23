@@ -3689,7 +3689,7 @@ impl Engine {
     ) -> HostResult<()> {
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
         if let Some((collection, _)) = intent_ids(&read).map_err(Failure::from)? {
-            read.visit_records(INTENT_DB, collection, |json| visit(decode_intent(json)?))
+            read.visit_records(INTENT_DB, collection, |_, json| visit(decode_intent(json)?))
                 .map_err(Failure::from)?;
         }
         Ok(())

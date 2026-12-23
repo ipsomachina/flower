@@ -440,7 +440,13 @@ impl SyncClient {
         }
         batch.validate(position).map_err(FlowerError::Decode)?;
         if let Some(snapshot) = &batch.snapshot {
-            self.install_snapshot(engine, snapshot.last_index, adopt.unwrap_or(0), image)?;
+            self.install_snapshot(
+                engine,
+                snapshot.last_index,
+                adopt.unwrap_or(0),
+                image,
+                batch.version == 1,
+            )?;
             return Ok(SyncProgress {
                 applied: 0,
                 current: snapshot.last_index,
