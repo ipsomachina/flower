@@ -1,5 +1,5 @@
 /** Maximum bytes in one SSE event, including field names and comments. */
-const MAX_EVENT_BYTES = 16 * 1024 * 1024;
+export const MAX_EVENT_BYTES = 16 * 1024 * 1024;
 
 export class InvalidEventStream extends Error {}
 

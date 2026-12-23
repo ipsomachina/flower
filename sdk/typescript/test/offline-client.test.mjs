@@ -77,6 +77,40 @@ test("the first page and stream reconnects respect route backoff and Retry-After
   }
 });
 
+test("a missing first-page base respects route backoff before falling back to snapshots", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const modes = [];
+  const app = createPagingClient({
+    ...address,
+    fetch: async (_url, init) => {
+      modes.push(JSON.parse(init.body).deltas);
+      return new Response('event: patch\ndata: {"revision":1,"id":2,"base":1,"patch":[]}\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  const sub = app.watchOfflinePages("route", () => ({}), {
+    ...view,
+    cacheArgs: {},
+    deltas: true,
+    pageTimeoutMs: 20_000,
+    retryDelayMs: 400,
+    maxRetryDelayMs: 900,
+    collect: async (first) => first,
+    onState() {},
+  });
+  t.after(() => sub.cancel());
+  await settled();
+  for (const [i, delay] of [400, 800, 900].entries()) {
+    t.mock.timers.tick(delay - 1);
+    await settled();
+    assert.equal(modes.length, i + 1);
+    t.mock.timers.tick(1);
+    await settled();
+  }
+  assert.deepEqual(modes, [true, true, true, false]);
+});
+
 test("a timed-out page body preserves Retry-After before restarting the watch", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const requests = [];

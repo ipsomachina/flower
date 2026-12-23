@@ -62,6 +62,8 @@ export type WriteResult<T, E> = CallResult<T, E> &
 
 type WireObject = Record<string, unknown>;
 
+export const MAX_WATCH_VALUE_DEPTH = 128; // flower_sdk::value::MAX_VALUE_DEPTH.
+
 // Retain the original token only for decoded metadata that needs it.
 const numberSources = new WeakMap<object, Map<string, string>>();
 
@@ -87,7 +89,13 @@ function stringEnd(text: string, start: number): number {
 
 // Inspect only direct fields of a protocol object. A nested application value
 // stays under the normal JSON decoder, including its number and object semantics.
-function captureFields(text: string, body: WireObject, start: number, root = true) {
+function captureFields(
+  text: string,
+  body: WireObject | undefined,
+  start: number,
+  root = true,
+  frame?: "snapshot" | "patch",
+): number {
   const boundary = /["[\]{},]/g;
   const nested = /["[\]{}]/g;
   const seen = new Set<string>();
@@ -112,13 +120,27 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
         while (text.charCodeAt(valueStart) <= 32) valueStart++;
       }
     } else if (mark === "{" || mark === "[") {
+      // A container at the maximum depth may be empty; its children
+      // would exceed Flower's value depth. Check within the existing scan.
+      if (frame === "snapshot" && key === "value" && depth === MAX_WATCH_VALUE_DEPTH) {
+        let next = cursor;
+        while (text.charCodeAt(next) <= 32) next++;
+        if (text[next] !== (mark === "[" ? "]" : "}")) {
+          throw new TypeError("Watch result exceeds Flower's value depth");
+        }
+      }
+      // Each operation must have unambiguous fields (RFC 6902, Appendix A.13).
+      if (frame === "patch" && key === "patch" && depth === 1 && mark === "{") {
+        cursor = captureFields(text, undefined, token.index, false);
+        continue;
+      }
       depth++;
     } else if (depth > 0) {
       depth--;
     } else {
       if (key !== undefined) {
-        const value = body[key];
-        if (typeof value === "number" && Number.isInteger(value)) {
+        const value = body?.[key];
+        if (body && typeof value === "number" && Number.isInteger(value)) {
           const raw = text.slice(valueStart, token.index).trimEnd();
           if (!Number.isSafeInteger(value) || raw !== String(value)) {
             let sources = numberSources.get(body);
@@ -130,16 +152,20 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
           }
         } else if (
           root &&
-          ["read_token", "problem", "revisions", "positions", "history"].includes(key) &&
+          (frame === "snapshot"
+            ? key === "history"
+            : !frame &&
+              ["read_token", "problem", "revisions", "positions", "history"].includes(key)) &&
           text[valueStart] === "{"
         ) {
           captureFields(text, object(value), valueStart, false);
         }
         key = undefined;
       }
-      if (mark === "}") return;
+      if (mark === "}") return cursor;
     }
   }
+  throw new TypeError("Unterminated protocol object");
 }
 
 // Unicode-mode character classes match scalar pairs as one code point.
@@ -147,19 +173,29 @@ export function hasUnpairedSurrogate(text: string): boolean {
   return /[\uD800-\uDFFF]/u.test(text);
 }
 
-export function parseWireObject(text: string): WireObject {
-  const body = object(
-    JSON.parse(text, (key, value: unknown) => {
-      if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
+// A reviver makes the parser retain source information for every field,
+// even in application payloads. Validate those fields after a plain parse.
+function validate(value: unknown): void {
+  if (typeof value === "number" && !Number.isFinite(value))
+    throw new TypeError("JSON number exceeds the finite Flower number range");
+  if (typeof value === "string" && hasUnpairedSurrogate(value))
+    throw new TypeError("Flower strings must contain Unicode scalar values");
+  if (Array.isArray(value)) {
+    for (const element of value) validate(element);
+  } else if (value !== null && typeof value === "object") {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (hasUnpairedSurrogate(key))
         throw new TypeError("Flower strings must contain Unicode scalar values");
-      }
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new TypeError("JSON number exceeds the finite Flower number range");
-      }
-      return value;
-    }),
-  );
-  captureFields(text, body, text.indexOf("{"));
+      validate((value as WireObject)[key]);
+    }
+  }
+}
+
+export function parseWireObject(text: string, frame?: "snapshot" | "patch"): WireObject {
+  const body = object(JSON.parse(text));
+  validate(body);
+  captureFields(text, body, text.indexOf("{"), true, frame);
   return body;
 }
 

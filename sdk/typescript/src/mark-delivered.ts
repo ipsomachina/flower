@@ -57,6 +57,8 @@ export interface DeliveryScreenOptions extends Partial<DeliverySettings> {
   db: string;
   module: string;
   session: () => ActionSession | undefined;
+  /** Request patches for the first page. Continuations still verify the complete route. */
+  deltas?: boolean;
   /** Defaults to /sdk/route-model.wasm on the application origin. */
   model?: URL | WebAssembly.Module;
   /** The sign-in flow aborts this signal before changing account or deployment. */
@@ -175,7 +177,7 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
 
 /** Mount one account's route, local gestures and authorized reconciliation. */
 export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOptions) {
-  const { signal, db, module } = options;
+  const { signal, db, module, deltas = false } = options;
   const {
     pageSize,
     journalPageSize,
@@ -592,6 +594,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       {
         scope,
         version: "route-model-v2",
+        deltas,
         requireCredentials: true,
         scopeChangeCode: "DRIVER_CHANGED",
         refreshOnProjection: true,

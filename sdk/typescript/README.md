@@ -67,6 +67,10 @@ subscription.cancel();
 
 Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. If the server reports a leader transition as `forward` with `retryable: false`, reopen the subscription after election.
 
+Pass `deltas: true` to `watch` or `watchOffline` for a large result with small edits. Each connection starts from a full snapshot. Flower may then send smaller JSON patches or another snapshot. The SDK keeps the patch base private and delivers a complete value to the callback. A missed or invalid patch triggers a fresh connection. After three consecutive gaps without a successful patch the subscription requests snapshots only. The default is snapshots only. Delta delivery reduces network traffic when edits are sparse. It still copies the complete value for the callback, and `watchOffline` still saves the complete view.
+
+For a large first page, pass `deltas: true` to `mountDeliveryScreen`. Only the first page is a live watch. After a patch, `watchPages` cancels any older traversal and fetches the remaining pages with the driver's identity, version and history checks. The `flower-offline` model receives a complete route or the last saved view. It never evaluates a partial patch. A version change can still require downloading every continuation.
+
 An access refusal stops the subscription and clears its in-memory snapshot. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect clears watches from the old context and calls `onError` with `client_identity_changed` and `reconnecting: false`. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
 
 ## Keep a personal view offline

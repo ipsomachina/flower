@@ -1210,3 +1210,151 @@ test("rotating a credential reuses the same local view and the exact serialized 
   assert.deepEqual(firstAddress, repeatedAddress);
   assert.doesNotMatch(JSON.stringify(claimCalls[0].arguments), /credential/);
 });
+
+test("an opted-in offline watch persists complete views and never uses a disk ID as a live base", async (t) => {
+  const cached = { snapshot: snapshot(["disk"]), confirmedAt: 0 };
+  const store = memoryStore(cached);
+  for (const [name, method] of Object.entries(store)) {
+    if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+  }
+  const sources = [];
+  const modes = [];
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    fetch: async (_url, init) => {
+      modes.push(JSON.parse(init.body).deltas);
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            sources.push((text) => controller.enqueue(new TextEncoder().encode(text)));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const errors = [],
+    states = [];
+  const sub = app.watchOffline(
+    "rows",
+    {},
+    {
+      scope: { account: "test" },
+      version: "v1",
+      deltas: true,
+      onState: (state) => states.push(state),
+      onError: (error, retry) => errors.push([error.kind, retry]),
+      onStorageError: assert.fail,
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.equal(sub.latest.kind, "cached");
+  sources[0](
+    'event: patch\ndata: {"revision":1,"id":2,"base":18446744073709551615,"patch":[{"op":"add","path":"/-","value":"forbidden"}]}\n\n',
+  );
+  await settled();
+  assert.deepEqual(errors, [["invalid-response", true]]);
+  assert.deepEqual(modes, [true, true]);
+  assert.equal(sub.latest.kind, "cached");
+  assert.deepEqual(store.entry, cached);
+  sources[1](
+    'event: snapshot\ndata: {"revision":2,"id":7,"history":{"group":"routes","incarnation":"1"},"value":["full"]}\n\n',
+  );
+  await settled();
+  assert.deepEqual(sub.latest.snapshot.value, ["full"]);
+  sources[1](
+    'event: patch\ndata: {"revision":2,"id":9,"base":7,"patch":[{"op":"add","path":"/-","value":"delta"}]}\n\n',
+  );
+  await settled();
+  assert.equal(sub.latest.kind, "confirmed");
+  assert.deepEqual(store.entry.snapshot, {
+    value: ["full", "delta"],
+    id: 9n,
+    revision: 2n,
+    reset: false,
+    history: { group: "routes", incarnation: "1" },
+  });
+  assert.deepEqual(
+    states.filter((s) => s.kind === "confirmed").map((s) => s.snapshot.value),
+    [["full"], ["full", "delta"]],
+  );
+});
+
+test("a patched route head supersedes a pending download before the model sees it", async (t) => {
+  const { createPagingClient } = await import("../dist/client.js");
+  const store = memoryStore();
+  for (const [name, method] of Object.entries(store)) {
+    if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+  }
+  const old = Promise.withResolvers();
+  let send;
+  const app = createPagingClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    credentials: () => "alice",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      assert.equal(body.deltas, true);
+      assert.equal(body.credentials, "alice");
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            send = (type, data) =>
+              controller.enqueue(
+                new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`),
+              );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const published = [];
+  const sub = app.watchOfflinePages("route_page", () => ({ limit: 1 }), {
+    scope: { account: "alice" },
+    version: "view",
+    cacheArgs: {},
+    requireCredentials: true,
+    deltas: true,
+    pageTimeoutMs: 1000,
+    retryDelayMs: 5,
+    maxRetryDelayMs: 50,
+    collect: async (first) => (first.cursor ? old.promise : first.parcels),
+    onState(view) {
+      if (view.snapshot) published.push(view.snapshot.value);
+    },
+    onError: assert.fail,
+    onStorageError: assert.fail,
+  });
+  t.after(() => sub.cancel());
+  await settled();
+  const history = { group: "routes", incarnation: "1" };
+  send("snapshot", {
+    revision: 1,
+    id: 1,
+    history,
+    value: { version: "old", cursor: "more", parcels: ["A"] },
+  });
+  await settled();
+  assert.deepEqual(published, []);
+  send("patch", {
+    revision: 2,
+    id: 2,
+    base: 1,
+    history,
+    patch: [
+      { op: "replace", path: "/cursor", value: null },
+      { op: "replace", path: "/version", value: "new" },
+      { op: "replace", path: "/parcels/0", value: "B" },
+    ],
+  });
+  await settled();
+  old.resolve(["A", "stale"]);
+  await settled();
+  assert.deepEqual(published, [["B"]]);
+  assert.deepEqual(store.entry.snapshot.value, ["B"]);
+});

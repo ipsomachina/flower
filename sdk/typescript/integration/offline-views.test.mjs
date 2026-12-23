@@ -54,9 +54,14 @@ async function pageAt(context, url) {
   return page;
 }
 
-async function start(page, token, scope, { delay = false, version = "1", mount = "/" } = {}) {
+async function start(
+  page,
+  token,
+  scope,
+  { delay = false, version = "1", mount = "/", deltas = false } = {},
+) {
   await page.evaluate(
-    async ({ token, scope, delay, version, mount }) => {
+    async ({ token, scope, delay, version, mount, deltas }) => {
       const { createClient } = await import("/sdk/index.js");
       window.client = createClient({
         endpoint: new URL(mount, location.origin),
@@ -89,6 +94,7 @@ async function start(page, token, scope, { delay = false, version = "1", mount =
         {
           scope,
           version,
+          deltas,
           onState(state) {
             // Record everything sent to the UI, including a transient stale render.
             const entry = {
@@ -107,7 +113,7 @@ async function start(page, token, scope, { delay = false, version = "1", mount =
         },
       );
     },
-    { token, scope, delay, version, mount },
+    { token, scope, delay, version, mount, deltas },
   );
 }
 
@@ -181,6 +187,45 @@ async function stored(page, marker, present) {
   } while (Date.now() < until);
   assert.fail(`Expected IndexedDB to ${present ? "contain" : "exclude"} ${marker}`);
 }
+
+test("a sparse route update persists, reconnects at a full cut and clears on revocation", async (t) => {
+  const proxy = await harness(t);
+  const browser = await browserProfile(t);
+  const dispatch = dispatcher();
+  const driver = "delta-driver";
+  const token = randomUUID();
+  const scope = { account: driver };
+  const digest = hash("sha256", token);
+  const parcels = Array.from({ length: 100 }, (_, i) => `delta-${String(i).padStart(3, "0")}`);
+  await dispatch("grant", { digest, driver });
+  await dispatch("assign_batch", { parcels, driver });
+  let page = await pageAt(await browser.reopen(), proxy.url);
+  await start(page, token, scope, { deltas: true });
+  await displayed(page, "confirmed", parcels);
+  const parcel = parcels[50];
+  const remaining = parcels.filter((id) => id !== parcel);
+  await dispatch("assign", { parcel, driver: "elsewhere" });
+  await displayed(page, "confirmed", remaining);
+  await stored(page, parcel, false);
+
+  proxy.offline(true);
+  page = await pageAt(await browser.reopen(), proxy.url);
+  // A snapshot-only reader can recover the complete result of a patch.
+  await start(page, token, scope);
+  await displayed(page, "cached", remaining);
+  await dispatch("assign", { parcel, driver });
+  proxy.offline(false);
+  await displayed(page, "confirmed", parcels);
+  await page.reload();
+  await start(page, token, scope, { deltas: true });
+  await displayed(page, "confirmed", parcels);
+  await dispatch("grant", { digest, driver: null });
+  await page.waitForFunction(() =>
+    window.errors.some((e) => [401, 403].includes(e.status) && !e.reconnecting),
+  );
+  await displayed(page, "empty");
+  await stored(page, parcel, false);
+});
 
 test("a confirmed route survives browser restart, reassignment, and revocation", {
   timeout: 90_000,

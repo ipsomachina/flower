@@ -682,14 +682,8 @@ struct Refreshed {
 /// The patch turning `previous` into `next`, both rendered JSON, when
 /// it is smaller than `next` itself.
 fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
-    if previous.value == next {
-        return None;
-    }
-    let before = flower_protocol::json::parse_json(&previous.value).ok()?;
-    let after = flower_protocol::json::parse_json(next).ok()?;
-    let operations = crate::json_patch::diff(&before, &after)?;
-    let patch = serde_json::to_string(&operations).ok()?;
-    (patch.len() < next.len()).then(|| Delta {
+    let patch = crate::json_patch::diff_rendered(&previous.value, next)?;
+    Some(Delta {
         from: previous.id,
         patch: patch.into(),
     })
