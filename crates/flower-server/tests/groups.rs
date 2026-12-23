@@ -636,6 +636,32 @@ async fn every_process_routes_a_partition_to_its_group() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(active, "east never became active");
+    // The host must enforce the budget before it can even read the whole body.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut slow = tokio::net::TcpStream::connect(one.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    slow.write_all(b"POST /v1/projection?group=east HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nx-flower-timeout-ms: 25\r\n\r\n{").await.unwrap();
+    let mut status = [0; 12];
+    tokio::time::timeout(Duration::from_secs(2), slow.read_exact(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 503");
+    drop(slow);
+
+    // Reject oversized projections at ingress, before a named or inferred
+    // owner can receive the payload and add its group header.
+    for suffix in ["?group=east", ""] {
+        let rejected = post(
+            &http,
+            format!("{one}/v1/projection{suffix}"),
+            serde_json::json!({"db": "acme", "args": "x".repeat(32 << 10)}),
+        )
+        .await;
+        assert_eq!(rejected.status(), 413);
+        assert!(!rejected.headers().contains_key(GROUP_HEADER));
+    }
     post_ok(
         &http,
         format!("{one}/v1/admin/partitions"),

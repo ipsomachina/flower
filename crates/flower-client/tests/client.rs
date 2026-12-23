@@ -1626,7 +1626,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
         device_image(reached, &meta, &payload)
     };
     let mut batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -1655,7 +1655,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
     // Whatever arrives next, the interrupted install finishes first.
     unavailable.store(false, Ordering::SeqCst);
     let empty: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -2350,7 +2350,7 @@ async fn sync_adopts_the_server_incarnation_with_its_first_write() {
         device_image(reached, &meta, &payload)
     };
     let mut snapshot: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -3112,7 +3112,7 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
         device_image(reached, &meta, &payload)
     };
     let mut batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
                 "entries": [],
         "current": reached,

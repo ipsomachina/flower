@@ -14,6 +14,10 @@ traces a parcel through the same application.
 
 See [the specification](spec.md) for the architecture and API.
 
+[Resumable projections](PROJECTIONS.md) synchronize an authorized indexed
+slice across disconnects and member changes. See the
+[two-account test guest](examples/offline-projections).
+
 Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
 a declared foreign key to a local collection's primary key. Scoped SDK
 endpoints accept single-collection SQL through ordinary module queries.

@@ -332,7 +332,7 @@
       "type": "object",
       "properties": {
         "version": {
-          "enum": [1, 2]
+          "const": 22839
         },
         "since": {
           "type": "integer",

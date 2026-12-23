@@ -458,6 +458,32 @@ fn a_key_change_retires_decisions_that_resolved_a_key() {
 }
 
 #[test]
+fn projection_retries_when_keys_change_across_authorization() {
+    use flower_protocol::projection::Reset;
+
+    let mut fixture = fixture("projection-keys");
+    fixture.grant("t1", "ada");
+    let keyed = credentials(obj(vec![("token", s("t1")), ("mode", s("keys"))]));
+    let request = serde_json::from_str(
+        r#"{"db":"db","module":"app","name":"whoami","args":null,"version":1,"projection_version":1}"#,
+    )
+    .unwrap();
+    let project = |view: flower_engine::engine::ReadView| {
+        view.projection("group", &request, &Value::Null, &keyed, None)
+            .unwrap()
+            .err()
+    };
+    let reader = fixture.engine.reader();
+    let before = reader.view().unwrap();
+    let change = fixture.engine.begin_key_change();
+    assert_eq!(project(reader.view().unwrap()), Some(Reset::Retry));
+    drop(change);
+    assert_eq!(project(before), Some(Reset::Retry));
+    // Only a stable view can reach the declaration check. whoami is a plain query.
+    assert_eq!(project(reader.view().unwrap()), Some(Reset::Scope));
+}
+
+#[test]
 fn decisions_that_read_the_arguments_hold_for_those_arguments_only() {
     let mut fixture = fixture("arguments");
     fixture.grant("t1", "ada");

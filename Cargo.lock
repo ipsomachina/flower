@@ -1604,6 +1604,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "postcard",
  "reqwest",
  "serde",
  "serde_json",
@@ -2679,6 +2680,13 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-time",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "offline-projections"
+version = "0.1.0"
+dependencies = [
+ "flower-sdk",
 ]
 
 [[package]]

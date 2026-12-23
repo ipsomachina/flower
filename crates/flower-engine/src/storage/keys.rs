@@ -516,7 +516,7 @@ impl<'a> Reader<'a> {
         self.bytes.len() - self.pos
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
             .checked_add(len)
@@ -552,7 +552,7 @@ impl<'a> Reader<'a> {
         Ok(self.sized_slice()?.to_vec())
     }
 
-    fn sized_slice(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn sized_slice(&mut self) -> Result<&'a [u8]> {
         let len = self.u32()? as usize;
         self.take(len)
     }

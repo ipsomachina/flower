@@ -292,12 +292,11 @@ with the original identity and credentials so the server can authorize the outco
 If authorization times out before the server can look up the receipt, the
 intent stays pending and continues to block later submissions.
 
-Pause sync during the coordinated upgrade to wire 11. Upgrade clients before
-resuming sync. They accept version 1 snapshots and empty ranges, but return
-`FlowerError::Unsupported` for version 1 writes without advancing the device.
-After the restart, pull from the saved position. A device behind the upgrade
-receives a snapshot before resuming incremental sync. Wire 11 servers emit
-version 2 batches so older clients reject them before applying any changes.
+Sync batches require `version`, `since`, ordered entries, covered position and
+incarnation. The shared protocol validator checks coverage even for empty
+batches and snapshots. Upgrade servers and replicas together. The batch
+`version` must match the replica's state machine, including on the first
+pull. Rebuild device replicas after restoring a cluster into a new history.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states

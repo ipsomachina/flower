@@ -37,7 +37,6 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use flower_cluster::admission::Class;
 use flower_cluster::group::{GroupId, ROOT};
 use flower_cluster::host::{GroupEvent, Host};
 use flower_cluster::node::Node;
@@ -47,7 +46,7 @@ use flower_engine::placement::{PARTITION_MOVED, PARTITION_MOVING, PARTITION_RETI
 use tower::ServiceExt;
 
 use crate::api::{ApiError, AppState, router};
-use crate::forward::{CALL_LIMIT, FORWARDED_BY, RouterForwarder};
+use crate::forward::{FORWARDED_BY, RouterForwarder};
 
 /// Request and response header naming the group a request belongs to.
 pub const GROUP_HEADER: &str = "x-flower-group";
@@ -212,7 +211,12 @@ impl HostApi {
 
     /// The dispatcher: every request through one handler.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new().fallback(dispatch).with_state(self.clone())
+        // Start the projection deadline before buffering or forwarding the body.
+        Router::new()
+            .route(crate::projection::PATH, axum::routing::any(dispatch))
+            .route_layer(axum::middleware::from_fn(crate::forward::deadline))
+            .fallback(dispatch)
+            .with_state(self.clone())
     }
 
     /// Close every served group's watch streams, for a drain.
@@ -318,35 +322,6 @@ fn reads_body(method: &axum::http::Method, path: &str) -> bool {
         && !path.starts_with("/v1/admin/leadership")
 }
 
-/// The body limit and budget class of a route, as the forwarding layer
-/// sizes them.
-fn body_limits(state: &AppState, path: &str) -> (usize, Class) {
-    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
-        state.deploy_limit
-    } else {
-        CALL_LIMIT
-    };
-    let class =
-        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
-        {
-            Class::Control
-        } else {
-            Class::Query
-        };
-    (limit, class)
-}
-
-/// Read a body under a lease of the process's budget for its class.
-async fn read_body(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-    body: Body,
-    path: &str,
-) -> Result<(Bytes, flower_cluster::admission::Lease), Box<Response>> {
-    let (limit, class) = body_limits(state, path);
-    crate::forward::buffer(state, class, headers, body, limit).await
-}
-
 /// Marks a request whose body the dispatcher already read under a lease:
 /// the forwarding layer reads it again without leasing twice.
 #[derive(Clone, Copy, Debug)]
@@ -384,14 +359,17 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
         (None, None) => Target::Root,
     };
     // A body is read here, under the process's lease, whenever the
-    // request may need routing by it or a second attempt; one that names
-    // its group passes through untouched.
+    // request may need routing by it or a second attempt. Enforce the
+    // smaller projection limit even on a named cross-group forward.
     let mut bytes = None;
     let mut lease = None;
     let mut untouched = Some(body);
-    if !matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST {
+    if path == crate::projection::PATH
+        || (!matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST)
+    {
         let body = untouched.take().expect("the body is still here");
-        match read_body(&root.state, &parts.headers, body, &path).await {
+        let (limit, class) = crate::forward::body_limits(&root.state, &path);
+        match crate::forward::buffer(&root.state, class, &parts.headers, body, limit).await {
             Ok((read, held)) => {
                 if matches!(target, Target::Root)
                     && reads_body(&parts.method, &path)
@@ -533,6 +511,22 @@ async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) 
 
 /// Forward a request to a group this process does not host.
 async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
+    // The owner protects its copy. Keep the relay bounded independently
+    // while this member waits on its own client.
+    let permit = if request.uri().path() == crate::projection::PATH {
+        let Some(service) = api
+            .served(ROOT)
+            .and_then(|root| root.state.projections.clone())
+        else {
+            return ApiError::Unavailable("projections disabled".into()).into_response();
+        };
+        match service.reserve(false) {
+            Ok(permit) => Some(permit),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        None
+    };
     let (parts, body) = request.into_parts();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
@@ -577,7 +571,7 @@ async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
                 .then(|| serde_json::from_slice::<serde_json::Value>(&response.body).ok())
                 .flatten()
                 .and_then(|body| body.get("code")?.as_str().map(str::to_string));
-            let mut relayed = crate::forward::relay(response);
+            let mut relayed = crate::forward::relay(response, permit);
             if let Some(code) = code {
                 relayed
                     .extensions_mut()

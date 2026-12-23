@@ -133,11 +133,7 @@ async fn serve_node() -> (tempfile::TempDir, Served) {
     serve_configured(|state| state).await
 }
 
-/// Serve an initialized single node with `secret` as the admin token
-/// plus whatever else `configure` sets.
-async fn serve_configured(
-    configure: impl FnOnce(AppState) -> AppState,
-) -> (tempfile::TempDir, Served) {
+async fn initialized_node() -> (tempfile::TempDir, Arc<Node>) {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new();
     let node = Node::open(
@@ -160,7 +156,15 @@ async fn serve_configured(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(node.status().leader, Some(1));
-    let node = Arc::new(node);
+    (dir, Arc::new(node))
+}
+
+/// Serve an initialized single node with `secret` as the admin token
+/// plus whatever else `configure` sets.
+async fn serve_configured(
+    configure: impl FnOnce(AppState) -> AppState,
+) -> (tempfile::TempDir, Served) {
+    let (dir, node) = initialized_node().await;
     let state = configure(AppState::new(node.clone()).with_admin_token("secret".to_string()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1302,8 +1306,12 @@ async fn sync_status_and_metrics() {
     assert_eq!(response.status(), 200);
     let batch = sync_response(response).await;
     assert!(batch.entries.len() >= 2);
-    // A version 1 device must reject these writes before applying them.
-    assert_eq!(batch.version, 2);
+    // Older devices compare this field with 1 before adopting a history.
+    assert_ne!(batch.version, 1);
+    assert_eq!(
+        batch.version,
+        flower_cluster::compat::compatibility().state_machine
+    );
     batch.validate(0).unwrap();
     let current = batch.current;
     assert!(current >= 1);
@@ -1314,7 +1322,7 @@ async fn sync_status_and_metrics() {
         .unwrap();
     let batch = sync_response(response).await;
     assert!(batch.entries.is_empty());
-    assert_eq!(batch.version, 2);
+    assert_eq!(batch.version, flower_protocol::SYNC_VERSION);
     batch.validate(current).unwrap();
 
     let response = http
@@ -1602,29 +1610,126 @@ async fn watch_keys_on_the_whole_principal() {
 }
 
 #[tokio::test]
-async fn serve_until_drains_and_releases_the_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = Registry::new();
-    let node = Node::open(
-        1,
-        &dir.path().join("n1"),
-        Arc::new(openraft::Config::default()),
-        InProcessFactory::new(registry.clone()),
-        Arc::new(TestFactory {
-            handler: app_handler(),
-        }),
-    )
-    .await
-    .unwrap();
-    registry.register(1, node.raft().clone());
-    node.initialize(BTreeSet::from([1])).await.unwrap();
-    let node = Arc::new(node);
-    for _ in 0..500 {
-        if node.status().leader == Some(1) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+async fn an_unpolled_projection_does_not_hold_the_node() {
+    use axum::{body::Body, http::Request};
+    use flower_cluster::admission::Class;
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let (_dir, node) = initialized_node().await;
+    let mut bundle = manifest();
+    bundle["definitions"][1]["args"] = bundle["collections"][0]["value"].clone();
+    bundle["projections"] = json!([{
+        "name":"get", "version":1, "collection":"tasks", "index":"by_title", "fields":["title"]
+    }]);
+    let bundle = flower_protocol::json::from_json(&bundle).unwrap();
+    node.deploy(b"db", "app", [7; 32], b"wasm", &bundle)
+        .await
+        .unwrap();
+    for key in ["one", "two"] {
+        let args = obj(vec![("key", s(&k(key))), ("title", s("a"))]);
+        node.mutate(b"db", "app", "put", &args, &Default::default())
+            .await
+            .unwrap();
     }
+    let mut state = AppState::new(node.clone());
+    state.projections = Some(Arc::new(flower_server::projection::Service::new(
+        [7; 32], 2,
+    )));
+    let hub = state.hub.clone();
+    let router = flower_server::api::router(state);
+    let request = |live: bool| {
+        Request::post("/v1/projection")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "db":"db", "module":"app", "name":"get", "args":{"title":"a"},
+                    "live":live, "version":1, "projection_version":1, "limit":1
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    // Unread pulls have their own bounded pool and cannot starve live streams.
+    let mut pending = Vec::new();
+    for _ in 0..128 {
+        let reply = router.clone().oneshot(request(false)).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        pending.push(reply.into_body());
+    }
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(false))
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    let response = router.clone().oneshot(request(true)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let first = std::str::from_utf8(&first).unwrap();
+    assert!(first.contains(r#""kind":"bootstrap""#) && first.contains(r#""complete":false"#));
+
+    drop(pending);
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(request(false))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // Stall the second page inside admission, then stop polling the socket
+    // before a worker becomes available. The response body stays alive.
+    let admission = node.admission();
+    let mut held = Vec::new();
+    for _ in 0..admission.metrics().query_workers {
+        held.push(admission.acquire(Class::Query, b"db", 0).await.unwrap());
+    }
+    let refreshing = || {
+        admission
+            .metrics()
+            .classes
+            .iter()
+            .any(|(class, stats)| *class == Class::Refresh && stats.queued + stats.active > 0)
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = body.frame() => panic!("second page bypassed admission"),
+            () = async {
+                while !refreshing() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        drop(held);
+        while refreshing() {
+            tokio::task::yield_now().await;
+        }
+        hub.run(tokio::sync::watch::channel(true).1).await;
+        assert_eq!(router.oneshot(request(true)).await.unwrap().status(), 503);
+        while Arc::strong_count(&node) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stalled projection retained a worker or the node");
+
+    let node = Arc::try_unwrap(node)
+        .ok()
+        .expect("a stalled projection still holds the node");
+    node.shutdown().await.unwrap();
+    drop(body);
+}
+
+#[tokio::test]
+async fn serve_until_drains_and_releases_the_node() {
+    let (_dir, node) = initialized_node().await;
     let state = AppState::new(node.clone()).with_admin_token("secret".to_string());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

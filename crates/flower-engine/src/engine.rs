@@ -71,6 +71,7 @@ use crate::storage::{GroupStore, ReadTxn, ScanRange, StagedWrite, WriteTxn, meta
 use crate::txn;
 
 mod operator;
+pub mod projection;
 mod removal;
 mod staged;
 mod tasks;
@@ -659,21 +660,23 @@ pub struct PreparedReload {
     db: Vec<u8>,
     module: String,
     defs: ModuleDef,
+    projections: Vec<(u32, u32)>,
 }
 
 impl PreparedReload {
-    pub fn new(db: &[u8], module: &str, manifest: &Value) -> HostResult<Self> {
+    pub fn new(db: &[u8], module: &str, manifest: &Value, read: &ReadTxn) -> HostResult<Self> {
         let defs = load_module(manifest).map_err(Failure::from)?;
         Engine::check_triggers(&defs)?;
         Ok(Self {
             db: db.to_vec(),
             module: module.to_owned(),
+            projections: projection::bind(module, &defs, |name| read.intern_id(db, name))?,
             defs,
         })
     }
 
     pub fn install(self, engine: &mut Engine, runtime: Box<dyn Runtime>) {
-        engine.install_module(&self.db, &self.module, self.defs, runtime);
+        engine.install_module(&self.db, &self.module, self.defs, self.projections, runtime);
     }
 }
 
@@ -683,6 +686,7 @@ impl PreparedReload {
 /// swaps another database's code.
 #[derive(Clone, Default)]
 struct DbModules {
+    projected: HashMap<u32, (String, u32)>,
     descriptors: HashMap<String, ModuleDef>,
     runtimes: HashMap<String, Arc<dyn Runtime>>,
 }
@@ -1807,10 +1811,17 @@ impl Engine {
         db: &[u8],
         module: &str,
         defs: ModuleDef,
+        projections: Vec<(u32, u32)>,
         runtime: Box<dyn Runtime>,
     ) {
         let catalog = Arc::make_mut(&mut self.catalog);
         let modules = Arc::make_mut(catalog.modules.entry(db.to_vec()).or_default());
+        modules.projected.retain(|_, (owner, _)| owner != module);
+        modules.projected.extend(
+            projections
+                .into_iter()
+                .map(|(index, collection)| (index, (module.to_owned(), collection))),
+        );
         modules.descriptors.insert(module.to_string(), defs);
         modules
             .runtimes
@@ -2374,11 +2385,15 @@ impl Engine {
             let state = StagingState::collecting(activation.identity, retired, replicated);
             put_staging(&write, db, module, Some(&state)).map_err(Failure::from)?;
         }
+        let projections = projection::bind(module, &target, |name| write.intern_id(db, name))?;
+        if active.is_some_and(|def| !def.projections.is_empty()) {
+            projection::clear(&write, db)?;
+        }
         // The new identity row and the new runtime reach readers
         // together.
         self.exclusive(|engine| {
             write.commit().map_err(Failure::from)?;
-            engine.install_module(db, module, target, runtime);
+            engine.install_module(db, module, target, projections, runtime);
             Ok(())
         })
     }
@@ -2542,9 +2557,8 @@ impl Engine {
             .with_code(db, &identity, |_, manifest| manifest.to_vec())
             .map_err(Failure::from)?
             .ok_or_else(|| Error::corrupt("deployed code is missing"))?;
-        drop(read);
         let manifest = parse_value(&manifest_json).map_err(Failure::from)?;
-        PreparedReload::new(db, module, &manifest)?.install(self, runtime);
+        PreparedReload::new(db, module, &manifest, &read)?.install(self, runtime);
         Ok(())
     }
 
@@ -3149,6 +3163,7 @@ impl Engine {
             });
         }
         let fresh = checked.revision == patch.base_revision;
+        projection::record(write, patch, revision, &self.modules(&patch.db).projected)?;
         apply_journal(write, patch, fresh).map_err(Failure::from)?;
         if !patch.failed {
             write

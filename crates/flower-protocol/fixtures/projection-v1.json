@@ -1,0 +1,16 @@
+[
+  {"request":{"args":{"driver":"Alice"},"credentials":"test-token","cursor":null,"db":"demo","limit":1,"live":false,"module":"routes","name":"route","projection_version":1,"version":1}},
+  {"invalid_request":{"args":{"driver":"Alice"},"credentials":"test-token","cursor":null,"db":"demo","limit":1,"live":false,"module":"routes","name":"route","projection_version":1,"version":2}},
+  {"response":{"base":null,"changes":[["p1",{"label":"One","note":null}]],"complete":false,"cursor":"page","examined":1,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"bootstrap","revision":"18446744073709551610","version":1}},
+  {"response":{"base":"page","changes":[],"complete":true,"cursor":"a","examined":0,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"bootstrap","revision":"18446744073709551611","version":1}},
+  {"response":{"base":"a","changes":[["p1",{"label":"One"}]],"complete":true,"cursor":"b","examined":1,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"delta","revision":"18446744073709551612","version":1}},
+  {"response":{"base":"a","changes":[["p1",{"label":"One"}]],"complete":true,"cursor":"b2","examined":1,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"delta","revision":"18446744073709551612","version":1}},
+  {"response":{"base":"b","changes":[["p1",null]],"complete":true,"cursor":"c","examined":1,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"delta","revision":"18446744073709551613","version":1}},
+  {"response":{"base":"c","changes":[],"complete":true,"cursor":"d","examined":0,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"delta","revision":"18446744073709551615","version":1}},
+  {"gap":{"held":"a","received":{"base":"b","changes":[["p1",null]],"complete":true,"cursor":"c","examined":1,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"delta","revision":"18446744073709551613","version":1}}},
+  {"response":{"kind":"reset","reason":"invalid","version":1}},
+  {"response":{"kind":"reset","reason":"scope","version":1}},
+  {"response":{"kind":"reset","reason":"retry","version":1}},
+  {"response":{"kind":"reset","reason":"expired","version":1}},
+  {"response":{"base":null,"changes":[],"complete":true,"cursor":"fresh","examined":0,"history":{"group":"east","incarnation":"18446744073709551615"},"kind":"bootstrap","revision":"18446744073709551615","version":1}}
+]

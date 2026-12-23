@@ -669,6 +669,23 @@ pub struct Change {
     pub after: Option<Value>,
 }
 
+/// An indexed equality slice in primary-key order. The HTTP query of
+/// the same name supplies the access decision, not its callback's rows.
+/// Index field names are the required string arguments.
+pub struct Projection {
+    pub name: &'static str,
+    pub version: u32,
+    pub collection: &'static str,
+    pub index: &'static str,
+    pub fields: &'static [&'static str],
+}
+
+impl Component for Projection {
+    fn projection(&self) -> Option<&Self> {
+        Some(self)
+    }
+}
+
 /// Anything an [`App`] lists: a method, derived value, transaction,
 /// collection or trigger, a queue, task, retention hook, key
 /// declaration, import or authorization hook, or a composite of them
@@ -678,6 +695,10 @@ pub struct Change {
 /// only what it provides; a composite lists its parts through
 /// [`components`][Self::components].
 pub trait Component: Sync {
+    fn projection(&self) -> Option<&Projection> {
+        None
+    }
+
     /// A collection-scoped capability for request-time SQL.
     fn sql_endpoint(&self) -> Option<&crate::sql::SqlEndpoint> {
         None

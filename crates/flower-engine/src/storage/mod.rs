@@ -95,6 +95,9 @@ pub mod meta {
 
 /// One table row: full key or decoded key bytes, plus value bytes.
 pub type Row = (Vec<u8>, Vec<u8>);
+/// A missing outer value means the byte budget ran out. A missing inner
+/// value means the record does not exist.
+type BoundedRecord = Option<Option<Vec<u8>>>;
 /// One record write: key bytes plus the new value, or `None` to delete.
 pub type RowWrite = (Vec<u8>, Option<Vec<u8>>);
 /// One index entry: index components plus primary key.
@@ -985,23 +988,35 @@ impl ReadTxn {
         collection: u32,
         key: &[u8],
         bytes: usize,
-    ) -> Result<Option<Option<Vec<u8>>>> {
-        let full = encode_record_key(db, collection, key)?;
-        let mut end = full.clone();
-        end.push(0);
-        with_table!(self, SnapshotTable::Records, |table| {
-            let mut row = None;
-            let mut exhausted = false;
-            table.walk(&full, Some(&end), false, &mut |_, packed| {
-                if fields::size(packed)? > bytes {
-                    exhausted = true;
-                } else {
-                    row = Some(self.unpack_record(db, packed)?);
-                }
-                Ok(false)
-            })?;
-            Ok(if exhausted { None } else { Some(row) })
-        })
+    ) -> Result<BoundedRecord> {
+        self.bounded_reader(db, false)(collection, key, bytes)
+    }
+
+    /// Reuse interned names only within this database and transaction.
+    pub(crate) fn bounded_reader<'a>(
+        &'a self,
+        db: &'a [u8],
+        cache: bool,
+    ) -> impl FnMut(u32, &[u8], usize) -> Result<BoundedRecord> + 'a {
+        let mut decoder = fields::Decoder::new(self, db, cache);
+        move |collection, key, bytes| {
+            let full = encode_record_key(db, collection, key)?;
+            let mut end = full.clone();
+            end.push(0);
+            with_table!(self, SnapshotTable::Records, |table| {
+                let mut row = None;
+                let mut exhausted = false;
+                table.walk(&full, Some(&end), false, &mut |_, packed| {
+                    if fields::size(packed)? > bytes {
+                        exhausted = true;
+                    } else {
+                        row = Some(decoder.unpack(packed)?);
+                    }
+                    Ok(false)
+                })?;
+                Ok(if exhausted { None } else { Some(row) })
+            })
+        }
     }
 
     /// Read primary keys in a complete index equality bucket, bounding candidate
@@ -1057,6 +1072,41 @@ impl ReadTxn {
             after,
             limit
         ))
+    }
+
+    /// Seek past the last full primary key. Reject excessive key sizes
+    /// before copying them out of the index.
+    pub(crate) fn projection_keys(
+        &self,
+        db: &[u8],
+        index: u32,
+        components: &[&[u8]],
+        after: Option<&[u8]>,
+        limit: usize,
+        max_key: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let scope = index_prefix(db, index, components)?;
+        let mut start = scope.clone();
+        if let Some(key) = after {
+            keys::push_sized(&mut start, key)?;
+            start.push(0);
+        }
+        let mut keys = Vec::new();
+        with_table!(self, SnapshotTable::IndexEntries, |table| {
+            table.walk(
+                &start,
+                prefix_end(&scope).as_deref(),
+                false,
+                &mut |key, _| {
+                    if key.len() > scope.len() + 4 + max_key {
+                        return Err(Error::Budget);
+                    }
+                    keys.push(decode_index_entry(key, scope.len(), 0)?.1);
+                    Ok(keys.len() < limit)
+                },
+            )
+        })?;
+        Ok(keys)
     }
 
     /// Scan one index below an encoded component prefix:
@@ -1861,11 +1911,26 @@ impl WriteTxn {
     /// Read one record inside the write transaction: decompressed
     /// canonical JSON bytes.
     pub fn get_record(&self, db: &[u8], collection: u32, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let table = self.table(RECORDS)?;
-        let full = encode_record_key(db, collection, key)?;
-        match table_get(&table, &full)? {
-            None => Ok(None),
-            Some(packed) => Ok(Some(self.unpack_record(db, &packed)?)),
+        self.bounded_reader(db, false)(collection, key, usize::MAX)?.ok_or(Error::Budget)
+    }
+
+    /// Cap expansion before allocating preimages and share field IDs across one patch.
+    pub(crate) fn bounded_reader<'a>(
+        &'a self,
+        db: &'a [u8],
+        cache: bool,
+    ) -> impl FnMut(u32, &[u8], usize) -> Result<BoundedRecord> + 'a {
+        let mut decoder = fields::Decoder::new(self, db, cache);
+        move |collection, key, bytes| {
+            let table = self.table(RECORDS)?;
+            let full = encode_record_key(db, collection, key)?;
+            let Some(packed) = ReadableTable::get(&table, full.as_slice()).map_err(storage)? else {
+                return Ok(Some(None));
+            };
+            if fields::size(packed.value())? > bytes {
+                return Ok(None);
+            }
+            Ok(Some(Some(decoder.unpack(packed.value())?)))
         }
     }
 
@@ -2180,6 +2245,15 @@ impl WriteTxn {
     ) -> Result<()> {
         let mut table = self.table(INDEX_ENTRIES)?;
         let full = encode_index_key(db, index, components, primary)?;
+        // Field-only edits still invalidate readers of the bucket. Log
+        // the touch without copying an unchanged index path on disk.
+        if ReadableTable::get(&table, full.as_slice())
+            .map_err(storage)?
+            .is_some_and(|entry| entry.value().is_empty())
+        {
+            self.note(&table, &full);
+            return Ok(());
+        }
         self.put_row(&mut table, &full, b"")
     }
 
@@ -2700,6 +2774,17 @@ mod tests {
             .unwrap();
         txn.commit().unwrap();
 
+        let staged = store.begin_staged().unwrap();
+        staged.log_writes();
+        staged
+            .write()
+            .put_index_entry(ROOT_DB, index, &[b"ada"], b"pk1")
+            .unwrap();
+        staged.logged(0, |rows| {
+            assert!(matches!(rows, [(SnapshotTable::IndexEntries, _)]))
+        });
+        staged.commit().unwrap();
+
         let read = store.begin_read().unwrap();
         let rows = read
             .scan_index(ROOT_DB, index, 1, &[&b"ada"[..]], ScanRange::default())
@@ -2942,6 +3027,9 @@ mod tests {
         .unwrap();
         txn.put_code(ROOT_DB, &[3u8; HASH_LEN], b"wasm", b"manifest")
             .unwrap();
+        txn.set_meta(ROOT_DB, b"P\x01\0", b"slot").unwrap();
+        txn.set_meta(ROOT_DB, b"revision_extra", b"extra").unwrap();
+        txn.set_meta(b"other", b"revision", b"other").unwrap();
         txn.set_meta_u64(ROOT_DB, meta::REVISION, 41).unwrap();
         txn.set_floors(ROOT_DB, &[7, 9]).unwrap();
         txn.commit().unwrap();
@@ -2953,6 +3041,10 @@ mod tests {
             read.get_code(ROOT_DB, &[3u8; HASH_LEN]).unwrap().unwrap(),
             (b"wasm".to_vec(), b"manifest".to_vec())
         );
+        let matches = read.scan_meta_prefix(ROOT_DB, meta::REVISION).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].0, meta::REVISION);
+        assert_eq!(matches[1].1, b"extra");
         assert_eq!(read.meta_u64(ROOT_DB, meta::REVISION).unwrap(), 41);
         assert_eq!(read.meta_u64(ROOT_DB, meta::APPLIED_LOG).unwrap(), 0);
         let floors = read.meta(ROOT_DB, meta::RETENTION_FLOORS).unwrap().unwrap();

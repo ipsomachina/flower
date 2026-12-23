@@ -380,6 +380,7 @@ async fn incompatible_builds_neither_replicate_nor_join() {
         (1u64, "wire0-other", 3u8),
         (1, previous, 3),
         (1, "wire11-state16-snapshot1-value4", 3),
+        (1, "wire11-state17-snapshot1-value4", 3),
         (5, contract(), 2),
     ] {
         let mut socket = tokio::net::TcpStream::connect(&addr1).await.unwrap();

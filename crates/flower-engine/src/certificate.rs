@@ -439,6 +439,14 @@ impl ChangeSet {
         Ok(changes)
     }
 
+    /// Equality buckets affected by this commit, including old and new
+    /// components of keys that moved.
+    pub(crate) fn buckets(&self) -> impl Iterator<Item = (u32, &[Vec<u8>])> {
+        self.indexes
+            .iter()
+            .map(|(index, parts, _)| (*index, parts.as_slice()))
+    }
+
     /// The database written.
     pub fn db(&self) -> &[u8] {
         &self.db
@@ -568,6 +576,14 @@ impl ChangeJournal {
         chain.last = revision;
         chain.changes.push_back((revision, changes));
         journal.trim();
+    }
+
+    pub(crate) fn at(&self, db: &[u8], revision: u64) -> Option<Arc<ChangeSet>> {
+        let journal = self.lock();
+        let chain = journal.chains.get(db)?;
+        let offset = revision.checked_sub(chain.from)?.checked_sub(1)?;
+        let (at, changes) = chain.changes.get(usize::try_from(offset).ok()?)?;
+        (*at == revision).then(|| changes.clone())
     }
 
     /// Forget every chain: the store was replaced wholesale.

@@ -824,8 +824,8 @@ impl StateMachine {
             )
             .map_err(fail_map_read)?,
         };
-        drop(read);
         if let Some(refusal) = refused {
+            drop(read);
             let write = engine.store().begin_write().map_err(fail_map)?;
             Head::Entry(id.index).record(&write).map_err(fail_map)?;
             advance_expiry_clock(&write, proposed_ms)?;
@@ -838,7 +838,19 @@ impl StateMachine {
             ));
         }
         let skip = matches!(active, Some(bytes) if bytes.as_slice() == identity.as_slice());
+        // A crash after the first activation but before register_db leaves
+        // the database invisible to recover. Rebind its runtime and indexes
+        // before any later entry can apply, without minting another code era.
+        let reload = skip
+            && read
+                .meta(CLUSTER_DB, &flower_engine::replication::registry_name(db))
+                .map_err(fail_map_read)?
+                .is_none();
+        drop(read);
         if skip {
+            if reload {
+                Self::reload_db(engine, runtimes, db)?;
+            }
             // The active code again activates nothing, but closes the
             // module's open staging as an activation would, on every
             // member alike: one of this code has nothing left to bring,
@@ -2045,6 +2057,61 @@ mod tests {
 
     fn engine(dir: &tempfile::TempDir, name: &str) -> Engine {
         Engine::new(GroupStore::create(dir.path().join(name)).unwrap())
+    }
+
+    #[test]
+    fn replay_recovers_a_first_activation_interrupted_before_registration() {
+        struct Factory;
+        impl RuntimeFactory for Factory {
+            fn build(
+                &self,
+                _: &[u8],
+                _: &str,
+                _: &[u8],
+                _: &Value,
+            ) -> Result<Box<dyn Runtime>, String> {
+                Ok(Box::new(ClosureRuntime::new(
+                    |_: CallKind, _: &str, _: &str, _: &Value, _: &mut dyn HostCall| {
+                        Ok(Value::Bool(true))
+                    },
+                )))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = engine(&dir, "group");
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(Factory);
+        let manifest = br#"{"collections":[],"definitions":[{"name":"ready","kind":"query","args":{"type":"json"}}],"triggers":[],"http":[]}"#;
+        let (value, runtime) = build_runtime(&runtimes, b"db", "app", b"wasm", manifest).unwrap();
+        first
+            .deploy(b"db", "app", [7; 32], b"wasm", &value, runtime)
+            .unwrap();
+        drop(first);
+
+        let mut reopened = Engine::new(GroupStore::open(dir.path().join("group")).unwrap());
+        StateMachine::recover(&mut reopened, &runtimes).unwrap();
+        StateMachine::apply_deploy(
+            &mut reopened,
+            &runtimes,
+            &LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+            1,
+            Deployment {
+                db: b"db",
+                module: "app",
+                wasm: b"wasm",
+                manifest,
+                identity: &[7; 32],
+                bindings: &[],
+            },
+        )
+        .unwrap();
+        let options = CallOptions::default();
+        assert_eq!(
+            reopened
+                .invoke_query(b"db", "app", "ready", &Value::Null, &options)
+                .unwrap(),
+            Value::Bool(true)
+        );
     }
 
     #[test]

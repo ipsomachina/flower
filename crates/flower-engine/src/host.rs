@@ -2456,7 +2456,13 @@ pub(crate) fn index_components(
     json: &[u8],
     fields: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, Error> {
-    let value = parse_value(json)?;
+    index_values(&parse_value(json)?, fields)
+}
+
+pub(crate) fn index_values(
+    value: &Value,
+    fields: &[String],
+) -> Result<Option<Vec<Vec<u8>>>, Error> {
     let map = match value {
         Value::Object(map) => map,
         // A nullable object has no indexed fields while its value is NULL.

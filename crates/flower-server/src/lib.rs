@@ -71,6 +71,7 @@ pub mod forward;
 pub mod groups;
 pub mod json_patch;
 pub mod listener;
+pub mod projection;
 mod protocol;
 pub mod queue;
 pub mod retention;

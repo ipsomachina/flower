@@ -21,6 +21,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23.1"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 futures-util = "0.3"
 tokio-stream = "0.1"
 # Running forwarded requests through the API's own router.

@@ -10,7 +10,7 @@
 //! destination, a transaction prepared at its coordinator) and fails if it
 //! never does.
 //!
-//! The members run the tasks guest (`flower-guest-test`), built for
+//! The members run the tasks or offline projections guest, built for
 //! `wasm32` into `target/wasm-guest` as the CLI's serve tests build it;
 //! the server is built as the bench builds it, or taken from
 //! `FLOWER_BENCH_SERVER_BINARY`. The tests take turns, so none's timing
@@ -35,6 +35,9 @@ use flower_client::transport::{Credentials, HttpTransport, Transport, TransportO
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "faults/projections.rs"]
+mod projections;
+
 /// One cluster at a time.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -50,36 +53,39 @@ fn server() -> &'static PathBuf {
     })
 }
 
+fn wasm(package: &str) -> Vec<u8> {
+    let root = artifacts::workspace_root().expect("the workspace");
+    let target = root.join("target").join("wasm-guest");
+    let status =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
+            .current_dir(&root)
+            .args([
+                "build",
+                "--quiet",
+                "--release",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--package",
+                package,
+            ])
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("running cargo");
+    assert!(status.success(), "building {package} failed");
+    std::fs::read(
+        target
+            .join("wasm32-unknown-unknown")
+            .join("release")
+            .join(format!("{}.wasm", package.replace('-', "_"))),
+    )
+    .unwrap()
+}
+
 /// The tasks guest and its manifest, built once per test binary.
 fn guest() -> &'static (Vec<u8>, Value) {
     static BUILT: OnceLock<(Vec<u8>, Value)> = OnceLock::new();
     BUILT.get_or_init(|| {
-        let root = artifacts::workspace_root().expect("the workspace");
-        let target = root.join("target").join("wasm-guest");
-        let status = std::process::Command::new(
-            std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()),
-        )
-        .current_dir(&root)
-        .args([
-            "build",
-            "--quiet",
-            "--release",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--package",
-            "flower-guest-test",
-        ])
-        .env("CARGO_TARGET_DIR", &target)
-        .status()
-        .expect("running cargo");
-        assert!(status.success(), "building the tasks guest failed");
-        let wasm = std::fs::read(
-            target
-                .join("wasm32-unknown-unknown")
-                .join("release")
-                .join("flower_guest_test.wasm"),
-        )
-        .unwrap();
+        let wasm = wasm("flower-guest-test");
         // Served calls name HTTP aliases, never definitions.
         let mut manifest = artifacts::manifest(&wasm).unwrap();
         manifest["http"] = json!([
@@ -182,45 +188,54 @@ async fn a_data_group_keeps_serving_during_a_catalog_quorum_outage() {
 
 /// [`start`], with TLS on every API and Raft port when `tls` is given.
 async fn start_with(label: &str, tls: Option<TlsFiles>) -> Cluster {
-    let binary = tokio::task::spawn_blocking(server).await.unwrap().clone();
-    let cluster = Cluster::start(&ClusterSpec {
-        binary,
-        replicas: 3,
-        data_parent: None,
-        keep_data: false,
-        label: format!("faults-{label}"),
-        // The guest imports the crypto host (`sign_message`).
-        crypto: true,
-        otel: None,
-        tls,
-    })
-    .await
-    .unwrap();
+    let cluster = launch(label, tls, false).await;
     deploy(&cluster, DB).await;
     cluster
+}
+
+async fn launch(label: &str, tls: Option<TlsFiles>, projections: bool) -> Cluster {
+    let binary = tokio::task::spawn_blocking(server).await.unwrap().clone();
+    Cluster::start_with_projections(
+        &ClusterSpec {
+            binary,
+            replicas: 3,
+            data_parent: None,
+            keep_data: false,
+            label: format!("faults-{label}"),
+            // Both guests use the crypto host.
+            crypto: true,
+            otel: None,
+            tls,
+        },
+        projections,
+    )
+    .await
+    .unwrap()
+}
+
+// Cold Wasm compilation also runs on the deployment rejection path.
+fn deploy_options() -> RequestOptions {
+    RequestOptions::new().timeout(Duration::from_secs(120))
 }
 
 /// Deploy the tasks guest in database `db`, through whichever member
 /// takes it.
 async fn deploy(cluster: &Cluster, db: &str) {
-    let (_, manifest) = tokio::task::spawn_blocking(guest).await.unwrap();
-    deploy_manifest(cluster, db, manifest).await;
+    let (wasm, manifest) = tokio::task::spawn_blocking(guest).await.unwrap();
+    deploy_wasm(cluster, db, wasm, manifest).await;
 }
 
 /// Deploy the tasks guest under `manifest` in database `db`.
 async fn deploy_manifest(cluster: &Cluster, db: &str, manifest: &Value) {
     let (wasm, _) = tokio::task::spawn_blocking(guest).await.unwrap();
+    deploy_wasm(cluster, db, wasm, manifest).await;
+}
+
+async fn deploy_wasm(cluster: &Cluster, db: &str, wasm: &[u8], manifest: &Value) {
     let mut last = String::new();
     for attempt in 0..40 {
         match routed(cluster, attempt % 3)
-            .deploy(
-                db,
-                MODULE,
-                None,
-                wasm,
-                manifest,
-                &RequestOptions::new().timeout(Duration::from_secs(120)),
-            )
+            .deploy(db, MODULE, None, wasm, manifest, &deploy_options())
             .await
         {
             Ok(_) => return,
@@ -228,7 +243,7 @@ async fn deploy_manifest(cluster: &Cluster, db: &str, manifest: &Value) {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    panic!("deploying the tasks guest in {db} failed: {last}");
+    panic!("deploying the guest in {db} failed: {last}");
 }
 
 /// A client of member `index` presenting `token`, trusting the

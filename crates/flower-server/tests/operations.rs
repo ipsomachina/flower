@@ -175,7 +175,10 @@ impl Cluster {
             let node = Arc::new(node);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let state = AppState::new(node.clone()).with_admin_token("secret".to_string());
+            let mut state = AppState::new(node.clone()).with_admin_token("secret".to_string());
+            state.projections = Some(Arc::new(flower_server::projection::Service::new(
+                [7; 32], 2,
+            )));
             tokio::spawn(serve(listener, state));
             nodes.push(node);
             bases.push(base);
@@ -681,6 +684,14 @@ async fn bodies_lease_their_bytes_before_they_are_read() {
     assert_eq!(refused.status(), 503);
     let body: serde_json::Value = refused.json().await.unwrap();
     assert_eq!(body["code"], "overloaded");
+    let forwarded = http
+        .post(format!("{}/v1/projection", cluster.bases[0]))
+        .header("x-flower-forwarded-by", "2")
+        .json(&padded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forwarded.status(), 503);
     // The stalled client gives up: its lease goes, and the body fits.
     drop(stalled);
     for _ in 0..500 {
@@ -697,6 +708,44 @@ async fn bodies_lease_their_bytes_before_they_are_read() {
         .await
         .unwrap();
     assert_eq!(put.status(), 200);
+    // Both modes must reserve decoded inputs. The small wire body fits,
+    // but its credential array alone decodes to more than the 4 KiB budget.
+    let url = format!("{}/v1/projection", cluster.bases[0]);
+    let expired = http
+        .post(&url)
+        .header("x-flower-timeout-ms", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 503);
+    assert_eq!(
+        expired.json::<serde_json::Value>().await.unwrap()["code"],
+        "caller_deadline_exceeded"
+    );
+    for live in [false, true] {
+        let response = http
+            .post(&url)
+            .json(&serde_json::json!({
+                "db":"db", "module":"app", "name":"get", "args":{},
+                "version":1, "projection_version":1, "live":live, "credentials":vec![0; 256],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["code"],
+            "overloaded"
+        );
+    }
+    // Reject oversized bodies before attempting a lease (which would return 503).
+    let oversized = http
+        .post(&url)
+        .body(vec![0u8; (32 << 10) + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
     // Bodies past the call limit are refused unread.
     let mut huge = tokio::net::TcpStream::connect(&address).await.unwrap();
     huge.write_all(

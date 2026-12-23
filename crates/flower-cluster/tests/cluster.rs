@@ -268,11 +268,11 @@ async fn open_single_node(dir: &std::path::Path, registry: &Registry) -> Node {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn literal_json_fix_reopens_existing_state_17_files() {
+async fn reopens_populated_preview_files() {
     let dir = tempfile::tempdir().unwrap();
-    // Pin the contract written by the previous build independently of
+    // Pin the contract written by this preview independently of
     // the version reported by the reader under test.
-    let contract = "state17-snapshot1-value4";
+    let contract = "state22839-snapshot1-value4";
     let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
     store.claim_contract(contract).unwrap().unwrap();
     let write = store.begin_write().unwrap();
@@ -435,8 +435,8 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        // Different state machine, same snapshot and value formats.
-        let other = "state16-snapshot1-value4";
+        // The previous release used the same snapshot and value formats.
+        let other = "state17-snapshot1-value4";
         let claimed = if file == "group.redb" {
             GroupStore::create(path.join(file))
                 .unwrap()

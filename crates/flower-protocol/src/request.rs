@@ -72,7 +72,7 @@ pub struct WatchRequest {
 // precision number and a real object with the same key. Only the scalar
 // options can safely go through that buffer.
 #[derive(Deserialize)]
-struct Incoming<Options> {
+pub(crate) struct Incoming<Options> {
     db: String,
     module: String,
     name: String,
@@ -87,7 +87,7 @@ struct Incoming<Options> {
 }
 
 impl<Options> Incoming<Options> {
-    fn split(self) -> (QueryRequest, Options) {
+    pub(crate) fn split(self) -> (QueryRequest, Options) {
         let call = QueryRequest {
             db: self.db,
             module: self.module,

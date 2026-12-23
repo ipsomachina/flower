@@ -233,7 +233,8 @@ pub fn compatibility() -> &'static Compatibility {
         // and fuel charges are bounded, and SQL equality probes both signed zeros.
         // 17: SQL bounds driving selectors before encoding their addresses.
         // Indexed equality covers signed zeros inside legacy JSON records.
-        state_machine: 17,
+        // Projection membership and its bounded change history must advance together.
+        state_machine: flower_protocol::SYNC_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -298,9 +299,9 @@ mod tests {
     }
 
     #[test]
-    fn literal_json_requires_new_peers_but_reopens_state_17_stores() {
+    fn previous_wire_cannot_join_even_with_matching_storage() {
         let current = compatibility();
-        assert_eq!(current.contract(), "wire11-state17-snapshot1-value4");
+        assert_eq!(current.contract(), "wire11-state22839-snapshot1-value4");
         let previous = Compatibility {
             raft_wire: 10,
             ..current.clone()
@@ -310,9 +311,10 @@ mod tests {
     }
 
     #[test]
-    fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
+    fn projection_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        for older in [12, 13, 14, 15, 16] {
+        assert_eq!(current.state_machine, 0x5937);
+        for older in [12, 13, 14, 15, 16, 17, 18, 0x5737, 0x5837] {
             let previous = Compatibility {
                 state_machine: older,
                 ..current.clone()

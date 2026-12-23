@@ -21,7 +21,7 @@
   </tbody>
 </table>
 
-<p>Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a version 2 CBOR batch. The batch version is independent of HTTP discovery. Updated clients accept version 1 snapshots and empty ranges. They refuse version 1 batches containing writes because the JSON decoding rules changed. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
+<p>Upgrade device clients and servers together. Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a CBOR batch. Its <code>version</code> must match the device’s state machine (22839 in this preview). HTTP discovery remains at version 1. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
 
 <p>¹ The module's authorization component decides; see <a href="#credentials">credentials</a>. ² The page itself is static; it asks for the admin token to call the API.</p>
 

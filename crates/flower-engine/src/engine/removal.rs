@@ -118,6 +118,12 @@ impl Engine {
             }
         }
         if let Some(identity) = &deployed {
+            if self
+                .active_def(db, module)
+                .is_some_and(|def| !def.projections.is_empty())
+            {
+                super::projection::clear(write, db)?;
+            }
             let owned = purge::module_ids(&read, db, module).map_err(Failure::from)?;
             crate::derived::drop_module(write, &read, db, &owned).map_err(Failure::from)?;
             write
@@ -318,6 +324,7 @@ impl Engine {
     fn uninstall_module(&mut self, db: &[u8], module: &str) {
         let catalog = Arc::make_mut(&mut self.catalog);
         let modules = Arc::make_mut(catalog.modules.entry(db.to_vec()).or_default());
+        modules.projected.retain(|_, (owner, _)| owner != module);
         modules.descriptors.remove(module);
         modules.runtimes.remove(module);
         self.publish();

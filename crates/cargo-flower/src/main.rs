@@ -1431,6 +1431,9 @@ struct ServeArgs {
     /// in bytes; 0 keeps none.
     #[arg(long, env = "FLOWER_CODE_CACHE_BYTES", default_value_t = wasm::DEFAULT_CODE_CACHE_BYTES)]
     code_cache_bytes: usize,
+    /// Maximum concurrent live projection responses across all groups.
+    #[arg(long, env = "FLOWER_PROJECTION_MAX_STREAMS", default_value_t = 128, value_parser = clap::value_parser!(u16).range(1..))]
+    projection_max_streams: u16,
     /// Page cache bytes per storage file. Each group has a state file and a Raft log.
     #[arg(long, env = "FLOWER_STORAGE_CACHE_BYTES", default_value_t = flower_engine::storage::DEFAULT_STORAGE_CACHE_BYTES)]
     storage_cache_bytes: usize,
@@ -2129,7 +2132,7 @@ enum TimerCommand {
 
 #[derive(Subcommand, Debug)]
 enum ContractCommand {
-    /// Generate TypeScript wire contracts for public queries and mutations.
+    /// Generate TypeScript wire contracts for public queries, mutations and projections.
     Typescript {
         #[arg(long)]
         manifest: PathBuf,
@@ -3663,6 +3666,19 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 
 /// Serve a node until shutdown (see [`run_serve`]).
 async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
+    let projections = std::env::var_os("FLOWER_PROJECTION_KEY")
+        .map(|value| {
+            let key: [u8; 32] = value
+                .to_str()
+                .and_then(flower_engine::hex::decode)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("FLOWER_PROJECTION_KEY must contain 64 lowercase hex digits")?;
+            Ok::<_, String>(Arc::new(flower_server::projection::Service::new(
+                key,
+                args.projection_max_streams,
+            )))
+        })
+        .transpose()?;
     let compaction = args.compaction()?;
     let snapshot_policy = args.snapshot_policy()?;
     let durability = Durability::parse(Some(&args.fsync))?;
@@ -3963,6 +3979,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
                 .with_snapshot_policy(snapshot_policy)
                 .with_admin_ui(admin_ui)
                 .with_host(host.clone());
+            state.projections = projections.clone();
             if let Some(token) = &admin_token {
                 state = state.with_admin_token(token.clone());
             }
@@ -5373,6 +5390,10 @@ mod tests {
         assert_eq!(flush.apply_every, None);
         assert!(serve(&["--leader-flush", "later"]).flush().is_err());
         assert!(serve(&["--leader-flush-interval-ms", "0"]).flush().is_err());
+        assert_eq!(
+            serve(&["--projection-max-streams", "512"]).projection_max_streams,
+            512
+        );
         // Durability is the default; anything but on or off is refused.
         assert_eq!(serve(&[]).storage_cache_bytes, 64 * 1024 * 1024);
         assert_eq!(

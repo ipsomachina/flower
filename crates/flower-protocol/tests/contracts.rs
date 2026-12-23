@@ -145,9 +145,7 @@ fn sync_coverage_is_checked_even_for_empty_batches() {
     });
     assert!(batch.validate(4).is_err());
     batch.entries.clear();
-    batch.version = 1;
-    assert!(batch.validate(4).is_ok());
-    for version in [0, SYNC_VERSION + 1] {
+    for version in [0, 1, 2, SYNC_VERSION + 1] {
         batch.version = version;
         assert!(batch.validate(4).is_err());
     }

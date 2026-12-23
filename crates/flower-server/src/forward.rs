@@ -47,8 +47,23 @@ pub const MAX_STALENESS: &str = "x-flower-max-staleness-ms";
 /// serving replica's state may have been, in milliseconds, or
 /// `unknown`.
 pub const STALENESS: &str = "x-flower-staleness-ms";
-/// Largest body a call route accepts: axum's default body limit.
-pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
+/// Bound the body before either routing layer buffers it. Operator
+/// traffic has its own budget so callers cannot keep an operator out.
+pub(crate) fn body_limits(state: &AppState, path: &str) -> (usize, Class) {
+    let limit = match path {
+        "/v1/deploy" | "/v1/admin/deployments" => state.deploy_limit,
+        crate::projection::PATH => crate::projection::BODY_LIMIT,
+        _ => 2 * 1024 * 1024, // axum's default
+    };
+    let class =
+        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
+        {
+            Class::Control
+        } else {
+            Class::Query
+        };
+    (limit, class)
+}
 
 /// The request headers a forwarded request carries.
 const REQUEST_HEADERS: [&str; 5] = [
@@ -93,35 +108,29 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
         ))
         .into_response();
     };
-    let at = tokio::time::Instant::now() + budget;
-    deadline::scoped(Some(at), next.run(request)).await
+    let at = deadline::bounded(budget);
+    let projection = request.uri().path() == crate::projection::PATH;
+    let response = deadline::scoped(Some(at), next.run(request));
+    if !projection {
+        return response.await;
+    }
+    // Include the initial read barrier but leave an established SSE body alone.
+    if !budget.is_zero()
+        && let Ok(response) = tokio::time::timeout_at(at, response).await
+    {
+        return response;
+    }
+    ApiError::Failure {
+        code: flower_engine::runtime::wasm::CALLER_DEADLINE_EXCEEDED.into(),
+        message: "projection request timed out".into(),
+    }
+    .into_response()
 }
 
 /// Forward requests this member answered with a forward, and name the
 /// leader's API URL on every response.
 pub(crate) async fn layer(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.headers().contains_key(FORWARDED_BY) {
-        // Never forwarded again; the answer still names this group's
-        // leader for the member that relays it (another group's member
-        // has no other way to learn it).
-        let response = next.run(request).await;
-        return name_leader(&state.node, response);
-    }
-    let path = request.uri().path();
-    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
-        state.deploy_limit
-    } else {
-        CALL_LIMIT
-    };
-    // Operator bodies draw on the control budget, so user traffic
-    // filling its own cannot keep an operator out.
-    let class =
-        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
-        {
-            Class::Control
-        } else {
-            Class::Query
-        };
+    let (limit, class) = body_limits(&state, request.uri().path());
     let prebuffered = request
         .extensions()
         .get::<crate::groups::Prebuffered>()
@@ -145,6 +154,16 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             Err(refused) => return *refused,
         }
     };
+    // A forwarding marker prevents another hop. It never exempts a
+    // request from the receiving member's admission budget.
+    // Projection reads already use a local barrier. Return a retryable
+    // 503 during elections instead of relaying a second, unbudgeted body.
+    if parts.headers.contains_key(FORWARDED_BY) || parts.uri.path() == crate::projection::PATH {
+        let response = next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
+        return name_leader(&state.node, response);
+    }
     // Kept for a forward: the body is shared, not copied.
     let method = parts.method.to_string();
     let path = parts
@@ -182,7 +201,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             let started = std::time::Instant::now();
             match state.node.forward(request).await {
                 Ok(forwarded) => {
-                    let mut response = relay(forwarded);
+                    let mut response = relay(forwarded, None);
                     response.extensions_mut().insert(Forwarded {
                         elapsed: started.elapsed(),
                     });
@@ -271,9 +290,16 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 }
 
 /// The leader's answer, as the client gets it.
-pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
+pub(crate) fn relay(
+    forwarded: ForwardedResponse,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = (status, forwarded.body).into_response();
+    let body = match permit {
+        Some(permit) => crate::projection::pull_body(forwarded.body, permit),
+        None => forwarded.body.into(),
+    };
+    let mut response = (status, body).into_response();
     for (name, value) in forwarded.headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::try_from(name.as_str()),
