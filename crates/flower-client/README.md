@@ -275,7 +275,10 @@ Retired epochs, lost history and legacy unscoped intents become `Unresolved`.
 The same applies when Flower returns `identity_conflict`, `retry_session_forbidden`
 or `outcome_unavailable` without recording the outcome.
 A retry under a different principal cannot establish what happened to the
-original delivery. Unresolved intents block later submissions and the
+original delivery. After a lost reply, an unrecorded `stale_revision` also
+requires explicit resolution when the server has advanced past the command's
+expected revision and no synced receipt is waiting for authorization.
+Unresolved intents block later submissions and the
 preview prefix until the application calls `resolve` with evidence of
 commitment or failure. They are never automatically pruned or assigned new
 identities.

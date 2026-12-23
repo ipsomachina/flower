@@ -322,11 +322,21 @@ impl IntentQueue {
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
-            match self
+            // A lost reply can precede this run or an automatic retry
+            // within it. Apply the same rules to both kinds of refusal.
+            let (result, uncertain) = match self
                 .client
                 .mutate_value(&db, module, name, &args, &options)
                 .await
             {
+                Err(FlowerError::RetryFailed {
+                    last,
+                    execution: flower_protocol::Execution::Unknown,
+                    ..
+                }) if last.unrecorded_refusal() => (Err(*last), true),
+                result => (result, intent.status == IntentStatus::Submitted),
+            };
+            match result {
                 Ok(result) => {
                     self.acknowledge(intent, result).await?;
                     submitted += 1;
@@ -343,7 +353,7 @@ impl IntentQueue {
                     break;
                 }
                 Err(error) if error.execution() == flower_protocol::Execution::NotStarted => {
-                    if intent.status == IntentStatus::Queued {
+                    if !uncertain {
                         self.requeue_unstarted(intent).await?;
                     }
                     if !error.is_transient() {
@@ -352,16 +362,11 @@ impl IntentQueue {
                     break;
                 }
                 Err(error) if error.is_transient() => break,
-                // A previous attempt within this POST may have committed.
-                Err(FlowerError::RetryFailed {
-                    last,
-                    execution: flower_protocol::Execution::Unknown,
-                    ..
-                }) if last.unrecorded_refusal() => break,
                 Err(FlowerError::Business {
                     code,
                     message,
                     details,
+                    revision,
                     receipt_recorded,
                     ..
                 }) => {
@@ -381,9 +386,24 @@ impl IntentQueue {
                     // submission, or a receipt synced during this POST.
                     if !receipt_recorded && row.status == IntentStatus::Submitted {
                         let read = engine.store().begin_read().map_err(engine_err)?;
-                        if intent.status == IntentStatus::Submitted
-                            || row.awaiting_authorization(&read).map_err(engine_err)?
-                        {
+                        if row.awaiting_authorization(&read).map_err(engine_err)? {
+                            break;
+                        }
+                        if uncertain {
+                            // Once the database has passed our precondition,
+                            // another attempt cannot satisfy it. Leave the
+                            // earlier outcome for the application to resolve.
+                            if code == "stale_revision"
+                                && let (Some(expected), Some(actual)) =
+                                    (row.expected_revision, revision)
+                                && actual > expected
+                            {
+                                Self::mark_current(
+                                    &mut engine,
+                                    &row,
+                                    IntentStatus::Unresolved { failure },
+                                )?;
+                            }
                             break;
                         }
                     }
@@ -543,6 +563,77 @@ mod tests {
     use crate::testing::{MockReply, MockTransport};
     use flower_engine::GroupStore;
 
+    fn enqueue_pair(engine: &mut Engine, expected: Option<u64>) -> (String, String) {
+        let first = flower_protocol::request_id(9, 1, &[7; 32]);
+        let later = flower_protocol::request_id(9, 1, &[8; 32]);
+        for (id, revision) in [(&first, expected), (&later, None)] {
+            engine
+                .enqueue_intent(
+                    b"db",
+                    "app/put",
+                    &Value::Null,
+                    id.as_bytes(),
+                    &[0; 32],
+                    revision,
+                    2,
+                )
+                .unwrap();
+        }
+        (first, later)
+    }
+
+    fn stale_revision() -> MockReply {
+        MockReply::json(
+            422,
+            &serde_json::json!({
+                "ok": false, "code": "stale_revision", "message": "database advanced",
+                "revision": 2, "position": 55
+            }),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanently_stale_retry_requires_explicit_resolution() {
+        for automatic in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let mut engine = Engine::new(store);
+            let (first, later) = enqueue_pair(&mut engine, Some(1));
+            let engine = Arc::new(tokio::sync::Mutex::new(engine));
+            let mock = MockTransport::scripted([
+                MockReply::error(502, "bad_gateway", "lost reply"),
+                stale_revision(),
+                MockReply::ok(serde_json::Value::Null),
+            ]);
+            let client = FlowerClient::builder("http://mock")
+                .transport(mock.clone())
+                .retry(automatic)
+                .build()
+                .unwrap();
+            let queue = IntentQueue::new(client, engine.clone());
+            if !automatic {
+                assert_eq!(queue.submit_pending(2).await.unwrap().still_pending, 2);
+            }
+            assert_eq!(queue.submit_pending(2).await.unwrap().still_pending, 2);
+            let rows = engine.lock().await.list_intents(None).unwrap();
+            assert!(matches!(
+                &rows[0].status,
+                IntentStatus::Unresolved { failure } if failure.code == "stale_revision"
+            ));
+            assert_eq!(rows[1].status, IntentStatus::Queued);
+            assert_eq!(queue.submit_pending(2).await.unwrap().still_pending, 2);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].json(), requests[1].json());
+            queue
+                .resolve(first.as_bytes(), Err(fail("cancelled", "confirmed by app")))
+                .await
+                .unwrap();
+            assert_eq!(queue.submit_pending(2).await.unwrap().submitted, 1);
+            assert_eq!(mock.requests()[2].json()["idempotency_key"], later);
+        }
+    }
+
     #[tokio::test]
     async fn an_overload_requeues_only_an_unstarted_first_delivery() {
         enum Delivery {
@@ -558,21 +649,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
             let mut engine = Engine::new(store);
-            let first = flower_protocol::request_id(9, 1, &[7; 32]);
-            let later = flower_protocol::request_id(9, 1, &[8; 32]);
-            for (id, revision) in [(&first, Some(1)), (&later, None)] {
-                engine
-                    .enqueue_intent(
-                        b"db",
-                        "app/put",
-                        &Value::Null,
-                        id.as_bytes(),
-                        &[0; 32],
-                        revision,
-                        2,
-                    )
-                    .unwrap();
-            }
+            let (first, later) = enqueue_pair(&mut engine, Some(1));
             let engine = Arc::new(tokio::sync::Mutex::new(engine));
             let (mut overload, held) = MockReply::event_stream(
                 r#"{"ok":false,"code":"overloaded","message":"try again"}"#,
@@ -580,7 +657,12 @@ mod tests {
             overload.status = 503;
             let mut replies = vec![
                 overload,
-                MockReply::error(422, "stale_revision", "database advanced"),
+                if matches!(delivery, Delivery::LostReply) {
+                    // This reply omits the revision. The precondition might still hold.
+                    MockReply::error(422, "stale_revision", "deployment changed")
+                } else {
+                    stale_revision()
+                },
                 MockReply::ok(serde_json::Value::Null),
             ];
             if matches!(delivery, Delivery::LostReply) {
@@ -648,21 +730,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
             let mut engine = Engine::new(store);
-            let first = flower_protocol::request_id(9, 1, &[7; 32]);
-            let later = flower_protocol::request_id(9, 1, &[8; 32]);
-            for id in [&first, &later] {
-                engine
-                    .enqueue_intent(
-                        b"db",
-                        "app/put",
-                        &Value::Null,
-                        id.as_bytes(),
-                        &[0; 32],
-                        None,
-                        2,
-                    )
-                    .unwrap();
-            }
+            let (first, _) = enqueue_pair(&mut engine, None);
             let observe = |engine: &Engine| {
                 let staged = engine.store().begin_staged().unwrap();
                 Engine::settle_intent_in(
