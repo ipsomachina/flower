@@ -19,8 +19,8 @@
 //! incarnation differs from local history applies unconditionally and
 //! adopts the new incarnation: a restored history invalidates every
 //! local position. Otherwise the snapshot's applied position must not
-//! be behind the local one, so newer local state never loses to an
-//! older snapshot; reinstalling the same position is a harmless no-op.
+//! be behind the local one. Only a later group snapshot can prove that
+//! a placement change cleared the database's position.
 //! The wipe and the write share one transaction: installs never
 //! partially apply.
 //!
@@ -33,6 +33,7 @@ pub mod transport;
 use std::io::{self, Read, Write};
 
 use crate::error::{Error, Result};
+use crate::placement::{self, Placement};
 use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
 use crate::storage::{GroupStore, ReadTxn, SnapshotTable, WriteTxn, meta};
 
@@ -240,6 +241,18 @@ pub fn apply_snapshot_from(
 /// several views together after checking the enclosing stream's checksum.
 /// Discard the whole transaction on any error.
 pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Read) -> Result<()> {
+    apply_group_snapshot_in(write, meta, payload, 0)
+}
+
+/// Stage a view from a group snapshot whose covering index the caller
+/// has checked against the local group position. Zero provides no proof
+/// of a later placement change. Discard the transaction on any error.
+pub fn apply_group_snapshot_in(
+    write: &WriteTxn,
+    meta: &SnapshotMeta,
+    payload: impl Read,
+    group_index: u64,
+) -> Result<()> {
     let mut reader = PayloadReader(payload);
     if reader.fixed::<1>()? != [SNAPSHOT_TAG] {
         return Err(Error::corrupt("unknown snapshot tag"));
@@ -256,12 +269,21 @@ pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Re
     }
     let local_incarnation = write.meta_u64(&meta.db, meta::HISTORY_INCARNATION)?;
     let local_applied = write.meta_u64(&meta.db, meta::APPLIED_LOG)?;
-    if meta.incarnation == local_incarnation && meta.applied_log < local_applied {
-        return Err(Error::corrupt(format!(
+    let behind = meta.incarnation == local_incarnation && meta.applied_log < local_applied;
+    let stale = || {
+        Error::corrupt(format!(
             "snapshot at {} is behind local {}",
             meta.applied_log, local_applied
-        )));
-    }
+        ))
+    };
+    let old_epoch = if behind {
+        if meta.applied_log != 0 || group_index <= local_applied {
+            return Err(stale());
+        }
+        placement::read_in(write, &meta.db)?.map(|p| p.epoch())
+    } else {
+        None
+    };
     let scope = crate::storage::keys::encode_db(&meta.db)?;
     write.clear_database(&meta.db)?;
     // Both the original and streaming encoders emit every table once,
@@ -298,6 +320,25 @@ pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Re
             return Err(Error::corrupt(
                 "snapshot header disagrees with its meta rows",
             ));
+        }
+    }
+    if behind {
+        // Discard and Retire wipe APPLIED_LOG. A later move back can
+        // already be copying rows, but only activation sets it again.
+        // Verify the actual placement row before accepting a reset.
+        let reset = match placement::read_in(write, &meta.db)? {
+            Some(Placement::Retired { epoch, .. }) => {
+                meta.revision == 0 && old_epoch.is_none_or(|old| epoch >= old)
+            }
+            Some(
+                Placement::Importing { epoch, .. }
+                | Placement::Copied { epoch, .. }
+                | Placement::Staged { epoch, .. },
+            ) => old_epoch.is_none_or(|old| epoch > old),
+            _ => false,
+        };
+        if !reset {
+            return Err(stale());
         }
     }
     Ok(())

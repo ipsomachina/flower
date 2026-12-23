@@ -55,7 +55,7 @@ pub use flower_engine::replication::CLUSTER_DB;
 pub(crate) use flower_engine::replication::registered;
 use flower_engine::replication::{self, GROUP_EXPIRY_CLOCK, registered_in};
 use flower_engine::runtime::Runtime;
-use flower_engine::snapshot::{Snapshot as DbSnapshot, SnapshotMeta, apply_snapshot_from};
+use flower_engine::snapshot::{Snapshot as DbSnapshot, SnapshotMeta, apply_group_snapshot_in};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
 use flower_engine::storage::{GroupStore, ReadTxn, StagedWrite, WriteTxn, meta};
 use flower_sdk::abi::encode_err;
@@ -1043,6 +1043,13 @@ impl StateMachine {
     ) -> Result<(), StorageError<NodeId>> {
         let read = engine.store().begin_read().map_err(fail_map_read)?;
         let local = registered(&read).map_err(fail_map_read)?;
+        // A reset database position needs coverage from the group. Equality
+        // is possible when resuming an install that already wrote $cluster.
+        let applied = read_applied(&read)?.map_or(0, |id| id.index);
+        let coverage = header
+            .applied
+            .filter(|id| id.index >= applied)
+            .map_or(0, |id| id.index);
         drop(read);
         for db in &local {
             if header.dbs.iter().any(|meta| &meta.db == db) {
@@ -1054,7 +1061,7 @@ impl StateMachine {
             engine.forget_database(db);
         }
         let streamed = for_each_payload(image, header, |meta, payload| {
-            Self::install_view(engine, runtimes, meta, payload)
+            Self::install_view(engine, runtimes, meta, payload, coverage)
         });
         match streamed {
             Ok(()) => {}
@@ -1082,8 +1089,11 @@ impl StateMachine {
         runtimes: &Arc<dyn RuntimeFactory>,
         meta: &SnapshotMeta,
         payload: &mut dyn Read,
+        coverage: u64,
     ) -> Result<(), StorageError<NodeId>> {
-        apply_snapshot_from(engine.store(), meta, payload).map_err(fail_map)?;
+        let write = engine.store().begin_write().map_err(fail_map)?;
+        apply_group_snapshot_in(&write, meta, payload, coverage).map_err(fail_map)?;
+        write.commit().map_err(fail_map)?;
         // Modules the old rows deployed must not outlive them.
         engine.forget_database(&meta.db);
         if meta.db.as_slice() != CLUSTER_DB {
@@ -2181,6 +2191,67 @@ mod tests {
         // Reinstalling, as a crash-interrupted install resumes, is a no-op.
         StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(record(&target, b"b"), None);
+    }
+
+    #[tokio::test]
+    async fn a_follower_can_install_a_snapshot_after_a_missed_discard() {
+        use flower_engine::placement::{self, Placement, PlacementCommand};
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(&dir, "source");
+        let mut target = engine(&dir, "target");
+        let db = b"a";
+        for member in [&source, &target] {
+            put(member, db, b"1");
+            let write = member.store().begin_write().unwrap();
+            replication::establish(&write, 11).unwrap();
+            let create = PlacementCommand::Create {
+                epoch: 1,
+                op: "create".into(),
+            };
+            placement::apply(&write, db, &create, 1).unwrap().0.unwrap();
+            write.set_meta_u64(db, meta::APPLIED_LOG, 2).unwrap();
+            write.commit().unwrap();
+            applied_at(member, 2);
+        }
+        let write = source.store().begin_write().unwrap();
+        let discard = PlacementCommand::Discard {
+            epoch: 1,
+            op: "discard".into(),
+        };
+        placement::apply(&write, db, &discard, 3)
+            .unwrap()
+            .0
+            .unwrap();
+        replication::register(&write, db).unwrap();
+        write.commit().unwrap();
+        applied_at(&source, 3);
+
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
+        let mut machine = StateMachine::new(
+            Arc::new(AsyncMutex::new(source)),
+            LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+            runtimes.clone(),
+            tokio::sync::broadcast::channel(8).0,
+        );
+        let snapshot = machine
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let path = snapshot.snapshot.path();
+        let header = read_image_header(path, &snapshot.meta.snapshot_id).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
+        assert_eq!(record(&target, db), None);
+        assert_eq!(
+            StateMachine::group_applied(&target).unwrap(),
+            header.applied
+        );
+        let read = target.store().begin_read().unwrap();
+        assert!(matches!(
+            placement::read(&read, db).unwrap(),
+            Some(Placement::Retired { .. })
+        ));
     }
 
     fn applied_at(engine: &Engine, index: u64) {

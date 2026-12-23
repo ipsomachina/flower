@@ -8,7 +8,7 @@ use std::io::{self, BufRead};
 use flower_engine::engine::Engine;
 use flower_engine::error::Error;
 use flower_engine::replication;
-use flower_engine::snapshot::{apply_snapshot_in, transport};
+use flower_engine::snapshot::{apply_group_snapshot_in, transport};
 use flower_engine::storage::{ReadTxn, StagedWrite, WriteTxn, meta};
 
 use super::{
@@ -203,7 +203,7 @@ impl SyncClient {
     ) -> Result<(), FlowerError> {
         let staged = engine.store().begin_staged().map_err(engine_err)?;
         let views = transport::visit_from(image, index, |meta, payload| {
-            apply_snapshot_in(staged.write(), meta, payload).map_err(io::Error::other)
+            apply_group_snapshot_in(staged.write(), meta, payload, index).map_err(io::Error::other)
         })
         .map_err(|error| match error.downcast::<Error>() {
             Ok(error) => image_error(error),
@@ -488,6 +488,106 @@ mod tests {
         assert_eq!(client.apply_batch(&next).await.unwrap().current, 9);
         assert_eq!(client.position().await.unwrap(), 9);
         assert_eq!(client.incarnation().await.unwrap(), 11);
+    }
+
+    #[tokio::test]
+    async fn a_group_snapshot_can_cover_a_missed_retirement() {
+        use flower_engine::placement::{self, Placement, PlacementCommand::*, Stage};
+
+        for (moved, returning) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = source(&dir);
+            let client = device(&dir);
+            let db = b"one".as_slice();
+            let names = &[db, CLUSTER_DB];
+            let place = |index, command| {
+                let write = source.begin_write().unwrap();
+                let (outcome, _) = placement::apply(&write, db, &command, index).unwrap();
+                outcome.unwrap();
+                replication::register(&write, db).unwrap();
+                write.commit().unwrap();
+            };
+            let write = source.begin_write().unwrap();
+            replication::establish(&write, 11).unwrap();
+            write.commit().unwrap();
+            let epoch = 1;
+            place(
+                1,
+                Create {
+                    epoch,
+                    op: "create".into(),
+                },
+            );
+            // Even a later group index cannot excuse an active view going backwards.
+            let mut rollback = batch(5, image(&source, names, 5, false));
+            rollback.since = 2;
+            let write = source.begin_write().unwrap();
+            write.set_meta_u64(db, meta::APPLIED_LOG, 2).unwrap();
+            write.commit().unwrap();
+            let mut initial = batch(2, image(&source, names, 2, false));
+            initial.version = 1;
+            client.apply_batch(&initial).await.unwrap();
+            assert!(client.apply_batch(&rollback).await.is_err());
+            assert_eq!(client.position().await.unwrap(), 2);
+
+            let op = String::from("remove");
+            if moved {
+                let to = String::from("other");
+                place(
+                    3,
+                    Freeze {
+                        epoch,
+                        op: op.clone(),
+                    },
+                );
+                place(4, Retire { epoch, op, to });
+            } else {
+                place(3, Discard { epoch, op });
+            }
+            if returning {
+                place(
+                    5,
+                    ImportBegin {
+                        epoch: 3,
+                        op: "return".into(),
+                        source: "other".into(),
+                        stage: Stage::Base,
+                        keep: false,
+                    },
+                );
+            }
+            // A group index no later than the last write cannot cover its removal.
+            let mut stale = batch(2, image(&source, names, 2, false));
+            stale.since = 2;
+            assert!(client.apply_batch(&stale).await.is_err());
+            // A standalone image lacks proof that the removal came later.
+            let (meta, bytes) = encode_snapshot(&source, db).unwrap();
+            assert_eq!(meta.applied_log, 0);
+            {
+                let engine = client.engine.lock().await;
+                assert!(
+                    flower_engine::snapshot::apply_snapshot(engine.store(), &meta, &bytes).is_err()
+                );
+                let read = engine.store().begin_read().unwrap();
+                assert_eq!(read.meta_u64(db, meta::APPLIED_LOG).unwrap(), 2);
+                assert!(read.meta(db, b"data").unwrap().is_some());
+            }
+            let mut next = batch(5, image(&source, names, 5, false));
+            next.since = 2;
+            if !moved {
+                next.version = 1;
+            }
+            client.apply_batch(&next).await.unwrap();
+            assert_eq!(client.position().await.unwrap(), 5);
+            let read = client.engine.lock().await.store().begin_read().unwrap();
+            assert_eq!(read.meta(db, b"data").unwrap(), None);
+            let placement = placement::read(&read, db).unwrap().unwrap();
+            if returning {
+                assert!(matches!(placement, Placement::Importing { epoch: 3, .. }));
+            } else {
+                assert!(matches!(placement, Placement::Retired { epoch: 1, .. }));
+            }
+        }
     }
 
     #[tokio::test]
