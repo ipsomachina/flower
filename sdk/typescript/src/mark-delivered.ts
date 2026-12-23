@@ -248,7 +248,6 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   let incarnation: string | undefined;
   let group: string | undefined;
   let revision = 0n;
-  let storageFailed = false;
   // Keep the fence for this view even if a more up-to-date tab clears its journal.
   const delivered = new Map<string, bigint>();
   let page: Action[] = [];
@@ -351,11 +350,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function observeRoute() {
     stopHeads?.();
     heads = new Map();
-    // Poll the saved view even after the last parcel departs. A peer can
-    // save a reassignment while this tab has no credentials for a watch.
-    if (!snapshot) return;
+    // A peer may save the first route or a reassignment while this tab
+    // has no credentials for a watch.
     stopHeads = queue.observeProjection(
-      snapshot.parcels,
+      snapshot?.parcels ?? [],
       revision,
       (current, confirmed) => {
         if (!active() || !snapshot) return;
@@ -363,7 +361,11 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         let refresh = false;
         for (const row of confirmed) {
           const gesture = gestureOf(row);
-          if (!gesture || gesture.driver !== snapshot.driver || !confirmedHere(row)) continue;
+          if (!gesture || gesture.driver !== snapshot.driver) continue;
+          // A destination can accept the source's f1 key after a partition
+          // move. Its receipt also supersedes the stale source route, but
+          // only a saved destination route can release that receipt.
+          if (!confirmedHere(row) && !(row.metadata?.readToken && sameHistory(row))) continue;
           const at = confirmedRevision(row);
           if (at <= (delivered.get(gesture.parcel) ?? revision)) continue;
           delivered.set(gesture.parcel, at);
@@ -391,13 +393,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       return row.status === "rejected" || row.status === "cancelled" || row.status === "retired";
     // A disconnected tab may still show the previous history. Its revision
     // cannot establish that the current history has caught up.
-    return (
-      snapshot &&
-      incarnation &&
-      !storageFailed &&
-      confirmedHere(row) &&
-      confirmedRevision(row) <= revision
-    );
+    return snapshot && incarnation && confirmedHere(row) && confirmedRevision(row) <= revision;
   }
   function sameHistory(row: Action): boolean {
     if (!incarnation) return false;
@@ -584,7 +580,6 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function openRoute() {
     if (!active()) return;
     watch?.cancel();
-    let failed = false;
     let expectedDriver = snapshot?.driver;
     watch = app.watchOfflinePages<"route_page", Route>(
       "route_page",
@@ -595,6 +590,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         requireCredentials: true,
         scopeChangeCode: "DRIVER_CHANGED",
         refreshOnProjection: true,
+        coverage: (value) => value?.parcels?.length,
         cacheArgs: {},
         pageTimeoutMs,
         retryDelayMs,
@@ -617,7 +613,6 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         signal,
         onState(view) {
           if (!active()) return;
-          storageFailed = failed;
           const previousDriver = snapshot?.driver;
           snapshot = undefined;
           if (view.kind !== "empty") {
@@ -658,11 +653,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
                   : "Tournée confirmée par Flower";
           render();
         },
-        onStorageError() {
-          failed = true;
-          storageFailed = true;
-          showError();
-        },
+        onStorageError: showError,
       },
     );
   }

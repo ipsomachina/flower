@@ -177,6 +177,7 @@ interface LeaseRecord {
   // histories give their revisions a common ordering.
   history?: WatchSnapshot<unknown>["history"];
   revision?: bigint;
+  coverage?: number;
 }
 
 async function leaseRecord(tx: IDBTransaction, view: Address): Promise<LeaseRecord | undefined> {
@@ -481,19 +482,26 @@ async function evictionKey(views: IDBObjectStore, savedKey: string[], count: num
 }
 
 type SnapshotOrder = Pick<WatchSnapshot<unknown>, "history" | "revision" | "reset">;
-type ViewOrder = Pick<LeaseRecord, "history" | "revision">;
+type ViewOrder = Pick<LeaseRecord, "history" | "revision" | "coverage">;
 
 function sameHistory(a: SnapshotOrder["history"], b: SnapshotOrder["history"]) {
   return a?.group === b?.group && a?.incarnation === b?.incarnation;
 }
 
 export function newerInHistory(next: ViewOrder, previous: ViewOrder) {
+  // An empty lease can adopt its first identified result. Once a baseline
+  // exists, only a live reset can change histories.
+  if (previous.history === undefined && previous.revision === undefined) return !!next.history;
   return (
     !!next.history &&
     sameHistory(next.history, previous.history) &&
     next.revision !== undefined &&
     previous.revision !== undefined &&
-    next.revision > previous.revision
+    (next.revision > previous.revision ||
+      (next.revision === previous.revision &&
+        next.coverage !== undefined &&
+        previous.coverage !== undefined &&
+        next.coverage > previous.coverage))
   );
 }
 
@@ -602,7 +610,12 @@ export const offlineStore = {
     });
   },
 
-  save<T>(lease: ViewLease, view: StoredView<T>, resetBaseline = false): Promise<boolean> {
+  save<T>(
+    lease: ViewLease,
+    view: StoredView<T>,
+    resetBaseline = false,
+    coverage?: number,
+  ): Promise<boolean> {
     return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
       const previous = await requireCurrent(tx, lease);
       const { history = null, revision } = view.snapshot;
@@ -612,13 +625,14 @@ export const offlineStore = {
       if (
         previous.history === undefined ||
         !sameHistory(history, previous.history) ||
-        (history && revision !== previous.revision)
+        (history && (revision !== previous.revision || coverage !== previous.coverage))
       ) {
         const record: LeaseRecord = {
           generation: lease.generation,
           ...(previous.born === undefined ? {} : { born: previous.born }),
           history,
           ...(history && { revision }),
+          ...(history && coverage !== undefined && { coverage }),
         };
         tx.objectStore(LEASES).put(record, key);
       }

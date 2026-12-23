@@ -112,6 +112,7 @@ export function startOfflineWatch<T, E>(
     scopeChangeCode?: string;
     matchesScope?(value: T): boolean;
     refreshOnProjection?: boolean;
+    coverage?(value: T): number;
   },
   external?: AbortSignal,
   store = offlineStore,
@@ -121,7 +122,7 @@ export function startOfflineWatch<T, E>(
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
   let streamEnded = false;
   let received = false;
-  const order: { history?: WatchSnapshot<T>["history"]; revision?: bigint } = {};
+  const order: { history?: WatchSnapshot<T>["history"]; revision?: bigint; coverage?: number } = {};
   let connected = false;
   let baseline = 0;
   let reportingError = false;
@@ -167,6 +168,7 @@ export function startOfflineWatch<T, E>(
   function rememberOrder(snapshot: WatchSnapshot<T>) {
     order.history = snapshot.history ?? null;
     order.revision = snapshot.revision;
+    if (options.coverage) order.coverage = options.coverage(snapshot.value);
   }
 
   function publish(state: OfflineView<T>) {
@@ -211,13 +213,17 @@ export function startOfflineWatch<T, E>(
   }
 
   async function refresh() {
-    if (!active || refused || !lease || !order.history || writing || pending) return;
+    if (!active || refused || !lease || writing || pending) return;
     // A peer can save a newer view while the read is in flight. Check again
     // against our latest in-memory order before publishing the disk copy.
-    await restore(
-      (entry) => !!entry && !writing && !pending && newerInHistory(entry.snapshot, order),
-      order,
-    );
+    await restore((entry) => {
+      if (!entry || writing || pending) return false;
+      const { snapshot } = entry;
+      const next = options.coverage
+        ? { ...snapshot, coverage: options.coverage(snapshot.value) }
+        : snapshot;
+      return newerInHistory(next, order);
+    }, order);
   }
 
   async function recheck(matchingErasure = false, resumed = false) {
@@ -351,7 +357,10 @@ export function startOfflineWatch<T, E>(
         const reset = resetBaseline;
         resetBaseline = false;
         try {
-          if (lease && !(await store.save(lease, entry, reset))) {
+          if (
+            lease &&
+            !(await store.save(lease, entry, reset, options.coverage?.(entry.snapshot.value)))
+          ) {
             missingPeerBaseline = true;
             if (active && !refused) await restore(() => !pending);
             continue;

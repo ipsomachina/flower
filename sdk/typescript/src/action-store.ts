@@ -825,7 +825,7 @@ export const actionStore = {
     // All parcels in one preview must reflect the same journal snapshot.
     return transaction("readonly", async (tx) => {
       // A receipt and its released lane must be observed in the same transaction.
-      if (projection) await readConfirmations(tx, scope, batchSize, projection);
+      if (projection && keys.length) await readConfirmations(tx, scope, batchSize, projection);
       const records = tx.objectStore(RECORDS);
       const lanes = [...new Set(keys)].sort();
       // Check both copies independently so a missing index entry still holds its lane.

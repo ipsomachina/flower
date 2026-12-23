@@ -110,6 +110,31 @@ test("a locally signed-in tab can read the cache without revoking an authenticat
   assert.ok(watches.length > 0);
 });
 
+test("a cache-only tab picks up the first saved route and wider coverage at the same revision", async (t) => {
+  const { browser, session, stops } = await routeFixture(t);
+  const idle = browser.page;
+  const watches = [];
+  idle.on("request", (req) => {
+    if (new URL(req.url()).pathname === "/v1/watch") watches.push(req);
+  });
+  await mount(idle, { account: session.account });
+  await idle.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+
+  const peer = await idle.context().newPage();
+  await peer.goto(idle.url());
+  const subset = stops.slice(0, 1);
+  await mount(peer, session, Buffer.byteLength(JSON.stringify(subset)));
+  await displayed(peer, subset, true);
+  await displayed(idle, subset, true);
+
+  // The driver and data are unchanged. Only the download budget grew.
+  await peer.reload();
+  await mount(peer, session);
+  await displayed(peer, stops.slice(0, 2));
+  await displayed(idle, stops.slice(0, 2));
+  assert.equal(watches.length, 0);
+});
+
 test("a cache-only tab follows a reassignment after the last parcel departs", async (t) => {
   const { browser, session, stops, extend } = await routeFixture(t);
   const page = browser.page;

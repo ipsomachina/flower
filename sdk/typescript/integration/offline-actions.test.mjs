@@ -577,6 +577,82 @@ test("an offline tab on the old history cannot discard a new delivery confirmati
   assert.equal(await offline.getByRole("button", { name: "Marquer livré" }).count(), 0);
 });
 
+test("a moved partition's receipt hides a delivery on the disconnected source route", async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const page = browser.page;
+  await page.evaluate(() => {
+    // Simulate the destination accepting the source's f1 key. Flower returns
+    // a token from the group that handled the request, even on replay.
+    const request = window.fetch.bind(window);
+    window.fetch = async (url, init) => {
+      const response = await request(url, init);
+      if (!new URL(url, location.href).pathname.endsWith("/v1/mutate")) return response;
+      const reply = await response.json();
+      const token = reply.read_token;
+      token.group += "-destination";
+      token.incarnation = token.incarnation === "1" ? "2" : "1";
+      return Response.json(reply);
+    };
+  });
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  proxy.disconnect();
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByRole("button", { name: "Marquer livré" }).click();
+  const hidden = async (tab) => {
+    await tab.getByText(/Livraison confirmée/).waitFor();
+    await tab.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+    assert.equal(await tab.getByRole("button", { name: "Marquer livré" }).count(), 0);
+    assert.equal(await tab.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+  };
+  await hidden(page);
+  const offline = await browser.open(true);
+  await mountExample(offline);
+  await offline.getByRole("searchbox").fill(parcel);
+  await hidden(offline);
+  // Only a saved destination route can authorize discarding this receipt.
+  proxy.reconnect();
+  const source = await browser.open();
+  await mountExample(source);
+  await source.getByText("Tournée confirmée par Flower").waitFor();
+  await source.getByText(/Livraison confirmée/).waitFor();
+  assert.equal(await source.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+  assert.equal(await count(parcel), 1);
+});
+
+test("a failed route save protects receipts only until a later snapshot is saved", async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const page = browser.page;
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      if (this.name === "views") {
+        IDBObjectStore.prototype.put = put;
+        this.transaction.abort();
+        window.failedSave = true;
+      }
+      return request;
+    };
+  });
+  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.waitForFunction(() => window.failedSave);
+  await page.getByText(/Livraison confirmée/).waitFor();
+  const forget = page.getByRole("button", { name: "Effacer du journal" });
+  page.on("dialog", (dialog) => dialog.accept());
+  await forget.click();
+  await page.getByText(/Actualisez la tournée/).waitFor();
+  await assign(parcel);
+  await page.getByRole("button", { name: "Marquer livré" }).waitFor();
+  await forget.click();
+  await page.getByText(/Action effacée du journal local/).waitFor();
+  assert.equal(await forget.count(), 0);
+});
+
 test("receipts ahead of the watch survive journal paging and offline restart until reassignment", async (t) => {
   const { browser, proxy, parcel } = await fixture(t);
   const other = `${parcel}-second`;

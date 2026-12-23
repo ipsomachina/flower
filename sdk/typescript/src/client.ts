@@ -163,6 +163,8 @@ type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
     scopeChangeCode?: string;
     /** Check for a newer saved view when polling the action journal. */
     refreshOnProjection?: boolean;
+    /** A larger download budget can expand coverage without changing the revision. */
+    coverage?(value: T): number;
   };
 
 interface PageCallbacks {
