@@ -14,6 +14,27 @@ export interface StoredView<T> {
   readonly confirmedAt: number;
 }
 
+// The adapter decides how to split a payload. Its header and every changed
+// part share the lease check and commit of an ordinary offline view.
+export interface ViewParts<T> {
+  scopeRows: number;
+  totalRows: number;
+  changed(header: unknown, previous: T): number[] | undefined;
+  read(header: unknown, parts: unknown[], previous?: T, changed?: number[]): T | undefined;
+  staged(value: T): Promise<StagedPrefix | undefined> | undefined;
+  write(
+    value: T,
+    previous: unknown,
+    staged: number,
+  ): {
+    ordered: boolean;
+    header: { count: number };
+    replace: boolean;
+    parts: Map<number, readonly unknown[]>;
+    edits: Map<number, readonly (readonly [string, unknown])[]>;
+  };
+}
+
 export interface ViewLease {
   readonly scope: string;
   readonly key: string;
@@ -32,10 +53,19 @@ const GUARDS = "guards";
 const UNPUBLISHED_ERASURE = "unpublished";
 const LATEST_ERASURE = "latest";
 const VIEWS = "views";
+const PARTS = "viewParts";
+const PROJECTION_SCOPE = "projectionScope";
+const STAGING = "staging";
 const CONFIRMATIONS = "confirmations";
 const MAX_VIEWS = 64;
 const MAX_LEASES = 512;
 const TIMEOUT_MS = 5_000;
+
+// Use the same source for leases, private prefixes and layout IDs. Like
+// ordinary offline views, these must also work when randomUUID is absent.
+export function newViewToken() {
+  return crypto.getRandomValues(new Uint32Array(4)).join("-");
+}
 
 let connection: Promise<IDBDatabase> | undefined;
 
@@ -66,7 +96,7 @@ function acknowledgeErasure(fence: string | undefined) {
 function open(): Promise<IDBDatabase> {
   if (connection) return connection;
   const opening = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
+    const request = indexedDB.open(DB_NAME, 2);
     let abandoned = false;
     function fail(error: unknown) {
       abandoned = true;
@@ -79,16 +109,26 @@ function open(): Promise<IDBDatabase> {
     );
     request.onerror = () => fail(request.error);
     request.onblocked = () => fail(new Error("Opening offline storage is blocked"));
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = ({ oldVersion }) => {
       if (abandoned) {
         request.transaction?.abort();
         return;
       }
       const db = request.result;
-      db.createObjectStore(GUARDS);
-      // Leases and views are keyed by [scope, view]. Only views hold payloads.
-      db.createObjectStore(LEASES);
-      db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
+      const upgrade = request.transaction;
+      if (!upgrade) throw new Error("Missing upgrade transaction");
+      // An earlier preview used incompatible mount addresses and no guard store.
+      if (oldVersion === 1 && !db.objectStoreNames.contains(GUARDS)) {
+        upgrade.abort();
+        return;
+      }
+      if (!oldVersion) db.createObjectStore(GUARDS);
+      const leases = oldVersion ? upgrade.objectStore(LEASES) : db.createObjectStore(LEASES);
+      const views = oldVersion ? upgrade.objectStore(VIEWS) : db.createObjectStore(VIEWS);
+      if (!oldVersion) views.createIndex(CONFIRMATIONS, "confirmedAt");
+      leases.createIndex(STAGING, "staging.started");
+      views.createIndex(PROJECTION_SCOPE, PROJECTION_SCOPE);
+      db.createObjectStore(PARTS);
     };
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -97,7 +137,19 @@ function open(): Promise<IDBDatabase> {
         db.close();
         return;
       }
+      // A terminated tab cannot run abort handlers. Sweep its abandoned
+      // prefixes after reopening, even when only other views are used.
+      const sweep = setTimeout(() => {
+        void transaction([LEASES], "readonly", (tx) =>
+          result(tx.objectStore(LEASES).index(STAGING).count()),
+        )
+          .then((count) =>
+            count ? transaction([LEASES, VIEWS], "readwrite", roomForPrefix) : false,
+          )
+          .catch(() => {});
+      }, prefixLifetime);
       function disconnect() {
+        clearTimeout(sweep);
         db.close();
         if (connection === opening) connection = undefined;
       }
@@ -129,7 +181,7 @@ async function transaction<T>(
 ): Promise<T> {
   const db = await open();
   // Every transaction can check durable erasure guards.
-  const tx = db.transaction([...stores, GUARDS], mode);
+  const tx = db.transaction([...stores, GUARDS, ...(stores.includes(VIEWS) ? [PARTS] : [])], mode);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const done = new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -168,6 +220,7 @@ function address({ scope, key }: Address) {
 
 interface LeaseRecord {
   generation: string;
+  staging?: { id: string; started: number };
   // Leases created before the first erasure start at zero.
   born?: { latest: bigint; unpublished: bigint };
   // A denied view with an unreadable journal keeps only a witness for an
@@ -263,12 +316,23 @@ function scopeRange(scope: string) {
   return IDBKeyRange.bound([scope], [scope, []], false, true);
 }
 
+function partRange(id: IDBValidKey | IDBKeyRange) {
+  if (id instanceof IDBKeyRange) return id; // whole scope
+  if (!Array.isArray(id)) throw new Error("Invalid view address");
+  return IDBKeyRange.bound(id, [...id, []], false, true);
+}
+
+function discardView(tx: IDBTransaction, id: IDBValidKey | IDBKeyRange) {
+  tx.objectStore(VIEWS).delete(id);
+  tx.objectStore(PARTS).delete(partRange(id));
+}
+
 function erase(tx: IDBTransaction, { scope, key }: EraseTarget, selected?: IDBValidKey[]) {
   // All string view keys sort below the empty array at the upper bound.
   const range = key === undefined ? scopeRange(scope) : [scope, key];
   for (const address of selected ?? [range]) {
     tx.objectStore(LEASES).delete(address);
-    tx.objectStore(VIEWS).delete(address);
+    discardView(tx, address);
   }
 }
 
@@ -324,7 +388,7 @@ async function erasures(tx: IDBTransaction): Promise<Erasures> {
 
 function advanceErasure(tx: IDBTransaction, current: Erasures) {
   const previous = current.latest === undefined ? undefined : parseErasureFence(current.latest);
-  const database = previous?.database ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const database = previous?.database ?? newViewToken();
   current.latest = `${database}:${(previous?.order ?? 0n) + 1n}`;
   tx.objectStore(GUARDS).put(current.latest, LATEST_ERASURE);
   return current.latest;
@@ -346,13 +410,16 @@ async function invalidate(
   target: EraseTarget,
   stillCurrent = () => true,
   beforeErase?: BeforeErase,
+  replacement?: SnapshotOrder,
 ): Promise<boolean> {
+  let unpublished: string | undefined;
   function notify(tx?: IDBTransaction, latest?: string) {
     beforeErase?.(
       !!tx,
       tx && latest
         ? () => {
             tx.objectStore(GUARDS).put(latest, UNPUBLISHED_ERASURE);
+            if (replacement) unpublished = latest;
             return latest;
           }
         : undefined,
@@ -369,6 +436,19 @@ async function invalidate(
       scope: target.scope,
       key: target.guard?.key ?? target.key ?? "",
     });
+    if (replacement) {
+      // A late memory refresh must not retire a newer cut. Check the
+      // generation, its revision and the login while holding the write lock.
+      if (
+        !stillCurrent() ||
+        target.fence !== (current.unpublished ?? null) ||
+        (target.order !== undefined && target.order !== (current.latest ?? null)) ||
+        issuer?.retired ||
+        (issuer && superseded({ ...replacement, reset: false }, issuer))
+      )
+        throw new StaleView();
+      if (!issuer) return { removed: false, pending: [] };
+    }
     const valid =
       !target.guard || (!issuer?.retired && issuer?.generation === target.guard.generation);
     let pending: ReturnType<typeof pendingErasures> = [];
@@ -378,9 +458,11 @@ async function invalidate(
     } catch {
       journalUnreadable = true;
     }
+    if (replacement && (journalUnreadable || pending.length)) throw new StaleView();
     if (pending.length) await replay(tx, pending, current);
     const chosen = valid ? await select(tx, target, current) : undefined;
     const removed = chosen !== undefined && stillCurrent();
+    if (replacement && !removed) throw new StaleView();
     if (removed) {
       notify(tx, advanceErasure(tx, current));
       erase(tx, target, chosen === "all" ? undefined : chosen);
@@ -400,6 +482,9 @@ async function invalidate(
     return { removed, pending };
   });
   const outcome = await operation.catch(async (error: unknown) => {
+    // A replacement is conditional on the disk revision above. A deferred
+    // erasure could outlive that check and destroy a successor instead.
+    if (replacement) throw error;
     if (!stillCurrent()) return { removed: false, pending: [] };
     try {
       notify();
@@ -412,6 +497,7 @@ async function invalidate(
     }
     throw error; // The caller can only report completion after a physical erase.
   });
+  if (unpublished) acknowledgeErasure(unpublished);
   if (outcome.pending.length) await finishErasures(outcome.pending);
   return outcome.removed;
 }
@@ -511,7 +597,128 @@ export function superseded(
   );
 }
 
+// A private prefix has no view header, so even a cache-only reader cannot
+// see it. Erasing its view or scope also erases every part in that prefix.
+export interface StagedPrefix {
+  id: string;
+  blocks: number;
+}
+
+function dropPrefix(tx: IDBTransaction, key: IDBValidKey, owner: LeaseRecord) {
+  tx.objectStore(PARTS).delete(partRange(key));
+  delete owner.staging;
+  tx.objectStore(LEASES).put(owner, key);
+}
+
+const prefixLifetime = 60_000;
+
+// Reap prefixes abandoned by a terminated document. The next opener of the
+// same view always reclaims its prefix immediately. A slow writer can still
+// publish by doing one ordinary full save instead.
+async function roomForPrefix(tx: IDBTransaction) {
+  const leases = tx.objectStore(LEASES).index(STAGING);
+  const owners: LeaseRecord[] = await result(leases.getAll());
+  let pending = 0;
+  let keys: IDBValidKey[] | undefined;
+  for (const [i, owner] of owners.entries()) {
+    if (!owner?.staging) continue;
+    if (Math.abs(Date.now() - owner.staging.started) < prefixLifetime) pending++;
+    else {
+      keys ??= await result(leases.getAllKeys());
+      const key = keys[i];
+      if (key && !(await result(tx.objectStore(VIEWS).getKey(key)))) dropPrefix(tx, key, owner);
+    }
+  }
+  return pending < 4;
+}
+
+function discardPrefix(lease: ViewLease, id: string) {
+  return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
+    const owner = await leaseRecord(tx, lease);
+    if (owner?.generation === lease.generation && owner.staging?.id === id)
+      dropPrefix(tx, address(lease), owner);
+  }).catch(() => {}); // The next claim also cleans up interrupted writes.
+}
+
+export function stageBootstrap(lease: ViewLease, signal: AbortSignal) {
+  const key = address(lease);
+  const id = newViewToken();
+  let active = true;
+  let blocks = 0;
+  let pending = Promise.resolve();
+  let queued = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function discard() {
+    clearTimeout(timer);
+    active = false;
+    if (blocks) void pending.then(() => discardPrefix(lease, id));
+  }
+  signal.addEventListener("abort", discard, { once: true });
+  return {
+    append(rows: readonly unknown[][]) {
+      if (!active) return;
+      const start = blocks;
+      if (!start) timer = setTimeout(discard, prefixLifetime);
+      blocks += rows.length;
+      const count = rows.reduce((total, row) => total + row.length, 0);
+      queued += count;
+      const earlier = pending;
+      pending = pending
+        .then(async () => {
+          if (!active) return;
+          await transaction([LEASES, VIEWS], "readwrite", async (tx) => {
+            const owner = await requireCurrent(tx, lease);
+            if (!start) {
+              if (
+                owner.staging ||
+                owner.history !== undefined ||
+                (await result(tx.objectStore(VIEWS).getKey(key))) ||
+                !(await roomForPrefix(tx))
+              ) {
+                active = false;
+                return;
+              }
+              owner.staging = { id, started: Date.now() };
+              tx.objectStore(LEASES).put(owner, key);
+              tx.objectStore(PARTS).delete(partRange(key));
+            } else if (owner.staging?.id !== id) {
+              active = false;
+              return;
+            }
+            const store = tx.objectStore(PARTS);
+            for (let i = 0; i < rows.length; i++)
+              store.put([start + i, rows[i]], [...key, start + i]);
+            if (!(await journalAllows(tx, lease, owner))) throw new StaleView();
+          });
+        })
+        .catch(discard)
+        .finally(() => {
+          queued -= count;
+        });
+      // Bound the queue even when a fast stream outruns a slow disk.
+      if (queued >= 2304) return earlier;
+    },
+    discard,
+    finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", discard);
+      if (!blocks) return;
+      return pending.then(() => (active ? { id, blocks } : undefined));
+    },
+  };
+}
+
 export const offlineStore = {
+  async mayHaveViews() {
+    // Avoid creating a database just to check an all-memory origin.
+    return (
+      typeof indexedDB !== "undefined" &&
+      (!!connection ||
+        !indexedDB.databases ||
+        (await indexedDB.databases()).some((db) => db.name === DB_NAME))
+    );
+  },
+
   async claim(
     scope: string,
     key: string,
@@ -534,7 +741,10 @@ export const offlineStore = {
           await replay(tx, pending, current);
           return { pending };
         }
-        if (existing && !existing.retired) return { generation: existing.generation };
+        if (existing && !existing.retired) {
+          if (existing.staging) dropPrefix(tx, [scope, key], existing);
+          return { generation: existing.generation };
+        }
         const id = [scope, key];
         if (
           !existing &&
@@ -543,10 +753,10 @@ export const offlineStore = {
         ) {
           throw new Error("Offline view limit reached. Invalidate unused scopes to release space.");
         }
-        const generation = crypto.getRandomValues(new Uint32Array(4)).join("-");
+        const generation = newViewToken();
         // An orphaned payload (e.g. incompatible lease metadata) belongs to
         // a different generation even if the scope and view address match.
-        tx.objectStore(VIEWS).delete(id);
+        discardView(tx, id);
         const record: LeaseRecord = { generation };
         if (current.latest !== undefined) {
           record.born = {
@@ -589,27 +799,55 @@ export const offlineStore = {
     });
   },
 
-  read<T>(lease: ViewLease, newerThan?: ViewOrder): Promise<StoredView<T> | undefined> {
+  read<T>(
+    lease: ViewLease,
+    newerThan?: ViewOrder,
+    parts?: ViewParts<T>,
+    previous?: T,
+  ): Promise<StoredView<T> | undefined> {
     return transaction([LEASES, VIEWS], "readonly", async (tx) => {
       const owner = await requireCurrent(tx, lease);
       // Projection polls normally need only the compact lease, even for large views.
       if (newerThan && !newerInHistory(owner, newerThan)) return undefined;
-      const record: StoredView<T> | undefined = await result(
-        tx.objectStore(VIEWS).get(address(lease)),
-      );
+      const id = address(lease);
+      const view = storedView<T>(await result(tx.objectStore(VIEWS).get(id)));
+      const store = tx.objectStore(PARTS);
+      const changed =
+        parts && view && previous !== undefined
+          ? parts.changed(view.snapshot.value, previous)
+          : undefined;
+      const blocks =
+        parts &&
+        view &&
+        (changed
+          ? (
+              await Promise.all(changed.map((i) => result(store.getAll(partRange([...id, i])))))
+            ).flat()
+          : await result(store.getAll(partRange(id))));
       if (!(await journalAllows(tx, lease, owner))) throw new StaleView();
-      return storedView(record);
+      if (!parts || !view || !blocks) return view;
+      const value = parts.read(view.snapshot.value, blocks, previous, changed);
+      if (value !== undefined) return { ...view, snapshot: { ...view.snapshot, value } };
+      return undefined;
     });
   },
 
-  save<T>(lease: ViewLease, view: StoredView<T>, resetBaseline = false): Promise<boolean> {
-    return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
+  async save<T>(
+    lease: ViewLease,
+    view: StoredView<T>,
+    resetBaseline = false,
+    parts?: ViewParts<T>,
+  ): Promise<boolean> {
+    const ready = parts?.staged(view.snapshot.value);
+    const prefix = ready && (await ready);
+    const saved = transaction([LEASES, VIEWS], "readwrite", async (tx) => {
       const previous = await requireCurrent(tx, lease);
       const { history = null, revision } = view.snapshot;
       const key = address(lease);
       const views = tx.objectStore(VIEWS);
       if (superseded(view.snapshot, previous, resetBaseline)) return false;
       if (
+        previous.staging ||
         previous.history === undefined ||
         !sameHistory(history, previous.history) ||
         (history && revision !== previous.revision)
@@ -622,18 +860,97 @@ export const offlineStore = {
         };
         tx.objectStore(LEASES).put(record, key);
       }
-      await result(views.put(view, key));
+      let grew = false;
+      if (parts) {
+        const prior = storedView(await result(views.get(key)))?.snapshot.value;
+        const store = tx.objectStore(PARTS);
+        const staged =
+          prefix &&
+          previous.staging?.id === prefix.id &&
+          !prior &&
+          (await result(store.count(partRange(key)))) === prefix.blocks
+            ? prefix.blocks
+            : 0;
+        const update = parts.write(view.snapshot.value, prior, staged);
+        grew = !(
+          prior &&
+          typeof prior === "object" &&
+          "count" in prior &&
+          typeof prior.count === "number" &&
+          prior.count >= update.header.count
+        );
+        if (update.replace && !staged) store.delete(partRange(key));
+        // Yield inside this transaction to drain queued structured clones.
+        // A large route should not keep every pending put alive at once.
+        let queued = 0;
+        for (const [part, rows] of update.parts) {
+          const id = [...key, part];
+          if (!update.replace || part < staged) store.delete(partRange(id));
+          if (!rows.length) continue;
+          const write = store.put(update.ordered ? [part, rows] : rows, id);
+          queued += rows.length;
+          if (queued >= 1024) {
+            await result(write);
+            queued = 0;
+          }
+        }
+        // Shorter keys sort first, so every read sees the packed base
+        // followed by at most one current edit for each row in that part.
+        for (const [part, edits] of update.edits) {
+          for (const pair of edits) {
+            const write = store.put(update.ordered ? [part, pair] : pair, [...key, part, pair[0]]);
+            if (++queued >= 1024) {
+              await result(write);
+              queued = 0;
+            }
+          }
+        }
+        await result(
+          views.put(
+            {
+              ...view,
+              projectionScope: lease.scope,
+              snapshot: { ...view.snapshot, value: update.header },
+            },
+            key,
+          ),
+        );
+      } else await result(views.put(view, key));
       const count = await result(views.count());
       if (count > MAX_VIEWS) {
         const remove = await evictionKey(views, key, count);
         if (remove === undefined) throw new Error("Missing offline eviction candidate");
-        await result(views.delete(remove));
+        discardView(tx, remove);
+      }
+      if (parts && grew && count > 1) {
+        // The index contains only projection headers, never ordinary snapshots
+        // or rows. At most MAX_VIEWS survive eviction. Checking inside this
+        // transaction also serializes concurrent admissions across tabs.
+        const headers = await result(views.index(PROJECTION_SCOPE).getAll());
+        let local = 0,
+          total = 0;
+        for (const header of headers) {
+          const rows = header.snapshot.value.count;
+          if (!Number.isSafeInteger(rows) || rows < 0) throw new Error("Invalid projection size");
+          if (header.projectionScope === lease.scope) local += rows;
+          total += rows;
+        }
+        if (local > parts.scopeRows || total > parts.totalRows)
+          throw new Error("Projection row budget exceeded");
       }
       // A fallback erase does not take this database lock. Abort the pending
       // payload and ordering updates together if it arrived during the write.
       if (!(await journalAllows(tx, lease, previous))) throw new StaleView();
       return true;
     });
+    if (!prefix) return saved;
+    let committed = false;
+    try {
+      committed = await saved;
+      return committed;
+    } finally {
+      if (!committed) await discardPrefix(lease, prefix.id);
+    }
   },
 
   invalidateView(lease: ViewLease, beforeErase?: BeforeErase): Promise<boolean> {
@@ -659,6 +976,7 @@ export const offlineStore = {
     stillCurrent: () => boolean,
     beforeErase?: BeforeErase,
     admission: Admission = { fence: readErasureFence() },
+    replacement?: SnapshotOrder,
   ): Promise<boolean> {
     return invalidate(
       {
@@ -669,6 +987,7 @@ export const offlineStore = {
       },
       stillCurrent,
       beforeErase,
+      replacement,
     );
   },
 };

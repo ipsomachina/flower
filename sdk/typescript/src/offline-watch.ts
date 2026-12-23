@@ -16,6 +16,7 @@ import {
   type StoredView,
   superseded,
   type ViewLease,
+  type ViewParts,
 } from "./offline-store.js";
 import type { CallError } from "./protocol.js";
 import {
@@ -51,6 +52,11 @@ export interface OfflineSubscription<T> {
   cancel(): void;
 }
 
+export interface RemovableSubscription<T> extends OfflineSubscription<T> {
+  /** Stop this subscription and erase only its current saved view. */
+  purge(): Promise<void>;
+}
+
 /** Internal guard for an application retiring evidence that protects a saved view. */
 export interface SavedViewSubscription<T> extends OfflineSubscription<T> {
   isSaved(): Promise<boolean>;
@@ -58,11 +64,16 @@ export interface SavedViewSubscription<T> extends OfflineSubscription<T> {
 
 // A retained, finished subscription should own only its terminal state. In
 // particular it must release the observer, credential provider and wired request.
-function subscriptionHandle<T>(source: SavedViewSubscription<T> | undefined) {
+function subscriptionHandle<T>(
+  source: (RemovableSubscription<T> & SavedViewSubscription<T>) | undefined,
+) {
   let terminal: OfflineView<T> | undefined;
-  const subscription: SavedViewSubscription<T> = {
+  const subscription: RemovableSubscription<T> & SavedViewSubscription<T> = {
     get latest() {
       return source ? source.latest : terminal;
+    },
+    purge() {
+      return source?.purge() ?? Promise.reject(new StaleView());
     },
     cancel() {
       source?.cancel();
@@ -107,15 +118,24 @@ export function startOfflineWatch<T, E>(
   scope: string,
   key: string,
   identity: AbortSignal,
-  subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
+  subscribe: (
+    options: WatchOptions<T, E>,
+    onAccessRefused: () => void,
+    initial?: WatchSnapshot<T>,
+    lease?: ViewLease,
+  ) => WatchSubscription<T>,
   options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError"> & {
     scopeChangeCode?: string;
     matchesScope?(value: T): boolean;
     refreshOnProjection?: boolean;
+    parts?: ViewParts<T>;
+    mode?: "live" | "once" | "cached";
+    memory?: boolean;
+    resumeFromCache?: (snapshot: WatchSnapshot<T>) => boolean;
   },
   external?: AbortSignal,
   store = offlineStore,
-): SavedViewSubscription<T> {
+): RemovableSubscription<T> & SavedViewSubscription<T> {
   let active = true;
   let refused = false;
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
@@ -131,14 +151,17 @@ export function startOfflineWatch<T, E>(
   let missingPeerBaseline = false;
   let pending: StoredView<T> | undefined;
   let latest: OfflineView<T> | undefined;
+  let initial: WatchSnapshot<T> | undefined;
   let watch: WatchSubscription<T> | undefined;
   let lease: ViewLease | undefined;
   let starting: Promise<void> | undefined;
   let unlisten: (() => void) | undefined;
+  let peers: BroadcastChannel | undefined;
+  let leave: (() => void) | undefined;
   const openingOrder = lastObservedOrder;
   let observedOrder: string | null | undefined;
-  const fence = readErasureFence();
-  const stamp = revocationStamp();
+  let fence = readErasureFence();
+  let stamp = revocationStamp();
   const admission = captureAdmission(stamp);
 
   function cancel() {
@@ -149,6 +172,9 @@ export function startOfflineWatch<T, E>(
     handle.finish();
     watch?.cancel();
     unlisten?.();
+    peers?.close();
+    peers = undefined;
+    leave?.();
     identity.removeEventListener("abort", retire);
     external?.removeEventListener("abort", cancel);
   }
@@ -317,9 +343,12 @@ export function startOfflineWatch<T, E>(
   ) {
     let entry: StoredView<T> | undefined;
     try {
-      if (lease) entry = await store.read<T>(lease, newerThan);
+      if (lease) entry = await store.read<T>(lease, newerThan, options.parts, initial?.value);
+      if (entry && options.resumeFromCache && !options.resumeFromCache(entry.snapshot))
+        entry = undefined;
     } catch (error) {
       if (error instanceof StaleView) return clearStaleLease();
+      entry = undefined;
       storageError(error);
     }
     if (!active || refused || !show(entry)) return;
@@ -334,6 +363,8 @@ export function startOfflineWatch<T, E>(
       if (show(cached) && matchesSavedScope(cached.snapshot)) {
         missingPeerBaseline = false;
         rememberOrder(cached.snapshot);
+        // The adapter returns immutable rows. Keep cursor metadata private.
+        if (options.resumeFromCache && !watch) initial = { ...cached.snapshot };
         publish({ kind: "cached", ...cached });
       }
     });
@@ -351,7 +382,20 @@ export function startOfflineWatch<T, E>(
         const reset = resetBaseline;
         resetBaseline = false;
         try {
-          if (lease && !(await store.save(lease, entry, reset))) {
+          if (options.memory && (await store.mayHaveViews())) {
+            // Complete the withdrawal before publishing a potentially narrower
+            // field mask. This observer can continue under its own erasure.
+            const receipt = await withScopeLock(scope, "exclusive", (locked) =>
+              eraseSaved(false, locked, entry.snapshot),
+            );
+            if (receipt) {
+              stamp = receipt.stamp;
+              fence = receipt.fence;
+              observedOrder = receipt.order;
+              if (observedOrder !== undefined) lastObservedOrder = observedOrder;
+            }
+          }
+          if (lease && !(await store.save(lease, entry, reset, options.parts))) {
             missingPeerBaseline = true;
             if (active && !refused) await restore(() => !pending);
             continue;
@@ -359,6 +403,19 @@ export function startOfflineWatch<T, E>(
         } catch (error) {
           resetBaseline ||= reset;
           if (error instanceof StaleView) return clearStaleLease();
+          if (options.memory) {
+            storageError(error);
+            clear();
+            return;
+          }
+          if (options.parts) {
+            // A replacement may remove a field or key. A failed write must
+            // not resurrect its predecessor at the next offline startup.
+            await beginRefusal(false);
+            storageError(error);
+            cancel();
+            return;
+          }
           storageError(error);
           // A peer already rejected this stream's ordinary frames and its
           // authoritative replacement could not be read. A failed put cannot
@@ -366,6 +423,7 @@ export function startOfflineWatch<T, E>(
           if (missingPeerBaseline && !reset) continue;
         }
         missingPeerBaseline = false;
+        peers?.postMessage(null);
         await deliver("stream", () => {
           // Show progress within a live baseline, without reconfirming a result
           // from a superseded history or a connection that has since reset.
@@ -378,7 +436,11 @@ export function startOfflineWatch<T, E>(
     }
   }
 
-  async function eraseRefused(wholeScope: boolean, locked: boolean) {
+  async function eraseSaved(
+    wholeScope: boolean,
+    locked: boolean,
+    request?: WatchSnapshot<T> | "purge",
+  ) {
     const notice = wholeScope ? { scope } : { scope, key };
     // Component teardown after displaying the refusal cannot undo the erase.
     const mark = await prepareErasure(scope, notice.key, locked);
@@ -404,20 +466,37 @@ export function startOfflineWatch<T, E>(
         announced = true;
       }
     };
+    const replacement = request === "purge" ? undefined : request;
     const currentStamp = () =>
-      !identity.aborted && (receipt ? receipt.stamp : stamp) === revocationStamp();
+      !identity.aborted &&
+      (!replacement || (active && !refused)) &&
+      (receipt ? receipt.stamp : stamp) === revocationStamp();
     try {
       const removed = lease
         ? wholeScope
           ? await store.invalidateScope(scope, lease, beforeErase)
           : await store.invalidateView(lease, beforeErase)
-        : await store.invalidateUnleased(scope, notice.key, currentStamp, beforeErase, {
-            fence,
-            ...(stamp === undefined && observedOrder !== undefined && { order: observedOrder }),
-          });
-      if (!removed) return;
+        : await store.invalidateUnleased(
+            scope,
+            notice.key,
+            currentStamp,
+            beforeErase,
+            {
+              fence,
+              ...(stamp === undefined &&
+                (observedOrder !== undefined || request !== undefined) && {
+                  order: observedOrder === undefined ? openingOrder : observedOrder,
+                }),
+            },
+            replacement,
+          );
+      if (!removed) {
+        if (request === "purge") throw new StaleView();
+        return;
+      }
       if (announced) return receipt;
     } catch (cause) {
+      if (request) throw cause;
       storageError(cause);
     }
     announce(notice, recheck);
@@ -429,8 +508,8 @@ export function startOfflineWatch<T, E>(
       refused = true;
       pendingError = undefined;
       pending = undefined;
-      erasing = withScopeLock(scope, "exclusive", (locked) => eraseRefused(wholeScope, locked));
-      publish({ kind: "empty" });
+      erasing = withScopeLock(scope, "exclusive", (locked) => eraseSaved(wholeScope, locked));
+      if (active) publish({ kind: "empty" });
     }
     return erasing;
   }
@@ -505,7 +584,10 @@ export function startOfflineWatch<T, E>(
       if (!active || refused || streamEnded) return;
       // Preserve the last accepted ordering even if the next put fails or
       // IndexedDB is disabled. A reset may still switch to another history.
-      if (superseded(snapshot, order)) return;
+      if (superseded(snapshot, order)) {
+        if (options.mode === "once") watch?.cancel();
+        return;
+      }
       rememberOrder(snapshot);
       received = true;
       connected = true;
@@ -514,6 +596,7 @@ export function startOfflineWatch<T, E>(
       resetBaseline ||= snapshot.reset;
       pending = { snapshot, confirmedAt: Date.now() };
       if (!writing) void flush();
+      if (options.mode === "once") watch?.cancel();
     },
     onError(error, reconnecting) {
       if (!active || streamEnded) return;
@@ -535,6 +618,7 @@ export function startOfflineWatch<T, E>(
         void reportRefusal(error, wholeScope);
         return;
       }
+      if (streamEnded) leave?.();
       connected = false;
       pendingError = { error, reconnecting, baseline };
       if (!reportingError) void reportErrors();
@@ -563,7 +647,18 @@ export function startOfflineWatch<T, E>(
     }
   }
 
+  // Paged routes need the saved principal and projections need their
+  // cursor before connecting. Ordinary watches can race the payload read.
+  const restoreFirst =
+    options.matchesScope !== undefined ||
+    options.scopeChangeCode !== undefined ||
+    !!options.resumeFromCache;
   async function start() {
+    if (options.memory) {
+      if (options.mode === "cached") publish({ kind: "empty" });
+      else connect();
+      return;
+    }
     await withScopeLock(scope, "shared", async (locked) => {
       if (!active) return;
       if (locked && admission) {
@@ -590,18 +685,84 @@ export function startOfflineWatch<T, E>(
       } else if (!sameLiveSession()) admissionChanged();
     });
     if (!active) return;
-    // A paged watch needs the saved principal before opening its first stream.
-    // Ordinary watches can race the payload read against the live response.
-    const restoreFirst =
-      options.matchesScope !== undefined || options.scopeChangeCode !== undefined;
-    if (restoreFirst) {
-      await restore();
-      if (!active || refused) return;
+    if (options.mode === "cached") return restore();
+    if (
+      options.mode === "live" &&
+      options.parts &&
+      lease &&
+      globalThis.navigator?.locks &&
+      typeof BroadcastChannel !== "undefined"
+    ) {
+      // Share a transfer only after claiming the same durable generation.
+      // Messages carry no data. A follower must read the authorized view
+      // through the normal generation check, including during takeover.
+      const id = `flower-view-${lease.generation}`;
+      try {
+        peers = new BroadcastChannel(id);
+        const lifetime = new AbortController();
+        const signal = lifetime.signal;
+        leave = () => lifetime.abort();
+        let owning = false;
+        const newer = (entry?: StoredView<T>) =>
+          !latest ||
+          Boolean(entry && (order.revision === undefined || newerInHistory(entry.snapshot, order)));
+        let reading = false,
+          again = false;
+        const follow = async () => {
+          again = true;
+          if (reading) return;
+          reading = true;
+          while (again && !owning && active) {
+            again = false;
+            await restore((entry) => !owning && newer(entry));
+          }
+          reading = false;
+        };
+        peers.onmessage = follow;
+        async function own(lock: Lock | null): Promise<void> {
+          if (signal.aborted) return;
+          if (!lock) {
+            void follow();
+            return navigator.locks.request(id, { signal }, own);
+          }
+          owning = true;
+          await restore(newer);
+          if (!active || signal.aborted) return;
+          connect();
+          if (!signal.aborted)
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true }),
+            );
+          await erasing;
+        }
+        void navigator.locks.request(id, { ifAvailable: true }, own).catch(() => {
+          if (!active || watch) return;
+          peers?.close();
+          peers = undefined;
+          void restore().then(connect);
+        });
+        return;
+      } catch {
+        peers?.close();
+        peers = undefined;
+      }
     }
-    watch = subscribe(observer, () => {
-      // The HTTP status confirms denial before the typed error body is available.
-      if (active && !streamEnded) beginRefusal(false);
-    });
+    if (restoreFirst) await restore();
+    connect();
+  }
+
+  function connect() {
+    if (!active || refused) return;
+    watch = subscribe(
+      observer,
+      () => {
+        // The HTTP status confirms denial before the typed error body is available.
+        if (active && !streamEnded) beginRefusal(false);
+      },
+      initial,
+      lease,
+    );
+    initial = undefined;
     if (!active) watch.cancel();
     else if (!refused && !restoreFirst) void restore();
   }
@@ -631,6 +792,13 @@ export function startOfflineWatch<T, E>(
       );
     },
     cancel,
+    async purge() {
+      const removal = withScopeLock(scope, "exclusive", (locked) =>
+        eraseSaved(false, locked, "purge"),
+      );
+      clear();
+      await removal;
+    },
   });
 
   if (identity.aborted || external?.aborted) cancel();

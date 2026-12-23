@@ -87,25 +87,20 @@ function stringEnd(text: string, start: number): number {
 
 // Inspect only direct fields of a protocol object. A nested application value
 // stays under the normal JSON decoder, including its number and object semantics.
-function captureFields(text: string, body: WireObject, start: number, root = true) {
-  const boundary = /["[\]{},]/g;
-  const nested = /["[\]{}]/g;
+function captureFields(text: string, body: WireObject, offset: number, root = true) {
   const seen = new Set<string>();
-  let cursor = start + 1;
+  let cursor = offset + 1;
   let depth = 0;
   let key: string | undefined;
   let valueStart = cursor;
   while (cursor < text.length) {
-    const pattern = depth === 0 ? boundary : nested;
-    pattern.lastIndex = cursor;
-    const token = pattern.exec(text);
-    if (!token) break;
-    cursor = pattern.lastIndex;
-    const mark = token[0];
+    const start = cursor++;
+    const mark = text[start];
     if (mark === '"') {
-      cursor = stringEnd(text, token.index);
+      cursor = stringEnd(text, start);
       if (depth === 0 && key === undefined) {
-        key = JSON.parse(text.slice(token.index, cursor)) as string;
+        key = text.slice(start + 1, cursor - 1);
+        if (key.includes("\\")) key = JSON.parse(text.slice(start, cursor)) as string;
         if (seen.has(key)) throw new TypeError(`Duplicate protocol field ${key}`);
         seen.add(key);
         valueStart = text.indexOf(":", cursor) + 1;
@@ -113,13 +108,13 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
       }
     } else if (mark === "{" || mark === "[") {
       depth++;
-    } else if (depth > 0) {
+    } else if (depth && (mark === "]" || mark === "}")) {
       depth--;
-    } else {
+    } else if (!depth && (mark === "," || mark === "}")) {
       if (key !== undefined) {
         const value = body[key];
         if (typeof value === "number" && Number.isInteger(value)) {
-          const raw = text.slice(valueStart, token.index).trimEnd();
+          const raw = text.slice(valueStart, start).trimEnd();
           if (!Number.isSafeInteger(value) || raw !== String(value)) {
             let sources = numberSources.get(body);
             if (!sources) {
@@ -143,22 +138,33 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
 }
 
 // Unicode-mode character classes match scalar pairs as one code point.
+const unpaired = /[\uD800-\uDFFF]/u;
 export function hasUnpairedSurrogate(text: string): boolean {
-  return /[\uD800-\uDFFF]/u.test(text);
+  return unpaired.test(text);
+}
+
+// A reviver makes the parser retain source information for every field,
+// even in application payloads. Validate those fields after a plain parse.
+function validate(value: unknown): void {
+  if (typeof value === "number" && !Number.isFinite(value))
+    throw new TypeError("JSON number exceeds the finite Flower number range");
+  if (typeof value === "string" && hasUnpairedSurrogate(value))
+    throw new TypeError("Flower strings must contain Unicode scalar values");
+  if (Array.isArray(value)) {
+    for (const element of value) validate(element);
+  } else if (value !== null && typeof value === "object") {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (hasUnpairedSurrogate(key))
+        throw new TypeError("Flower strings must contain Unicode scalar values");
+      validate((value as WireObject)[key]);
+    }
+  }
 }
 
 export function parseWireObject(text: string): WireObject {
-  const body = object(
-    JSON.parse(text, (key, value: unknown) => {
-      if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
-        throw new TypeError("Flower strings must contain Unicode scalar values");
-      }
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new TypeError("JSON number exceeds the finite Flower number range");
-      }
-      return value;
-    }),
-  );
+  const body = object(JSON.parse(text));
+  validate(body);
   captureFields(text, body, text.indexOf("{"));
   return body;
 }

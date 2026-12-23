@@ -403,3 +403,216 @@ FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,f
 ```
 
 The portable targets are `chrome`, `firefox`, `webkit`, `chrome-android-emulated`, `firefox-android-emulated` and `webkit-ios-emulated`. The emulated profiles exercise phone dimensions and touch input on desktop engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.
+
+## Resume a declared projection
+
+An application with large routes and sparse edits can download just the
+keys it missed. The hosting member must advertise `projection_v1`. Use
+ordinary offline watches for queries without a declaration. As with other
+offline views, IndexedDB is the default. Choose `storage: "memory"`
+explicitly if the device should keep new rows in this tab only.
+
+On a fresh download the server automatically groups identical authorized
+rows into one replacement object and its keys. Mixed pages and deltas
+use key/value pairs. The SDK charges the
+full expanded size against `maxBytes` and publishes only a complete view.
+
+The delivery screen checks the driver on saved routes, peer updates and
+live pages. Those pages carry a route generation. A declared
+projection uses a separate saved view and must first obtain its own cursor.
+Both can feed the same `flower-offline` Wasm model with authorized stops
+and the current driver's pending actions.
+
+```ts
+import type { OfflineModel } from "@flower-local/browser";
+import { createProjections } from "@flower-local/browser/projections";
+
+// In an application import Projections from the generated contract.
+interface Projections {
+  route: { version: 1; args: { driver: string }; row: { label: string; note?: string | null } };
+}
+type Action = { driver: string; parcel: string; intent: string };
+type Route = { driver: string; parcels: string[]; complete: boolean };
+type Preview = { remaining: string[]; pending: string[]; complete: boolean };
+
+declare const model: OfflineModel<Route, Action, { prefix: string }, Preview>;
+declare const session: AbortController;
+declare function credentials(): string;
+declare function pendingForThisRoute(): readonly Action[];
+declare function render(preview?: Preview): void;
+
+const routes = createProjections<Projections>({
+  endpoint: location.origin,
+  db: "demo",
+  module: "routes",
+  credentials,
+});
+const driver = "Alice";
+const route = routes.watch(
+  "route",
+  { driver },
+  {
+    version: 1,
+    scope: { account: driver },
+    visibility: "driver",
+    storage: "indexeddb",
+    signal: session.signal,
+    onState(view) {
+      if (view.kind === "empty") return render();
+      const stops = view.snapshot.value;
+      const page = stops.read({
+        search: { field: "label", text: "oak" },
+        orderBy: "label",
+        limit: 50,
+      });
+      const parcels = page.map(([key]) => key);
+      const snapshot = { driver, parcels, complete: parcels.length === stops.count };
+      render(
+        model.evaluate({
+          snapshot,
+          actions: pendingForThisRoute(),
+          query: { prefix: "" },
+        }),
+      );
+    },
+  },
+);
+route.cancel(); // When leaving the screen
+
+// For an explicit refresh, await confirmation and ignore any old cached count.
+async function refreshCount(): Promise<number> {
+  const done = new AbortController();
+  const signal = done.signal;
+  const cancel = () => done.abort(session.signal.reason);
+  session.signal.throwIfAborted();
+  session.signal.addEventListener("abort", cancel, { once: true });
+  const timeout = setTimeout(() => done.abort(new Error("Refresh timed out")), 30_000);
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      signal.throwIfAborted();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      routes.watch(
+        "route",
+        { driver },
+        {
+          version: 1,
+          scope: { account: driver },
+          visibility: "driver",
+          mode: "once",
+          signal,
+          onState(view) {
+            if (view.kind === "confirmed") resolve(view.snapshot.value.count);
+          },
+          onError(error, reconnecting) {
+            if (!reconnecting) reject(error);
+          },
+          onStorageError: reject,
+        },
+      );
+    });
+  } finally {
+    clearTimeout(timeout);
+    session.signal.removeEventListener("abort", cancel);
+    done.abort();
+  }
+}
+```
+
+Use the application's existing action queue and Rust model. Check
+`row.compatible` before using a listed action in the preview. Include only
+eligible pending actions for the same driver, scope and history. Recompute
+when either the view or the queue changes. A route update never acknowledges
+a command. Remove old rendered details when a field or key disappears.
+Abort the session and invalidate the old offline scope before changing
+accounts or entitlements. Choose a stable, non-secret visibility ID.
+
+An interrupted stream retries from the last complete cursor, using the
+regular watch backoff and respecting `Retry-After`. A successful complete
+cut resets the delay. Partial pages do not reset it.
+
+The default mode follows a live stream. Set `mode: "once"` for one complete
+refresh or `mode: "cached"` to open the saved view without a network request.
+The default IndexedDB mode stores both arguments and rows. Use
+`watchProjection<Row>` for a declaration supplied at runtime.
+The tab running the download can report incomplete pages through
+`onProgress({ phase, examined })`. The count is cumulative within a batch,
+resets on a retry and reveals neither rows nor a resumable cursor.
+
+Use `storage: "memory"` to keep new rows in this tab only. A complete
+memory refresh retires the saved copy of that projection before publishing
+a possibly narrower field mask. A late response cannot replace a newer
+saved revision. Prefer IndexedDB when several tabs need the same slice.
+To stop a subscription and remove only its saved view, call
+`await route.purge()` while it is active. Ordinary `cancel()` keeps the
+saved view. On logout still invalidate the entire account scope.
+
+`get(key)` looks up an immutable row. `read()` orders by canonical JSON key
+length and then unsigned UTF-8 bytes. Specify scalar `where` filters,
+case-insensitive substring `search`, `orderBy`, `direction`, `offset` and
+`limit` to page locally. A missing field differs from null. Ties use key
+order. An ordered download can stop once a page in key order is full.
+Other bounded reads scan the slice but keep at most twice the requested prefix. Accessing `rows` materializes the entire slice in storage order.
+
+Tabs with Web Locks and BroadcastChannel share a live stream for the same
+view generation. Peers read changed buckets from IndexedDB and reload the
+view if they miss a commit. Other contexts open separate streams. A
+disconnected tab can show the last complete view as `cached`. A partial
+batch stays private. Reconnection retries from the last complete cursor.
+A locally signed-in screen without transport credentials can use cache-only
+mode. An action queue projection poll can refresh that screen from a newer
+saved cut in the same history, even if it missed a tab notification. Reopen
+in live mode after authenticating. No poll starts on behalf of this observer.
+A cold restart reads that cursor and its rows in one transaction. Refusal
+or an invalid, out-of-scope or expired cursor clears the saved view and
+stops the stream. Check the credentials and scope before reopening.
+Use `onError` for terminal failures and `onStorageError` for failed saves.
+
+The current offline view database upgrades from version 1 to version 2.
+Existing views, leases and erasure guards keep their addresses. Reload older
+tabs after upgrading. The action journal is unchanged.
+
+Earlier previews used incompatible deployment addresses. Settle pending
+actions under their original SDK before upgrading. Clear obsolete saved
+views using that SDK and start with a clean browser profile for this
+preview. Resuming a cursor from another mount can reveal the wrong account.
+
+A projection shares the ordinary view lease, eviction and erasure
+rules. New multi-page downloads group ordered keys into blocks of 48 rows.
+Inserting into a full range splits it above 96 rows. Single-page downloads
+use hash buckets. A scalar edit or insertion writes
+one keyed row alongside the packed copy and advances the cursor in the
+same transaction. A removal, omitted field, type change or nested replacement
+rewrites that block and clears its keyed edits so the withdrawn data is gone.
+
+Only a fresh download can store complete blocks ahead of the last page.
+These rows have no saved view or resume cursor. The final transaction checks
+the lease, budgets and staged block count before publishing. Cancellation,
+revocation and failed saves discard unfinished work. A new reader of that
+view reclaims interrupted work immediately. Other abandoned prefixes expire
+after one minute and are swept when the database reopens. The origin allows
+up to four such downloads, each limited to its row budget and at most
+16 MiB. A download that cannot stage falls back to one atomic save.
+
+The default scalar update can leave the earlier value in its packed bucket.
+If a substitution such as a redacted string must also remove the original,
+set `scrubReplacements: true` on all writers from the first download.
+On an existing view, stop the other writers and run a single refresh with
+this option to repack all saved rows. Later updates repack only the changed
+buckets. The saved view retains that preference across tabs and restarts.
+To return to keyed edits, purge the view and download it again.
+
+A different block layout, saved cursor or coalesced save can require replacing every
+bucket. If a replacement fails, the SDK stops and invalidates the saved view
+to avoid restoring an omitted field or key.
+
+The default budgets per view are 10,000 rows and 16 MiB of UTF-8 encoded
+row pairs. The shared store retains at most 64 views across the origin and
+evicts older confirmations first. On the client, `budget.scopeRows` defaults
+to 200,000 committed projection rows per offline scope and `budget.totalRows`
+to 500,000 across this origin. Use the same limits in all tabs. A growing
+view that would exceed either limit fails to save. Ordinary offline query
+results and pending actions do not count as projected rows. Browser storage
+can run out sooner, including while saving keyed edits.
+Set `maxRows`, `maxBytes` and the page `limit` (1–256, default 256) for your application.
+An over-budget update stops without publishing a prefix. A saved view
+exceeding the current limits is ignored.

@@ -54,10 +54,8 @@ export function watchFailure<E>(error: CallError<E>) {
   return { revoked, retry: !revoked && (error.retryable || gatewayFailure) };
 }
 
-function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
-  const body = parseWireObject(text);
-  if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
-  let history: WatchSnapshot<T>["history"];
+export function watchHistory(body: Record<string, unknown>) {
+  let history: WatchSnapshot<unknown>["history"];
   if (body.history === null) history = null;
   else if (body.history !== undefined) {
     const h = body.history;
@@ -74,6 +72,34 @@ function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
     if (incarnation === "0") throw new TypeError("Watch history has zero incarnation");
     history = { group: h.group, incarnation };
   }
+  return history;
+}
+
+type FrameDecoder<T, E> = (
+  type: string,
+  text: string,
+  response: Response,
+  first: boolean,
+) => WatchSnapshot<T> | CallError<E> | Promise<void> | undefined;
+
+function decodeWatch<T, E>(type: string, data: string, response: Response, first: boolean) {
+  switch (type) {
+    case "error":
+      return eventError<E>(data, response.headers);
+    case "patch":
+      return invalidResponse("Unexpected patch on a snapshot-only watch", response);
+    case "snapshot":
+    case "reset":
+      return snapshot<T>(data, first || type === "reset");
+    default:
+      return; // Ignore future SSE event types.
+  }
+}
+
+function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
+  const body = parseWireObject(text);
+  if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
+  const history = watchHistory(body);
   return {
     value: body.value as T,
     revision: counter(body, "revision"),
@@ -119,6 +145,7 @@ async function consume<T, E>(
   response: Response,
   signal: AbortSignal,
   deliver: (update: WatchSnapshot<T>) => void,
+  decode: FrameDecoder<T, E> = decodeWatch<T, E>,
 ): Promise<CallError<E>> {
   try {
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
@@ -149,18 +176,14 @@ async function consume<T, E>(
     for await (const frame of readEvents(response.body, signal)) {
       let update: WatchSnapshot<T>;
       try {
-        switch (frame.type) {
-          case "error":
-            return eventError<E>(frame.data, response.headers);
-          case "patch":
-            return invalidResponse("Unexpected patch on a snapshot-only watch", response);
-          case "snapshot":
-          case "reset":
-            update = snapshot<T>(frame.data, first || frame.type === "reset");
-            break;
-          default:
-            continue; // Ignore future SSE event types.
+        const result = decode(frame.type, frame.data, response, first);
+        if (!result) continue;
+        if (result instanceof Promise) {
+          await result;
+          continue;
         }
+        if ("kind" in result) return result;
+        update = result;
       } catch (cause) {
         return invalidResponse(
           cause instanceof Error ? cause.message : "Invalid watch event",
@@ -252,6 +275,7 @@ export function startWatch<T, E>(
   options: WatchOptions<T, E>,
   onAccessRefused?: () => void,
   { retryDelayMs, maxRetryDelayMs } = defaultRetry,
+  decode?: FrameDecoder<T, E>,
 ): WatchSubscription<T> {
   let latest: WatchSnapshot<T> | undefined;
   let observer: WatchOptions<T, E> | undefined = options;
@@ -326,12 +350,17 @@ export function startWatch<T, E>(
           latest = undefined;
           onAccessRefused?.();
         }
-        error = await consume<T, E>(response, request.signal, (update) => {
-          if (signal.aborted) return;
-          latest = update;
-          delay = retryDelayMs;
-          notify((listener) => listener.onSnapshot(update));
-        });
+        error = await consume<T, E>(
+          response,
+          request.signal,
+          (update) => {
+            if (signal.aborted) return;
+            latest = update;
+            delay = retryDelayMs;
+            notify((listener) => listener.onSnapshot(update));
+          },
+          decode,
+        );
       } catch (cause) {
         error = transportError(cause);
       } finally {

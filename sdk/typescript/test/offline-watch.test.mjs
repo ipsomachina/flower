@@ -82,6 +82,7 @@ function openWatch(t, store, signal, key = "routes", render = () => {}, policy =
   const errors = [];
   const storageErrors = [];
   let events;
+  let canceled = false;
   let accessRefused;
   const identity = new AbortController();
   const subscription = startOfflineWatch(
@@ -91,7 +92,12 @@ function openWatch(t, store, signal, key = "routes", render = () => {}, policy =
     (callbacks, denied) => {
       events = callbacks;
       accessRefused = denied;
-      return { cancel() {}, latest: undefined };
+      return {
+        cancel() {
+          canceled = true;
+        },
+        latest: undefined,
+      };
     },
     {
       ...policy,
@@ -111,6 +117,9 @@ function openWatch(t, store, signal, key = "routes", render = () => {}, policy =
   );
   t.after(() => subscription.cancel());
   return {
+    get canceled() {
+      return canceled;
+    },
     get events() {
       return events;
     },
@@ -627,6 +636,16 @@ test("coalescing keeps the reset baseline even when the final wire snapshot is n
   assert.equal(states.at(-1)?.kind, "confirmed");
   assert.deepEqual(store.entry.snapshot.value, ["new"]);
   assert.equal(store.entry.snapshot.reset, false);
+});
+
+test("a superseded response closes a one-shot watch without replacing the cache", async (t) => {
+  const current = { snapshot: snapshot("fresh", 5n), confirmedAt: 123 };
+  const store = memoryStore(current);
+  const once = await observe(t, store, undefined, "routes", undefined, { mode: "once" });
+  once.events.onSnapshot({ ...snapshot("older", 4n), reset: false });
+  assert.equal(once.canceled, true);
+  assert.equal(store.entry, current);
+  assert.equal(once.subscription.latest?.snapshot, current.snapshot);
 });
 
 test("a superseded same-history response cannot replace the newer view on screen", async (t) => {
