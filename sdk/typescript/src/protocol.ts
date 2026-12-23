@@ -50,6 +50,8 @@ export type CallError<E> =
       /** Match a module's declared codes before using its generated error shape. */
       declared(...codes: DeclaredCode<E>[]): E | undefined;
     })
+  | (FailureInfo & { kind: "unconfirmed"; code: "outcome_unavailable" })
+  | (FailureInfo & { kind: "entity-conflict"; code: "stale_entity" })
   | (FailureInfo & { kind: "authorization" | "server"; code: string })
   | (FailureInfo & { kind: "transport"; cause: unknown })
   | (FailureInfo & { kind: "invalid-response" });
@@ -393,6 +395,7 @@ export function decodeFailure<E>(
   body: WireObject,
   response: HttpResponse,
   write = false,
+  entityGuarded = false,
 ): CallError<E> {
   const { code } = body;
   // ApiError::Forward sends {ok:false, code:"forward", leader} without a message.
@@ -420,6 +423,8 @@ export function decodeFailure<E>(
     ...httpInfo(response),
     ...ordering(body, response),
   };
+  if (entityGuarded && info.duplicate === true && !recorded)
+    throw new TypeError("Guarded replay has no recorded refusal");
   // Older peers reported certain guest codes as admission faults even when
   // replaying an existing receipt. Only those specific mappings are compatible.
   if (
@@ -446,6 +451,30 @@ export function decodeFailure<E>(
     info.revision != null &&
     info.position != null &&
     (info.position !== 0n || info.duplicate === true);
+  if (entityGuarded && code === "stale_entity") {
+    if (
+      response.status !== 422 ||
+      parsed.origin !== "application" ||
+      parsed.execution !== "decided" ||
+      info.revision != null ||
+      info.position != null ||
+      info.readToken != null ||
+      info.revisions != null ||
+      info.positions != null ||
+      Object.keys(body).some(
+        (key) =>
+          !["ok", "code", "message", "duplicate", "receipt_recorded", "problem"].includes(key),
+      ) ||
+      parsed.retryable ||
+      (problem &&
+        Object.keys(problem).some(
+          (key) => !["status", "code", "message", "origin", "execution", "retryable"].includes(key),
+        )) ||
+      (info.duplicate === true && !recorded)
+    )
+      throw new TypeError("Invalid entity conflict");
+    return { ...info, kind: "entity-conflict", code, ...(recorded && { receiptRecorded: true }) };
+  }
   if (recorded) {
     if (!decidedReceipt) throw new TypeError("Inconsistent recorded refusal");
     info.receiptRecorded = true;
@@ -528,16 +557,19 @@ export function decodeCall<T, E>(
   text: string,
   response: HttpResponse,
   write: true,
+  entityGuarded?: boolean,
 ): WriteResult<T, E>;
 export function decodeCall<T, E>(
   text: string,
   response: HttpResponse,
   write: boolean,
+  entityGuarded?: boolean,
 ): CallResult<T, E>;
 export function decodeCall<T, E>(
   text: string,
   response: HttpResponse,
   write: boolean,
+  entityGuarded = false,
 ): CallResult<T, E> {
   try {
     const version = response.headers.get("x-flower-protocol-version");
@@ -570,10 +602,11 @@ export function decodeCall<T, E>(
     }
     const body = parseWireObject(text);
     if (body.ok === false) {
-      const error = decodeFailure<E>(body, response, write);
+      const error = decodeFailure<E>(body, response, write, entityGuarded);
       // A refused HTTP request can precede the write. Recorded outcomes include both counters.
       if (
         write &&
+        error.kind !== "entity-conflict" &&
         (response.status === 200 ||
           "revision" in body ||
           "position" in body ||
@@ -599,6 +632,8 @@ export function decodeCall<T, E>(
     if (write && (meta.revision == null || meta.position == null)) {
       throw new TypeError("Mutation outcome has no revision or position");
     }
+    if (entityGuarded && meta.position === 0n && !meta.duplicate)
+      throw new TypeError("Guarded success has no receipt position");
     if (write) checkReceiptToken(meta);
     return {
       ok: true,

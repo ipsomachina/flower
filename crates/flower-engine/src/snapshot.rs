@@ -37,7 +37,7 @@ use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
 use crate::storage::{GroupStore, ReadTxn, SnapshotTable, WriteTxn, meta};
 
 /// Snapshot payload tag.
-const SNAPSHOT_TAG: u8 = 0x01;
+const SNAPSHOT_TAG: u8 = flower_protocol::VALUE_FORMAT;
 /// Snapshot file framing tag.
 const FILE_TAG: u8 = 0x01;
 /// Default chunk payload length.
@@ -240,8 +240,25 @@ pub fn apply_snapshot_from(
 /// several views together after checking the enclosing stream's checksum.
 /// Discard the whole transaction on any error.
 pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Read) -> Result<()> {
+    install(write, meta, payload, SNAPSHOT_TAG)
+}
+
+/// Offline upgrade from a complete, verified state-17 backup. The old
+/// payload contains plain size-prefixed LZ4 records. Live sync and peer
+/// snapshots must always use the current tag.
+pub fn restore_unstamped_snapshot(
+    store: &GroupStore,
+    meta: &SnapshotMeta,
+    payload: impl Read,
+) -> Result<()> {
+    let write = store.begin_write()?;
+    install(&write, meta, payload, 1)?;
+    write.commit()
+}
+
+fn install(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Read, expected: u8) -> Result<()> {
     let mut reader = PayloadReader(payload);
-    if reader.fixed::<1>()? != [SNAPSHOT_TAG] {
+    if reader.fixed::<1>()? != [expected] {
         return Err(Error::corrupt("unknown snapshot tag"));
     }
     let mut key = Vec::new();
@@ -278,6 +295,13 @@ pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Re
                 return Err(Error::corrupt("snapshot row lies outside its database"));
             }
             reader.sized(&mut value)?;
+            if expected == 1 && table == SnapshotTable::Records {
+                // A largest-possible size prefix is also the fixed stamp tag.
+                crate::storage::codec::normalize_v7_record(&mut value)?;
+                if crate::storage::codec::record_frame(&value)?.revision != 0 {
+                    return Err(Error::corrupt("unexpected stamp in legacy snapshot"));
+                }
+            }
             write.put_db_raw(table, &key, &value)?;
         }
     }
@@ -433,6 +457,28 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn only_offline_upgrade_accepts_the_unstamped_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = GroupStore::create(dir.path().join("source")).unwrap();
+        let write = source.begin_write().unwrap();
+        write
+            .put_record(b"db", 1, b"k", br#"{"$serde_json::private::RawValue":1}"#)
+            .unwrap();
+        write.commit().unwrap();
+        let (meta, mut image) = encode_snapshot(&source, b"db").unwrap();
+        let dest = GroupStore::create(dir.path().join("dest")).unwrap();
+        assert!(restore_unstamped_snapshot(&dest, &meta, &image[..]).is_err());
+        image[0] = 1;
+        assert!(apply_snapshot(&dest, &meta, &image).is_err());
+        restore_unstamped_snapshot(&dest, &meta, &image[..]).unwrap();
+        let read = dest.begin_read().unwrap();
+        assert_eq!(
+            read.get_record(b"db", 1, b"k").unwrap().unwrap(),
+            br#"{"$serde_json::private::RawValue":1}"#
+        );
     }
 
     #[test]

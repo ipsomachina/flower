@@ -55,6 +55,7 @@ fn manifest() -> Value {
                 definition("raise", "mutation"),
                 definition("fill", "mutation"),
                 definition("get", "query"),
+                definition("edit_left", "query"),
             ]),
         ),
         ("triggers", Value::Array(vec![])),
@@ -120,6 +121,11 @@ fn app(
                 Value::String(key) => key,
                 _ => return Err(fail("TYPE_MISMATCH", "get takes a key")),
             },
+        ),
+        (CallKind::Query, "edit_left") => call(
+            host,
+            HostOp::GetVersioned,
+            vec![s(""), s("state"), s("left")],
         ),
         (CallKind::Query, "tick") => read(host, "next"),
         (CallKind::Mutation, "tick") => {
@@ -457,6 +463,21 @@ async fn many_units_run_together_once_each() {
                 .unwrap()
         }
     };
+    let version = async || {
+        use flower_sdk::{FlowerType, Versioned};
+        let shown = node
+            .query(
+                b"db",
+                "units",
+                "edit_left",
+                &Value::Null,
+                &CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        Versioned::<f64>::decode(shown).unwrap().version
+    };
+    let initial = version().await;
     let (mut total, mut passes) = (0, 0);
     while read("left").await != Value::Number(0.0) {
         let report = node.sweep_tasks_once().await.unwrap();
@@ -465,6 +486,11 @@ async fn many_units_run_together_once_each() {
         passes += 1;
         assert!(passes < 100, "the drain never finished");
     }
+    assert_ne!(
+        version().await,
+        initial,
+        "a task writes ordinary versioned rows"
+    );
     assert_eq!(total, 40);
     assert_eq!(read("done").await, Value::Number(40.0));
     assert_eq!(ran(&node.sweep_tasks_once().await.unwrap()), (0, 0));

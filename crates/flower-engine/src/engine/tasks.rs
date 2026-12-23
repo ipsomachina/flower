@@ -266,6 +266,7 @@ fn state_patch(
         receipts: Vec::new(),
         result: render(&Value::Null).map_err(Failure::from)?,
         expected_revision: Some(revision),
+        entity: Default::default(),
         base_revision: revision,
     };
     Ok(PreparedPatch {

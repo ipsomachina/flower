@@ -11,3 +11,7 @@ processes:
     command: exec cargo-flower serve --dir secondary --id 1 --bootstrap 1 --http 127.0.0.1:0 --raft 127.0.0.1:0 >secondary.log 2>&1
     availability:
       exit_on_end: true
+  legacy:
+    command: exec ./legacy-cli serve --dir legacy --id 1 --bootstrap 1 --http 127.0.0.1:0 --raft 127.0.0.1:0 >legacy.log 2>&1
+    availability:
+      exit_on_end: true

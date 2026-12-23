@@ -18,6 +18,13 @@ npm ci
 npx --no-install playwright-core install chromium
 bash integration/run.sh --sql</code></pre>
 
+<h2 id="entity-edit">Keep a draft while a live page changes</h2>
+<p>When the user selects a parcel on a live route, open its authorized point query. Keep the returned <code>Versioned&lt;T&gt;</code> value and version together until the user reloads. A page refresh can move the parcel or change its displayed fields while the user is typing.</p>
+<p>Pass <code>expectedEntityVersion: draft.version</code> when enqueueing the save. The action queue persists that version with the original arguments and command identity. A confirmed conflict keeps the draft available for explicit reload. After a lost reply, recover the original command. If its receipt expired, reconcile the outcome before choosing another save. On access revocation, clear the protected view. See the <a href="../reference/http.html#mutate-entity">guarded mutation contract</a>.</p>
+<p>Run the parcel editor from the repository root and open its session links in two browser profiles. Open A in both, save in the first, then save in the second and reload the authorized note. Repeat with A and B to edit independently.</p>
+<pre><code class="language-bash">npm ci --prefix sdk/typescript
+npm run --prefix sdk/typescript example:entity-editor</code></pre>
+
 <h2 id="open-a-view">Display a saved query</h2>
 <p>Give the signed-in account a stable local ID and include an organization ID when it changes which data the account can see. For example, pass <code>{ account: session.localAccountId, organization: session.localOrganizationId }</code> as the scope. Omit <code>organization</code> for an account-wide view. Keep the bearer token in the credentials provider. Choose query arguments and returned fields that the device may retain. The SDK also keys the view by database, module, query alias, arguments and the version you supply. Change the version when the meaning or shape of the result changes.</p>
 

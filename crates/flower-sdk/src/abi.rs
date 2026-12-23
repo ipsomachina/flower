@@ -107,6 +107,10 @@ pub enum HostOp {
     Sql = 35,
     /// Bind and execute/explain request-time SQL through a declared endpoint.
     SqlDynamic = 36,
+    /// Read a visible row with its opaque write version.
+    GetVersioned = 0x58,
+    /// Bind the supplied precondition to this mutation's actual target key.
+    RequireEntityVersion = 0x59,
 }
 
 impl HostOp {
@@ -116,6 +120,8 @@ impl HostOp {
             1 => Some(HostOp::Get),
             35 => Some(HostOp::Sql),
             36 => Some(HostOp::SqlDynamic),
+            0x58 => Some(HostOp::GetVersioned),
+            0x59 => Some(HostOp::RequireEntityVersion),
             2 => Some(HostOp::RawGet),
             3 => Some(HostOp::GetDerived),
             4 => Some(HostOp::Scan),

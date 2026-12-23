@@ -19,6 +19,8 @@ pub enum FlowerError {
     },
     /// A transport or peer cannot enforce a requested guarantee.
     Unsupported(String),
+    /// The request combined a database revision and an entity version.
+    IncompatiblePreconditions,
     /// Transport failure: connection, DNS, TLS or protocol.
     Transport(String),
     /// Attempt timeout elapsed.
@@ -41,6 +43,10 @@ pub enum FlowerError {
         #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
         details: Option<serde_json::Value>,
     },
+    /// The authorized handler compared the submitted token with its own storage key.
+    EntityConflict { receipt_recorded: bool },
+    /// A later refusal cannot establish what happened to the earlier delivery.
+    UnconfirmedEntitySave,
     /// The server is not the leader.
     Forward {
         /// Known leader, if any.
@@ -94,6 +100,11 @@ impl std::fmt::Display for FlowerError {
             FlowerError::Transport(message) => write!(f, "transport: {message}"),
             FlowerError::Timeout => write!(f, "attempt timed out"),
             FlowerError::Business { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::IncompatiblePreconditions => {
+                write!(f, "database and entity preconditions cannot be combined")
+            }
+            Self::EntityConflict { .. } => write!(f, "entity version changed"),
+            Self::UnconfirmedEntitySave => write!(f, "original save outcome unavailable"),
             FlowerError::Forward { leader } => write!(f, "forward to leader: {leader:?}"),
             FlowerError::Auth(message) => write!(f, "auth: {message}"),
             FlowerError::Server { code, message } => write!(f, "server {code}: {message}"),
@@ -194,8 +205,10 @@ impl FlowerError {
             Self::Business { code, .. } if CLEARING_REFUSALS.contains(&code.as_str()) => {
                 Execution::NotStarted
             }
-            Self::Business { .. } => Execution::Decided,
-            Self::Auth(_) | Self::Unsupported(_) => Execution::NotStarted,
+            Self::EntityConflict { .. } | Self::Business { .. } => Execution::Decided,
+            Self::Auth(_) | Self::Unsupported(_) | Self::IncompatiblePreconditions => {
+                Execution::NotStarted
+            }
             _ => Execution::Unknown,
         }
     }
@@ -203,6 +216,9 @@ impl FlowerError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Business { code, .. } | Self::Server { code, .. } => Some(code),
+            Self::IncompatiblePreconditions => Some("incompatible_preconditions"),
+            Self::EntityConflict { .. } => Some("stale_entity"),
+            Self::UnconfirmedEntitySave => Some("outcome_unavailable"),
             Self::Http(problem) => Some(&problem.code),
             Self::RetryFailed { last, .. } => last.code(),
             _ => None,

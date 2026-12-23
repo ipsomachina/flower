@@ -826,6 +826,7 @@ mod tests {
             receipts: vec![],
             result: b"null".to_vec(),
             expected_revision: Some(1),
+            entity: Default::default(),
             base_revision: 1,
         }
     }

@@ -292,12 +292,11 @@ with the original identity and credentials so the server can authorize the outco
 If authorization times out before the server can look up the receipt, the
 intent stays pending and continues to block later submissions.
 
-Pause sync during the coordinated upgrade to wire 11. Upgrade clients before
-resuming sync. They accept version 1 snapshots and empty ranges, but return
-`FlowerError::Unsupported` for version 1 writes without advancing the device.
-After the restart, pull from the saved position. A device behind the upgrade
-receives a snapshot before resuming incremental sync. Wire 11 servers emit
-version 2 batches so older clients reject them before applying any changes.
+Sync batches require `version`, `since`, ordered entries, covered position and
+incarnation. The shared protocol validator checks coverage even for empty
+batches and snapshots. Upgrade servers and replicas together. The batch
+`version` must match the replica's state machine, including on the first
+pull. Rebuild device replicas after restoring a cluster into a new history.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states
@@ -306,3 +305,34 @@ default for compatibility; ordinary `Option<T>` struct fields remain required.
 
 Validation includes the default remote-only build and
 `cargo test --workspace --features flower-client/replica` for offline support.
+
+## Guard a parcel edit
+
+With generated `open_note` and `save_note` operation handles, use the authorized value and version from a single query:
+
+```rust
+let opened = module.query(&open_note, &OpenNoteArgs { parcel: parcel.clone() }).await?;
+let draft = opened.value.ok_or("parcel unavailable")?;
+let args = SaveNoteArgs { parcel, note: edited_text };
+let command = module.prepare(&save_note, &args).await?.if_entity_unchanged(draft.version);
+let handle = outbox.enqueue(&module, &save_note, &command).await?;
+let result = handle.execute(&CommandOptions::new()).await;
+```
+
+Here the query result is `Option<flower_client::Versioned<String>>` and the mutation result is unit. The dynamic client accepts `MutationOptions::expected_entity_version(version)`. Both send to `/v1/mutate-entity`. Flower rejects a request carrying both an entity version and a database expected revision. The protected handler identifies the storage key from its own arguments. A stale save returns `FlowerError::EntityConflict` without database ordering metadata or the current record.
+
+Persist the prepared command before its first submission. After an interrupted delivery, reopen the outbox and use `retry_uncertain` with the original ID. For an application-managed journal, call `module.retry_uncertain(&restored_command, &options)` when the saved command may already have been delivered. A recovered receipt identifies that delivery. A new refusal after an unknown attempt leaves the original command unresolved. The server checks authorization even when replaying. Store a durable outbox per account and deployment; cached client-side results are local data. The optional replica intent queue can transport guarded commands, and its preview stops at a guarded intent until the server establishes the result. A replica that lost its response must replay with current authorization before sync-down can settle the guarded intent. Old clients reject guarded prepared commands and guarded replica journal rows before sending.
+
+Concurrent direct submissions of one guarded `PreparedCommand` and its clones wait for each other, even when the handles were cloned before applying the version. Dropping an in-flight future keeps the original outcome uncertain. Serialization preserves the immutable command bytes. It omits the in-process delivery fence. Both `restore` and direct deserialization conservatively treat the guarded command as possibly delivered, including when two processes restore their own copies. Use `module.retry_uncertain` for application-managed recovery.
+
+Use one durable delivery owner per identity. The outbox and the replica intent queue persist whether they have started sending. For a transfer, enqueue the original live handle or the restored command in the destination. A possible earlier direct submission, a transfer to another journal instance, or a restored guarded command starts in recovery (`Unknown` in the outbox, `Submitted` in the replica). Re-enqueueing this evidence also promotes a still-pending record and preserves a recorded decision. After an enqueue, direct calls on the original prepared handle require recovery evidence. The first journal retains its own first-send evidence. Outbox attempts count local deliveries. Call `handle.retry_uncertain` to send an imported command. Across independent stores, relay the evidence before initiating another delivery; a pending record cannot observe a submission in another process by itself.
+
+The low-level `mutate_value` and `mutate` APIs report the current call, including retries within it. They cannot reconstruct a delivery history from a caller-supplied request ID. Use a scoped prepared command or the outbox when a later call must recover an earlier outcome.
+
+A successful guarded reply with a positive position confirms this application of the command. The `duplicate` flag identifies a recovered decision. The guard requires a write to its bound target, so two successful effects cannot consume the same version. A fresh refusal after an unknown send cannot identify the original result, even if it has a new receipt. A replayed refusal from this endpoint must explicitly carry `receipt_recorded`.
+
+For the runnable console equivalent, start `npm run example:entity-editor` from
+`sdk/typescript`. Set `FLOWER_ENDPOINT` to the printed loopback origin and
+`FLOWER_PARCEL_TOKEN` to the token from your session link. From the repository
+root run `cargo run -p flower-client --example edit_parcel -- A`. Leave the
+prompt open, save A in the browser, then enter your new note in the console.

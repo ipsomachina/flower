@@ -415,20 +415,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_sync_versions_cannot_seed_a_fresh_replica() {
+    async fn incompatible_sync_cannot_seed_a_fresh_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let mut client = device(&dir);
-        for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
-            incompatible.version = flower_protocol::SYNC_VERSION + 1;
-            assert!(matches!(
-                client.apply_batch(&incompatible).await,
-                Err(FlowerError::Unsupported(_))
-            ));
-            assert_eq!(client.position().await.unwrap(), 0);
-            assert_eq!(client.incarnation().await.unwrap(), 0);
-            let read = client.engine.lock().await.store().begin_read().unwrap();
-            assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+        let snapshot = image(&source, &[b"one"], 9, false);
+        // State machine 17 advertised versions 1 and 2 for both kinds
+        // of sync response. A fresh replica cannot rely on history checks.
+        for version in [1, 2, 18, 27, 0x5827, flower_protocol::SYNC_VERSION + 1] {
+            for with_snapshot in [false, true] {
+                let mut header = batch::<()>(9, Vec::new());
+                header.version = version;
+                if !with_snapshot {
+                    header.snapshot = None;
+                }
+                let mut body = transport::batch_prefix(&header).unwrap();
+                if with_snapshot {
+                    body.extend_from_slice(&snapshot);
+                }
+                client.transport = MockTransport::scripted([MockReply {
+                    body: MockBody::Full(body),
+                    ..MockReply::ok(serde_json::Value::Null)
+                }]);
+                assert!(matches!(
+                    client.sync_once(32).await,
+                    Err(FlowerError::Unsupported(_))
+                ));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert_eq!(client.incarnation().await.unwrap(), 0);
+                let read = client.engine.lock().await.store().begin_read().unwrap();
+                assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+            }
         }
         client.transport = replacement(&source, &[b"one"], 9);
         assert!(client.sync_once(32).await.unwrap().snapshot);
@@ -437,16 +454,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_version_one_snapshot_can_continue_with_version_two_deltas() {
+    async fn only_matching_snapshots_and_deltas_can_seed_and_advance_a_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let client = device(&dir);
-        let mut snapshot = batch(7, image(&source, &[b"one"], 7, false));
-        snapshot.version = 1;
+        let snapshot = batch(7, image(&source, &[b"one"], 7, false));
+        for version in [1, 2] {
+            for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
+                incompatible.version = version;
+                assert!(matches!(
+                    client.apply_batch(&incompatible).await,
+                    Err(FlowerError::Unsupported(_))
+                ));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert_eq!(client.incarnation().await.unwrap(), 0);
+            }
+        }
         client.apply_batch(&snapshot).await.unwrap();
         let mut next = delta();
         next.since = 7;
-        assert_eq!(next.version, 2);
+        assert_eq!(next.version, flower_protocol::SYNC_VERSION);
         assert_eq!(client.apply_batch(&next).await.unwrap().current, 9);
         assert_eq!(client.position().await.unwrap(), 9);
         assert_eq!(client.incarnation().await.unwrap(), 11);
@@ -463,7 +490,9 @@ mod tests {
             (11, 4, 9, false), // revision not yet reached
             (11, 6, 7, false), // log position not yet reached
         ] {
-            for snapshot_first in [false, true] {
+            for (snapshot_first, guarded) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let dir = tempfile::tempdir().unwrap();
                 let source = source(&dir);
                 let write = source.begin_write().unwrap();
@@ -478,20 +507,38 @@ mod tests {
                 snapshot.incarnation = history;
                 let client = device(&dir);
                 let id = flower_protocol::request_id(11, 1, &[7; 32]);
-                client
-                    .engine
-                    .lock()
-                    .await
-                    .enqueue_intent(
-                        b"one",
-                        "app/put",
-                        &flower_sdk::Value::Null,
-                        id.as_bytes(),
-                        &[0; 32],
-                        None,
-                        1,
-                    )
-                    .unwrap();
+                {
+                    let mut engine = client.engine.lock().await;
+                    let args = flower_sdk::Value::Null;
+                    if guarded {
+                        let version =
+                            flower_protocol::EntityVersion(format!("e1.{}", "0".repeat(64)));
+                        engine
+                            .enqueue_command_intent(
+                                b"one",
+                                "app",
+                                "put",
+                                &args,
+                                id.as_bytes(),
+                                None,
+                                Some(&version),
+                                1,
+                            )
+                            .unwrap();
+                    } else {
+                        engine
+                            .enqueue_intent(
+                                b"one",
+                                "app/put",
+                                &args,
+                                id.as_bytes(),
+                                &[0; 32],
+                                None,
+                                1,
+                            )
+                            .unwrap();
+                    }
+                }
                 let (response, held) = MockReply::event_stream(
                     r#"{"ok":true,"value":null,"revision":5,"position":8}"#,
                 );
@@ -742,6 +789,7 @@ mod tests {
             engine.mark_intent(id, IntentStatus::Submitted).unwrap();
         }
         let receipt = Receipt {
+            entity_target: None,
             result: Some(Outcome::Value(b"null".to_vec())),
             fingerprint: [42; 32],
             floor: 1,

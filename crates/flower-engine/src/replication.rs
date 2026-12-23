@@ -8,6 +8,8 @@ use crate::{
 
 /// Group coordination database, including the replicated database registry.
 pub const CLUSTER_DB: &[u8] = b"$cluster";
+/// Entropy of the first salted history proposal, retained in the group snapshot.
+pub const HISTORY_SALT: &[u8] = b"entity_history_salt";
 /// Meta-name prefix registering a replicated database.
 pub const GROUP_DB_PREFIX: &[u8] = b"group_db\0";
 /// Largest applied proposal stamp, used for receipt expiry.
@@ -21,6 +23,17 @@ pub fn advance_expiry_clock(write: &WriteTxn, proposed_ms: u64) -> Result<u64> {
         .max(proposed_ms);
     write.set_meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK, clock)?;
     Ok(clock)
+}
+
+/// The source salt at a backup cut. Ordinary Raft snapshots include the group
+/// metadata itself. Standalone backup manifests carry this field beside its incarnation.
+pub fn history_salt(read: &crate::storage::ReadTxn) -> Result<Option<[u8; 32]>> {
+    read.meta(CLUSTER_DB, HISTORY_SALT)?
+        .map(|salt| {
+            salt.try_into()
+                .map_err(|_| crate::error::Error::corrupt("invalid entity history salt"))
+        })
+        .transpose()
 }
 
 pub fn registry_name(db: &[u8]) -> Vec<u8> {
@@ -58,9 +71,24 @@ pub fn register(write: &WriteTxn, db: &[u8]) -> Result<()> {
 }
 
 pub fn establish(write: &WriteTxn, incarnation: u64) -> Result<u64> {
+    establish_history(write, incarnation, None)
+}
+
+/// First proposal wins, including its salt. Historical unsalted entries retain
+/// their original effect on archived journals and restore images.
+pub fn establish_history(
+    write: &WriteTxn,
+    incarnation: u64,
+    salt: Option<&[u8; 32]>,
+) -> Result<u64> {
     let mut applied = write.meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)?;
     if applied == 0 && incarnation != 0 {
         applied = incarnation;
+        if let Some(salt) = salt {
+            write.set_meta(CLUSTER_DB, HISTORY_SALT, salt)?;
+        } else {
+            write.delete_meta(CLUSTER_DB, HISTORY_SALT)?;
+        }
         write.set_meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION, applied)?;
         for db in registered_in(write)? {
             crate::placement::label(write, &db, applied)?;

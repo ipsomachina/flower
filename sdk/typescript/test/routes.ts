@@ -6,8 +6,10 @@ export interface Queries {
   "delivery_proof": { args: { "intent": string; }; result: ({ "parcel": string; "intent": string; "driver": string; } | null); errors: Json };
   "driver_count": { args: { "driver": string; }; result: number; errors: Json };
   "my_route": { args: {  }; result: Array<string>; errors: Json };
+  "open_note": { args: { "parcel": string; }; result: ({ "value": string; "version": string; } | null); errors: Json };
   "route_page": { args: { "limit": number; "after"?: (string | null); "expected_driver"?: (string | null); }; result: { "driver": string; "parcels": Array<string>; "version": string; "cursor": (string | null); }; errors: Json };
   "route_snapshot": { args: {  }; result: { "driver": string; "parcels": Array<string>; "complete": boolean; }; errors: Json };
+  "save_count": { args: { "parcel": string; }; result: number; errors: Json };
   "search_route": { args: { "prefix": string; }; result: { "remaining": Array<string>; "pending": Array<string>; "complete": boolean; }; errors: Json };
 }
 export interface Mutations {
@@ -15,5 +17,8 @@ export interface Mutations {
   "assign_batch": { args: { "parcels": Array<string>; "driver": string; }; result: null; errors: Json };
   "grant": { args: { "digest": string; "driver"?: (string | null); }; result: null; errors: Json };
   "mark_delivered": { args: { "parcel": string; "intent": string; "driver": string; }; result: { "parcel": string; "intent": string; "driver": string; }; errors: { "code": "DELIVERY_WRITE_FAILED" | "DRIVER_CHANGED" | "DRIVER_REQUIRED" | "INVALID_DELIVERY" | "PARCEL_REASSIGNED"; "message": string; "details"?: Json; } };
+  "parcel_editor": { args: { "parcel": string; "driver": string; "allowed": boolean; }; result: null; errors: Json };
   "refuse_transfer": { args: { "parcel": string; }; result: null; errors: Json };
+  "replace_note": { args: { "parcel": string; "note"?: (string | null); }; result: null; errors: Json };
+  "save_note": { args: { "parcel": string; "note": string; }; result: null; errors: Json };
 }

@@ -7,7 +7,7 @@ import {
   retryIdentityRegressed,
   usableIdentity,
 } from "./action-protocol.js";
-import { parseSortedJson } from "./json.js";
+import { checkedEntityVersion, type EntityVersion, parseSortedJson } from "./json.js";
 import { decimalCounter, type ReadToken, readToken } from "./protocol.js";
 
 /** Only data crossing this boundary may be written to the journal. */
@@ -20,6 +20,7 @@ interface ActionInput {
   digest: string;
   precondition?: string;
   expectedIncarnation?: string;
+  expectedEntityVersion?: EntityVersion;
   intentId?: string;
   orderKey?: string;
 }
@@ -69,7 +70,7 @@ export const actionLimits = {
 } as const;
 
 const DATABASE = "flower.offline-actions";
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const BINDINGS = "bindings";
 const RECORDS = "records";
 const META = "scopes";
@@ -157,11 +158,27 @@ function open(): Promise<IDBDatabase> {
     const timer = setTimeout(fail, 5_000);
     req.onerror = req.onblocked = fail;
     req.onupgradeneeded = ({ oldVersion }) => {
-      if (abandoned || oldVersion !== 0) {
+      if (abandoned || (oldVersion !== 0 && oldVersion !== 4)) {
         req.transaction?.abort();
         return;
       }
       clearTimeout(timer);
+      const duePath = ["scope", "data.contract", "due", "sequence"];
+      // Fence older workers without rewriting the immutable commands from v4.
+      // An earlier preview used the same version with an incompatible index.
+      if (oldVersion === 4) {
+        const tx = req.transaction;
+        if (!tx) throw new Error("Missing journal upgrade transaction");
+        const path = tx.objectStore(RECORDS).index("due").keyPath;
+        if (
+          !Array.isArray(path) ||
+          path.length !== duePath.length ||
+          path.some((v, i) => v !== duePath[i])
+        ) {
+          tx.abort();
+        }
+        return;
+      }
       const db = req.result;
       const records = db.createObjectStore(RECORDS, { keyPath: ["scope", "id"] });
       records.createIndex("page", ["scope", "sequence"], { unique: true });
@@ -169,7 +186,7 @@ function open(): Promise<IDBDatabase> {
       records.createIndex("lane", ["scope", "lane", "sequence"]);
       records.createIndex("status", ["scope", "data.status", "sequence"]);
       // Share ordering across contracts, but select this worker's commands before the batch limit.
-      records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
+      records.createIndex("due", duePath);
       db.createObjectStore(META);
       db.createObjectStore(BINDINGS);
     };
@@ -355,6 +372,8 @@ function validInput(r: ActionInput) {
     if (r.precondition !== undefined) decimalCounter(r.precondition);
     if (r.expectedIncarnation !== undefined && decimalCounter(r.expectedIncarnation) === "0")
       return false;
+    if (r.precondition !== undefined && r.expectedEntityVersion !== undefined) return false;
+    checkedEntityVersion(r.expectedEntityVersion);
     JSON.parse(r.argsJson);
     return true;
   } catch {
@@ -690,7 +709,8 @@ function sameContent(a: ActionInput, b: ActionInput, compareObjects = false) {
       (compareObjects && canonicalArgs(a.argsJson) === canonicalArgs(b.argsJson))) &&
     a.orderKey === b.orderKey &&
     a.expectedIncarnation === b.expectedIncarnation &&
-    a.precondition === b.precondition
+    a.precondition === b.precondition &&
+    a.expectedEntityVersion === b.expectedEntityVersion
   );
 }
 

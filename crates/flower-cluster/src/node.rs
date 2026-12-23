@@ -1126,13 +1126,9 @@ impl Node {
             .transpose()?;
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
-        let mut store =
-            GroupStore::from_database(group, Some(&group_path)).map_err(NodeError::engine)?;
-        // Files another contract wrote never open (see `crate::compat`).
-        let claimed = store
-            .claim_contract(compat::storage_contract())
+        let claimed = GroupStore::from_database_checked(group, Some(&group_path))
             .map_err(NodeError::engine)?;
-        compat::check_store(&group_path, claimed)
+        let mut store = compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
         let compact =
             compat::compact_storage().map_err(|error| NodeError::coded("snapshot", error))?;
@@ -1394,7 +1390,7 @@ impl Node {
                 return Err(refused.into());
             }
         };
-        let (db_owned, module_owned, name_owned, args, prepare_options) = (
+        let (db_owned, module_owned, name_owned, prepared_args, prepare_options) = (
             db.to_vec(),
             module.to_string(),
             name.to_string(),
@@ -1416,7 +1412,7 @@ impl Node {
                     &db_owned,
                     &module_owned,
                     &name_owned,
-                    &args,
+                    &prepared_args,
                     &prepare_options,
                 );
                 // Each evaluation counts, every attempt's.
@@ -1447,7 +1443,15 @@ impl Node {
         let (answered, waited) = match written {
             Ok(written) => {
                 let waited = written.queued;
-                (self.written(db, options, written).await, Some(waited))
+                let replay = options.expected_entity_version.is_some()
+                    && (written.response.as_ref().is_some_and(|r| r.duplicate)
+                        || matches!(written.note, Some(Decided::Unstamped(..))));
+                let answer = if replay {
+                    self.recover_entity_receipt(method, args, options).await
+                } else {
+                    self.written(db, options, written).await
+                };
+                (answer, Some(waited))
             }
             Err(error) => {
                 if let Some(why) = methods::Refusal::of_error(&error) {
@@ -1463,6 +1467,32 @@ impl Node {
         answered
     }
 
+    /// A duplicate found during apply, or in a tentative batch, has no
+    /// authoritative authorization to disclose a stored value. Re-admit only
+    /// its receipt on a current leader view. Never propose a replacement.
+    async fn recover_entity_receipt(
+        &self,
+        method: MethodRef<'_>,
+        args: &Value,
+        options: &MutationOptions,
+    ) -> Result<WriteResponse, NodeError> {
+        self.ensure_leader().await?;
+        let db = method.db.to_vec();
+        let module = method.module.to_owned();
+        let name = method.name.to_owned();
+        let args = args.clone();
+        let call = options.clone();
+        let decision = self
+            .with_engine(move |engine| {
+                let (outcome, committed) = engine
+                    .replay_entity_mutation(&db, &module, &name, &args, &call)
+                    .map_err(NodeError::failure)?;
+                Decided::replay(engine, &db, &call, outcome, committed)
+            })
+            .await?;
+        self.done_response(method.db, options, decision).await
+    }
+
     /// Run a multi-database transaction through consensus: queue it on
     /// the writer, which prepares every step on the staged state and
     /// commits the transaction as one item of a batch, all-or-nothing;
@@ -1473,6 +1503,12 @@ impl Node {
         steps: &[MultiStep],
         options: &MutationOptions,
     ) -> Result<WriteResponse, NodeError> {
+        if options.expected_entity_version.is_some() {
+            return Err(NodeError::coded(
+                "invalid_precondition",
+                "entity preconditions require a single mutation",
+            ));
+        }
         // Linear, before the writer or any hook sees the list.
         flower_engine::engine::check_transaction_steps(steps).map_err(NodeError::failure)?;
         let started = Instant::now();
@@ -2491,8 +2527,9 @@ impl Node {
         }
         // Zero means "none yet", so it is never proposed.
         let incarnation = rand::random_range(1..=u64::MAX);
-        self.propose(ClusterWrite::Incarnation {
+        self.propose(ClusterWrite::SaltedIncarnation {
             incarnation,
+            salt: rand::random(),
             proposed_ms: now_ms(),
         })
         .await?;
@@ -3291,6 +3328,7 @@ mod receipt_tests {
             ..Default::default()
         };
         let expected = Receipt {
+            entity_target: None,
             result: Some(flower_engine::retry::Outcome::Value(b"null".to_vec())),
             fingerprint: [3; 32],
             expires_at: 0,
@@ -3322,6 +3360,7 @@ mod receipt_tests {
             ([3; 32], b"null".as_slice(), None, true),
         ] {
             let row = Receipt {
+                entity_target: None,
                 fingerprint,
                 committed: stamp,
                 result: Some(flower_engine::retry::Outcome::Value(value.to_vec())),

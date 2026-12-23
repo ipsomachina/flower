@@ -26,8 +26,14 @@ pub(super) struct Pending {
 
 struct Submission {
     identity: Vec<u8>,
-    fingerprint: Option<[u8; HASH_LEN]>,
+    binding: Binding,
     acknowledgement: Option<IntentAcknowledgement>,
+}
+
+enum Binding {
+    Standalone,
+    Session([u8; HASH_LEN]),
+    Guarded([u8; HASH_LEN]),
 }
 
 impl Pending {
@@ -50,25 +56,27 @@ impl Pending {
                 let acknowledgement = intent.acknowledgement(read)?;
                 let identity = intent.identity;
                 let receipt = receipt_identity(&identity)?;
-                // An f2 session stores its owner separately. Recompute the
-                // call fingerprint because older queues used a local digest.
-                let fingerprint = if identity.starts_with(b"f2:") {
+                let binding = if intent.expected_entity_version.is_some() {
+                    Binding::Guarded(intent.fingerprint)
+                } else if identity.starts_with(b"f2:") {
+                    // An f2 session stores its owner separately. Recompute the
+                    // call fingerprint because older queues used a local digest.
                     let (module, name) = intent
                         .alias
                         .split_once('/')
                         .ok_or_else(|| Error::corrupt("intent alias is not module/name"))?;
-                    Some(
+                    Binding::Session(
                         request_fingerprint(module, name, &intent.args, intent.expected_revision)
                             .map_err(|failure| Error::corrupt(failure.message))?,
                     )
                 } else {
-                    None
+                    Binding::Standalone
                 };
                 pending.by_db.entry(intent.db).or_default().insert(
                     receipt,
                     Submission {
                         identity,
-                        fingerprint,
+                        binding,
                         acknowledgement,
                     },
                 );
@@ -205,8 +213,17 @@ impl Submission {
         revision: impl FnOnce() -> flower_engine::error::Result<u64>,
     ) -> flower_engine::error::Result<Option<IntentStatus>> {
         let receipt = Receipt::decode(bytes)?;
-        if self.fingerprint.is_some_and(|fp| fp != receipt.fingerprint) {
-            return Ok(None);
+        match &self.binding {
+            Binding::Session(fp) if *fp != receipt.fingerprint => return Ok(None),
+            // The engine remembers an arrival separately until the server
+            // authorizes this exact guarded save. A refusal needs its own reply.
+            Binding::Guarded(fp)
+                if !receipt.matches_entity_request(fp)
+                    || !matches!(receipt.result, Some(Outcome::Value(_))) =>
+            {
+                return Ok(None);
+            }
+            _ => {}
         }
         Ok(match receipt.result {
             None => None,
@@ -240,6 +257,28 @@ mod tests {
     };
 
     #[test]
+    fn an_ordinary_receipt_cannot_confirm_a_guarded_submission() {
+        let submission = Submission {
+            identity: request_id(9, 2, &[7; 32]).into_bytes(),
+            binding: Binding::Guarded([42; HASH_LEN]),
+            acknowledgement: None,
+        };
+        let receipt = Receipt {
+            result: Some(Outcome::Value(b"null".to_vec())),
+            fingerprint: [42; HASH_LEN],
+            entity_target: None,
+            floor: 2,
+            expires_at: 0,
+            committed: Some(Committed {
+                revision: 5,
+                position: 11,
+            }),
+        };
+        let bytes = receipt.encode().unwrap();
+        assert_eq!(submission.outcome(&bytes, || unreachable!()).unwrap(), None);
+    }
+
+    #[test]
     fn standalone_receipts_wait_for_an_authorized_success() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.redb");
@@ -254,6 +293,7 @@ mod tests {
         engine.mark_intent(id, IntentStatus::Submitted).unwrap();
         let reconcile = |engine: &Engine, result| {
             let receipt = Receipt {
+                entity_target: None,
                 result,
                 fingerprint: [42; 32],
                 floor: 2,
@@ -336,6 +376,7 @@ mod tests {
         };
         check(&[0xff], true, IntentStatus::Submitted);
         let mut receipt = Receipt {
+            entity_target: None,
             result: Some(Outcome::Value(b"null".to_vec())),
             fingerprint: local,
             floor: 2,

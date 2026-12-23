@@ -9,6 +9,7 @@ export type {
   RequestOptions,
 } from "./client.js";
 export { createClient } from "./client.js";
+export type { EntityVersion, Versioned } from "./json.js";
 export type { OfflineScope } from "./offline-key.js";
 export { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from "./offline-model.js";
 export type { OfflineSubscription, OfflineView, OfflineWatchOptions } from "./offline-watch.js";

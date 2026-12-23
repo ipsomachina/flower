@@ -69,7 +69,12 @@ fn requests_decode_numbers_and_literal_keys_before_any_buffering() {
     assert_eq!(mutation.expected_revision, Some(7));
     assert!(watch.deltas);
     let expected = json::parse_json(data.as_bytes()).unwrap();
-    for request in [query, mutation.call, watch.call, stored.call] {
+    let entity = format!(
+        r#"{{{call},"expected_entity_version":"e1.{}"}}"#,
+        "0".repeat(64)
+    );
+    let entity: request::EntityMutationRequest = serde_json::from_str(&entity).unwrap();
+    for request in [query, mutation.call, watch.call, stored.call, entity.call] {
         assert_eq!(request.args, expected);
         assert_eq!(request.credentials.as_ref(), Some(&expected));
         assert_eq!(request.principal.unwrap().claims.as_ref(), Some(&expected));
@@ -145,9 +150,7 @@ fn sync_coverage_is_checked_even_for_empty_batches() {
     });
     assert!(batch.validate(4).is_err());
     batch.entries.clear();
-    batch.version = 1;
-    assert!(batch.validate(4).is_ok());
-    for version in [0, SYNC_VERSION + 1] {
+    for version in [0, 1, 2, SYNC_VERSION + 1] {
         batch.version = version;
         assert!(batch.validate(4).is_err());
     }
@@ -178,4 +181,58 @@ fn retry_advice_and_execution_certainty_are_independent() {
     assert!(rejected.retryable);
     assert_eq!(rejected.execution, Execution::NotStarted);
     assert_eq!(rejected.retry_after_ms, Some(1200));
+}
+
+#[test]
+fn guarded_refusal_requires_a_redacted_envelope_and_keeps_legacy_rules() {
+    let conflict = serde_json::json!({
+        "ok": false, "code": "stale_entity", "message": "the edit is stale",
+        "duplicate": true, "receipt_recorded": true
+    });
+    let decode = |value| serde_json::from_value::<CallEnvelope>(value).unwrap();
+    assert!(decode(conflict.clone()).validate_entity().is_ok());
+    assert!(decode(conflict.clone()).validate(true).is_err());
+    for (field, value) in [
+        ("revision", serde_json::json!(42)),
+        ("position", serde_json::json!(1)),
+        ("details", serde_json::json!({"key":"other"})),
+        ("value", serde_json::Value::Null),
+        ("receipt_recorded", serde_json::Value::Bool(false)),
+    ] {
+        let mut malformed = conflict.clone();
+        malformed[field] = value;
+        assert!(decode(malformed).validate_entity().is_err(), "{field}");
+    }
+}
+
+#[test]
+fn entity_version_uses_one_lossless_author_and_client_contract() {
+    use flower_sdk::FlowerType;
+    let shown = Versioned {
+        value: "dock 3".to_owned(),
+        version: EntityVersion("opaque-9007199254740993".into()),
+    };
+    let wire = serde_json::to_value(&shown).unwrap();
+    assert_eq!(json::to_json(&shown.encode().unwrap()).unwrap(), wire);
+    assert_eq!(
+        Versioned::<String>::decode(json::from_json(&wire).unwrap()).unwrap(),
+        shown
+    );
+    let request: request::EntityMutationRequest = serde_json::from_value(serde_json::json!({
+        "db":"depot", "module":"parcels", "name":"save", "args":{"key":"A"},
+        "expected_entity_version":shown.version
+    }))
+    .unwrap();
+    assert_eq!(request.expected_entity_version, shown.version);
+}
+
+#[test]
+fn guarded_request_keeps_literal_fields_and_full_width_numbers() {
+    let source = r#"{"db":"depot","module":"parcels","name":"save","args":{"$serde_json::private::RawValue":"literal","key":18446744073709551615},"expected_entity_version":"e1.0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    let request: request::EntityMutationRequest = serde_json::from_str(source).unwrap();
+    assert_eq!(
+        request.call.args["$serde_json::private::RawValue"],
+        "literal"
+    );
+    assert_eq!(request.call.args["key"].as_u64(), Some(u64::MAX));
 }

@@ -58,7 +58,14 @@ async fn serve_seals_catalog_keys_under_the_mounted_wrapping_key() {
         endpoint,
     } = common::Server::start(
         &node_dir,
-        &["--key-wrapping-file", wrapping.to_str().unwrap()],
+        // The retention check below reads a database left to the operator.
+        // Automatic initialization would race that assertion on a live node.
+        &[
+            "--key-wrapping-file",
+            wrapping.to_str().unwrap(),
+            "--retry-window-ms",
+            "0",
+        ],
         &[],
     )
     .await;

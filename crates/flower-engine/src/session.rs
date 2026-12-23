@@ -644,6 +644,14 @@ impl Timing {
 
 /// One guest invocation's session.
 pub struct Invocation {
+    pub(crate) entity_request_proof: Option<[u8; 32]>,
+    /// Binding-time restrictions still true of every target projection.
+    pub(crate) entity_hidden_fields: Vec<String>,
+    /// A historical or rolled-back projection preceded binding. Require
+    /// full current field access to replay an unverifiable result.
+    pub(crate) entity_unbound_projection: bool,
+    pub(crate) expected_entity_version: Option<flower_protocol::EntityVersion>,
+    pub(crate) entity_guard: Option<crate::entity::Guard>,
     /// Current module identity.
     pub module: String,
     /// Database identifier bytes.
@@ -699,6 +707,11 @@ impl Invocation {
         fuel: u64,
     ) -> Self {
         Invocation {
+            entity_request_proof: None,
+            entity_hidden_fields: Vec::new(),
+            entity_unbound_projection: false,
+            expected_entity_version: None,
+            entity_guard: None,
             module,
             db,
             kind,
@@ -722,6 +735,16 @@ impl Invocation {
             graph: None,
             folds: crate::access::Folds::new(),
         }
+    }
+
+    pub(crate) fn receipt_target(&self) -> Option<Box<crate::retry::EntityTarget>> {
+        let guard = self.entity_guard.as_ref()?;
+        Some(Box::new(crate::retry::EntityTarget {
+            collection: guard.collection,
+            key: guard.key.clone(),
+            request: self.entity_request_proof?,
+            redaction: crate::entity::redaction_proof(&self.entity_hidden_fields),
+        }))
     }
 
     /// Mark the session ephemeral: derived caches computed over

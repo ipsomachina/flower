@@ -20,6 +20,11 @@ endpoints accept single-collection SQL through ordinary module queries.
 See [SQL semantics and limits](SQL.md) and the
 [working example](examples/sql-queries/src/lib.rs).
 
+A query can return a parcel with its version. Bind the version in the save
+method to reject an outdated draft even after a delete and recreation.
+Edits to other parcels can still commit.
+[Entity preconditions and the parcel editor](ENTITY-PRECONDITIONS.md)
+
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
 [dependency forks](vendor/) the [Bodoni Moda font](web/fonts/OFL.txt) and the

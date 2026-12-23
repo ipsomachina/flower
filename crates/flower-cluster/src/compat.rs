@@ -102,9 +102,9 @@ pub fn storage_contract() -> &'static str {
 /// What claiming the file at `path` for this build's storage contract
 /// found, as an error naming both contracts when it was another's (see
 /// [`flower_engine::storage::GroupStore::claim_contract`]).
-pub fn check_store(path: &Path, claimed: Result<(), Option<String>>) -> Result<(), String> {
+pub fn check_store<T>(path: &Path, claimed: Result<T, Option<String>>) -> Result<T, String> {
     match claimed {
-        Ok(()) => Ok(()),
+        Ok(value) => Ok(value),
         Err(Some(other)) => Err(format!(
             "{} was written under storage contract {other}, and this build's is {}: files \
              do not carry over a contract change (restore a backup into a fresh directory)",
@@ -148,7 +148,8 @@ pub fn compatibility() -> &'static Compatibility {
         // 11: exclude peers that can fail to apply literal JSON results
         // or build different indexes from the same rows. Require checksummed
         // FLRSNP03 snapshots, the wire 10 default.
-        raft_wire: 11,
+        // The entity history salt is established by its own Raft variant.
+        raft_wire: 12,
         // 2: `ClusterWrite::Batch` entries, and every data entry records
         // the group head batches check (`flower_engine::batch`);
         // `ClusterWrite::Keys` catalog entries; manifests with exports,
@@ -233,7 +234,8 @@ pub fn compatibility() -> &'static Compatibility {
         // and fuel charges are bounded, and SQL equality probes both signed zeros.
         // 17: SQL bounds driving selectors before encoding their addresses.
         // Indexed equality covers signed zeros inside legacy JSON records.
-        state_machine: 17,
+        // Entity guards and record stamps must advance with the committed mutation.
+        state_machine: flower_protocol::SYNC_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -245,7 +247,7 @@ pub fn compatibility() -> &'static Compatibility {
         // (`flower_engine::storage::codec::OutcomeTime`) behind a flag.
         // 4: the time follows the code identity with no flag, and the
         // decoder refuses format 3's flag as corrupt.
-        value_format: 4,
+        value_format: u32::from(flower_engine::storage::VALUE_FORMAT),
         guest_runtime: "wasmtime-49.0.7".to_string(),
         build: env!("CARGO_PKG_VERSION").to_string(),
     })
@@ -298,11 +300,11 @@ mod tests {
     }
 
     #[test]
-    fn literal_json_requires_new_peers_but_reopens_state_17_stores() {
+    fn previous_wire_cannot_join_even_with_matching_storage() {
         let current = compatibility();
-        assert_eq!(current.contract(), "wire11-state17-snapshot1-value4");
+        assert_eq!(current.contract(), "wire12-state22823-snapshot1-value27");
         let previous = Compatibility {
-            raft_wire: 10,
+            raft_wire: 11,
             ..current.clone()
         };
         assert!(!current.compatible_with(&previous));
@@ -310,9 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
+    fn entity_records_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        for older in [12, 13, 14, 15, 16] {
+        assert_eq!(current.state_machine, 0x5927);
+        for older in [12, 13, 14, 15, 16, 17, 18, 0x5718, 0x5827] {
             let previous = Compatibility {
                 state_machine: older,
                 ..current.clone()
@@ -320,6 +323,7 @@ mod tests {
             assert!(!current.compatible_with(&previous));
             assert_ne!(current.stored(), previous.stored());
         }
+        assert_eq!((current.raft_wire, current.value_format), (12, 27));
     }
 
     #[test]
@@ -341,10 +345,8 @@ mod tests {
         layout.push(0x02);
         layout.extend_from_slice(&5u64.to_be_bytes());
         layout.extend_from_slice(b"v");
-        assert_eq!(
-            (compatibility().value_format, encode_outcome(&outcome)),
-            (4, layout)
-        );
+        assert_eq!(compatibility().value_format, 27);
+        assert_eq!(encode_outcome(&outcome), layout);
     }
 
     #[test]

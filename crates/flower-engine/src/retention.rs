@@ -1307,6 +1307,17 @@ pub fn request_fingerprint(
     args: &Value,
     expected_revision: Option<u64>,
 ) -> HostResult<[u8; HASH_LEN]> {
+    request_fingerprint_with_entity(module, name, args, expected_revision, None)
+}
+
+/// Bind a scoped command to its validator while preserving every old fingerprint.
+pub fn request_fingerprint_with_entity(
+    module: &str,
+    name: &str,
+    args: &Value,
+    expected_revision: Option<u64>,
+    expected_entity_version: Option<&flower_protocol::EntityVersion>,
+) -> HostResult<[u8; HASH_LEN]> {
     use sha2::Digest;
     let mut framed = Vec::new();
     for part in [module.as_bytes(), name.as_bytes()] {
@@ -1320,6 +1331,11 @@ pub fn request_fingerprint(
             framed.push(1);
             framed.extend_from_slice(&revision.to_be_bytes());
         }
+    }
+    if let Some(version) = expected_entity_version {
+        framed.extend_from_slice(b"entity-v1");
+        crate::storage::keys::push_sized(&mut framed, version.0.as_bytes())
+            .map_err(Failure::from)?;
     }
     Ok(sha2::Sha256::digest(&framed).into())
 }
@@ -1406,6 +1422,7 @@ mod tests {
             fingerprint: [0; HASH_LEN],
             floor: 0,
             expires_at: 0,
+            entity_target: None,
             committed: None,
         }
         .encode()
@@ -1466,6 +1483,7 @@ mod tests {
                 fingerprint: [0; HASH_LEN],
                 floor: 0,
                 expires_at,
+                entity_target: None,
                 committed: None,
             }
             .encode()
@@ -1571,6 +1589,7 @@ mod tests {
             fingerprint: [0; HASH_LEN],
             floor: 0,
             expires_at: 0,
+            entity_target: None,
             committed: None,
         }
         .encode()

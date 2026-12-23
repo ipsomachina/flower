@@ -8,6 +8,7 @@
   <tbody>
     <tr><td><span class="method">POST</span><a href="#query"><code>/v1/query</code></a></td><td>none¹</td><td>Run a query.</td></tr>
     <tr><td><span class="method">POST</span><a href="#mutate"><code>/v1/mutate</code></a></td><td>none¹</td><td>Run a mutation.</td></tr>
+    <tr><td><span class="method">POST</span><a href="#mutate-entity"><code>/v1/mutate-entity</code></a></td><td>none¹</td><td>Save an edit with its entity version.</td></tr>
     <tr><td><span class="method">POST</span><a href="#transaction"><code>/v1/transaction</code></a></td><td>none¹</td><td>Run mutations in several databases atomically.</td></tr>
     <tr><td><span class="method">POST</span><a href="#watch"><code>/v1/watch</code></a></td><td>none¹</td><td>Watch a query (server-sent events).</td></tr>
     <tr><td><span class="method">GET</span><a href="#retry"><code>/v1/retry</code></a></td><td>none</td><td>The database's retry identity, for scoped request IDs.</td></tr>
@@ -21,7 +22,7 @@
   </tbody>
 </table>
 
-<p>Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a version 2 CBOR batch. The batch version is independent of HTTP discovery. Updated clients accept version 1 snapshots and empty ranges. They refuse version 1 batches containing writes because the JSON decoding rules changed. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
+<p>Upgrade device clients and servers together. Successful <code>GET /v1/sync</code> responses start with <code>FLSYNC02</code> followed by a checksummed Zstandard frame containing a CBOR batch. Its <code>version</code> must match the device’s state machine (22823 in this preview). HTTP discovery remains at version 1. If a device has fallen behind the retained log, a second frame carries the compressed binary snapshot. Patches and snapshot bytes travel directly without JSON or Base64 wrapping. Errors still use JSON.</p>
 
 <p>¹ The module's authorization component decides; see <a href="#credentials">credentials</a>. ² The page itself is static; it asks for the admin token to call the API.</p>
 
@@ -144,6 +145,12 @@
 422 {"ok":false,"revision":1,"position":8,"code":"stale_revision","message":"expected revision 0 but the database is at 1","duplicate":false}</code></pre>
 
 <p>Every outcome the mutation records answers with <code>revision</code>, <code>position</code> and <code>duplicate</code>: success with 200, and every failure — the method's own codes, <code>INVALID_ARGUMENT</code>, receipt refusals, access-policy refusals, <code>stale_revision</code>, a guest-side refusal such as <code>queue_undeclared</code> — with <strong>422</strong>, the message and any <code>details</code>. Nothing the failed call wrote was kept; <code>duplicate</code> is true when a stored receipt answered. A mutation whose effects outgrow <code>--max-transaction-bytes</code> answers <code>413 transaction_too_large</code> before anything is proposed. Calling a query's name here answers <code>422 INVALID_INVOCATION</code>.</p>
+
+<h3 id="mutate-entity"><span class="method">POST</span> /v1/mutate-entity</h3>
+
+<p>Send the normal mutation request with <code>expected_entity_version</code>, an opaque string from the editable row. The server requires the mutation to bind and write that row. The ordinary endpoint refuses this field. A missing version on the protected endpoint fails with <code>400 entity_version_required</code>. Supplying both a database revision and an entity version fails with <code>400 incompatible_preconditions</code>. Never retry on the ordinary path when a member does not recognize this route.</p>
+<pre><code class="language-json">{"db":"depot","module":"routes","name":"save_note","args":{"parcel":"A","note":"Dock 3"},"expected_entity_version":"&lt;version from open_note&gt;"}</code></pre>
+<p>A fresh successful save carries a positive commit position. A duplicated refusal carries <code>receipt_recorded: true</code>. A consistency token in the response must agree with the database and ordering reported by that decision. A stale save returns 422 with <code>code: "stale_entity"</code>, a generic message, and its receipt flags. The response omits row data, the current version and database ordering metadata. Read the current authorized value through the query again. See <a href="../concepts/consistency.html#entity-edits">entity edits and replay</a>.</p>
 
 <h3 id="transaction"><span class="method">POST</span> /v1/transaction</h3>
 

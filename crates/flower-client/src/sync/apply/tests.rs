@@ -18,6 +18,7 @@ const DB: &[u8] = b"db";
 
 fn patch(revision: u64) -> Patch {
     Patch {
+        entity: Default::default(),
         db: DB.to_vec(),
         failed: false,
         versions: vec![],
@@ -196,6 +197,7 @@ async fn synced_receipt_settles_before_collection_in_the_same_raft_entry() {
     }
     let mut p = patch(0);
     let receipt = Receipt {
+        entity_target: None,
         result: Some(Outcome::Value(b"null".to_vec())),
         fingerprint: [0; 32],
         floor: 0,
@@ -256,6 +258,7 @@ fn moved_database(source: &GroupStore, legacy: &[u8]) -> WireBatch {
         .unwrap();
     write.set_meta_u64(DB, meta::REVISION, 3).unwrap();
     let receipt = Receipt {
+        entity_target: None,
         result: Some(Outcome::Value(b"null".to_vec())),
         fingerprint: [0; 32],
         floor: 1,
@@ -325,7 +328,7 @@ fn moved_database(source: &GroupStore, legacy: &[u8]) -> WireBatch {
 #[tokio::test]
 async fn activation_settles_imported_receipts_and_writes_covered_by_the_move() {
     use flower_engine::intent::IntentAcknowledgement;
-    for split in [false, true] {
+    for (split, guarded) in [(false, false), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.redb");
         let client = SyncClient::test_device(GroupStore::create(&path).unwrap());
@@ -342,17 +345,33 @@ async fn activation_settles_imported_receipts_and_writes_covered_by_the_move() {
         {
             let mut engine = client.engine.lock().await;
             for id in [&legacy, &collected] {
-                engine
-                    .enqueue_intent(
-                        DB,
-                        "app/put",
-                        &flower_sdk::Value::Null,
-                        id.as_bytes(),
-                        &[0; 32],
-                        None,
-                        2,
-                    )
-                    .unwrap();
+                if guarded {
+                    let version = flower_protocol::EntityVersion(format!("e1.{}", "0".repeat(64)));
+                    engine
+                        .enqueue_command_intent(
+                            DB,
+                            "app",
+                            "put",
+                            &flower_sdk::Value::Null,
+                            id.as_bytes(),
+                            None,
+                            Some(&version),
+                            2,
+                        )
+                        .unwrap();
+                } else {
+                    engine
+                        .enqueue_intent(
+                            DB,
+                            "app/put",
+                            &flower_sdk::Value::Null,
+                            id.as_bytes(),
+                            &[0; 32],
+                            None,
+                            2,
+                        )
+                        .unwrap();
+                }
                 engine
                     .mark_intent(id.as_bytes(), IntentStatus::Submitted)
                     .unwrap();
@@ -392,7 +411,13 @@ async fn activation_settles_imported_receipts_and_writes_covered_by_the_move() {
         drop(client);
         let engine = Engine::new(GroupStore::open(&path).unwrap());
         let intents = engine.list_intents(None).unwrap();
-        assert_eq!(intents[0].status, IntentStatus::Committed { revision: 2 });
+        // Importing an ordinary receipt cannot settle a guarded edit. A
+        // separately authorized write covered by the move can still settle.
+        if guarded {
+            assert_eq!(intents[0].status, IntentStatus::Acknowledged);
+        } else {
+            assert_eq!(intents[0].status, IntentStatus::Committed { revision: 2 });
+        }
         assert_eq!(intents[1].status, IntentStatus::Committed { revision: 1 });
     }
 }

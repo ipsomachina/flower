@@ -1247,14 +1247,47 @@ impl<'a> Host<'a> {
     pub(crate) fn shown(
         &mut self,
         module: &str,
+        collection: u32,
         policy: &Folded,
         key: &Value,
         row: Value,
         fields: &[String],
     ) -> OpResult<Option<Value>> {
-        self.checking(module, |rows, timed| {
+        let shown = self.checking(module, |rows, timed| {
             policy.shown(key, row, fields, rows, timed)
-        })
+        })?;
+        self.observe_entity_projection(collection, key, shown)
+    }
+
+    /// A mutation may expose a field through an intermediate image and
+    /// return it even after restoring the old access rules. Forget any
+    /// claim that such fields were hidden. Like read dependencies, these
+    /// observations survive rollback of the writes that enabled the read.
+    pub(crate) fn observe_entity_projection(
+        &mut self,
+        collection: u32,
+        key: &Value,
+        shown: Option<Value>,
+    ) -> OpResult<Option<Value>> {
+        if self.session.entity_request_proof.is_some()
+            && let Some(Value::Object(fields)) = &shown
+        {
+            if let Some(guard) = &self.session.entity_guard {
+                let hidden = &mut self.session.entity_hidden_fields;
+                if collection == guard.collection
+                    && !hidden.is_empty()
+                    && hidden.iter().any(|name| fields.contains_key(name))
+                    && render(key)? == guard.key
+                {
+                    hidden.retain(|name| !fields.contains_key(name));
+                }
+            } else if !self.session.staged.journal().is_empty() {
+                // A nested call can return data in a recoverable failure
+                // before the outer mutation has identified the target.
+                self.session.entity_unbound_projection = true;
+            }
+        }
+        Ok(shown)
     }
 
     /// Admit a caller's delete of `previous`: whether to stage it (see
@@ -1271,6 +1304,31 @@ impl<'a> Host<'a> {
             policy.admit_delete(collection, key, previous, rows, timed)
         })?;
         Ok(admitted != Admitted::Skip)
+    }
+
+    /// Check every declared field rule, including optional fields absent
+    /// from today's row that may have appeared in the original result.
+    pub(crate) fn entity_hidden_fields(
+        &mut self,
+        module: &str,
+        policy: &Folded,
+        key: &Value,
+        row: &Value,
+    ) -> OpResult<Vec<String>> {
+        self.checking(module, |rows, timed| {
+            if !policy.visible(key, row, &[], rows, timed)? {
+                return Err(fail(codes::ACCESS_DENIED, "entity edit is not authorized").into());
+            }
+            let mut hidden = Vec::new();
+            if policy.redacts {
+                for field in &policy.fields {
+                    if !Folded::field_readable(field, key, row, rows, timed)? {
+                        hidden.push(field.name.clone());
+                    }
+                }
+            }
+            Ok(hidden)
+        })
     }
 
     /// Admit a caller's write of `next` over `previous`, returning the

@@ -258,7 +258,7 @@ impl Host<'_> {
             }
         };
         if let Some(join) = plan.join() {
-            return self.execute_sql_join(plan, join, params, &module, input);
+            return self.execute_sql_join(plan, join, params, &module, collection, input);
         }
         let mut evaluator = plan.evaluator(params, input.bytes)?;
         let guard = self.guard(&module, name);
@@ -269,7 +269,7 @@ impl Host<'_> {
                 let row = match guard.as_deref() {
                     Some(policy) => {
                         self.session.spend(FUEL_ROW)?;
-                        match self.shown(&module, policy, &key, row, &[])? {
+                        match self.shown(&module, collection, policy, &key, row, &[])? {
                             Some(row) => row,
                             None => continue,
                         }
@@ -293,6 +293,7 @@ impl Host<'_> {
         join: &flower_sql::JoinSource,
         params: &Value,
         module: &str,
+        collection: u32,
         input: SqlInput,
     ) -> OpResult<Value> {
         self.check_read(module, &join.collection, false)?;
@@ -307,8 +308,14 @@ impl Host<'_> {
             for (key, row) in input.rows {
                 let key = parse_value(&key)?;
                 let row = parse_value(&row)?;
-                let Some(row) =
-                    self.sql_join_shown(module, left_guard.as_deref(), &key, row, &mut evaluator)?
+                let Some(row) = self.sql_join_shown(
+                    module,
+                    collection,
+                    left_guard.as_deref(),
+                    &key,
+                    row,
+                    &mut evaluator,
+                )?
                 else {
                     evaluator.limit_work(self.session.fuel_left());
                     evaluator.reject_candidate()?;
@@ -325,6 +332,7 @@ impl Host<'_> {
                         };
                         self.sql_join_shown(
                             module,
+                            target,
                             right_guard.as_deref(),
                             foreign,
                             row,
@@ -355,6 +363,7 @@ impl Host<'_> {
     fn sql_join_shown(
         &mut self,
         module: &str,
+        collection: u32,
         policy: Option<&Folded>,
         key: &Value,
         row: Value,
@@ -379,7 +388,7 @@ impl Host<'_> {
         if timed {
             self.session.poll_time();
         }
-        result
+        self.observe_entity_projection(collection, key, result?)
     }
 
     fn check_join_key(

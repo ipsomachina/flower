@@ -137,7 +137,7 @@ pub fn canonicalize_key(text: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 /// Whether every number inside a value is a fraction or a safe integer.
-fn numbers_are_exact(value: &Value) -> bool {
+pub(crate) fn numbers_are_exact(value: &Value) -> bool {
     match value {
         Value::Number(number) => number.fract() != 0.0 || number.abs() <= MAX_SAFE_INTEGER,
         Value::Array(items) => items.iter().all(numbers_are_exact),

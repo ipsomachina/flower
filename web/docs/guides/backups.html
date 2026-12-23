@@ -59,6 +59,7 @@ backup_id=d004740955c0e17b282e95e7a5f9a94d manifest=flower-backup/v1/manifest/ac
 <p>The admin dashboard shows the same, and <code>/v1/metrics</code> reports the last backup.</p>
 
 <h2 id="restore">Restore</h2>
+<p>The entity version preview accepts a complete state-17 backup for offline upgrade. Live sync and archive replay require matching record formats. Follow the <a href="operations.html#upgrades">upgrade procedure</a> before switching builds.</p>
 
 <p>Restore is offline: stop the member, restore into its directory, start it again with <code>--bootstrap</code>. To restore a whole cluster, stop <strong>every</strong> member, restore the same target on each, and start them together.</p>
 

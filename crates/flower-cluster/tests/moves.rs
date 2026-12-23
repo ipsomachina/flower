@@ -175,6 +175,21 @@ async fn a_write_prepared_before_the_freeze_is_refused_after_cutover() {
     let hosts = layout(|_| {}).await;
     incr_routed(&hosts).await;
     let east = hosts.leader_of("east").await;
+    let open = async |owner: &Node| {
+        use flower_sdk::{FlowerType, Versioned};
+        let shown = owner
+            .query(
+                b"acme",
+                "app",
+                "open_counter",
+                &key("k"),
+                &CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        Versioned::<f64>::decode(shown).unwrap().version
+    };
+    let ticket = open(&east).await;
     // Prepared at the source while it serves, at epoch 1...
     let prepared = east
         .with_engine(|engine| {
@@ -217,7 +232,25 @@ async fn a_write_prepared_before_the_freeze_is_refused_after_cutover() {
         .data;
     let refusal = format!("{:?}", response.outcome);
     assert!(refusal.contains(PARTITION_MOVED), "{refusal}");
-    assert_eq!(read(&hosts.leader_of("west").await, "acme").await, 1.0);
+    let west = hosts.leader_of("west").await;
+    assert_eq!(read(&west, "acme").await, 1.0);
+    assert_eq!(
+        open(&west).await,
+        ticket,
+        "copying a partition preserves its versions"
+    );
+    let options = MutationOptions {
+        expected_entity_version: Some(ticket.clone()),
+        ..Default::default()
+    };
+    let saved = west
+        .mutate(b"acme", "app", "guarded_incr", &key("k"), &options)
+        .await
+        .unwrap();
+    assert!(matches!(saved.outcome, ResponseOutcome::Value(_)));
+    assert_ne!(open(&west).await, ticket);
+    assert_eq!(read(&west, "acme").await, 2.0);
+    drop(west);
     drop(east);
     hosts.stop().await;
 }

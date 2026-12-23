@@ -707,6 +707,7 @@ mod tests {
             receipts: Vec::new(),
             result: Vec::new(),
             expected_revision: None,
+            entity: Default::default(),
             base_revision: 0,
         }
     }

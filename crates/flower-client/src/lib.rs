@@ -61,7 +61,8 @@ pub use client::{
 pub use contract::CommandContract;
 pub use error::FlowerError;
 pub use flower_protocol::{
-    Execution, Incarnation, LogPosition, Origin, Problem, ReadToken, Revision,
+    EntityVersion, Execution, Incarnation, LogPosition, Origin, Problem, ReadToken, Revision,
+    Versioned,
 };
 pub use lease::{ClaimDecodeError, ClaimOutcome, QueueLease, SettlementError, TypedClaim};
 pub use options::{CommandOptions, QueryOptions};

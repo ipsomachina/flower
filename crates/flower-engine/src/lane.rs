@@ -504,6 +504,13 @@ fn business_failure(host: &mut Host, failure: CallFailure) -> Result<Failure, Fa
     }
     match host.session.take_poison() {
         Some(poison) => Err(poison),
+        // An early rejection has no protected replay target. Return it now
+        // without creating a receipt that could disclose it after revocation.
+        None if host.session.expected_entity_version.is_some()
+            && host.session.entity_guard.is_none() =>
+        {
+            Err(failure.failure)
+        }
         None => Ok(failure.failure),
     }
 }
@@ -832,7 +839,7 @@ fn prepare_failure_patch(
     let outcome = (|| -> OpResult<PreparedPatch> {
         let mut receipts = Vec::new();
         if let Some(spec) = receipt {
-            receipts.push(encode_failure_receipt(&spec, failure)?);
+            receipts.push(encode_failure_receipt(host, &spec, failure)?);
         }
         let patch = crate::patch::Patch {
             failed: true,
@@ -845,6 +852,7 @@ fn prepare_failure_patch(
             receipts,
             result: crate::patch::encode_failure(failure)?,
             expected_revision: None,
+            entity: Default::default(),
             base_revision: host.read.base_revision(&host.session.db)?,
         };
         let patch = crate::patch::encode_patch(&patch)?;
@@ -906,10 +914,12 @@ fn extract_patch(
     for key in host.session.staged.take_drops() {
         drops.push(decode_derived_key(&db, &key)?);
     }
+    let (base_revision, active) = host.read.entity_patch_base(&db)?;
     let patch = crate::patch::Patch {
         failed: false,
         versions: crate::staging::deployed_versions(host.read, &db)?,
-        base_revision: host.read.base_revision(&db)?,
+        entity: crate::entity::EntityPatch::prepare(active, bound_guard(host)?),
+        base_revision,
         db,
         records,
         indexes,
@@ -961,7 +971,7 @@ fn commit_query_caches(store: &GroupStore, host: &mut Host, current: &dyn Fn() -
 /// failures here never mask the business failure itself.
 fn commit_failure_receipt(store: &GroupStore, host: &Host, spec: &ReceiptSpec, failure: &Failure) {
     let outcome = (|| -> OpResult<()> {
-        let (identity, encoded) = encode_failure_receipt(spec, failure)?;
+        let (identity, encoded) = encode_failure_receipt(host, spec, failure)?;
         let write = store.begin_write()?;
         write.put_receipt(&host.session.db, &identity, &encoded)?;
         write.commit()?;
@@ -971,7 +981,11 @@ fn commit_failure_receipt(store: &GroupStore, host: &Host, spec: &ReceiptSpec, f
 }
 
 /// Encode a failure receipt for the commit or the patch.
-fn encode_failure_receipt(spec: &ReceiptSpec, failure: &Failure) -> OpResult<(Vec<u8>, Vec<u8>)> {
+fn encode_failure_receipt(
+    host: &Host,
+    spec: &ReceiptSpec,
+    failure: &Failure,
+) -> OpResult<(Vec<u8>, Vec<u8>)> {
     let details = failure
         .details
         .clone()
@@ -987,6 +1001,7 @@ fn encode_failure_receipt(spec: &ReceiptSpec, failure: &Failure) -> OpResult<(Ve
         fingerprint: spec.fingerprint,
         floor: spec.floor,
         expires_at: spec.expires_at,
+        entity_target: host.session.receipt_target(),
         committed: None,
     };
     Ok((spec.identity.clone(), receipt.encode()?))
@@ -1000,6 +1015,26 @@ pub(crate) fn next_revision(revision: u64) -> Result<u64, Error> {
         .ok_or_else(|| Error::Exhausted("database revisions".to_string()))
 }
 
+/// A caller-supplied version is mandatory input, even on an old handler.
+fn bound_guard(host: &Host) -> OpResult<Option<crate::entity::Guard>> {
+    let guard = host.session.entity_guard.as_ref();
+    if host.session.expected_entity_version.is_some()
+        && !guard.is_some_and(|guard| {
+            host.session
+                .staged
+                .staged_record_view(guard.collection, &guard.key)
+                .is_some()
+        })
+    {
+        return Err(fail(
+            "entity_target_required",
+            "the mutation must edit its protected target",
+        )
+        .into());
+    }
+    Ok(guard.cloned())
+}
+
 /// Commit a mutation: apply the staged journal, enforce foreign keys,
 /// invalidate derived values and fire triggers to a fixpoint, then bump
 /// the revision and commit. Cascade and trigger writes re-enter the loop;
@@ -1011,12 +1046,29 @@ fn commit_mutation(
     value: &Value,
 ) -> OpResult<()> {
     let write = store.begin_write()?;
+    let db = &host.session.db;
+    let guard = bound_guard(host)?;
+    if let Some(guard) = guard
+        && !guard.matches(&write, db)?
+    {
+        let failure = crate::entity::conflict();
+        if let Some(spec) = commit.receipt.as_ref() {
+            let (identity, encoded) = encode_failure_receipt(host, spec, &failure)?;
+            write.put_receipt(db, &identity, &encoded)?;
+            write.commit()?;
+        }
+        return Err(failure.into());
+    }
+    let (revision, active) = write.entity_patch_base(db)?;
+    let next = next_revision(revision)?;
+    if !active {
+        crate::entity::activate(&write, db, &rand::random::<[u8; 32]>())?;
+    }
     if let Some(spec) = commit.receipt.as_ref() {
         stage_success_receipt(host, spec, value)?;
     }
-    rounds(host, Some(&write))?;
+    rounds(host, Some((&write, next)))?;
     let db = host.session.db.clone();
-    let revision = write.meta_u64(&db, meta::REVISION)?;
     if let Some(expected) = commit.expected_revision
         && revision != expected
     {
@@ -1025,7 +1077,7 @@ fn commit_mutation(
             format!("expected revision {expected} but the database is at {revision}"),
         )));
     }
-    write.set_meta_u64(&db, meta::REVISION, next_revision(revision)?)?;
+    write.set_meta_u64(&db, meta::REVISION, next)?;
     write.commit()?;
     Ok(())
 }
@@ -1043,6 +1095,7 @@ fn stage_success_receipt(host: &mut Host, spec: &ReceiptSpec, value: &Value) -> 
         fingerprint: spec.fingerprint,
         floor: spec.floor,
         expires_at: spec.expires_at,
+        entity_target: host.session.receipt_target(),
         committed: None,
     };
     let encoded = receipt.encode()?;
@@ -1058,15 +1111,18 @@ fn stage_success_receipt(host: &mut Host, spec: &ReceiptSpec, value: &Value) -> 
 /// stay staged until the fixpoint, so every round's invalidation sees
 /// the edges of outcomes evaluated earlier in the session. With no
 /// write transaction the rounds only stage, for patch extraction.
-fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
+fn rounds(host: &mut Host, write: Option<(&WriteTxn, u64)>) -> OpResult<()> {
     let mut applied = 0;
     let mut processed: HashSet<RecordChange> = HashSet::new();
     let mut processed_index: HashSet<IndexChange> = HashSet::new();
     let mut round: u32 = 0;
     loop {
         let len = host.session.staged.journal().len();
-        if let Some(write) = write.filter(|_| len > applied) {
-            apply_slice(host, write, applied, len)?;
+        if applied == len {
+            break;
+        }
+        if let Some((write, revision)) = write {
+            apply_slice(host, write, applied, len, revision)?;
         }
         let (touches, index_touches) = gather_slice(host, applied, len)?;
         applied = len;
@@ -1095,7 +1151,7 @@ fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
         run_deletion_hooks(host)?;
     }
     match write {
-        Some(write) => drain_caches(host, write),
+        Some((write, _)) => drain_caches(host, write),
         None => Ok(()),
     }
 }
@@ -1103,7 +1159,13 @@ fn rounds(host: &mut Host, write: Option<&WriteTxn>) -> OpResult<()> {
 /// Apply one journal slice to the write transaction, in order, with
 /// this node's staged-index dual-write (see
 /// [`crate::staging::StagedIndexes`]).
-fn apply_slice(host: &Host, write: &WriteTxn, from: usize, to: usize) -> OpResult<()> {
+fn apply_slice(
+    host: &Host,
+    write: &WriteTxn,
+    from: usize,
+    to: usize,
+    revision: u64,
+) -> OpResult<()> {
     let db = host.session.db.as_slice();
     let staged = crate::staging::StagedIndexes::load(write, db)?;
     for op in &host.session.staged.journal()[from..to] {
@@ -1114,7 +1176,14 @@ fn apply_slice(host: &Host, write: &WriteTxn, from: usize, to: usize) -> OpResul
                 value,
             } => {
                 staged.maintain(write, db, *collection, key, value.as_deref())?;
-                apply_record(write, db, *collection, key, value.as_deref())?;
+                apply_record(
+                    write,
+                    db,
+                    *collection,
+                    key,
+                    value.as_deref(),
+                    Some(revision),
+                )?;
             }
             StagedOp::Index {
                 index,

@@ -55,6 +55,8 @@ async fn backup_restore_roundtrip() {
     // buffered tail and direct writes that bypass the encoder's buffer.
     let large = noise(3 * flower_engine::snapshot::SNAPSHOT_CHUNK_LEN + 1, 7);
     let write = engine.store().begin_write().unwrap();
+    let source_salt = [9; 32];
+    flower_engine::replication::establish_history(&write, 17, Some(&source_salt)).unwrap();
     write.set_meta(b"db", b"large", large.as_bytes()).unwrap();
     write.commit().unwrap();
     let (_, payload) = flower_engine::snapshot::encode_snapshot(engine.store(), b"db").unwrap();
@@ -129,6 +131,8 @@ async fn backup_restore_roundtrip() {
         .clone();
     let manifest: BackupManifest =
         serde_json::from_slice(&key.open_sealed(&manifest_bytes).unwrap()).unwrap();
+    assert_eq!(manifest.history_salt, Some(source_salt));
+    assert_eq!(manifest.incarnation, 17);
     assert_eq!(manifest.objects.len(), 1);
     assert_eq!(manifest.objects[0].db, b"db");
     assert_eq!(manifest.objects[0].revision, 2);
@@ -144,6 +148,11 @@ async fn backup_restore_roundtrip() {
     assert_eq!(summary.objects, 1);
     let store = GroupStore::open(&restored).unwrap();
     let read = store.begin_read().unwrap();
+    assert!(
+        flower_engine::replication::history_salt(&read)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(read.meta_u64(b"db", meta::APPLIED_LOG).unwrap(), 0);
     assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);
     assert_eq!(
@@ -158,6 +167,94 @@ async fn backup_restore_roundtrip() {
     );
     // Reload runtimes through a second restore handle is covered by
     // the PITR suite; here the stored rows prove the install.
+}
+
+#[tokio::test]
+async fn incompatible_backup_never_replaces_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    // Build the old record representation before installing any entity secret.
+    // Relabelling a current guest mutation would leave a revision on each row.
+    let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+    let write = store.begin_write().unwrap();
+    let row = br#"{"title":"first"}"#;
+    write.put_record(b"db", 1, b"a", row).unwrap();
+    write.commit().unwrap();
+    StateMachine::register_database(&store, b"db").unwrap();
+    let engine = Engine::new(store);
+    let (_, mut payload) = flower_engine::snapshot::encode_snapshot(engine.store(), b"db").unwrap();
+    let memory = Arc::new(InMemory::new());
+    let keys = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        memory.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("source.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    let key = BackupKey::open(&keys, kek()).unwrap();
+    let (name, mut manifest) = stored_manifests(&*memory, &key).await.pop().unwrap();
+    let target = restore_target(dir.path(), "destination");
+    let logs = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&logs, b"existing log").unwrap();
+
+    // A mixed manifest and a current manifest carrying an older payload
+    // must both fail before install_views removes the group or Raft file.
+    payload[0] = 1;
+    let object = &mut manifest.objects[0];
+    object.plaintext_sha256 = flower_crypto::hash::sha256(&payload).to_vec();
+    let compressed = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+    let (_, sealed) = key.seal_current(&compressed).unwrap();
+    object.compressed_len = compressed.len() as u64;
+    object.ciphertext_len = sealed.len() as u64;
+    memory
+        .put(&ObjPath::from(object.name.as_str()), sealed.into())
+        .await
+        .unwrap();
+
+    for version in [1, flower_backup::manifest::MANIFEST_VERSION] {
+        manifest.version = version;
+        let (_, sealed) = key
+            .seal_current(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        memory
+            .put(&ObjPath::from(name.as_str()), sealed.into())
+            .await
+            .unwrap();
+        let error = driver.restore_backup(&target, &name).await.unwrap_err();
+        if version == 1 {
+            assert!(matches!(error, BackupError::Format(_)), "{error}");
+        } else {
+            assert!(matches!(error, BackupError::Refused(_)), "{error}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing group");
+        assert_eq!(std::fs::read(&logs).unwrap(), b"existing log");
+    }
+
+    // Only the original unmarked manifest admits a full state-17 import.
+    manifest.version = 1;
+    manifest.value_format = None;
+    manifest.history_salt = None;
+    let (_, sealed) = key
+        .seal_current(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    memory
+        .put(&ObjPath::from(name.as_str()), sealed.into())
+        .await
+        .unwrap();
+    let error = driver.restore_backup(&target, &name).await.unwrap_err();
+    assert!(matches!(error, BackupError::Refused(_)), "{error}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing group");
+    assert_eq!(std::fs::read(&logs).unwrap(), b"existing log");
+
+    let fresh = restore_target(dir.path(), "state17");
+    driver.restore_backup(&fresh, &name).await.unwrap();
+    let restored = GroupStore::open(&fresh).unwrap();
+    let read = restored.begin_read().unwrap();
+    assert_eq!(read.get_record(b"db", 1, b"a").unwrap().unwrap(), row);
 }
 
 #[tokio::test(flavor = "multi_thread")]

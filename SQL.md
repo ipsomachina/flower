@@ -435,10 +435,10 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
+were introduced in **state_machine 10**. Named INNER and LEFT JOINs arrived in **state_machine 17**.
 Every cluster member validates and executes plans and must use the same
-state-machine version. The peer protocol is **raft_wire 11**, the stored
-value format is **4**, and the snapshot format is **1**. To upgrade across
+state-machine version. This preview uses **state_machine 22823**,
+**raft_wire 12**, the stored value format **27**, and the snapshot format is **1**. To upgrade across
 a storage-contract change, back up the database and restore it into a fresh
 directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
 

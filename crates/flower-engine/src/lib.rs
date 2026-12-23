@@ -56,6 +56,7 @@ pub mod decisions;
 pub mod derived;
 pub mod descriptors;
 pub mod engine;
+pub mod entity;
 pub mod error;
 pub mod hex;
 pub mod history;

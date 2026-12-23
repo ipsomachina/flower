@@ -14,10 +14,9 @@ use flower_cluster::types::ClusterWrite;
 use flower_engine::batch::Head;
 
 /// Manifest wire version.
-pub const MANIFEST_VERSION: u32 = 1;
-/// Segment wire version: 2 names segments by range and drops the
-/// re-encryption `prev` chain.
-pub const SEGMENT_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 27;
+/// Salted history proposals and stamped record patches require matching replay.
+pub const SEGMENT_VERSION: u32 = 27;
 
 /// One database view inside a backup.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -62,6 +61,12 @@ pub struct BackupManifest {
     /// segments.
     #[serde(default)]
     pub incarnation: u64,
+    /// Entropy of the source history, for replay before the restore forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_salt: Option<[u8; 32]>,
+    /// Record framing. State-17 full backups predate this field.
+    #[serde(default)]
+    pub value_format: Option<u32>,
     /// The group head at the cut (see [`flower_engine::batch`]): replay
     /// starts from it, so archived batches apply or go stale exactly as
     /// they did live. Absent in manifests from before batch entries.

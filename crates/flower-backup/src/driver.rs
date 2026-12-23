@@ -49,7 +49,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, BufWriter, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -660,6 +660,8 @@ impl Driver {
         let covered = StateMachine::group_applied_in(&read)
             .map_err(BackupError::engine)?
             .map_or(0, |id| id.index);
+        let history_salt =
+            flower_engine::replication::history_salt(&read).map_err(BackupError::engine)?;
         let expiry_clock = StateMachine::expiry_clock_in(&read).map_err(BackupError::engine)?;
         let incarnation = StateMachine::incarnation_in(&read).map_err(BackupError::engine)?;
         let head = StateMachine::head_in(&read).map_err(BackupError::engine)?;
@@ -677,6 +679,8 @@ impl Driver {
         drop(read);
         let views = objects.len();
         let manifest = BackupManifest {
+            history_salt,
+            value_format: Some(flower_cluster::compat::compatibility().value_format),
             version: MANIFEST_VERSION,
             backup_id: backup_id.clone(),
             created_ms: now_ms(),
@@ -925,13 +929,13 @@ impl Driver {
         }
         let needed = chain.spans.into_iter().filter(|span| span.first <= index);
         let segments = self.download_segments(needed).await?;
-        let views = self.download_views(&base, group_path).await?;
+        let views = self.download_views(&base, group_path, true).await?;
         let mut engine = self.install_views(
             group_path,
             views,
             base.expiry_clock,
             base.head,
-            Some(base.incarnation),
+            Some((base.incarnation, base.history_salt)),
         )?;
         let replay =
             self.replay_segments(&mut engine, &segments, &base, |entry| entry.index > index)?;
@@ -1035,7 +1039,7 @@ impl Driver {
         name: &str,
         manifest: &BackupManifest,
     ) -> Result<RestoreSummary, BackupError> {
-        let views = self.download_views(manifest, group_path).await?;
+        let views = self.download_views(manifest, group_path, false).await?;
         self.install_views(group_path, views, manifest.expiry_clock, None, None)?;
         Ok(RestoreSummary {
             backup_id: manifest.backup_id.clone(),
@@ -1090,17 +1094,17 @@ impl Driver {
         base: BackupManifest,
         target_ms: u64,
     ) -> Result<PitrSummary, BackupError> {
-        let views = self.download_views(&base, group_path).await?;
+        let views = self.download_views(&base, group_path, true).await?;
+        let segments = self
+            .load_segments_after(base.incarnation, base.covered_index)
+            .await?;
         let mut engine = self.install_views(
             group_path,
             views,
             base.expiry_clock,
             base.head,
-            Some(base.incarnation),
+            Some((base.incarnation, base.history_salt)),
         )?;
-        let segments = self
-            .load_segments_after(base.incarnation, base.covered_index)
-            .await?;
         let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
             entry.proposed_ms > target_ms
         })?;
@@ -1297,8 +1301,18 @@ impl Driver {
                         .map_err(BackupError::engine)?;
                 }
             }
-            ClusterWrite::Incarnation { proposed_ms, .. } => {
-                advance_clock(engine, *proposed_ms, index)?;
+            ClusterWrite::Incarnation {
+                incarnation,
+                proposed_ms,
+            } => {
+                replay_establishment(engine, *proposed_ms, index, *incarnation, None)?;
+            }
+            ClusterWrite::SaltedIncarnation {
+                incarnation,
+                salt,
+                proposed_ms,
+            } => {
+                replay_establishment(engine, *proposed_ms, index, *incarnation, Some(salt))?;
             }
             ClusterWrite::Batch {
                 items,
@@ -2159,7 +2173,7 @@ impl Driver {
         views: Vec<SpooledView>,
         expiry_clock: u64,
         head: Option<Head>,
-        replay: Option<u64>,
+        replay: Option<(u64, Option<[u8; 32]>)>,
     ) -> Result<Engine, BackupError> {
         if group_path.exists() {
             std::fs::remove_file(group_path).map_err(|error| BackupError::Io(error.to_string()))?;
@@ -2171,21 +2185,27 @@ impl Driver {
             }
         }
         let store = GroupStore::create(group_path).map_err(BackupError::engine)?;
-        // The member that opens it checks what it was written under.
-        store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?
-            .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
-        if let Some(incarnation) = replay {
+        if let Some((incarnation, salt)) = replay {
             // Registering labels each database with it.
             let txn = store.begin_write().map_err(BackupError::engine)?;
-            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
+            flower_engine::replication::establish_history(&txn, incarnation, salt.as_ref())
+                .map_err(BackupError::engine)?;
             txn.commit().map_err(BackupError::engine)?;
         }
         let mut dbs = Vec::with_capacity(views.len());
-        for SpooledView { meta, file } in views {
-            apply_snapshot_from(&store, &meta, BufReader::new(file))
-                .map_err(BackupError::engine)?;
+        for SpooledView {
+            meta,
+            file,
+            unstamped,
+        } in views
+        {
+            let input = BufReader::new(file);
+            if unstamped {
+                flower_engine::snapshot::restore_unstamped_snapshot(&store, &meta, input)
+            } else {
+                apply_snapshot_from(&store, &meta, input)
+            }
+            .map_err(BackupError::engine)?;
             StateMachine::register_database(&store, &meta.db).map_err(BackupError::engine)?;
             dbs.push(meta.db);
         }
@@ -2345,7 +2365,10 @@ impl Driver {
         let bytes = self.get_sealed(name).await?;
         let manifest: BackupManifest = serde_json::from_slice(&bytes)
             .map_err(|error| BackupError::Format(error.to_string()))?;
-        if manifest.version != MANIFEST_VERSION {
+        let legacy = manifest.version == 1
+            && manifest.value_format.is_none()
+            && manifest.history_salt.is_none();
+        if manifest.version != MANIFEST_VERSION && !legacy {
             return Err(BackupError::Format(format!(
                 "manifest {name} version {} is not {MANIFEST_VERSION}",
                 manifest.version
@@ -2369,11 +2392,34 @@ impl Driver {
         &self,
         manifest: &BackupManifest,
         group_path: &Path,
+        replay: bool,
     ) -> Result<Vec<SpooledView>, BackupError> {
+        let local = flower_cluster::compat::compatibility().value_format;
+        let expected = match manifest.value_format {
+            Some(source) if source == local => local as u8,
+            // A legacy full image can be imported offline. Its archived
+            // commands must only be replayed by the original state machine.
+            None if !replay && manifest.version == 1 => 1,
+            other => {
+                return Err(BackupError::Refused(format!(
+                    "incompatible backup value format {other:?} for local format {local}"
+                )));
+            }
+        };
         let dir = match group_path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
+        // An offline upgrade must never remove the old group or log. A tag-1
+        // image can only be fully validated when we read its record frames.
+        if expected == 1
+            && (group_path.try_exists().map_err(io_error)?
+                || dir.join("raft.redb").try_exists().map_err(io_error)?)
+        {
+            return Err(BackupError::Refused(
+                "import a legacy backup into a fresh group directory".into(),
+            ));
+        }
         let mut views = Vec::with_capacity(manifest.objects.len());
         for object in &manifest.objects {
             let spool = Spool {
@@ -2398,7 +2444,17 @@ impl Driver {
                 .into_inner()
                 .map_err(|error| io_error(error.into_error()))?;
             file.rewind().map_err(io_error)?;
+            // Reject mixed images before removing any destination files.
+            let mut tag = [0];
+            file.read_exact(&mut tag).map_err(io_error)?;
+            if tag[0] != expected {
+                return Err(BackupError::Refused(
+                    "snapshot tag disagrees with backup manifest".into(),
+                ));
+            }
+            file.rewind().map_err(io_error)?;
             views.push(SpooledView {
+                unstamped: expected == 1,
                 meta: SnapshotMeta {
                     db: object.db.clone(),
                     revision: object.revision,
@@ -2708,6 +2764,7 @@ fn plan_chain(spans: &[Span], covered: u64) -> Chain<'_> {
 /// A downloaded view: its metadata and its checked payload in an
 /// unnamed temporary file, gone once closed.
 struct SpooledView {
+    unstamped: bool,
     meta: SnapshotMeta,
     file: std::fs::File,
 }
@@ -2765,17 +2822,36 @@ fn record_head(engine: &Engine, head: Head) -> Result<(), BackupError> {
 
 /// Advance a restoring engine's expiry clock past an entry's stamp and
 /// record the entry, at `index` in its history, as the group head.
-fn advance_clock(engine: &Engine, proposed_ms: u64, index: u64) -> Result<(), BackupError> {
+fn replay_establishment(
+    engine: &Engine,
+    proposed_ms: u64,
+    index: u64,
+    incarnation: u64,
+    salt: Option<&[u8; 32]>,
+) -> Result<(), BackupError> {
     let txn = engine.store().begin_write().map_err(BackupError::engine)?;
-    StateMachine::advance_expiry_clock(&txn, proposed_ms).map_err(BackupError::engine)?;
-    Head::Entry(index)
-        .record(&txn)
+    flower_engine::replication::establish_history(&txn, incarnation, salt)
         .map_err(BackupError::engine)?;
+    record_clock(&txn, proposed_ms, index)?;
     txn.commit().map_err(BackupError::engine)
 }
 
-/// Wall-clock milliseconds since the epoch.
-/// A duration in whole ms, saturating.
+fn advance_clock(engine: &Engine, proposed_ms: u64, index: u64) -> Result<(), BackupError> {
+    let txn = engine.store().begin_write().map_err(BackupError::engine)?;
+    record_clock(&txn, proposed_ms, index)?;
+    txn.commit().map_err(BackupError::engine)
+}
+
+fn record_clock(
+    txn: &flower_engine::storage::WriteTxn,
+    proposed_ms: u64,
+    index: u64,
+) -> Result<(), BackupError> {
+    StateMachine::advance_expiry_clock(txn, proposed_ms).map_err(BackupError::engine)?;
+    Head::Entry(index).record(txn).map_err(BackupError::engine)
+}
+
+/// A duration in whole milliseconds, saturating on overflow.
 fn as_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -2790,4 +2866,34 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn archived_establishment_after_an_unlabelled_cut_installs_only_its_first_salt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        let mut engine = Engine::new(store);
+        let runtime: RuntimeBuilder = Arc::new(|_, _, _, _| Err("no modules".into()));
+        let incarnation = 42;
+        for (index, salt) in [(1, [7; 32]), (2, [8; 32])] {
+            let entry = ClusterWrite::SaltedIncarnation {
+                incarnation,
+                salt,
+                proposed_ms: index + 10,
+            };
+            Driver::replay_entry(&runtime, &mut engine, &entry, index, index).unwrap();
+            let read = engine.store().begin_read().unwrap();
+            assert_eq!(StateMachine::incarnation_in(&read).unwrap(), incarnation);
+            assert_eq!(
+                flower_engine::replication::history_salt(&read).unwrap(),
+                Some([7; 32])
+            );
+            assert_eq!(StateMachine::head_in(&read).unwrap(), Head::Entry(index));
+            assert_eq!(StateMachine::expiry_clock_in(&read).unwrap(), index + 10);
+        }
+    }
 }

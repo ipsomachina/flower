@@ -166,7 +166,7 @@ pub(crate) fn gc_in(
     let after = (!next.cursor.is_empty()).then(|| next.cursor.clone());
     let (deleted, resume) = match next.kind {
         RetiredKind::Collection => {
-            write.delete_record_prefix(db, next.id, after.as_deref(), budget)?
+            write.purge_record_prefix(db, next.id, after.as_deref(), budget)?
         }
         RetiredKind::Index => write.delete_index_prefix(db, next.id, after.as_deref(), budget)?,
         RetiredKind::Derived => {

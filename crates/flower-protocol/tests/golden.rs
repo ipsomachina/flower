@@ -11,10 +11,16 @@ fn published_golden_cases_match_the_runtime_contracts() {
             "mutation_request" => {
                 serde_json::from_value::<request::MutationRequest>(payload).is_ok()
             }
+            "entity_mutation_request" => {
+                serde_json::from_value::<request::EntityMutationRequest>(payload).is_ok()
+            }
             "watch_request" => serde_json::from_value::<request::WatchRequest>(payload).is_ok(),
             "transaction_request" => {
                 serde_json::from_value::<request::TransactionRequest>(payload).is_ok()
             }
+            "entity_mutation" => serde_json::from_value::<CallEnvelope>(payload)
+                .ok()
+                .is_some_and(|value| value.validate_entity().is_ok()),
             "call" | "mutation" => serde_json::from_value::<CallEnvelope>(payload)
                 .ok()
                 .is_some_and(|value| value.validate(case["kind"] == "mutation").is_ok()),
@@ -37,8 +43,8 @@ fn published_golden_cases_match_the_runtime_contracts() {
     }
     let schema: Value = serde_json::from_str(WIRE_SCHEMA).unwrap();
     assert_eq!(
-        schema["$defs"]["SyncBatch"]["properties"]["version"]["enum"],
-        serde_json::json!([1, SYNC_VERSION])
+        schema["$defs"]["SyncBatch"]["properties"]["version"]["const"],
+        SYNC_VERSION
     );
     assert_eq!(
         schema["$schema"],

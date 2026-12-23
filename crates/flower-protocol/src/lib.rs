@@ -3,13 +3,22 @@
 pub mod json;
 pub mod request;
 
+pub use flower_sdk::{EntityVersion, Versioned};
+/// Older servers have no handler at this path. Never fall back to ordinary mutation.
+pub const ENTITY_MUTATION_PATH: &str = "/v1/mutate-entity";
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
-/// Device sync has its own apply contract. Version 2 requires literal JSON
-/// keys and round-tripping floats, including in patch results and indexes.
-pub const SYNC_VERSION: u32 = 2;
+/// Stored value contract carried by database snapshot payloads.
+/// Version 27 carries compact, revision-stamped records.
+pub const VALUE_FORMAT: u8 = 27;
+/// Framing of the group's sync snapshot, which contains per-database snapshots.
+pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
+/// Members and device replicas must apply the same writes identically.
+/// Sync batches carry this version independently of HTTP discovery.
+pub const SYNC_VERSION: u32 = 0x5927;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -116,6 +125,31 @@ pub struct CallEnvelope {
     pub read_token: Option<ReadToken>,
 }
 impl CallEnvelope {
+    /// The guarded endpoint redacts ordering metadata on a stale edit. A recorded
+    /// refusal can still prove the decision for an authenticated scoped replay.
+    pub fn validate_entity(&self) -> Result<(), String> {
+        if (self.ok && self.position == Some(0) && !self.duplicate)
+            || (!self.ok && self.duplicate && !self.receipt_recorded)
+        {
+            return Err("guarded response has no receipt proof".into());
+        }
+        if self.code.as_deref() == Some("stale_entity") && !self.ok {
+            if self.message.is_none()
+                || self.value.is_some()
+                || self.details.is_some()
+                || self.revision.is_some()
+                || self.position.is_some()
+                || self.read_token.is_some()
+                || self.revisions.is_some()
+                || self.positions.is_some()
+            {
+                return Err("invalid entity conflict envelope".into());
+            }
+            return Ok(());
+        }
+        self.validate(true)
+    }
+
     pub fn validate(&self, write: bool) -> Result<(), String> {
         if self.ok && self.value.is_none() {
             return Err("successful call has no value".into());
@@ -309,6 +343,7 @@ impl Problem {
 /// Stable pagination coverage, shared even when a sync payload is opaque.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncBatch<W> {
+    /// State machine required to install this snapshot or replay these entries.
     pub version: u32,
     pub since: u64,
     pub entries: Vec<SyncEntry<W>>,
@@ -329,11 +364,9 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
-    /// Version 1 snapshots and empty ranges require no entry replay.
-    /// Replaying version 1 writes under the current JSON rules can build
-    /// different indexes from the same rows.
+    /// Only this preview implements the required snapshot and delta semantics.
     pub fn supported_version(&self) -> bool {
-        self.version == SYNC_VERSION || (self.version == 1 && self.entries.is_empty())
+        self.version == SYNC_VERSION
     }
 
     pub fn validate(&self, position: u64) -> Result<(), String> {

@@ -15,7 +15,7 @@ function http(status = 200, headers = {}) {
 }
 
 for (const fixture of fixtures.filter((f) =>
-  ["call", "mutation", "token", "problem"].includes(f.kind),
+  ["call", "mutation", "entity_mutation", "token", "problem"].includes(f.kind),
 )) {
   test(`v1 ${fixture.name}`, () => {
     let body = fixture.payload;
@@ -25,13 +25,20 @@ for (const fixture of fixtures.filter((f) =>
       status = body.status;
       body = { ok: false, code: body.code, message: body.message, problem: body };
     }
-    const result = decodeCall(JSON.stringify(body), http(status), fixture.kind === "mutation");
+    const entity = fixture.kind === "entity_mutation";
+    const result = decodeCall(
+      JSON.stringify(body),
+      http(status),
+      entity || fixture.kind === "mutation",
+      entity,
+    );
     if (fixture.valid && body.ok) {
       assert.equal(result.ok, true);
       assert.deepEqual(result.value, body.value);
     } else {
       assert.equal(result.ok, false);
-      assert.equal(result.error.kind, fixture.valid ? "business" : "invalid-response");
+      const expected = entity && body.code === "stale_entity" ? "entity-conflict" : "business";
+      assert.equal(result.error.kind, fixture.valid ? expected : "invalid-response");
       if (fixture.valid) {
         assert.equal(result.error.code, body.code);
         assert.equal(result.error.message, body.message);

@@ -195,7 +195,8 @@ fn changes_catalog(entry: &openraft::Entry<TypeConfig>) -> bool {
             ClusterWrite::Deploy { .. }
             | ClusterWrite::Remove { .. }
             | ClusterWrite::Keys { .. }
-            | ClusterWrite::Incarnation { .. } => true,
+            | ClusterWrite::Incarnation { .. }
+            | ClusterWrite::SaltedIncarnation { .. } => true,
         },
     }
 }
@@ -476,7 +477,24 @@ impl StateMachine {
                 ClusterWrite::Incarnation {
                     incarnation,
                     proposed_ms,
-                } => Self::apply_incarnation(engine, &entry.log_id, *incarnation, *proposed_ms)?,
+                } => Self::apply_incarnation(
+                    engine,
+                    &entry.log_id,
+                    *incarnation,
+                    None,
+                    *proposed_ms,
+                )?,
+                ClusterWrite::SaltedIncarnation {
+                    incarnation,
+                    salt,
+                    proposed_ms,
+                } => Self::apply_incarnation(
+                    engine,
+                    &entry.log_id,
+                    *incarnation,
+                    Some(salt),
+                    *proposed_ms,
+                )?,
                 ClusterWrite::Batch {
                     items,
                     follows,
@@ -922,12 +940,14 @@ impl StateMachine {
         engine: &Engine,
         id: &LogId<NodeId>,
         incarnation: u64,
+        salt: Option<&[u8; 32]>,
         proposed_ms: u64,
     ) -> Result<WriteResponse, StorageError<NodeId>> {
         let write = engine.store().begin_write().map_err(fail_map)?;
         Head::Entry(id.index).record(&write).map_err(fail_map)?;
         advance_expiry_clock(&write, proposed_ms)?;
-        let applied = replication::establish(&write, incarnation).map_err(fail_map)?;
+        let applied = flower_engine::replication::establish_history(&write, incarnation, salt)
+            .map_err(fail_map)?;
         record_applied(&write, id)?;
         write.commit().map_err(fail_map)?;
         // Hex text: canonical JSON numbers cannot carry every u64.
@@ -1187,6 +1207,9 @@ impl StateMachine {
                 .map_err(Failure::from)?;
             flower_engine::placement::forget_lineage(write, &db).map_err(Failure::from)?;
         }
+        write
+            .delete_meta(CLUSTER_DB, flower_engine::replication::HISTORY_SALT)
+            .map_err(Failure::from)?;
         write
             .delete_meta(CLUSTER_DB, meta::HISTORY_INCARNATION)
             .map_err(Failure::from)?;
@@ -1653,7 +1676,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     EntryPayload::Membership(membership) => logs.applied_membership(membership),
                     // No revision moves; republish the (possibly first)
                     // incarnation for sync serving instead.
-                    EntryPayload::Normal(ClusterWrite::Incarnation { .. }) => {
+                    EntryPayload::Normal(
+                        ClusterWrite::Incarnation { .. } | ClusterWrite::SaltedIncarnation { .. },
+                    ) => {
                         published.store(applied_incarnation(engine)?, Ordering::Release);
                     }
                     // No revision moves; the member's key runtime takes
@@ -2282,6 +2307,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn history_entropy_is_replicated_and_only_the_first_proposal_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
+        for (file, first) in [
+            ("leader", Some([4; 32])),
+            ("replica", Some([4; 32])),
+            ("legacy", None),
+        ] {
+            let mut member = engine(&dir, file);
+            for (position, salt) in [(1, first), (2, Some([5; 32])), (3, None)] {
+                let mut entry = incarnation_entry(position, 71, 100 + position);
+                if let Some(salt) = salt {
+                    entry.payload = EntryPayload::Normal(ClusterWrite::SaltedIncarnation {
+                        incarnation: 71,
+                        salt,
+                        proposed_ms: 100 + position,
+                    });
+                }
+                StateMachine::apply_entry(&mut member, &runtimes, &entry).unwrap();
+                let read = member.store().begin_read().unwrap();
+                assert_eq!(StateMachine::incarnation_in(&read).unwrap(), 71);
+                assert_eq!(
+                    flower_engine::replication::history_salt(&read).unwrap(),
+                    first
+                );
+            }
+            let w = member.store().begin_write().unwrap();
+            StateMachine::end_history(&w).unwrap();
+            w.commit().unwrap();
+            let read = member.store().begin_read().unwrap();
+            assert!(
+                flower_engine::replication::history_salt(&read)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     /// A guest-free patch writing `value` under string key `key` of
     /// collection 1 in `db`.
     fn record_patch(db: &[u8], key: &str, value: &str) -> BatchItem {
@@ -2301,6 +2365,7 @@ mod tests {
             receipts: Vec::new(),
             result: b"null".to_vec(),
             expected_revision: None,
+            entity: Default::default(),
             base_revision: 0,
         })
         .unwrap();
@@ -2343,6 +2408,7 @@ mod tests {
             intent: key.as_bytes().to_vec(),
         };
         let receipt = Receipt {
+            entity_target: None,
             result: Some(Outcome::Value(b"null".to_vec())),
             fingerprint: [0; 32],
             floor: 0,

@@ -9,7 +9,7 @@ homepage.workspace = true
 description = "Versioned Flower wire contracts, ordering tokens and value codecs"
 
 [dependencies]
-flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+flower-sdk = { version = "0.0.20261105", path = "../flower-sdk", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 # Stored numbers and index keys must round-trip in every consumer.
 serde_json = { version = "1", features = ["float_roundtrip"] }

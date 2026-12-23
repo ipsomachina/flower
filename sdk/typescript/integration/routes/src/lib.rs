@@ -50,7 +50,12 @@ fn authenticate(
     if let Some(asserted) = &request.principal {
         return Ok(Some(asserted.clone()));
     }
-    let Value::String(token) = credentials else {
+    let token = match credentials {
+        Value::String(token) => Some(token.as_str()),
+        Value::Object(object) => object.get("bearer").and_then(Value::as_str),
+        _ => None,
+    };
+    let Some(token) = token else {
         return Ok(None);
     };
     let digest = hex_encode(&ctx.crypto().sha256(token.as_bytes())?);
@@ -289,6 +294,71 @@ pub fn search_route(ctx: &mut QueryCtx<'_, '_>, prefix: String) -> Result<View> 
         .ok_or_else(|| fail("INVALID_ARGUMENT", "invalid route"))
 }
 
+// A scoped access rule runs on reads, watch deliveries and receipt replays.
+#[collection(name = "parcel_editors", key = (String, String), value = bool)]
+pub struct ParcelEditors;
+#[collection(name = "parcel_notes", key = String, value = String)]
+pub struct ParcelNotes;
+#[collection(name = "parcel_saves", key = String, value = u32)]
+pub struct ParcelSaves;
+
+fn can_edit(
+    ctx: &mut QueryCtx<'_, '_>,
+    principal: Option<&Principal>,
+    args: &Value,
+) -> Result<bool> {
+    let (Some(principal), Value::Object(args)) = (principal, args) else {
+        return Ok(false);
+    };
+    let Some(Value::String(parcel)) = args.get("parcel") else {
+        return Ok(false);
+    };
+    Ok(ParcelEditors::get(ctx, &(parcel.clone(), principal.subject.clone()))?.unwrap_or(false))
+}
+
+#[mutation(http, access = dispatch)]
+pub fn parcel_editor(
+    ctx: &mut MutationCtx<'_, '_>,
+    parcel: String,
+    driver: String,
+    allowed: bool,
+) -> Result<()> {
+    ParcelEditors::set(ctx, &(parcel, driver), &allowed)
+}
+
+#[mutation(http, access = dispatch)]
+pub fn replace_note(
+    ctx: &mut MutationCtx<'_, '_>,
+    parcel: String,
+    note: Option<String>,
+) -> Result<()> {
+    match note {
+        Some(note) => ParcelNotes::set(ctx, &parcel, &note),
+        None => ParcelNotes::delete(ctx, &parcel),
+    }
+}
+
+#[query(http, access = can_edit)]
+pub fn open_note(
+    ctx: &mut QueryCtx<'_, '_>,
+    parcel: String,
+) -> Result<Option<flower_sdk::Versioned<String>>> {
+    ParcelNotes::get_versioned(ctx, &parcel)
+}
+
+#[mutation(http, access = can_edit)]
+pub fn save_note(ctx: &mut MutationCtx<'_, '_>, parcel: String, note: String) -> Result<()> {
+    ParcelNotes::require_version(ctx, &parcel)?;
+    ParcelNotes::set(ctx, &parcel, &note)?;
+    let count = ParcelSaves::get(ctx, &parcel)?.unwrap_or(0);
+    ParcelSaves::set(ctx, &parcel, &(count + 1))
+}
+
+#[query(http, access = dispatch)]
+pub fn save_count(ctx: &mut QueryCtx<'_, '_>, parcel: String) -> Result<u32> {
+    Ok(ParcelSaves::get(ctx, &parcel)?.unwrap_or(0))
+}
+
 static AUTH: Authorization = Authorization {
     authenticate: Authentication::Callback(authenticate),
     default: Access::Authenticated,
@@ -304,6 +374,14 @@ static APP: App = App::new(&[
     &Proofs,
     &ParcelCounts,
     &DriverCounts,
+    &ParcelEditors,
+    &ParcelNotes,
+    &ParcelSaves,
+    &PARCEL_EDITOR,
+    &REPLACE_NOTE,
+    &OPEN_NOTE,
+    &SAVE_NOTE,
+    &SAVE_COUNT,
     &GRANT,
     &ASSIGN,
     &ASSIGN_BATCH,

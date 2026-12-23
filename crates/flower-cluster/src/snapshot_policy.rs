@@ -116,6 +116,7 @@ pub fn entry_bytes(entry: &Entry<TypeConfig>) -> u64 {
                 db.len() + module.len() + wasm.len() + manifest.len() + bindings
             }
             ClusterWrite::Incarnation { .. } => 16,
+            ClusterWrite::SaltedIncarnation { .. } => 48,
             ClusterWrite::Batch { items, .. } => {
                 items.iter().map(|item| 16 + item.len()).sum::<usize>() + 48
             }

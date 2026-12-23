@@ -299,7 +299,15 @@ impl<'a> Host<'a> {
         // nested ones share the scope it sets.
         let budget = self.session.budget;
         Ok(crate::runtime::wasm::with_budget(budget, || {
-            runtime.call(kind, module, name, args, self)
+            runtime
+                .call(kind, module, name, args, self)
+                .map_err(|mut error| {
+                    error.failure = crate::entity::guest_failure(
+                        self.session.expected_entity_version.is_some(),
+                        error.failure,
+                    );
+                    error
+                })
         }))
     }
 
@@ -361,6 +369,11 @@ impl<'a> Host<'a> {
             .ok_or_else(|| OpError::from(fail(codes::INVALID_VALUE, "unknown host op")))?;
         let payload = match op {
             HostOp::Get => Payload::Value(self.op_get(args, false)?),
+            HostOp::GetVersioned => Payload::Value(self.versioned(args, false)?),
+            HostOp::RequireEntityVersion => Payload::Value(
+                self.versioned(args, true)
+                    .map_err(|error| OpError::fatal(error.failure))?,
+            ),
             HostOp::RawGet => Payload::Value(self.op_get(args, true)?),
             HostOp::GetDerived => Payload::Value(self.op_get_derived(args)?),
             HostOp::Scan => Payload::Value(self.op_scan(args, false)?),
@@ -660,7 +673,7 @@ impl<'a> Host<'a> {
             (false, Some(policy)) => {
                 let key = parse_value(&key)?;
                 Ok(self
-                    .shown(&module, &policy, &key, row, &[])?
+                    .shown(&module, collection, &policy, &key, row, &[])?
                     .unwrap_or(Value::Null))
             }
             _ => Ok(row),
@@ -681,6 +694,168 @@ impl<'a> Host<'a> {
             let key = self.canon_key(key)?;
             Ok((collection, key))
         }
+    }
+
+    /// A preview has no committed stamp for its overlay. A derived cache can
+    /// outlive a restored history. Issue validators only in an ordinary read.
+    fn versioned(&mut self, args: Value, require: bool) -> OpResult<Value> {
+        let args = expect_array(args, 3, "entity operation takes [module, collection, key]")?;
+        let module = self.normalize(expect_str(&args[0], "entity module")?)?;
+        let name = expect_str(&args[1], "entity collection")?;
+        if require && self.session.caller.is_some() {
+            return Err(fail(
+                codes::INVALID_INVOCATION,
+                "bind the entity in the outer mutation before calling another method",
+            )
+            .into());
+        }
+        let key = &args[2];
+        self.check_read(&module, name, false)?;
+        if !self.collection_def(&module, name)?.key_schema.is(key) {
+            return Err(fail(codes::INVALID_VALUE, "invalid entity key").into());
+        }
+        let collection = self.collection_id(&module, name)?;
+        // Match ordinary collection writes, including the numeric key checks.
+        let rendered = key.canonical_json()?;
+        let normalized;
+        let (key, bytes) = if matches!(key, Value::String(_) | Value::Bool(_) | Value::Null) {
+            (key, rendered.into_bytes())
+        } else {
+            normalized = parse_value(rendered.as_bytes())?;
+            if !crate::json::numbers_are_exact(&normalized) {
+                return Err(fail(
+                    codes::INVALID_VALUE,
+                    "record key holds an integer beyond the safe range",
+                )
+                .into());
+            }
+            (&normalized, crate::json::render(&normalized)?)
+        };
+        self.session.spend(FUEL_ROW)?;
+        self.session
+            .record_dep(encode_record_dep(collection, &bytes)?);
+        if require {
+            self.check_write_target(&module, name)?;
+            self.session.check_write()?;
+            self.policy
+                .allow_write(self.session.principal.as_ref(), &module, name)?;
+            if self.session.entity_guard.is_some() || !self.session.staged.journal().is_empty() {
+                return Err(fail(
+                    codes::INVALID_INVOCATION,
+                    "bind the entity once, before writing",
+                )
+                .into());
+            }
+            let version = self
+                .session
+                .expected_entity_version
+                .as_ref()
+                .ok_or_else(|| {
+                    fail(
+                        "entity_version_required",
+                        "this mutation requires an entity version",
+                    )
+                })?;
+            let guard = crate::entity::Guard::new(collection, bytes, version)
+                .ok_or_else(|| fail(codes::INVALID_VALUE, "malformed entity version"))?;
+            // If visibility is restricted, a hidden record and an absent record
+            // receive the same denial. The actual row write still runs its
+            // ordinary write policies. No comparison precedes those policies.
+            if let Some(policy) = self.guard(&module, name) {
+                let denied = || fail(codes::ACCESS_DENIED, "entity edit is not authorized");
+                let row = self
+                    .read
+                    .get_record(&self.session.db, collection, &guard.key)?
+                    .ok_or_else(denied)?;
+                let row = parse_value(&row)?;
+                let hidden = self.entity_hidden_fields(&module, &policy, key, &row)?;
+                if !self.session.entity_unbound_projection {
+                    self.session.entity_hidden_fields = hidden;
+                }
+            }
+            self.session.entity_guard = Some(guard);
+            return Ok(Value::Null);
+        }
+        if self.session.kind != CallerKind::Query
+            || self.session.ephemeral()
+            || self
+                .session
+                .staged
+                .staged_record_view(collection, &bytes)
+                .is_some()
+        {
+            return Err(fail(
+                codes::INVALID_INVOCATION,
+                "versioned reads require a committed query view",
+            )
+            .into());
+        }
+        let address = crate::entity::record_address(&self.session.db, collection, &bytes)?;
+        let Some((json, revision)) = self.read.get_stamped(&address)? else {
+            return Ok(Value::Null);
+        };
+        let row = parse_value(&json)?;
+        let value = match self.guard(&module, name) {
+            Some(policy) => match self.shown(&module, collection, &policy, key, row, &[])? {
+                Some(shown) => shown,
+                None => return Ok(Value::Null),
+            },
+            None => row,
+        };
+        let Some(secret) = self
+            .read
+            .meta(&self.session.db, crate::storage::meta::ENTITY_SECRET)?
+        else {
+            // A query may catch this error and return a cacheable fallback.
+            // Any successful mutation, even a no-op, can finish activation.
+            self.session.record_volatile();
+            return Err(fail(
+                "entity_versions_inactive",
+                "commit a mutation to activate entity versions",
+            )
+            .into());
+        };
+        let version = crate::entity::validator(&secret, address, revision)?;
+        Ok(Value::Object(
+            [
+                ("value".into(), value),
+                ("version".into(), Value::String(version.0)),
+            ]
+            .into(),
+        ))
+    }
+
+    /// Replay retains the original target. Resolve it in the current catalog
+    /// and recheck visibility, including permission dependencies on other rows.
+    pub(crate) fn authorize_entity_replay(
+        &mut self,
+        target: &crate::retry::EntityTarget,
+    ) -> OpResult<()> {
+        let denied = || fail(codes::ACCESS_DENIED, "entity edit is not authorized");
+        let qualified = self
+            .read
+            .intern_name(&self.session.db, target.collection)?
+            .ok_or_else(denied)?;
+        let (module, name) = std::str::from_utf8(&qualified)
+            .ok()
+            .and_then(|s| s.split_once('\0'))
+            .ok_or_else(denied)?;
+        self.collection_def(module, name).map_err(|_| denied())?;
+        self.policy
+            .allow_write(self.session.principal.as_ref(), module, name)?;
+        if let Some(policy) = self.guard(module, name) {
+            let bytes = self
+                .read
+                .get_record(&self.session.db, target.collection, &target.key)?
+                .ok_or_else(denied)?;
+            let previous = parse_value(&bytes)?;
+            let hidden =
+                self.entity_hidden_fields(module, &policy, &parse_value(&target.key)?, &previous)?;
+            if !hidden.is_empty() && crate::entity::redaction_proof(&hidden) != target.redaction {
+                return Err(denied().into());
+            }
+        }
+        Ok(())
     }
 
     /// Decode stored row bytes: verbatim strings for raw rows, parsed
@@ -904,7 +1079,7 @@ impl<'a> Host<'a> {
                     None => value,
                     Some(policy) => {
                         self.session.spend(FUEL_ROW)?;
-                        match self.shown(&module, policy, &key_value, value, &[])? {
+                        match self.shown(&module, collection, policy, &key_value, value, &[])? {
                             None => continue,
                             Some(value) => value,
                         }
@@ -1032,7 +1207,14 @@ impl<'a> Host<'a> {
                 };
                 let key_value = parse_value(&key)?;
                 self.session.spend(FUEL_ROW)?;
-                let Some(row) = self.shown(module, policy, &key_value, parse_value(&json)?, &[])?
+                let Some(row) = self.shown(
+                    module,
+                    collection,
+                    policy,
+                    &key_value,
+                    parse_value(&json)?,
+                    &[],
+                )?
                 else {
                     continue;
                 };
@@ -1240,7 +1422,14 @@ impl<'a> Host<'a> {
                     None => record,
                     Some(policy) => {
                         self.session.spend(FUEL_ROW)?;
-                        match self.shown(&module, policy, &key, record, &index_fields)? {
+                        match self.shown(
+                            &module,
+                            collection,
+                            policy,
+                            &key,
+                            record,
+                            &index_fields,
+                        )? {
                             None => continue,
                             Some(record) => record,
                         }
@@ -1618,7 +1807,14 @@ impl<'a> Host<'a> {
                 None => false,
                 Some(previous) => {
                     let parsed_key = parse_value(&key)?;
-                    match self.shown(&module, &policy, &parsed_key, previous.clone(), &[])? {
+                    match self.shown(
+                        &module,
+                        collection,
+                        &policy,
+                        &parsed_key,
+                        previous.clone(),
+                        &[],
+                    )? {
                         None => false,
                         Some(seen) => {
                             render(&seen)? == expected
@@ -2323,6 +2519,11 @@ impl<'a> Host<'a> {
         let Some(policy) = self.guard(&module, &name) else {
             return Ok(encode_versions(&versions)?);
         };
+        if self.session.entity_guard.is_none() && self.session.entity_request_proof.is_some() {
+            // Past versions can have a different mask from the committed
+            // image, even before the mutation stages any writes.
+            self.session.entity_unbound_projection = true;
+        }
         // Callers see the versions their read rule shows, redacted, and
         // a deletion only of a version they saw (versions run newest
         // first, so a deletion removed the next one).
@@ -2332,7 +2533,14 @@ impl<'a> Host<'a> {
             shown.push(match &version.value {
                 None => Some(None),
                 Some(bytes) => {
-                    match self.shown(&module, &policy, &key, parse_value(bytes)?, &[])? {
+                    match self.shown(
+                        &module,
+                        collection,
+                        &policy,
+                        &key,
+                        parse_value(bytes)?,
+                        &[],
+                    )? {
                         None => None,
                         Some(row) => Some(Some(render(&row)?)),
                     }

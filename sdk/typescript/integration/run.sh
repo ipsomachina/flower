@@ -64,7 +64,12 @@ fi
 # Only the supervised servers and provisioning commands need the operator token.
 admin=$(node -p 'crypto.randomUUID()')
 nodes=(primary)
-if [[ "$test_suite" != "--browsers" ]]; then nodes+=(secondary); fi
+if [[ "$test_suite" == "--test-entity" && -n "${FLOWER_LEGACY_CLI:-}" ]]; then
+  ln -s "$FLOWER_LEGACY_CLI" "$temp/legacy-cli"
+  nodes+=(legacy)
+elif [[ "$test_suite" != "--browsers" && "$test_suite" != "--test-entity" && "$test_suite" != "--entity-editor" ]]; then
+  nodes+=(secondary)
+fi
 cp sdk/typescript/integration/process-compose.yaml "$temp/"
 (
   cd "$temp"
@@ -94,7 +99,7 @@ export FLOWER_ENDPOINT
 FLOWER_ENDPOINT=$(wait_for_node primary)
 endpoints=("$FLOWER_ENDPOINT")
 unset FLOWER_SECONDARY_ENDPOINT
-if [[ ${#nodes[@]} == 2 ]]; then
+if [[ "${nodes[1]:-}" == "secondary" ]]; then
   export FLOWER_SECONDARY_ENDPOINT
   FLOWER_SECONDARY_ENDPOINT=$(wait_for_node secondary)
   endpoints+=("$FLOWER_SECONDARY_ENDPOINT")
@@ -127,7 +132,7 @@ for endpoint in "${endpoints[@]}"; do
     --db sdk --module routes --wasm "$temp/sdk-test-routes.wasm"
 done
 cd sdk/typescript
-if [[ "$test_suite" != "--browsers" ]]; then
+if [[ -n "${FLOWER_SECONDARY_ENDPOINT:-}" ]]; then
   export FLOWER_TEST_BEARER
   FLOWER_TEST_BEARER=$(FLOWER_ADMIN_TOKEN="$admin" node integration/provision.mjs)
 fi
@@ -139,6 +144,22 @@ for endpoint in "${endpoints[@]}"; do
     -H 'content-type: application/json' --data '{"db":"sdk","operation":"rotate","keep_epochs":2}' \
     "$endpoint/v1/admin/retention" | node -e 'if (!JSON.parse(require("fs").readFileSync(0)).ok) process.exit(1)'
 done
+if [[ "$test_suite" == "--test-entity" ]]; then
+  if [[ "${nodes[1]:-}" == "legacy" ]]; then
+    export FLOWER_LEGACY_ENDPOINT FLOWER_LEGACY_ROUTE_TOKENS
+    FLOWER_LEGACY_ENDPOINT=$(wait_for_node legacy)
+    FLOWER_ENDPOINT="$FLOWER_LEGACY_ENDPOINT" FLOWER_ADMIN_TOKEN="$admin" "$FLOWER_LEGACY_CLI" deploy \
+      --db sdk --module routes --wasm "$(dirname "$FLOWER_LEGACY_CLI")/sdk-test-routes.wasm"
+    FLOWER_LEGACY_ROUTE_TOKENS=$(FLOWER_ENDPOINT="$FLOWER_LEGACY_ENDPOINT" FLOWER_ADMIN_TOKEN="$admin" \
+      node integration/provision-routes.mjs)
+  fi
+  FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test integration/entity-editor.test.mjs
+  exit
+fi
+if [[ "$test_suite" == "--entity-editor" ]]; then
+  node integration/serve-entity-editor.mjs
+  exit
+fi
 if [[ "$test_suite" == "--browsers" ]]; then
   FLOWER_TEST_RETENTION_OPERATOR="$admin" node --test integration/matrix.test.mjs
   exit
