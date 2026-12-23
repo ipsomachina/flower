@@ -234,6 +234,7 @@ impl ModuleClient {
                 "only format-one snapshots can be explicitly migrated".into(),
             ));
         }
+        crate::typed::check_argument_source::<A>(&legacy.args, bytes)?;
         let command: PreparedCommand<T, E> = PreparedCommand {
             version: crate::contract::COMMAND_VERSION,
             database: legacy.database,
@@ -267,6 +268,7 @@ impl ModuleClient {
         {
             return Err(FlowerError::Unsupported("persisted command scope or argument contract changed; explicit migration is required".into()));
         }
+        crate::typed::check_argument_source::<A>(&command.args, bytes)?;
         let args = json_value(&command.args)?;
         A::SCHEMA.parse(&args).map_err(|e| {
             FlowerError::Decode(format!(

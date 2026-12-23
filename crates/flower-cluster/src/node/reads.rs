@@ -593,7 +593,7 @@ impl Node {
         declared: ReadConsistency,
         form: Form,
     ) -> Result<Option<(Reply, u64, Option<Lookup>)>, NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .observer
             .query_stage(

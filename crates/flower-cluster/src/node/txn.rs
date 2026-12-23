@@ -66,13 +66,14 @@ impl Node {
     ) -> Result<Result<Value, Failure>, NodeError> {
         self.check_storage()?;
         self.forward_unless_leading()?;
+        let mut call = request.options.call_options()?;
         let steps: Vec<MultiStep> = request
             .steps
             .iter()
-            .map(|step| step.step())
+            .map(|step| step.step(&mut call))
             .collect::<Result<_, _>>()?;
         let options = MutationOptions {
-            call: request.options.call_options()?,
+            call,
             retry: None,
             idempotency_key: None,
             expected_revision: None,
@@ -114,7 +115,10 @@ impl Node {
         options: &MutationOptions,
         indexes: &[usize],
     ) -> Result<Result<Value, Failure>, NodeError> {
-        let bytes = steps.iter().map(|step| input_bytes(&step.args)).sum();
+        let bytes = steps
+            .iter()
+            .map(|step| input_bytes(&step.args) + options.call.numeric_input_bytes(&step.db))
+            .sum();
         let lane = steps
             .first()
             .map(|step| step.db.clone())

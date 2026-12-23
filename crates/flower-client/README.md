@@ -18,6 +18,10 @@ and cancellation carry into the stream. Causal bounds, staleness, deadlines and
 retry overrides are refused before opening a stream; configure reconnects through
 the existing subscription API. Session-bound streams remain unsupported.
 
+To keep an original decimal token for server-side integer validation, pass
+a borrowed `serde_json::value::RawValue` to `query` or `mutate`. Once a caller
+has converted a decimal to a float, the client can only send that value.
+
 The Serde result type for `query`, `mutate`, `watch`, `subscribe` and `wait_until`
 must implement `DeserializeOwned + 'static`. A `serde_json::Value` result
 preserves every field name, including names used internally by Serde JSON.
@@ -124,6 +128,17 @@ OS file locks, canonical checksums and synced append-only records; it repairs
 an incomplete final line and refuses complete-entry corruption. It replays the
 journal per operation and limits each entry to 16 MiB. Use a database-backed
 store for large histories. `MemoryCommandStore` is an ephemeral test backend.
+
+An earlier journal whose checksums and command identities still validate can
+reopen in place. Keep a backup before upgrading. For an older checksum that
+depends on the exact decimal spelling, use `FileCommandStore::export_legacy`
+on the original file. It verifies every complete unversioned record and
+returns the transitions in append order, including their original JSON.
+It leaves any torn tail untouched and supplies no delivery handles.
+`numeric_argument_precision_unknown` flags commands whose original integer
+input may already have rounded. Reconcile these against the original intent
+and the authoritative outcome before retrying. Never mint a new ID to bypass
+a mismatch or an unknown outcome.
 
 `CommandResult` retains typed revision and log position counters, the request ID,
 the replay indicator, and an optional read token. `CommandError` retains the

@@ -193,13 +193,25 @@ pub mod v {
     impl IntBuilder {
         /// Inclusive minimum.
         pub const fn min(mut self, bound: i64) -> Self {
-            self.min = Some(bound as f64);
+            // The schema carries binary64 thresholds. If conversion rounded
+            // below the declared minimum, the next float is its first member.
+            let nearest = bound as f64;
+            self.min = Some(if (nearest as i128) < bound as i128 {
+                nearest.next_up()
+            } else {
+                nearest
+            });
             self
         }
 
         /// Inclusive maximum.
         pub const fn max(mut self, bound: i64) -> Self {
-            self.max = Some(bound as f64);
+            let nearest = bound as f64;
+            self.max = Some(if (nearest as i128) > bound as i128 {
+                nearest.next_down()
+            } else {
+                nearest
+            });
             self
         }
 
@@ -658,6 +670,45 @@ mod tests {
         v::field("count", COUNT),
         v::optional("nick", NAME),
     ]);
+
+    #[test]
+    fn inclusive_integer_bounds_admit_only_binary64_integers_in_the_declared_interval() {
+        // Both nearest-even directions occur past 2^53. Compare the actual
+        // binary integer against the original i64 threshold, including the
+        // representable 2^63 just above i64::MAX.
+        for bound in [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1i64 << 53) - 3,
+            -(1i64 << 53) - 1,
+            -42,
+            0,
+            42,
+            (1i64 << 53) + 1,
+            (1i64 << 53) + 3,
+            i64::MAX - 1,
+            i64::MAX,
+        ] {
+            let nearest = bound as f64;
+            for n in [nearest.next_down(), nearest, nearest.next_up()] {
+                if n % 1.0 != 0.0 {
+                    continue;
+                }
+                let integer = n as i128;
+                let value = Value::Number(n);
+                assert_eq!(
+                    v::int().min(bound).build().is(&value),
+                    integer >= i128::from(bound),
+                    "min {bound}, value {integer}"
+                );
+                assert_eq!(
+                    v::int().max(bound).build().is(&value),
+                    integer <= i128::from(bound),
+                    "max {bound}, value {integer}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn primitives_accept_and_reject() {

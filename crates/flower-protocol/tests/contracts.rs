@@ -86,6 +86,35 @@ fn requests_decode_numbers_and_literal_keys_before_any_buffering() {
 }
 
 #[test]
+fn literal_number_fields_keep_distinct_numeric_keys_and_exact_integer_checks() {
+    use flower_sdk::schema::{Schema, v};
+    use request::MutationRequest;
+
+    const ARGS: Schema = v::object(&[v::field(
+        "$serde_json::private::Number",
+        v::tuple(&[v::number().build(), v::number().build(), v::int().build()]),
+    )]);
+    for (integer, valid) in [("20e-1", true), ("1.99999999999999999999", false)] {
+        let args = format!(
+            r#"{{"\u0024serde_json::private::Number":[1.9999999999999996170,1.9999999999999998,{integer}]}}"#
+        );
+        let body = format!(r#"{{"db":"d","module":"m","name":"n","args":{args}}}"#);
+        let request: MutationRequest = serde_json::from_str(&body).unwrap();
+        let tuple = &request.call.args["$serde_json::private::Number"];
+        assert_eq!(tuple[0].as_f64(), Some(2.0_f64.next_down().next_down()));
+        assert_eq!(tuple[1].as_f64(), Some(2.0_f64.next_down()));
+        assert_eq!(tuple[2].as_f64(), Some(2.0));
+        assert!(json::needs_integer_source(&request.call.args));
+        let source = json::argument_source(body.as_bytes()).unwrap();
+        assert_eq!(source, args);
+        assert_eq!(
+            json::check_integer_args(source.as_bytes(), ARGS, "call").is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn omitted_and_null_options_keep_their_request_defaults() {
     let call = r#"{"db":"d","module":"m","name":"n","args":null,"credentials":null,"principal":{"subject":"s","claims":null}}"#;
     let watch: request::WatchRequest = serde_json::from_str(call).unwrap();

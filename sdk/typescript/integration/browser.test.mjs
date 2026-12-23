@@ -160,3 +160,119 @@ for (const target of (process.env.FLOWER_MATRIX_TARGETS ?? "chrome")
     assert.equal(proxy.attempts, attempts + 1);
   });
 }
+
+test("numeric tuple keys cross the packed SDK, HTTP and the guest ABI", async (t) => {
+  const proxy = await harness(t, { "/flower": process.env.FLOWER_ENDPOINT });
+  const browser = await launchPlaywright("chrome", proxy.url);
+  t.after(() => browser.close());
+  const observed = await browser.page.evaluate(async (token) => {
+    const { createClient } = await import("/sdk/index.js");
+    const client = createClient({
+      endpoint: new URL("/flower", location.origin).href,
+      db: "sdk",
+      module: "routes",
+      credentials: () => token,
+    });
+    const signed = "-9223372036854775808";
+    const unsigned = "18446744073709551615";
+    const key = (n) => [signed, unsigned, 2, n];
+    // This first coordinate has already been rounded to binary64 by JavaScript.
+    const coordinates = [
+      Number("1.9999999999999996170"),
+      1.9999999999999998,
+      2,
+      2.0000000000000004,
+      -0,
+      0,
+    ];
+    const change = (key, marker) => client.mutate("change_numeric_key", { key, marker });
+    const read = (key) => client.query("read_numeric_key", { key });
+    const checked = (reply) => {
+      if (!reply.ok) throw new Error(reply.error.message);
+      return reply.value;
+    };
+    for (const [marker, coordinate] of coordinates.entries()) {
+      const row = checked(await change(key(coordinate), marker));
+      if (!Object.is(row[0], coordinate) || row[1] !== marker)
+        throw new Error("staged tuple changed");
+    }
+    const rows = [];
+    for (const coordinate of coordinates) rows.push(checked(await read(key(coordinate))));
+    const [erased, neighbor] = [
+      checked(await change(key(coordinates[1]), null)),
+      checked(await read(key(coordinates[0]))),
+    ];
+    // Supply the actual JSON source to distinguish an exact integer from one
+    // rounded by the client before it called Flower.
+    const raw = async (path, name, args) => {
+      const fields = JSON.stringify({ db: "sdk", module: "routes", name, credentials: token });
+      const response = await fetch(`/flower/v1/${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: `${fields.slice(0, -1)},"args":${args}}`,
+      });
+      if (response.headers.get("content-type")?.startsWith("text/event-stream")) {
+        await response.body.cancel();
+        throw new Error("invalid integer opened a watch");
+      }
+      return response.json();
+    };
+    const exact = (integer, number) => `{"key":["${signed}","${unsigned}",${integer},${number}]}`;
+    const float = await raw("query", "read_numeric_key", exact("2", "1.9999999999999996170"));
+    const roundedFloat = await raw(
+      "query",
+      "read_numeric_key",
+      exact("2", "1.99999999999999999999"),
+    );
+    const denied = await raw("query", "read_numeric_key", exact("1.99999999999999999999", "2"));
+    const badWatch = await raw("watch", "read_numeric_key", exact("1.99999999999999999999", "2"));
+    const badChange = await raw(
+      "mutate",
+      "change_numeric_key",
+      exact("1.99999999999999999999", "2"),
+    );
+    const afterRefusal = checked(await read(key(2)));
+    const overflow = await read(["9223372036854775808", unsigned, 2, 2]);
+    const unsignedOverflow = await read([signed, "18446744073709551616", 2, 2]);
+    return {
+      rows,
+      erased,
+      neighbor,
+      float: float.value,
+      roundedFloat: roundedFloat.value,
+      denied: denied.code,
+      path: denied.details?.path,
+      rejectedChange: badChange.code,
+      rejectedWatch: badWatch.code,
+      afterRefusal,
+      overflow: overflow.error?.code,
+      unsignedOverflow: unsignedOverflow.error?.code,
+      negativeZero: Object.is(rows[4][0], -0),
+      positiveZero: Object.is(rows[5][0], 0),
+    };
+  }, JSON.parse(process.env.FLOWER_ROUTE_TOKENS).dispatcher);
+  const rows = [
+    [1.9999999999999996, 0],
+    [1.9999999999999998, 1],
+    [2, 2],
+    [2.0000000000000004, 3],
+    [-0, 4],
+    [0, 5],
+  ];
+  assert.deepEqual(observed, {
+    rows,
+    erased: null,
+    neighbor: rows[0],
+    float: rows[0],
+    roundedFloat: rows[2],
+    denied: "INVALID_ARGUMENT",
+    path: ["key", 2],
+    rejectedChange: "INVALID_ARGUMENT",
+    rejectedWatch: "INVALID_ARGUMENT",
+    afterRefusal: rows[2],
+    overflow: "INVALID_ARGUMENT",
+    unsignedOverflow: "INVALID_ARGUMENT",
+    negativeZero: true,
+    positiveZero: true,
+  });
+});

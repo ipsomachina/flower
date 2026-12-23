@@ -880,17 +880,34 @@ impl PrincipalWire for PrincipalDto {
 /// Shared call fields.
 type CallRequest = flower_protocol::request::QueryRequest;
 
+fn remember_numeric_source(
+    options: &mut CallOptions,
+    db: &str,
+    raw: &[u8],
+) -> Result<(), ApiError> {
+    let source = flower_protocol::json::argument_source(raw)
+        .ok_or_else(|| ApiError::BadRequest("invalid decimal source".into()))?;
+    options
+        .numeric_inputs
+        .insert(db.as_bytes().to_vec(), source.into());
+    Ok(())
+}
+
 trait CallWire {
-    fn call_options(&self, trust: &Trust) -> Result<CallOptions, ApiError>;
+    fn call_options(&self, trust: &Trust, raw: axum::body::Bytes) -> Result<CallOptions, ApiError>;
 }
 impl CallWire for CallRequest {
     /// Engine call options under the request's trust.
-    fn call_options(&self, trust: &Trust) -> Result<CallOptions, ApiError> {
-        trust.call_options(
+    fn call_options(&self, trust: &Trust, raw: axum::body::Bytes) -> Result<CallOptions, ApiError> {
+        let mut options = trust.call_options(
             self.principal.as_ref(),
             self.timestamp_ms,
             self.credentials.as_ref(),
-        )
+        )?;
+        if flower_protocol::json::needs_integer_source(&self.args) {
+            remember_numeric_source(&mut options, &self.db, &raw)?;
+        }
+        Ok(options)
     }
 }
 
@@ -960,13 +977,9 @@ fn args_from_json(json: &serde_json::Value) -> Result<Option<Value>, ApiError> {
     if json.is_null() {
         return Ok(None);
     }
-    let text = serde_json::to_string(json)
-        .map_err(|error| ApiError::BadRequest(format!("args encode: {error}")))?;
-    let canonical = canonicalize(text.as_bytes())
-        .map_err(|error| ApiError::BadRequest(format!("args canonicalize: {error}")))?;
-    parse_value(&canonical)
+    flower_protocol::json::from_json(json)
         .map(Some)
-        .map_err(|error| ApiError::BadRequest(format!("args parse: {error}")))
+        .map_err(ApiError::BadRequest)
 }
 
 /// A render failure as a host failure.
@@ -1121,14 +1134,14 @@ fn read_options(headers: &HeaderMap) -> Result<ReadOptions, ApiError> {
 /// Run a query the way it declares: linearizable ones fresh on any
 /// member, replica-local ones from this member's state within the
 /// caller's [`MAX_STALENESS`] bound, saying how stale in [`STALENESS`].
-#[tracing::instrument(skip(state, headers, body), fields(db = %body.db, module = %body.module, name = %body.name))]
+#[tracing::instrument(skip(state, headers, body, raw), fields(db = %body.db, module = %body.module, name = %body.name))]
 async fn post_query(
     State(state): State<AppState>,
     headers: HeaderMap,
-    TimedJson(body): TimedJson<QueryRequest>,
+    TimedJson(body, raw): TimedJson<QueryRequest>,
 ) -> Result<Response, ApiError> {
     let args = args_from_json(&body.args)?.unwrap_or(Value::Null);
-    let options = body.call_options(&state.trust(&headers))?;
+    let options = body.call_options(&state.trust(&headers), raw)?;
     let mut read = read_options(&headers)?;
     read.at_least = headers
         .get(flower_protocol::AT_LEAST_HEADER)
@@ -1193,14 +1206,14 @@ async fn post_query(
 }
 
 /// Run a mutation through consensus.
-#[tracing::instrument(skip(state, headers, body), fields(db = %body.call.db, module = %body.call.module, name = %body.call.name))]
+#[tracing::instrument(skip(state, headers, body, raw), fields(db = %body.call.db, module = %body.call.module, name = %body.call.name))]
 async fn post_mutate(
     State(state): State<AppState>,
     headers: HeaderMap,
-    TimedJson(body): TimedJson<MutateRequest>,
+    TimedJson(body, raw): TimedJson<MutateRequest>,
 ) -> Result<CallResponse, ApiError> {
     let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let call = body.call.call_options(&state.trust(&headers))?;
+    let call = body.call.call_options(&state.trust(&headers), raw)?;
     // An `f1:`/`f2:` request ID is a scoped retry identity, whose
     // receipt pins the call's business intent; any other key is the
     // caller's own.
@@ -1263,11 +1276,11 @@ async fn post_mutate(
 type TransactionRequest = flower_protocol::request::TransactionRequest;
 
 /// Run a multi-database transaction through consensus.
-#[tracing::instrument(skip(state, headers, body), fields(steps = %body.steps.len()))]
+#[tracing::instrument(skip(state, headers, body, raw), fields(steps = %body.steps.len()))]
 async fn post_transaction(
     State(state): State<AppState>,
     headers: HeaderMap,
-    TimedJson(body): TimedJson<TransactionRequest>,
+    TimedJson(body, raw): TimedJson<TransactionRequest>,
 ) -> Result<CallResponse, ApiError> {
     let mut steps = Vec::with_capacity(body.steps.len());
     for step in &body.steps {
@@ -1279,11 +1292,26 @@ async fn post_transaction(
             args,
         });
     }
-    let call = state.trust(&headers).call_options(
+    let mut call = state.trust(&headers).call_options(
         body.principal.as_ref(),
         body.timestamp_ms,
         body.credentials.as_ref(),
     )?;
+    let mut sources = None;
+    for (index, step) in body.steps.iter().enumerate() {
+        if !flower_protocol::json::needs_integer_source(&step.args) {
+            continue;
+        }
+        let sources = sources
+            .get_or_insert_with(|| {
+                flower_protocol::json::transaction_sources(&raw)
+                    .filter(|sources| sources.len() == steps.len())
+            })
+            .as_ref()
+            .ok_or_else(|| ApiError::BadRequest("invalid transaction arguments".into()))?;
+        remember_numeric_source(&mut call, &step.db, sources[index])?;
+    }
+    drop(raw);
     let options = MutationOptions {
         call,
         retry: None,
@@ -1408,11 +1436,11 @@ type WatchRequest = flower_protocol::request::WatchRequest;
 async fn post_watch(
     State(state): State<AppState>,
     headers: HeaderMap,
-    TimedJson(body): TimedJson<WatchRequest>,
+    TimedJson(body, raw): TimedJson<WatchRequest>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError>
 {
     let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let options = body.call.call_options(&state.trust(&headers))?;
+    let options = body.call.call_options(&state.trust(&headers), raw)?;
     let call = &body.call;
     let (initial, rx) = state
         .hub

@@ -1,6 +1,10 @@
 //! Conversion between JSON and the guest's bounded, canonical value model.
+mod integers;
 mod literal;
 use flower_sdk::{Value, value::MAX_VALUE_DEPTH};
+pub use integers::{
+    argument_source, check_integer_args, needs_integer_source, transaction_sources,
+};
 pub use literal::{parse_json, parse_value};
 
 /// Deserialize application data without interpreting object keys.

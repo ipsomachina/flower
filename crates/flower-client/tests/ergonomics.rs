@@ -74,6 +74,47 @@ async fn cancelled_before_sending_is_distinguished_from_an_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn borrowed_call_arguments_reach_the_server_without_rounding() {
+    use flower_protocol::{
+        json,
+        request::{MutationRequest, QueryRequest},
+    };
+
+    let raw = r#"{"$serde_json::private::Number":"x","key":1.99999999999999999999}"#;
+    let args: &serde_json::value::RawValue = serde_json::from_str(raw).unwrap();
+    let mock = MockTransport::scripted([MockReply::ok(json!(true)), MockReply::ok(json!(true))]);
+    let client = mock.client();
+    client
+        .query::<_, bool>("db", "app", "get", args, &Default::default())
+        .await
+        .unwrap();
+    let response = client
+        .mutate::<_, bool>(
+            "db",
+            "app",
+            "put",
+            args,
+            &MutationOptions {
+                expected_revision: Some(11),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let requests = mock.requests();
+    let query: QueryRequest = serde_json::from_slice(&requests[0].body).unwrap();
+    let mutation: MutationRequest = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(mutation.idempotency_key, Some(response.request_id));
+    assert_eq!(mutation.expected_revision, Some(11));
+    assert_eq!(query.args, mutation.call.args);
+    assert_eq!(query.args["$serde_json::private::Number"], "x");
+    assert_eq!(query.args["key"].as_f64(), Some(2.0));
+    for request in requests {
+        assert_eq!(json::argument_source(&request.body), Some(raw));
+    }
+}
+
+#[tokio::test]
 async fn calls_and_public_watches_keep_literal_json_keys() {
     use flower_sdk::Value;
     use serde_json::Value as Json;

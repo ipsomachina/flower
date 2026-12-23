@@ -127,7 +127,7 @@ pub struct TypedTransaction<R = (), Errors = ()> {
     results: TransactionTypes<R, Errors>,
 }
 type TransactionTypes<R, E> = std::marker::PhantomData<fn() -> (R, E)>;
-type ArgumentCheck = fn(flower_sdk::Value) -> Result<(), FlowerError>;
+type ArgumentCheck = fn(&serde_json::Value, &[u8]) -> Result<(), FlowerError>;
 /// The result and error tuples after appending a typed mutation.
 pub type AppendedTransaction<R, Errors, T, E> =
     TypedTransaction<<R as Append<T>>::Output, <Errors as Append<E>>::Output>;
@@ -184,7 +184,9 @@ impl<R, Errors> TypedTransaction<R, Errors> {
         });
         self.contracts
             .push(crate::CommandContract::of::<A, T, E>()?);
-        self.argument_checks.push(|value| {
+        self.argument_checks.push(|args, snapshot| {
+            crate::typed::check_argument_source::<A>(args, snapshot)?;
+            let value = crate::typed::json_value(args)?;
             A::SCHEMA
                 .parse(&value)
                 .map_err(|e| FlowerError::Decode(format!("{}: {}", e.path, e.message)))?;
@@ -265,8 +267,11 @@ impl<R: TransactionValues, Errors: TransactionErrors> TypedTransaction<R, Errors
                 "restore requires a template built with current typed steps".into(),
             ));
         }
-        for (step, check) in stored.steps.iter().zip(&self.argument_checks) {
-            check(crate::typed::json_value(&step.args)?)?;
+        let sources = flower_protocol::json::transaction_sources(bytes)
+            .filter(|sources| sources.len() == stored.steps.len())
+            .ok_or_else(|| FlowerError::Decode("invalid transaction arguments".into()))?;
+        for ((step, check), source) in stored.steps.iter().zip(&self.argument_checks).zip(sources) {
+            check(&step.args, source)?;
         }
         stored.argument_checks = self.argument_checks.clone();
         Ok(stored)

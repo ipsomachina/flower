@@ -346,6 +346,25 @@ pub(crate) fn decode_result<T: DeserializeOwned + 'static>(
     serde_json::from_value(value).map_err(|error| FlowerError::Decode(error.to_string()))
 }
 
+// Serialize straight into the retry buffer. Going through a JSON tree
+// first would round decimal tokens in a borrowed RawValue before the
+// server can check their integer schema.
+#[derive(Serialize)]
+struct BorrowedCall<'a, A: ?Sized> {
+    db: &'a str,
+    module: &'a str,
+    name: &'a str,
+    args: &'a A,
+    #[serde(flatten)]
+    mutation: Option<MutationFields<'a>>,
+}
+
+#[derive(Serialize)]
+struct MutationFields<'a> {
+    idempotency_key: &'a str,
+    expected_revision: Option<u64>,
+}
+
 /// One request as the retry loop sends it.
 pub(crate) struct Call<'a> {
     /// HTTP verb.
@@ -853,12 +872,42 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &RequestOptions,
     ) -> Result<QueryResult<serde_json::Value>, FlowerError> {
-        let body = serde_json::to_value(flower_protocol::request::QueryRequest::new(
+        self.query(db, module, name, args, options).await
+    }
+
+    /// Dynamic-JSON mutation.
+    pub async fn mutate_value(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &serde_json::Value,
+        options: &MutationOptions,
+    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
+        self.mutate(db, module, name, args, options).await
+    }
+
+    /// Typed query over serde data.
+    ///
+    /// A `serde_json::Value` result preserves literal keys. Other result
+    /// types use their own `Deserialize` implementation. For a nested
+    /// `serde_json::Value` field, use `#[serde(deserialize_with = "flower_protocol::json::literal_value")]`
+    /// to preserve keys that serde_json treats as type markers.
+    pub async fn query<A: Serialize + ?Sized, T: DeserializeOwned + 'static>(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &A,
+        options: &RequestOptions,
+    ) -> Result<QueryResult<T>, FlowerError> {
+        let body = serde_json::to_vec(&BorrowedCall {
             db,
             module,
             name,
-            args.clone(),
-        ))
+            args,
+            mutation: None,
+        })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
         let mut headers: Vec<(&'static str, String)> = options
             .max_staleness
@@ -878,7 +927,14 @@ impl FlowerClient {
             None
         };
         let reply = self
-            .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
+            .send_encoded(
+                Method::Post,
+                "/v1/query",
+                &body,
+                Some(db),
+                &headers,
+                options,
+            )
             .await?;
         let response = decode_call(&reply, false)?;
         response.validate(false).map_err(FlowerError::Decode)?;
@@ -924,66 +980,9 @@ impl FlowerClient {
             }
         }
         Ok(QueryResult {
-            value: response.value.expect("validated value"),
+            value: decode_result(response.value.expect("validated value"))?,
             staleness,
             read_token,
-        })
-    }
-
-    /// Dynamic-JSON mutation.
-    pub async fn mutate_value(
-        &self,
-        db: &str,
-        module: &str,
-        name: &str,
-        args: &serde_json::Value,
-        options: &MutationOptions,
-    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
-        crate::options::require_command_options(&options.base)?;
-        let request_id = options
-            .request_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let body = serde_json::to_value(flower_protocol::request::MutationRequest {
-            call: flower_protocol::request::QueryRequest::new(db, module, name, args.clone()),
-            idempotency_key: Some(request_id.clone()),
-            expected_revision: options.expected_revision,
-        })
-        .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response = self.execute("/v1/mutate", &body, &options.base).await?;
-        response.validate(true).map_err(FlowerError::Decode)?;
-        Ok(MutationResult {
-            value: response.value.expect("validated value"),
-            revision: response.revision.unwrap_or(0),
-            position: response.position.unwrap_or(0),
-            duplicate: response.duplicate,
-            request_id,
-            read_token: response.read_token,
-        })
-    }
-
-    /// Typed query over serde data.
-    ///
-    /// A `serde_json::Value` result preserves literal keys. Other result
-    /// types use their own `Deserialize` implementation. For a nested
-    /// `serde_json::Value` field, use `#[serde(deserialize_with = "flower_protocol::json::literal_value")]`
-    /// to preserve keys that serde_json treats as type markers.
-    pub async fn query<A: Serialize + ?Sized, T: DeserializeOwned + 'static>(
-        &self,
-        db: &str,
-        module: &str,
-        name: &str,
-        args: &A,
-        options: &RequestOptions,
-    ) -> Result<QueryResult<T>, FlowerError> {
-        let args =
-            serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
-        let result = self.query_value(db, module, name, &args, options).await?;
-        let value = decode_result(result.value)?;
-        Ok(QueryResult {
-            value,
-            staleness: result.staleness,
-            read_token: result.read_token,
         })
     }
 
@@ -997,17 +996,41 @@ impl FlowerClient {
         args: &A,
         options: &MutationOptions,
     ) -> Result<MutationResult<T>, FlowerError> {
-        let args =
-            serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
-        let result = self.mutate_value(db, module, name, &args, options).await?;
-        let value = decode_result(result.value)?;
+        crate::options::require_command_options(&options.base)?;
+        let request_id = options
+            .request_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let body = serde_json::to_vec(&BorrowedCall {
+            db,
+            module,
+            name,
+            args,
+            mutation: Some(MutationFields {
+                idempotency_key: &request_id,
+                expected_revision: options.expected_revision,
+            }),
+        })
+        .map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let reply = self
+            .send_encoded(
+                Method::Post,
+                "/v1/mutate",
+                &body,
+                Some(db),
+                &[],
+                &options.base,
+            )
+            .await?;
+        let response = decode_call(&reply, true)?;
+        response.validate(true).map_err(FlowerError::Decode)?;
         Ok(MutationResult {
-            value,
-            revision: result.revision,
-            position: result.position,
-            duplicate: result.duplicate,
-            request_id: result.request_id,
-            read_token: result.read_token,
+            value: decode_result(response.value.expect("validated value"))?,
+            revision: response.revision.unwrap_or(0),
+            position: response.position.unwrap_or(0),
+            duplicate: response.duplicate,
+            request_id,
+            read_token: response.read_token,
         })
     }
 
@@ -1038,13 +1061,6 @@ impl FlowerClient {
         headers: &[(&'static str, String)],
         options: &RequestOptions,
     ) -> Result<Reply, FlowerError> {
-        let retry = options.retry.as_ref().unwrap_or(&self.retry);
-        let policy = retry.policy();
-        let timeout = options
-            .timeout
-            .or_else(|| retry.attempt_timeout())
-            .unwrap_or(self.timeout);
-        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let bytes = match body {
             Some(body) => {
                 serde_json::to_vec(body).map_err(|error| FlowerError::Decode(error.to_string()))?
@@ -1058,10 +1074,30 @@ impl FlowerClient {
                 .or_else(|| body.get("steps")?.get(0)?.get("db"))?
                 .as_str()
         });
+        self.send_encoded(method, path, &bytes, db, headers, options)
+            .await
+    }
+
+    async fn send_encoded(
+        &self,
+        method: Method,
+        path: &str,
+        bytes: &[u8],
+        db: Option<&str>,
+        headers: &[(&'static str, String)],
+        options: &RequestOptions,
+    ) -> Result<Reply, FlowerError> {
+        let retry = options.retry.as_ref().unwrap_or(&self.retry);
+        let policy = retry.policy();
+        let timeout = options
+            .timeout
+            .or_else(|| retry.attempt_timeout())
+            .unwrap_or(self.timeout);
+        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let call = Call {
             method,
             path,
-            body: &bytes,
+            body: bytes,
             headers,
             credentials,
             db,

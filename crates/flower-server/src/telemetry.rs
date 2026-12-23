@@ -398,7 +398,7 @@ pub(crate) async fn http_stage<T, E>(
 
 /// A call's JSON body, its extraction timed as the `json_extract` HTTP
 /// stage; parsing, limits and rejections are axum's.
-pub(crate) struct TimedJson<T>(pub T);
+pub(crate) struct TimedJson<T>(pub T, pub axum::body::Bytes);
 
 impl<S, T> axum::extract::FromRequest<S> for TimedJson<T>
 where
@@ -408,13 +408,21 @@ where
     type Rejection = axum::response::Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        http_stage(
-            "json_extract",
-            axum::Json::<T>::from_request(request, state),
-        )
+        http_stage("json_extract", async {
+            // Keep the already bounded buffer alongside the standard DTO until
+            // we know whether the executing schema will need a decimal token.
+            let (parts, body) = request.into_parts();
+            let bytes =
+                axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+                    .await
+                    .map_err(|why| json_rejection(why.into()))?;
+            let request = Request::from_parts(parts, axum::body::Body::from(bytes.clone()));
+            let axum::Json(value) = axum::Json::<T>::from_request(request, state)
+                .await
+                .map_err(json_rejection)?;
+            Ok(TimedJson(value, bytes))
+        })
         .await
-        .map(|axum::Json(value)| TimedJson(value))
-        .map_err(json_rejection)
     }
 }
 

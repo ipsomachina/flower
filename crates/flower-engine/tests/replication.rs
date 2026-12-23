@@ -469,6 +469,26 @@ fn position_must_advance() {
 }
 
 #[test]
+fn intent_reuse_preserves_the_original_zero_sign() {
+    let (mut engine, path) = setup("signed-zero-intent");
+    let mut enqueue = |key| {
+        engine.enqueue_intent(
+            b"db",
+            "app/put",
+            &Value::Array(vec![Value::Number(key)]),
+            b"same",
+            &[1; 32],
+            None,
+            4,
+        )
+    };
+    assert_eq!(enqueue(-0.0).unwrap(), 1);
+    assert_eq!(enqueue(-0.0).unwrap(), 1);
+    assert_eq!(enqueue(0.0).unwrap_err().code, "identity_conflict");
+    teardown(engine, path);
+}
+
+#[test]
 fn intent_lifecycle() {
     let (mut engine, path) = setup("intents");
     let args = put_args("t1", 1.0);

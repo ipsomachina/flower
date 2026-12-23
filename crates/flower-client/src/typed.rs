@@ -66,6 +66,20 @@ impl RemoteTarget {
     }
 }
 
+/// Check the saved decimal spelling before restoring an integer argument.
+pub(crate) fn check_argument_source<A: FlowerType>(
+    args: &serde_json::Value,
+    snapshot: &[u8],
+) -> Result<(), FlowerError> {
+    if flower_protocol::json::needs_integer_source(args) {
+        let source = flower_protocol::json::argument_source(snapshot)
+            .ok_or_else(|| FlowerError::Decode("missing argument source".into()))?;
+        flower_protocol::json::check_integer_args(source.as_bytes(), A::SCHEMA, "stored arguments")
+            .map_err(|why| FlowerError::Decode(why.message))?;
+    }
+    Ok(())
+}
+
 /// Encode an engine value as JSON.
 pub fn value_json(value: &flower_sdk::Value) -> Result<serde_json::Value, FlowerError> {
     flower_protocol::json::to_json(value).map_err(FlowerError::Decode)

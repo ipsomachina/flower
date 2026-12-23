@@ -1383,7 +1383,11 @@ impl Node {
         // The writer slot is a place in the writer's queue, with its
         // bytes, until the write is answered.
         let queued = match self
-            .writer_place(self.writers.acquire(Class::Writer, db, input_bytes(args)))
+            .writer_place(self.writers.acquire(
+                Class::Writer,
+                db,
+                input_bytes(args) + options.call.numeric_input_bytes(db),
+            ))
             .await
         {
             Ok(queued) => queued,
@@ -1506,7 +1510,10 @@ impl Node {
         // The transaction's receipt lives under its first participant's
         // database, and its queue place in that database's lane.
         let db = steps.first().map(|step| step.db.as_slice()).unwrap_or(b"");
-        let bytes = steps.iter().map(|step| input_bytes(&step.args)).sum();
+        let bytes = steps
+            .iter()
+            .map(|step| input_bytes(&step.args) + options.call.numeric_input_bytes(&step.db))
+            .sum();
         let queued = self
             .writer_place(self.writers.acquire(Class::Writer, db, bytes))
             .await?;
@@ -1841,7 +1848,7 @@ impl Node {
         options: &CallOptions,
         form: Form,
     ) -> Result<(Reply, u64, Option<Lookup>), NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .observer
             .query_stage(

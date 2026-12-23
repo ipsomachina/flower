@@ -3,13 +3,24 @@ import { hasUnpairedSurrogate } from "./protocol.js";
 /** JSON carried by the module's authorization hook and call arguments. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+// These binary64 values have an integer identity that JSON.stringify can
+// change when its shortest decimal spelling is read under an integer schema.
+function integerToken(value: number): string | undefined {
+  if (Object.is(value, -0)) return "-0";
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) return BigInt(value).toString();
+  return undefined;
+}
+
 /** Sort wire objects without rounding explicit raw JSON numbers in identity or view keys. */
 export function parseSortedJson(text: string): Json {
   return JSON.parse(text, (_key: string, value: Json, context?: { source?: string }) => {
-    if (Object.is(value, -0) && context?.source === "-0") return value;
-    if (typeof value === "number" && context?.source && context.source !== String(value)) {
-      // The input was produced by JSON.stringify. A different numeric token
-      // can only come from a raw JSON value supplied by the application.
+    if (
+      typeof value === "number" &&
+      context?.source &&
+      context.source !== (integerToken(value) ?? String(value))
+    ) {
+      // Keep the application's explicit token when reserializing the decoded
+      // Number would produce a different wire value.
       const raw = (JSON as JSON & { rawJSON?: (source: string) => Json }).rawJSON;
       if (!raw) throw new TypeError("Cannot preserve the original JSON number");
       return raw(context.source);
@@ -45,7 +56,7 @@ function isJsonRecord(value: object): boolean {
 // Optional members can be omitted. An explicit JSON null travels unchanged.
 export function serialize(value: unknown): string {
   const rawJSON = (JSON as JSON & { rawJSON?: (text: string) => unknown }).rawJSON;
-  let markedNegativeZero = false;
+  let markedInteger = false;
   const wire = JSON.stringify(value, (key, member: unknown) => {
     if (
       hasUnpairedSurrogate(key) ||
@@ -61,16 +72,18 @@ export function serialize(value: unknown): string {
     ) {
       throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
     }
-    if (Object.is(member, -0)) {
-      if (rawJSON) return rawJSON("-0");
-      // A lone surrogate cannot occur in a validated key or string value.
-      // Use its quoted JSON token as a placeholder on older Fetch runtimes.
-      markedNegativeZero = true;
-      return "\ud800";
+    if (typeof member === "number") {
+      const token = integerToken(member);
+      if (token !== undefined) {
+        if (rawJSON) return rawJSON(token);
+        // Validated application strings and keys cannot contain a lone surrogate.
+        markedInteger = true;
+        return "\ud800" + token;
+      }
     }
     return member;
   });
-  return markedNegativeZero ? wire.replaceAll('"\\ud800"', "-0") : wire;
+  return markedInteger ? wire.replace(/"\\ud800(-?\d+)"/g, "$1") : wire;
 }
 
 /** Take one transport credential snapshot in the same JSON context for every call. */

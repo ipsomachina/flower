@@ -712,11 +712,14 @@ impl Round {
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         let view = reader.view().map_err(failed)?;
         let revision = view.revision(db).map_err(failed)?;
-        let mut decided: HashMap<Vec<u8>, Result<(Authorized, Observed), Failure>> = HashMap::new();
+        let mut decided: HashMap<_, Result<(Authorized, Observed), Failure>> = HashMap::new();
         let mut authorized = None;
         let mut verdicts = Vec::with_capacity(self.presented.len());
         for (id, presented) in &self.presented {
-            let memo = presentation_key(presented)?;
+            let memo = (
+                presentation_key(presented)?,
+                presented.numeric_inputs.get(db).map(AsRef::as_ref),
+            );
             let decision = match decided.get(&memo) {
                 Some(decision) => decision.clone(),
                 None => {
@@ -1102,7 +1105,7 @@ impl Hub {
         options: &CallOptions,
         declared: Option<ReadConsistency>,
     ) -> Result<Option<First>, NodeError> {
-        let bytes = input_bytes(args) + module.len() + name.len();
+        let bytes = input_bytes(args) + options.numeric_input_bytes(db) + module.len() + name.len();
         let permit = self
             .node
             .admission()
@@ -1186,7 +1189,9 @@ impl Hub {
             ..options.clone()
         };
         let charge = self.charge(
-            render(args).map_err(engine_error)?.len() + presentation_key(&standing)?.len(),
+            render(args).map_err(engine_error)?.len()
+                + presentation_key(&standing)?.len()
+                + standing.numeric_input_bytes(db),
         )?;
         let plan = self
             .node

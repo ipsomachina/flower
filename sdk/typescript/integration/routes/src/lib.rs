@@ -289,6 +289,34 @@ pub fn search_route(ctx: &mut QueryCtx<'_, '_>, prefix: String) -> Result<View> 
         .ok_or_else(|| fail("INVALID_ARGUMENT", "invalid route"))
 }
 
+type NumericKey = (
+    flower_sdk::typed::DecimalI64,
+    flower_sdk::typed::DecimalU64,
+    i64,
+    f64,
+);
+
+#[collection(name = "numeric_keys", key = NumericKey, value = (f64, u32))]
+pub struct NumericKeys;
+
+#[mutation(http, access = dispatch)]
+pub fn change_numeric_key(
+    ctx: &mut MutationCtx<'_, '_>,
+    key: NumericKey,
+    marker: Option<u32>,
+) -> Result<Option<(f64, u32)>> {
+    match marker {
+        Some(marker) => NumericKeys::set(ctx, &key, &(key.3, marker))?,
+        None => NumericKeys::delete(ctx, &key)?,
+    }
+    NumericKeys::get(ctx, &key)
+}
+
+#[query(http, access = dispatch)]
+pub fn read_numeric_key(ctx: &mut QueryCtx<'_, '_>, key: NumericKey) -> Result<Option<(f64, u32)>> {
+    NumericKeys::get(ctx, &key)
+}
+
 static AUTH: Authorization = Authorization {
     authenticate: Authentication::Callback(authenticate),
     default: Access::Authenticated,
@@ -316,6 +344,9 @@ static APP: App = App::new(&[
     &ROUTE_PAGE,
     &ROUTE_SNAPSHOT,
     &SEARCH_ROUTE,
+    &NumericKeys,
+    &CHANGE_NUMERIC_KEY,
+    &READ_NUMERIC_KEY,
 ]);
 
 export!(APP);

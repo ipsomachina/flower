@@ -119,6 +119,8 @@ Both populated states carry `snapshot` and `confirmedAt`. The timestamp is the d
 
 The SDK keys each view by API origin and base path, database, module, account, optional organization, contract version, query alias and JSON arguments as sent. Mounts `/a` and `/a/` share a view. Mount `/b` on the same origin has its own. Object member order is immaterial. Array order and exact numeric tokens are significant.
 
+The SDK sends negative zero as `-0` and integral JavaScript numbers above the safe range using the exact decimal digits of the binary64 value. This cannot recover precision already lost in JavaScript. Use the generated decimal-string types for full-width integers. Integer arguments now reject a raw fractional token that would silently round to an integer. A cached view keyed by an older, shorter spelling may need one fresh online confirmation. An existing queued command retains its captured bytes and key. Reconcile a rejected older command before attempting another delivery.
+
 Choose arguments and result fields that your application can retain on the device. The SDK stores the arguments and full results. Transport credentials and headers stay outside the cache. When a token rotates for the same account, reopen with the same scope and version to reuse the saved result. Supply a nonempty `version` and change it when the result shape or its meaning changes. The SDK checks the stored snapshot envelope and relies on your application's version for the payload inside it. Use `watchOffline` to open a saved result. Ordinary `query` calls and mutations require a connection, even with previously used arguments.
 
 ### Close the view or change accounts

@@ -24,7 +24,7 @@
 //! replays the first receipt, so concurrent duplicates never
 //! double-apply.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -407,15 +407,25 @@ pub struct CallOptions {
     /// Credentials for the module's authorization hook: opaque to the
     /// engine, and never part of arguments, fingerprints or receipts.
     pub credentials: Option<Value>,
+    /// Original JSON for inputs where binary64 conversion may have changed an
+    /// integer. The executing snapshot supplies the argument schema. Each
+    /// database occurs at most once in a transaction.
+    pub numeric_inputs: BTreeMap<Vec<u8>, Arc<str>>,
     /// Whether the definition name is an external HTTP alias, resolved
     /// through the module's allowlist, rather than an internal name.
     pub external: bool,
 }
 
 impl CallOptions {
+    /// Additional input retained by admission until schema validation.
+    pub fn numeric_input_bytes(&self, db: &[u8]) -> usize {
+        self.numeric_inputs.get(db).map_or(0, |text| text.len())
+    }
+
     /// The authentication input these options present.
     fn presented(&self, timestamp_ms: u64) -> Presented<'_> {
         Presented {
+            numeric_inputs: &self.numeric_inputs,
             principal: self.principal.as_ref(),
             credentials: self.credentials.as_ref(),
             external: self.external,
@@ -3614,7 +3624,9 @@ impl Engine {
                 || intent.db != db
                 || intent.alias != alias
                 || intent.expected_revision != expected_revision
-                || intent.args != *args
+                // A repeated identity must address the same physical key.
+                // Value equality alone would collapse both signs of zero.
+                || intent.args.encode_binary()? != args.encode_binary()?
             {
                 return Err(fail(
                     "identity_conflict",

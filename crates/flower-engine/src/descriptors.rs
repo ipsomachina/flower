@@ -1023,14 +1023,14 @@ pub fn load_schema(enc: &Value) -> Result<Schema> {
             Ok(schema.build())
         }
         "int" => {
-            let mut schema = v::int();
-            if let Some(bound) = def.get("min") {
-                schema = schema.min(as_i64(bound, "bad int min")?);
-            }
-            if let Some(bound) = def.get("max") {
-                schema = schema.max(as_i64(bound, "bad int max")?);
-            }
-            Ok(schema.build())
+            // The guest already converted its integer bounds to inclusive
+            // binary64 thresholds. At 2^63 a cast back to i64 would saturate
+            // and a second conversion through the builder would change max.
+            let bound = |field, what| def.get(field).map(|v| int_threshold(v, what)).transpose();
+            Ok(Schema::Int {
+                min: bound("min", "bad int min")?,
+                max: bound("max", "bad int max")?,
+            })
         }
         "boolean" => Ok(v::boolean()),
         "null" => Ok(v::null()),
@@ -1076,17 +1076,12 @@ pub fn load_schema(enc: &Value) -> Result<Schema> {
     }
 }
 
-fn as_i64(value: &Value, what: &str) -> Result<i64> {
-    match value {
-        Value::Number(number) if number.is_finite() && number.fract() == 0.0 => {
-            const MAX: f64 = i64::MAX as f64;
-            const MIN: f64 = i64::MIN as f64;
-            if *number > MAX || *number < MIN {
-                return Err(manifest_error(what));
-            }
-            Ok(*number as i64)
-        }
-        _ => Err(manifest_error(what)),
+fn int_threshold(value: &Value, what: &str) -> Result<f64> {
+    let n = as_f64(value, what)?;
+    if n.fract() == 0.0 && (i64::MIN as f64..=i64::MAX as f64).contains(&n) {
+        Ok(n)
+    } else {
+        Err(manifest_error(what))
     }
 }
 
@@ -1720,6 +1715,52 @@ mod tests {
         let module = load_module(&good).unwrap();
         let tasks = module.collection("tasks").unwrap();
         assert_eq!(tasks.references[0].targets.len(), 2);
+    }
+
+    #[test]
+    fn deployed_integer_bounds_preserve_the_guests_binary_thresholds() {
+        let edge = (i64::MAX as f64).to_bits();
+        for guest in [
+            Schema::Int {
+                min: None,
+                max: Some(f64::from_bits(edge)),
+            },
+            v::int().max(i64::MAX).build(),
+            v::int().min(i64::MAX).build(),
+            v::int().min((1 << 53) + 1).max((1 << 53) + 5).build(),
+        ] {
+            let Value::Object(mut bundle) = manifest() else {
+                unreachable!()
+            };
+            let Some(Value::Array(collections)) = bundle.get_mut("collections") else {
+                unreachable!()
+            };
+            let Value::Object(tasks) = &mut collections[0] else {
+                unreachable!()
+            };
+            tasks.insert("key".into(), guest.to_value().unwrap());
+            let module = load_module(&Value::Object(bundle)).unwrap();
+            let deployed = module.collection("tasks").unwrap().key_schema;
+            assert_eq!(deployed, guest);
+            for bits in [edge - 1, edge, edge + 1] {
+                let key = Value::Number(f64::from_bits(bits));
+                assert_eq!(deployed.is(&key), guest.is(&key));
+            }
+        }
+        for bound in [
+            text("1"),
+            Value::Number(1.5),
+            Value::Number(f64::NAN),
+            Value::Number(f64::INFINITY),
+            Value::Number((i64::MIN as f64).next_down()),
+            Value::Number(f64::from_bits(edge + 1)),
+        ] {
+            for field in ["min", "max"] {
+                let mut schema = schema_enc("int");
+                schema.insert(field.to_string(), bound.clone());
+                assert!(load_schema(&Value::Object(schema)).is_err());
+            }
+        }
     }
 
     #[test]

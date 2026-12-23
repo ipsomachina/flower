@@ -436,11 +436,35 @@ executes reads; the engine manifest loader rebinds at deployment.
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
 were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
-Every cluster member validates and executes plans and must use the same
-state-machine version. The peer protocol is **raft_wire 11**, the stored
-value format is **4**, and the snapshot format is **1**. To upgrade across
-a storage-contract change, back up the database and restore it into a fresh
-directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
+
+Integer equality, integer result fields and LIMIT validate the original
+SQL literal before accepting the converted number. For example, `20e-1`
+is exactly two while `1.9999999999999999999` is fractional. A declared
+floating-point key still accepts rounded finite values. A bound parameter
+arrives as a Flower value and no longer carries its decimal source token.
+HTTP calls also retain original JSON argument tokens when needed for a
+declared integer. The executing definition checks them after authorization,
+including a refreshed watch. The TypeScript SDK sends the exact integer
+represented by an integral JavaScript number. Full-width integer identities
+still need the decimal-string types.
+
+Upgrade hosts before deploying guests built against this SDK. Numeric and
+structured keys can now cross the guest ABI as binary values. Existing
+guests that use canonical text remain readable, including their safe-integer
+checks. Stored addresses use the same canonical JSON encoding.
+If a schema narrows a tuple, equality cannot ignore distinct extra elements
+on older rows.
+
+This preview keeps state machine **17**, value format **4**, snapshot
+format **1**, device sync version **2** and peer wire **11**. Only steps
+requiring source validation prefix the original argument JSON with `exact:`.
+Older participants reject this during prepare. Older coordinators cannot
+request the check. Pause affected calls until all hosts are upgraded.
+Upgrade devices first and verify any current Raft snapshots use checksummed
+`FLRSNP03` images. [Restart the members together](web/docs/guides/operations.html#upgrades)
+on their existing state-17 directories.
+Check older numeric indexes before resuming writes. A physical restore
+cannot recover overwritten keys or repair an incorrect index.
 
 ## Next increments and acceptance conditions
 
