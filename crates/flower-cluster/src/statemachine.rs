@@ -1105,6 +1105,11 @@ impl StateMachine {
         read_applied(read).map_err(|error| fail("corrupt", error.to_string()))
     }
 
+    /// The membership applied at the same pinned cut as the database views.
+    pub fn membership_in(read: &ReadTxn) -> Result<StoredMembership<NodeId, BasicNode>, Failure> {
+        read_membership(read).map_err(|error| fail("corrupt", error.to_string()))
+    }
+
     /// Read the expiry clock: the largest proposal stamp applied so
     /// far, zero before the first. Backups record it so restore and
     /// PITR replay read receipt expiry exactly as live members did.

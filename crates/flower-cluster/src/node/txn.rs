@@ -26,12 +26,55 @@ pub const PREPARE_PATIENCE: Duration = Duration::from_secs(1);
 /// refusing for good (its client deadline cuts it shorter).
 pub const LOCK_WAIT: Duration = Duration::from_secs(2);
 
+pub(super) fn check_routing_epoch(
+    read: &flower_engine::storage::ReadTxn,
+    db: &[u8],
+    epoch: u64,
+) -> Result<(), NodeError> {
+    use flower_engine::placement;
+    if let Some(refusal) = placement::read_refusal(read, db).map_err(NodeError::engine)? {
+        return Err(NodeError::failure(refusal));
+    }
+    let current = placement::read(read, db)
+        .map_err(NodeError::engine)?
+        .map_or(0, |p| p.epoch());
+    if current != epoch {
+        return Err(NodeError::coded(
+            placement::PARTITION_MOVED,
+            "placement changed since the caller key was checked",
+        ));
+    }
+    Ok(())
+}
+
 impl Node {
     /// Apply a transaction command through this group's writer: its
     /// answer, or its deterministic refusal as the inner `Err`.
     pub async fn txn_command(
         &self,
         command: TxnCommand,
+    ) -> Result<Result<Value, Failure>, NodeError> {
+        self.txn_command_at(command, None).await
+    }
+
+    pub(crate) async fn txn_command_at(
+        &self,
+        command: TxnCommand,
+        first: Option<(Vec<u8>, u64)>,
+    ) -> Result<Result<Value, Failure>, NodeError> {
+        if matches!(command, TxnCommand::DrainReceipts { .. }) {
+            return Err(NodeError::coded(
+                "receipt_drain",
+                "use a v2 host to coordinate group removal",
+            ));
+        }
+        self.propose_txn(command, first).await
+    }
+
+    pub(super) async fn propose_txn(
+        &self,
+        command: TxnCommand,
+        first: Option<(Vec<u8>, u64)>,
     ) -> Result<Result<Value, Failure>, NodeError> {
         self.check_storage()?;
         self.forward_unless_leading()?;
@@ -41,7 +84,14 @@ impl Node {
             .await?;
         let written = self
             .writer
-            .submit(Some(queued), move |_| {
+            .submit(Some(queued), move |engine| {
+                if let Some((db, epoch)) = &first {
+                    check_routing_epoch(
+                        &engine.snapshot().map_err(NodeError::engine)?,
+                        db,
+                        *epoch,
+                    )?;
+                }
                 Ok(Prepared::Propose(
                     BatchItem::Txn {
                         command: command.clone(),

@@ -117,6 +117,33 @@
   </tbody>
 </table>
 
+<h2 id="group-capture-errors">Multi-group capture</h2>
+
+<p>For the three <a href="http.html#group-capture">group capture routes</a>, a server started without <code>--multi-group-recovery</code> returns 404. When enabled, a missing or incorrect admin bearer token returns <code>403 forbidden</code>. The usual leader forwarding and quorum errors apply.</p>
+
+<table>
+  <thead><tr><th>HTTP and code</th><th>Operator action</th></tr></thead>
+  <tbody>
+    <tr><td>503 <code>unavailable</code></td><td>Check the message for a missing group backup driver or a voter or learner that could not attest to its recovery capability. Verify the store, keystore, KEK and recovery flag on the named member. If membership changed during capture, wait for the new configuration to settle and retry.</td></tr>
+    <tr><td>500 <code>recovery_capture</code></td><td>The backup driver reports the cause in <code>message</code>. For an archive request with an out-of-range index, observe the group again and check its UID, incarnation and applied index. For a missing segment, inspect recoverable intervals with <code>cargo flower recovery status</code> before choosing a target.</td></tr>
+  </tbody>
+</table>
+
+<p>For example, requesting an index beyond root's applied position returns HTTP 500 with this body.</p>
+<pre><code class="language-json">{
+  "ok": false,
+  "code": "recovery_capture",
+  "message": "refused: root: range outside the applied history",
+  "problem": {
+    "code": "recovery_capture",
+    "execution": "unknown",
+    "message": "refused: root: range outside the applied history",
+    "origin": "host",
+    "retryable": false,
+    "status": 500
+  }
+}</code></pre>
+
 <h2 id="crypto">Cryptography</h2>
 
 <table>

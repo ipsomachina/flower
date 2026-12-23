@@ -196,3 +196,40 @@ pub async fn stored_objects(store: &dyn ObjectStore) -> Vec<(String, Vec<u8>)> {
     }
     out
 }
+
+/// Open and initialize a single voting member with this suite's runtime.
+pub async fn single_node(
+    dir: &std::path::Path,
+    registry: &flower_cluster::network::Registry,
+) -> flower_cluster::node::Node {
+    use flower_cluster::network::InProcessFactory;
+    use flower_cluster::node::Node;
+    let node = Node::open(
+        1,
+        &dir.join("n1"),
+        Arc::new(openraft::Config::default()),
+        InProcessFactory::new(registry.clone()),
+        Arc::new(TestFactory),
+    )
+    .await
+    .unwrap();
+    registry.register(1, node.raft().clone());
+    node.initialize(std::collections::BTreeSet::from([1]))
+        .await
+        .unwrap();
+    node
+}
+
+pub struct TestFactory;
+
+impl flower_cluster::statemachine::RuntimeFactory for TestFactory {
+    fn build(
+        &self,
+        _db: &[u8],
+        _module: &str,
+        _wasm: &[u8],
+        _manifest: &flower_sdk::Value,
+    ) -> Result<Box<dyn flower_engine::runtime::Runtime>, String> {
+        Ok(runtime())
+    }
+}

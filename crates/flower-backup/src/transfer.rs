@@ -52,13 +52,14 @@ impl<'a> Upload<'a> {
     pub(crate) fn begin(
         store: &'a dyn ObjectStore,
         key: &BackupKey,
+        version: u32,
         name: &str,
         part_bytes: usize,
         compress: bool,
     ) -> Result<Self, BackupError> {
         let part_bytes = part_bytes.max(1);
-        let (version, sealer) = key
-            .sealer(part_bytes.min(FRAME_LEN))
+        let sealer = key
+            .sealer_for(version, part_bytes.min(FRAME_LEN))
             .map_err(BackupError::Crypto)?;
         let sealing = Sealing { sealer, input: 0 };
         let sink = if compress {

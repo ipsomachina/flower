@@ -120,6 +120,8 @@ const CLEAN_KEY: &[u8] = b"clean_shutdown";
 /// The storage contract the file was written under (see
 /// [`LogStore::claim_contract`]).
 const CONTRACT_KEY: &[u8] = b"contract";
+const RESTORED_MEMBER_KEY: &[u8] = b"restored_member_v1";
+const RESTORE_FOUNDER_KEY: &[u8] = b"restore_founder_v1";
 /// All entries still available for replication use the wire 11 JSON rules.
 /// Older logs acquire this mark only after snapshotting their applied prefix.
 const SYNC_V2_KEY: &[u8] = b"sync_v2";
@@ -560,6 +562,17 @@ impl LogStore {
         db: redb::Database,
         path: Option<&Path>,
     ) -> Result<Self, StorageIOError<NodeId>> {
+        let (store, current) = Self::open_before_recovery(db, path)?;
+        store.recover_images(current.as_deref());
+        Ok(store)
+    }
+
+    /// Node checks a restored log's ownership before opening its snapshots
+    /// for replay or removing images which that log does not reference.
+    pub(crate) fn open_before_recovery(
+        db: redb::Database,
+        path: Option<&Path>,
+    ) -> Result<(Self, Option<String>), StorageIOError<NodeId>> {
         let compact_entries = compact_storage().map_err(read_logs)?;
         let dir = image_dir(path);
         let write = db.begin_write().map_err(write_logs)?;
@@ -594,8 +607,6 @@ impl LogStore {
             .map(|row| decode_max_held(row.value()));
         write.commit().map_err(write_logs)?;
         let images = Images::open(dir).map_err(write_logs)?;
-        images.clear_parts();
-        images.retain(current.as_ref().map(|record| record.file.as_str()));
         let db = Arc::new(db);
         // A reopened hold releases nothing until the backup reports
         // what it archived; its byte cap counts from the next measure.
@@ -605,7 +616,7 @@ impl LogStore {
             max_held,
             max_held_bytes,
         });
-        Ok(LogStore {
+        let store = LogStore {
             inner: Arc::new(LogStoreInner {
                 compactor: path.map(|path| Compactor::new(db.clone(), path)),
                 db,
@@ -621,7 +632,13 @@ impl LogStore {
                 flusher: Arc::default(),
                 flush_task: Mutex::default(),
             }),
-        })
+        };
+        Ok((store, current.map(|record| record.file)))
+    }
+
+    pub(crate) fn recover_images(&self, current: Option<&str>) {
+        self.inner.images.clear_parts();
+        self.inner.images.retain(current);
     }
 
     /// Report this store's work to `observer`, its group's instruments.
@@ -1250,6 +1267,37 @@ impl LogStore {
         Ok(claimed)
     }
 
+    /// Local-only ownership of a replacement Raft file. A replicated row
+    /// cannot carry this identity because the same snapshot goes to voters
+    /// with different local IDs.
+    pub(crate) fn restored_member(
+        db: &redb::Database,
+    ) -> Result<Option<Vec<u8>>, StorageIOError<NodeId>> {
+        let read = db.begin_read().map_err(read_logs)?;
+        let meta = match read.open_table(META) {
+            Ok(meta) => meta,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(read_logs(error)),
+        };
+        Ok(meta
+            .get(RESTORED_MEMBER_KEY)
+            .map_err(read_logs)?
+            .map(|v| v.value().to_vec()))
+    }
+
+    pub(crate) fn bind_restored_member(
+        &self,
+        binding: &[u8],
+    ) -> Result<(), StorageIOError<NodeId>> {
+        let write = self.inner.db.begin_write().map_err(write_logs)?;
+        write
+            .open_table(META)
+            .map_err(write_logs)?
+            .insert(RESTORED_MEMBER_KEY, binding)
+            .map_err(write_logs)?;
+        self.commit_durable(write).map_err(write_logs)
+    }
+
     pub(crate) fn needs_sync_upgrade(&self) -> Result<bool, StorageIOError<NodeId>> {
         let read = self.inner.db.begin_read().map_err(read_logs)?;
         let meta = read.open_table(META).map_err(read_logs)?;
@@ -1282,6 +1330,16 @@ impl LogStore {
         let read = self.inner.db.begin_read().map_err(read_logs)?;
         let meta = read.open_table(META).map_err(read_logs)?;
         Ok(meta.get(REJOINING_KEY).map_err(read_logs)?.is_some())
+    }
+
+    pub(crate) fn restoring_founder(&self) -> Result<bool, StorageIOError<NodeId>> {
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let meta = read.open_table(META).map_err(read_logs)?;
+        Ok(meta.get(RESTORE_FOUNDER_KEY).map_err(read_logs)?.is_some())
+    }
+
+    pub(crate) fn arm_restore_founder(&self) -> Result<(), StorageIOError<NodeId>> {
+        self.set_mark(RESTORE_FOUNDER_KEY, true)
     }
 
     /// Store the saved vote as uncommitted, keeping its term and leader.
@@ -1327,6 +1385,9 @@ impl LogStore {
                 meta.insert(key, b"1".as_slice()).map_err(write_logs)?;
             } else {
                 meta.remove(key).map_err(write_logs)?;
+                if key == REJOINING_KEY {
+                    meta.remove(RESTORE_FOUNDER_KEY).map_err(write_logs)?;
+                }
             }
         }
         self.commit_durable(write).map_err(write_logs)

@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use futures_util::{StreamExt, TryStreamExt, stream};
 use openraft::{BasicNode, LogId};
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +142,73 @@ impl Node {
         self.peer_service().info().await.map_err(NodeError::Fatal)
     }
 
+    /// Confirm v2 support on every effective voter and learner, including this
+    /// leader. A capture requires an enabled driver as well. The returned
+    /// membership log ID identifies the configuration positively attested.
+    pub async fn attest_recovery_v2(
+        &self,
+        require_capture: bool,
+    ) -> Result<Option<LogId<NodeId>>, NodeError> {
+        self.ensure_leader().await?;
+        let membership = self.membership();
+        let log_id = membership.log_id;
+        if log_id.is_none()
+            || membership.voter_configs.len() != 1
+            || !membership.nodes.contains_key(&self.id())
+        {
+            return Err(refused(format!(
+                "{}: waiting for a stable, founded membership",
+                self.group()
+            )));
+        }
+        stream::iter(membership.nodes)
+            .map(|(id, addr)| async move {
+                let missing = |message: &str| {
+                    let capability = if require_capture {
+                        "recovery protocol v2 and --multi-group-recovery"
+                    } else {
+                        "recovery protocol v2"
+                    };
+                    refused(format!(
+                        "{} member {id}: cannot attest {capability} ({message})",
+                        self.group()
+                    ))
+                };
+                let info = if id == self.id() {
+                    self.peer_info()
+                        .await
+                        .map_err(|e| missing(&e.to_string()))?
+                } else {
+                    self.peer_client()
+                        .info(id, &addr, Duration::from_secs(3))
+                        .await
+                        .map_err(|e| missing(&e))?
+                };
+                if info.id != id
+                    || !info.initialized
+                    || info.rejoining
+                    || !info.recovery_v2
+                    || (require_capture && !info.recovery_v1)
+                {
+                    return Err(missing(
+                        "member is unready, lacks a required driver, or runs an older release",
+                    ));
+                }
+                Ok(())
+            })
+            .buffer_unordered(4)
+            .try_collect::<Vec<_>>()
+            .await?;
+        self.ensure_leader().await?;
+        if self.membership().log_id != log_id {
+            return Err(refused(format!(
+                "{}: membership changed during capability check; retry",
+                self.group()
+            )));
+        }
+        Ok(log_id)
+    }
+
     /// Change the voter set to `change.members` after validating it
     /// (see the module documentation), returning the committed
     /// membership. Forwards when this member does not lead.
@@ -180,6 +248,41 @@ impl Node {
                 "a joint membership change is in progress: finish its target voter set first",
             ));
         }
+        let v2 = self.member_desk().requires_recovery_v2()
+            || self
+                .with_reader(|reader| {
+                    let read = reader.store().begin_read().map_err(NodeError::engine)?;
+                    Ok(read
+                        .meta_u64(
+                            flower_engine::txn::TXN_DB,
+                            flower_engine::batch::RECOVERY_PROTOCOL_FLOOR,
+                        )
+                        .map_err(NodeError::engine)?
+                        >= 2)
+                })
+                .await?;
+        let compatible = |id, peer: &PeerInfo| {
+            if v2 && (id != peer.id || !peer.recovery_v2) {
+                return Err(refused(format!(
+                    "node {id} cannot join or remain a learner of this group: recovery protocol v2 is required"
+                )));
+            }
+            Ok(())
+        };
+        if v2 && change.retain {
+            for (id, addr) in initial
+                .nodes
+                .iter()
+                .filter(|(id, _)| !change.members.contains_key(id))
+            {
+                let peer = self
+                    .peers
+                    .info(*id, addr, PROBE_TIMEOUT)
+                    .await
+                    .map_err(refused)?;
+                compatible(*id, &peer)?;
+            }
+        }
         for (id, addr) in &change.members {
             if let Some(previous) = initial.nodes.get(id)
                 && previous != addr
@@ -212,6 +315,7 @@ impl Node {
                     peer.id
                 )));
             }
+            compatible(*id, &peer)?;
             if !compatibility().compatible_with(&peer.compatibility) {
                 return Err(refused(format!(
                     "node {id} runs contract {} (build {}), this member {} (build {}): \
