@@ -294,18 +294,21 @@ fn status_error(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> Flower
 
 /// Whether a body is a call's failure envelope: `{ok: false, code, ...}`.
 fn call_envelope(body: &[u8]) -> bool {
-    serde_json::from_slice::<Envelope>(body)
-        .is_ok_and(|envelope| !envelope.ok && envelope.code.is_some())
+    // Leave the potentially deep application details to the call decoder.
+    #[derive(serde::Deserialize)]
+    struct Prefix {
+        ok: bool,
+        code: Option<String>,
+    }
+    serde_json::from_slice::<Prefix>(body).is_ok_and(|body| !body.ok && body.code.is_some())
 }
 
 // A 413 can replay a coordinator abort or, before the receipt marker,
 // a guest refusal recovered by replaying the same mutation.
 fn limit_replay(body: &[u8]) -> Option<CallResponse> {
-    serde_json::from_slice::<CallResponse>(body)
-        .ok()
-        .filter(|call| {
-            !call.ok && call.duplicate && call.code.as_deref() == Some("transaction_too_large")
-        })
+    CallResponse::decode(body).ok().filter(|call| {
+        !call.ok && call.duplicate && call.code.as_deref() == Some("transaction_too_large")
+    })
 }
 
 /// Decode a 200 body whose envelope reports `ok`: business failures
@@ -1254,7 +1257,7 @@ fn replayed_size_abort(body: &[u8]) -> Result<bool, FlowerError> {
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
 fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, FlowerError> {
-    let mut call: CallResponse = serde_json::from_slice(&reply.body)
+    let mut call = CallResponse::decode(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
     // Both successes and recorded refusals can settle a durable command.
     // A replay can carry a receipt from the previous group, so Flower
@@ -1311,7 +1314,7 @@ fn recorded_refusal(
     if !call.receipt_recorded && !replay {
         return Ok(false);
     }
-    let body = flower_protocol::json::parse_json(body)
+    let body = flower_protocol::json::parse_wire_json(body)
         .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
     if let Some(value) = body.get("problem") {
         let p: flower_protocol::Problem =

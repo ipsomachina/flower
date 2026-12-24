@@ -224,38 +224,47 @@ fn decode_counter(value: &Value) -> Result<u64> {
 /// safe integer range travel as decimal strings.
 pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     let mut map = std::collections::BTreeMap::new();
-    map.insert("sequence".to_string(), counter(intent.sequence));
+    map.insert("sequence", counter(intent.sequence));
+    map.insert("db", Value::String(crate::hex::encode(&intent.db)));
+    map.insert("alias", Value::String(intent.alias.clone()));
+    map.insert("args", intent.args.clone());
     map.insert(
-        "db".to_string(),
-        Value::String(crate::hex::encode(&intent.db)),
-    );
-    map.insert("alias".to_string(), Value::String(intent.alias.clone()));
-    map.insert("args".to_string(), intent.args.clone());
-    map.insert(
-        "identity".to_string(),
+        "identity",
         Value::String(crate::hex::encode(&intent.identity)),
     );
     map.insert(
-        "fingerprint".to_string(),
+        "fingerprint",
         Value::String(crate::hex::encode(&intent.fingerprint)),
     );
     map.insert(
-        "expected_revision".to_string(),
+        "expected_revision",
         intent.expected_revision.map_or(Value::Null, counter),
     );
-    map.insert("status".to_string(), encode_status(&intent.status)?);
-    map.insert("enqueued_ms".to_string(), counter(intent.enqueued_ms));
-    crate::json::render(&Value::Object(map))
+    map.insert("status", encode_status(&intent.status)?);
+    map.insert("enqueued_ms", counter(intent.enqueued_ms));
+    // The intent row is storage metadata. Charge the guest depth bound
+    // to each field separately, including the status that wraps a refusal
+    // in the same two levels as its ABI envelope. All keys above are
+    // fixed ASCII names in canonical order.
+    let mut bytes = vec![b'{'];
+    for (name, value) in map {
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        bytes.push(b'"');
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(b"\":");
+        bytes.extend_from_slice(&crate::json::render(&value)?);
+    }
+    bytes.push(b'}');
+    Ok(bytes)
 }
 
 /// Decode an intent, rejecting malformed rows as corruption: the log is
 /// engine-written, so garbage means storage failure, not guest input.
 pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
-    let value = crate::json::parse_value(bytes)?;
-    let map = match value {
-        Value::Object(map) => map,
-        _ => return Err(Error::corrupt("intent is not an object".to_string())),
-    };
+    let map = flower_protocol::json::parse_value_object(bytes)
+        .map_err(|error| Error::corrupt(format!("invalid intent: {error}")))?;
     let get = |name: &str| {
         map.get(name)
             .cloned()
@@ -456,6 +465,73 @@ mod tests {
             decode_intent(&encode_intent(&failed).unwrap()).unwrap(),
             failed
         );
+    }
+
+    #[test]
+    fn existing_intent_rows_keep_literal_guest_fields_and_canonical_bytes() {
+        let row = concat!(
+            r#"{"alias":"app/put","args":{"$serde_json::private::RawValue":"null","n":-0},"#,
+            r#""db":"6462","enqueued_ms":1700000000000,"expected_revision":null,"#,
+            r#""fingerprint":"0909090909090909090909090909090909090909090909090909090909090909","#,
+            r#""identity":"010203","sequence":7,"status":{"outcome":{"code":"BOOM","#,
+            r#""details":{"$serde_json::private::Number":"42"},"message":"it broke"},"state":"failed"}}"#,
+        );
+        let intent = decode_intent(row.as_bytes()).unwrap();
+        assert_eq!(encode_intent(&intent).unwrap(), row.as_bytes());
+        let missing = row.replace(r#""expected_revision":null,"#, "");
+        assert!(decode_intent(missing.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_guest_refusal_at_the_abi_depth_limit_settles_and_reopens() {
+        use crate::{GroupStore, engine::Engine};
+        use flower_sdk::value::MAX_VALUE_DEPTH;
+
+        let mut failure = fail("rejected", "nested details");
+        failure.details =
+            Some((0..MAX_VALUE_DEPTH - 2).fold(Value::Null, |v, _| Value::Array(vec![v])));
+        flower_sdk::abi::encode_err(&failure).validate().unwrap();
+        let status = IntentStatus::Failed { failure };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.redb");
+        {
+            let mut engine = Engine::new(GroupStore::create(&path).unwrap());
+            engine
+                .enqueue_intent(
+                    b"db",
+                    "app/put",
+                    &Value::Null,
+                    b"f2:test",
+                    &[0; 32],
+                    None,
+                    1,
+                )
+                .unwrap();
+            engine
+                .mark_intent(b"f2:test", IntentStatus::Submitted)
+                .unwrap();
+            let staged = engine.store().begin_staged().unwrap();
+            Engine::settle_intent_in(&staged, b"f2:test", status.clone()).unwrap();
+            staged.commit().unwrap();
+        }
+        let engine = Engine::new(GroupStore::create(path).unwrap());
+        assert_eq!(
+            engine.get_intent(b"f2:test").unwrap().unwrap().status,
+            status
+        );
+    }
+
+    #[test]
+    fn intent_arguments_keep_the_guest_depth_limit() {
+        let mut intent = sample();
+        intent.args =
+            (0..flower_sdk::value::MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        assert_eq!(
+            decode_intent(&encode_intent(&intent).unwrap()).unwrap(),
+            intent
+        );
+        intent.args = Value::Array(vec![intent.args]);
+        assert!(encode_intent(&intent).is_err());
     }
 
     #[test]

@@ -126,6 +126,53 @@ async fn calls_and_public_watches_keep_literal_json_keys() {
 }
 
 #[tokio::test]
+async fn the_http_envelope_does_not_reduce_the_depth_of_a_guest_result() {
+    let value = (0..flower_sdk::value::MAX_VALUE_DEPTH - 1)
+        .fold(flower_sdk::Value::Null, |v, _| {
+            flower_sdk::Value::Array(vec![v])
+        });
+    flower_sdk::abi::encode_ok(value.clone())
+        .validate()
+        .unwrap();
+    let json = flower_protocol::json::to_json(&value).unwrap();
+    let mock = MockTransport::scripted([MockReply::ok(json.clone()), MockReply::ok(json.clone())]);
+    let client = mock.client();
+    let query = client
+        .query_value("db", "app", "get", &json!(null), &RequestOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(query.value, json);
+    let mutation = client
+        .mutate_value("db", "app", "put", &json!(null), &MutationOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(mutation.value, json);
+}
+
+#[tokio::test]
+async fn deeply_nested_refusal_details_keep_the_recorded_receipt() {
+    let details = (0..flower_sdk::value::MAX_VALUE_DEPTH - 2)
+        .fold(json!(null), |v, _| serde_json::Value::Array(vec![v]));
+    let body = json!({
+        "ok": false, "code": "declined", "message": "no", "details": details,
+        "receipt_recorded": true, "revision": 3, "position": 5,
+        "problem": {
+            "status": 422, "code": "declined", "message": "no", "details": details,
+            "origin": "application", "execution": "decided", "retryable": false
+        }
+    });
+    let mock = MockTransport::scripted([MockReply::json(422, &body)]);
+    let error = mock
+        .client()
+        .mutate_value("db", "app", "put", &json!(null), &MutationOptions::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, FlowerError::Business {
+        receipt_recorded: true, details: Some(value), ..
+    } if value == details));
+}
+
+#[tokio::test]
 async fn malformed_successes_are_rejected_while_explicit_null_is_valid() {
     let mock = MockTransport::scripted([
         MockReply::json(200, &json!({"ok":true})),

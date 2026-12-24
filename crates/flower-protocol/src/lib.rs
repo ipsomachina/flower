@@ -116,6 +116,17 @@ pub struct CallEnvelope {
     pub read_token: Option<ReadToken>,
 }
 impl CallEnvelope {
+    /// Decode a response without counting the envelope against the depth
+    /// of its value or refusal details. Those are the only recursive fields
+    /// and both use the bounded literal JSON decoder.
+    pub fn decode(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut input = serde_json::Deserializer::from_slice(bytes);
+        input.disable_recursion_limit();
+        let call = Self::deserialize(&mut input)?;
+        input.end()?;
+        Ok(call)
+    }
+
     pub fn validate(&self, write: bool) -> Result<(), String> {
         if self.ok && self.value.is_none() {
             return Err("successful call has no value".into());
@@ -254,7 +265,7 @@ impl Problem {
     }
     /// Conservative semantics for older peers that do not send extensions.
     pub fn from_body(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> Self {
-        let json: Value = json::parse_json(body).unwrap_or(Value::Null);
+        let json: Value = json::parse_wire_json(body).unwrap_or(Value::Null);
         let decided = status == 422
             && json["ok"] == false
             && json["code"].is_string()
@@ -281,7 +292,10 @@ impl Problem {
                 _ => Execution::Unknown,
             },
             retryable: matches!(status, 429 | 502 | 503 | 504) && json["code"] != "unavailable",
-            details: json.get("details").cloned(),
+            details: json
+                .get("details")
+                .filter(|v| json::fits_depth(v, 0))
+                .cloned(),
             retry_after_ms: None,
         };
         if let Some(value) = json.get("problem")

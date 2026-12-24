@@ -11,20 +11,38 @@ use super::Value;
 
 /// Decode stored bytes directly into the guest model.
 pub fn parse_value(bytes: &[u8]) -> serde_json::Result<Value> {
-    parse(bytes)
+    parse(bytes, MAX_VALUE_DEPTH)
 }
 
-/// Decode wire JSON, preserving full-width integer counters.
+/// Read a storage record whose fields are individually bounded guest
+/// values. The enclosing record is not passed to the guest.
+pub fn parse_value_object(
+    bytes: &[u8],
+) -> serde_json::Result<std::collections::BTreeMap<String, Value>> {
+    match parse(bytes, MAX_VALUE_DEPTH + 1)? {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(de::Error::custom("expected a JSON object")),
+    }
+}
+
+/// Decode a single JSON value, preserving full-width integer counters.
 pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Json> {
-    parse(bytes)
+    parse(bytes, MAX_VALUE_DEPTH)
 }
 
-fn parse<T: Target>(bytes: &[u8]) -> serde_json::Result<T> {
+/// Decode a protocol envelope. Allow space for the outer event, patch
+/// array and operation object. Individual guest values still have their
+/// own depth bound when decoded as application data.
+pub fn parse_wire_json(bytes: &[u8]) -> serde_json::Result<Json> {
+    parse(bytes, MAX_VALUE_DEPTH + 3)
+}
+
+fn parse<T: Target>(bytes: &[u8], limit: usize) -> serde_json::Result<T> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
     // serde_json rejects the 128th container. The guest accepts a value
     // with 128 enclosing containers. Read checks that bound on every child.
     input.disable_recursion_limit();
-    let Literal(value) = Literal::deserialize(&mut input)?;
+    let value = input.deserialize_any(Read(limit, PhantomData))?;
     input.end()?;
     Ok(value)
 }
@@ -56,7 +74,9 @@ impl Target for Json {
 
 impl<'de, T: Target> Deserialize<'de> for Literal<T> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        input.deserialize_any(Read(0, PhantomData)).map(Literal)
+        input
+            .deserialize_any(Read(MAX_VALUE_DEPTH, PhantomData))
+            .map(Literal)
     }
 }
 
@@ -96,14 +116,16 @@ impl<'de> Deserialize<'de> for Key {
     }
 }
 
-impl<'de, T: Target> de::DeserializeSeed<'de> for Read<T> {
+// Charge a level only when the container actually has a child.
+impl<'de, T: Target> de::DeserializeSeed<'de> for &Read<T> {
     type Value = T;
 
     fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<T, D::Error> {
-        if self.0 > MAX_VALUE_DEPTH {
-            return Err(de::Error::custom("JSON exceeds depth bound"));
-        }
-        input.deserialize_any(self)
+        let remaining = self
+            .0
+            .checked_sub(1)
+            .ok_or_else(|| de::Error::custom("JSON exceeds depth bound"))?;
+        input.deserialize_any(Read(remaining, PhantomData))
     }
 }
 
@@ -156,7 +178,7 @@ impl<'de, T: Target> Visitor<'de> for Read<T> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<T, A::Error> {
         let mut values = Vec::new();
-        while let Some(value) = items.next_element_seed(Read::<T>(self.0 + 1, PhantomData))? {
+        while let Some(value) = items.next_element_seed(&self)? {
             values.push(value);
         }
         Ok(values.into())
@@ -171,7 +193,7 @@ impl<'de, T: Target> Visitor<'de> for Read<T> {
                 // integers outside the i64/u64 range in both builds.
                 return self.visit_f64(serde_json::from_str(&token).map_err(de::Error::custom)?);
             };
-            let value = fields.next_value_seed(Read::<T>(self.0 + 1, PhantomData))?;
+            let value = fields.next_value_seed(&self)?;
             values.extend([(key, value)]);
         }
         Ok(values.into())

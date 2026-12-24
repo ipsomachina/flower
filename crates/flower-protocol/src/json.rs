@@ -1,7 +1,7 @@
 //! Conversion between JSON and the guest's bounded, canonical value model.
 mod literal;
 use flower_sdk::{Value, value::MAX_VALUE_DEPTH};
-pub use literal::{parse_json, parse_value};
+pub use literal::{parse_json, parse_value, parse_value_object, parse_wire_json};
 
 /// Deserialize application data without interpreting object keys.
 pub fn literal_value<'de, D: serde::Deserializer<'de>>(
@@ -28,6 +28,18 @@ pub fn optional_value<'de, D: serde::Deserializer<'de>>(
 pub fn from_json(json: &serde_json::Value) -> Result<Value, String> {
     convert(json, 0)
 }
+
+/// Check a subtree from a decoded envelope at its eventual depth in
+/// application data, without cloning it or converting numbers to f64.
+pub fn fits_depth(value: &serde_json::Value, depth: usize) -> bool {
+    depth <= MAX_VALUE_DEPTH
+        && match value {
+            serde_json::Value::Array(items) => items.iter().all(|v| fits_depth(v, depth + 1)),
+            serde_json::Value::Object(fields) => fields.values().all(|v| fits_depth(v, depth + 1)),
+            _ => true,
+        }
+}
+
 fn convert(json: &serde_json::Value, depth: usize) -> Result<Value, String> {
     if depth > MAX_VALUE_DEPTH {
         return Err("JSON exceeds depth bound".into());

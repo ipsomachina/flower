@@ -15,6 +15,19 @@ fn stored_and_wire_json_accept_the_full_guest_depth() {
     let too_deep = format!("[{text}]");
     assert!(json::parse_value(too_deep.as_bytes()).is_err());
     assert!(json::parse_json(too_deep.as_bytes()).is_err());
+    let response = format!(r#"{{"ok":true,"value":{text}}}"#);
+    let decoded = CallEnvelope::decode(response.as_bytes()).unwrap();
+    assert_eq!(decoded.value, Some(json::to_json(&value).unwrap()));
+    assert!(CallEnvelope::decode(format!("{response} true").as_bytes()).is_err());
+    let invalid = format!(r#"{{"ok":true,"value":{too_deep}}}"#);
+    assert!(CallEnvelope::decode(invalid.as_bytes()).is_err());
+    for (details, valid) in [(&text, true), (&too_deep, false)] {
+        let body = format!(r#"{{"ok":false,"code":"oops","message":"no","details":{details}}}"#);
+        assert_eq!(CallEnvelope::decode(body.as_bytes()).is_ok(), valid);
+        let problem = Problem::from_body(422, body.as_bytes(), None);
+        assert_eq!(problem.code, "oops");
+        assert_eq!(problem.details.is_some(), valid);
+    }
     assert!(json::parse_value(b"null true").is_err());
     assert!(json::parse_json(b"null true").is_err());
 }

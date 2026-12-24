@@ -340,7 +340,7 @@ impl SseParser {
 }
 
 fn stream_error(data: &[u8]) -> FlowerError {
-    let mut json = match flower_protocol::json::parse_json(data) {
+    let mut json = match flower_protocol::json::parse_wire_json(data) {
         Ok(serde_json::Value::Object(fields)) => serde_json::Value::Object(fields),
         _ => return FlowerError::Decode("invalid watch error envelope".into()),
     };
@@ -360,7 +360,7 @@ fn stream_error(data: &[u8]) -> FlowerError {
 
 /// Parse an event's JSON payload object.
 fn payload(data: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, FlowerError> {
-    match flower_protocol::json::parse_json(data) {
+    match flower_protocol::json::parse_wire_json(data) {
         Ok(serde_json::Value::Object(fields)) => Ok(fields),
         Ok(_) => Err(FlowerError::Decode(
             "watch event is not an object".to_string(),
@@ -392,14 +392,20 @@ fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
     if let Some(history) = &history {
         history.validate().map_err(FlowerError::Decode)?;
     }
+    let value = fields
+        .remove("value")
+        .ok_or_else(|| FlowerError::Decode("watch event has no value".to_string()))?;
+    if !flower_protocol::json::fits_depth(&value, 0) {
+        return Err(FlowerError::Decode(
+            "watch value exceeds depth bound".into(),
+        ));
+    }
     Ok(Wire::Value {
         reset,
         history,
         revision: number(&fields, "revision")?,
         id: fields.get("id").and_then(serde_json::Value::as_u64),
-        value: fields
-            .remove("value")
-            .ok_or_else(|| FlowerError::Decode("watch event has no value".to_string()))?,
+        value,
     })
 }
 
@@ -437,18 +443,22 @@ fn apply_patch(
             .get("path")
             .and_then(serde_json::Value::as_str)
             .ok_or("operation has no path")?;
-        let replacement = operation.get("value");
+        let replacement = operation.get("value").filter(|_| op != "remove");
         if !matches!(op, "add" | "remove" | "replace") {
             return Err(format!("unsupported operation `{op}`"));
         }
         if op != "remove" && replacement.is_none() {
             return Err(format!("`{op}` has no value"));
         }
+        // A replacement counts the containers at its destination. Escaped
+        // slashes in a JSON Pointer segment are written as "~1".
+        if let Some(replacement) = replacement
+            && !flower_protocol::json::fits_depth(replacement, path.matches('/').count())
+        {
+            return Err("watch patch exceeds depth bound".into());
+        }
         if path.is_empty() {
-            match (op, replacement) {
-                (_, Some(replacement)) => *value = replacement.clone(),
-                _ => return Err("cannot remove the whole value".to_string()),
-            }
+            *value = replacement.ok_or("cannot remove the whole value")?.clone();
             continue;
         }
         let (parent, last) = path
@@ -1224,6 +1234,8 @@ fn truthy(value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flower_sdk::value::MAX_VALUE_DEPTH;
+    use serde_json::json;
 
     /// Feed chunks and collect every dispatched event.
     fn parse(limit: usize, chunks: &[&[u8]]) -> Vec<Result<Wire, FlowerError>> {
@@ -1292,6 +1304,61 @@ mod tests {
         );
     }
 
+    fn nested(depth: usize, leaf: u64) -> serde_json::Value {
+        (0..depth).fold(json!(leaf), |value, _| {
+            serde_json::Value::Array(vec![value])
+        })
+    }
+
+    #[test]
+    fn terminal_watch_errors_retain_deep_problem_details() {
+        let details = nested(MAX_VALUE_DEPTH, 7);
+        let error = json!({"problem": {
+            "status": 422, "code": "refusal", "message": "no", "origin": "application",
+            "execution": "decided", "retryable": false, "details": details,
+        }});
+        let FlowerError::Http(problem) = stream_error(&serde_json::to_vec(&error).unwrap()) else {
+            panic!("expected a terminal watch failure");
+        };
+        assert_eq!(problem.details.unwrap(), details);
+    }
+
+    #[tokio::test]
+    async fn watch_framing_keeps_the_full_guest_depth_for_snapshots_and_patches() {
+        let first = nested(MAX_VALUE_DEPTH, 1);
+        let next = nested(MAX_VALUE_DEPTH, 2);
+        let snapshot = json!({"revision": 1, "id": 1, "value": first});
+        let patch = json!({
+            "revision": 2, "id": 2, "base": 1,
+            "patch": [{"op": "replace", "path": "", "value": next}],
+        });
+        let mut stream = canned(&format!(
+            "event: snapshot\ndata: {snapshot}\n\nevent: patch\ndata: {patch}\n\n"
+        ));
+        for expected in [first, next] {
+            let WatchEvent::Snapshot { value, .. } = stream.next_event().await.unwrap().unwrap()
+            else {
+                panic!("expected a snapshot");
+            };
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn watch_envelope_space_cannot_extend_the_application_value() {
+        let snapshot = json!({"revision": 1, "value": nested(MAX_VALUE_DEPTH + 1, 1)});
+        assert!(matches!(
+            decode_value(&serde_json::to_vec(&snapshot).unwrap(), false),
+            Err(FlowerError::Decode(_))
+        ));
+        // A replacement may fit by itself but exceed the limit at its destination.
+        let mut value = json!({});
+        for (levels, valid) in [(MAX_VALUE_DEPTH - 1, true), (MAX_VALUE_DEPTH, false)] {
+            let operation = json!({"op": "add", "path": "/a~1b", "value": nested(levels, 2)});
+            assert_eq!(apply_patch(&mut value, &[operation]).is_ok(), valid);
+        }
+    }
+
     #[test]
     fn patches_apply_rfc_6902_operations() {
         let mut value = serde_json::json!({"a/b": {"~": 1}, "list": [1, 2, 3], "gone": true});
@@ -1318,6 +1385,7 @@ mod tests {
         for bad in [
             serde_json::json!({"op": "move", "from": "/a", "path": "/b"}),
             serde_json::json!({"op": "remove", "path": "/missing"}),
+            serde_json::json!({"op": "remove", "path": "", "value": 1}),
             serde_json::json!({"op": "replace", "path": "/missing", "value": 1}),
             serde_json::json!({"op": "add", "path": "/list/9", "value": 1}),
             serde_json::json!({"op": "add", "path": "/nowhere/x", "value": 1}),
