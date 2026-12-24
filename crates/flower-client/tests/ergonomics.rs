@@ -212,6 +212,19 @@ fn token() -> ReadToken {
     }
 }
 #[tokio::test]
+async fn queries_reject_a_token_for_another_database_even_without_a_bound() {
+    let reply = MockReply::ok(json!("value"))
+        .with_header(flower_protocol::TOKEN_HEADER, &token().encode().unwrap());
+    let client = MockTransport::scripted([reply]).client();
+    assert!(matches!(
+        client
+            .query_value("other", "app", "get", &json!({}), &RequestOptions::new())
+            .await,
+        Err(FlowerError::Decode(_))
+    ));
+}
+
+#[tokio::test]
 async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
     let mut minimum = token();
     minimum.position = LogPosition(19);

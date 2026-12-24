@@ -905,6 +905,14 @@ impl FlowerClient {
             .map(flower_protocol::ReadToken::decode)
             .transpose()
             .map_err(FlowerError::Decode)?;
+        if read_token
+            .as_ref()
+            .is_some_and(|token| token.database != db)
+        {
+            return Err(FlowerError::Decode(
+                "peer returned a read token for another database".into(),
+            ));
+        }
         if let Some((minimum, header)) = bound {
             if single(flower_protocol::AT_LEAST_HEADER) != Some(header.as_str()) {
                 return Err(FlowerError::Unsupported(
@@ -914,8 +922,7 @@ impl FlowerClient {
             let observed = read_token.as_ref().ok_or_else(|| {
                 FlowerError::Unsupported("peer did not acknowledge a causal read".into())
             })?;
-            if observed.database != minimum.database
-                || observed.revision < minimum.revision
+            if observed.revision < minimum.revision
                 || (observed.group == minimum.group && observed.position < minimum.position)
             {
                 return Err(FlowerError::Decode(
