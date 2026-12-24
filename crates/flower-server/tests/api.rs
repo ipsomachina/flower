@@ -1349,6 +1349,19 @@ async fn sync_status_and_metrics() {
         .await
         .unwrap();
 
+    // Refuse an expired pull before committing a successful binary response,
+    // even for a delta that does not need a snapshot encoder.
+    let response = http
+        .get(format!("{}/v1/sync?since=0", served.base))
+        .header("x-flower-timeout-ms", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let refusal: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(refusal["code"], "caller_deadline_exceeded");
+    assert_eq!(refusal["problem"]["retryable"], true);
+
     let response = http
         .get(format!("{}/v1/sync?since=0", served.base))
         .send()

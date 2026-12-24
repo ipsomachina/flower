@@ -93,11 +93,12 @@ fn stream(
 ) -> io::Result<Body> {
     let (tx, rx) = mpsc::channel(1);
     let (done, result) = oneshot::channel();
+    let deadline = deadline::current();
     let mut out = Chunks {
         tx,
         tail: Vec::with_capacity(CHUNK),
         runtime: tokio::runtime::Handle::current(),
-        deadline: deadline::current(),
+        deadline,
     };
     // A client in this same runtime may need the last blocking worker
     // to spool its response before reading another chunk.
@@ -110,7 +111,20 @@ fn stream(
     let first = tokio_stream::once(Ok(prefix));
     let chunks = ReceiverStream::new(rx).map(Ok);
     let last = futures_util::stream::once(async move { result.await.map_err(io::Error::other)? });
-    Ok(Body::from_stream(first.chain(chunks).chain(last)))
+    let body = first.chain(chunks).chain(last);
+    let Some(at) = deadline else {
+        return Ok(Body::from_stream(body));
+    };
+    // A producer can block on a source read before its next write. Fail the
+    // HTTP body at the same deadline and close the receiver in that case.
+    let bounded = futures_util::stream::try_unfold(Box::pin(body), move |mut stream| async move {
+        let next = tokio::time::timeout_at(at, stream.next())
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?;
+        next.transpose()
+            .map(|chunk| chunk.map(|bytes| (bytes, stream)))
+    });
+    Ok(Body::from_stream(bounded))
 }
 
 #[cfg(test)]
@@ -204,6 +218,30 @@ mod tests {
             .unwrap();
         assert_eq!(reason, io::ErrorKind::TimedOut);
         drop(body);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_last_chunk_respects_the_request_deadline() {
+        let (release, stalled) = oneshot::channel::<()>();
+        let body = deadline::scoped(
+            Some(Instant::now() + Duration::from_millis(100)),
+            async move {
+                stream(vec![1], move |out| {
+                    out.write_all(&[2])?;
+                    // A final read or checksum can stall without another write.
+                    let _ = stalled.blocking_recv();
+                    Ok(())
+                })
+                .unwrap()
+            },
+        )
+        .await;
+        let mut chunks = body.into_data_stream();
+        assert_eq!(chunks.next().await.unwrap().unwrap().as_ref(), &[1]);
+        let last = tokio::time::timeout(Duration::from_secs(3), chunks.next()).await;
+        drop(release);
+        assert!(last.unwrap().unwrap().is_err());
+        assert!(chunks.next().await.is_none());
     }
 
     #[tokio::test]

@@ -848,6 +848,24 @@ async fn every_process_routes_a_partition_to_its_group() {
     assert!(deployed(&east), "{east}");
     let root = get_sync(&http, format!("{one}/v1/sync?since=0&limit=100")).await;
     assert!(!deployed(&root), "{root}");
+    // The dispatcher handles these errors before reaching a group router.
+    for (group, timeout, status, code) in [
+        ("east", "0", 503, "caller_deadline_exceeded"),
+        ("unknown", "1000", 404, "unknown_group"),
+        ("unknown", "bad", 400, "bad_request"),
+    ] {
+        let response = http
+            .get(format!("{one}/v1/sync?since=0&group={group}"))
+            .bearer_auth("secret")
+            .header("x-flower-timeout-ms", timeout)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["x-flower-protocol-version"], "1");
+        let error: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(error["problem"]["code"], code);
+    }
     cluster.stop().await;
 }
 

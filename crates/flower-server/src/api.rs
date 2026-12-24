@@ -571,6 +571,13 @@ pub(crate) enum ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn deadline_exceeded() -> Self {
+        Self::Failure {
+            code: flower_engine::runtime::wasm::CALLER_DEADLINE_EXCEEDED.into(),
+            message: "the request deadline passed".into(),
+        }
+    }
+
     /// One line saying what failed, as the JSON body's code and message
     /// would.
     pub(crate) fn describe(&self) -> String {
@@ -680,6 +687,7 @@ fn failure_status(code: &str) -> StatusCode {
         return StatusCode::CONFLICT;
     }
     if code == "quorum"
+        || code == flower_cluster::partitions::GROUP_UNREACHABLE
         || code == STORAGE_FAILED
         || code == IO_FAILURE
         || code == RECOVERING
@@ -1513,7 +1521,13 @@ async fn get_sync(
     Query(params): Query<SyncParams>,
 ) -> Result<Response, ApiError> {
     use flower_engine::snapshot::transport;
-    let (prefix, image) = tokio::task::spawn_blocking(move || {
+    // Opening the log and compressing the prefix spend the same budget as
+    // streaming the snapshot. Until the prefix is ready we can still send 503.
+    let deadline = flower_cluster::deadline::current();
+    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+        return Err(ApiError::deadline_exceeded());
+    }
+    let mut prepare = tokio::task::spawn_blocking(move || {
         let batch = state
             .node
             .open_sync(params.since, params.limit.unwrap_or(512))
@@ -1541,8 +1555,17 @@ async fn get_sync(
         };
         let prefix = transport::batch_prefix(&dto).map_err(render_failure)?;
         Ok::<_, ApiError>((prefix, batch.snapshot))
-    })
-    .await
+    });
+    let (prefix, image) = match deadline {
+        Some(at) => tokio::time::timeout_at(at, &mut prepare)
+            .await
+            .map_err(|_| {
+                // Cancel work still queued on the blocking pool.
+                prepare.abort();
+                ApiError::deadline_exceeded()
+            })?,
+        None => prepare.await,
+    }
     .map_err(render_failure)??;
     let body = match image {
         None => axum::body::Body::from(prefix),
@@ -2271,6 +2294,10 @@ mod tests {
         // keys until one that has it leads.
         assert_eq!(status_of("queue_purging"), 503);
         assert_eq!(status_of("KEYS_LOCKED"), 503);
+        assert_eq!(
+            status_of(flower_cluster::partitions::GROUP_UNREACHABLE),
+            503
+        );
     }
 
     #[test]

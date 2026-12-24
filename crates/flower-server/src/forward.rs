@@ -94,7 +94,8 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
         ))
         .into_response();
     };
-    let at = tokio::time::Instant::now() + budget;
+    // A local group router can run inside an already timed dispatch.
+    let at = deadline::bounded(budget);
     deadline::scoped(Some(at), next.run(request)).await
 }
 
@@ -287,7 +288,26 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 /// The leader's answer, as the client gets it.
 pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Peer RPCs carry no response extensions. Restore the owner's refusal
+    // marker for a retry through either a local follower or a remote group.
+    let failure = if status == StatusCode::SERVICE_UNAVAILABLE
+        && forwarded.headers.iter().all(|(name, value)| {
+            !name.eq_ignore_ascii_case(crate::protocol::VERSION_HEADER) || value == "1"
+        }) {
+        flower_protocol::json::parse_json(&forwarded.body)
+            .ok()
+            .and_then(|body| {
+                body["code"]
+                    .as_str()
+                    .map(|code| crate::api::FailureCode(code.into()))
+            })
+    } else {
+        None
+    };
     let mut response = (status, forwarded.body).into_response();
+    if let Some(failure) = failure {
+        response.extensions_mut().insert(failure);
+    }
     for (name, value) in forwarded.headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::try_from(name.as_str()),
@@ -413,6 +433,38 @@ async fn collect_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_move_preserves_the_dispatchers_retry_marker() {
+        for (status, version, moved) in [(503, "1", true), (422, "1", false), (503, "2", false)] {
+            let reply = relay(ForwardedResponse {
+                status,
+                headers: vec![(crate::protocol::VERSION_HEADER.into(), version.into())],
+                body: br#"{"ok":false,"code":"partition_moved"}"#.to_vec(),
+            });
+            let code = reply.extensions().get::<crate::api::FailureCode>();
+            assert_eq!(
+                code.map(|c| c.0.as_str()),
+                moved.then_some("partition_moved")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_local_serving_share_one_deadline() {
+        let router = axum::Router::new()
+            .fallback(|| async {
+                assert_eq!(deadline::remaining(), Some(std::time::Duration::ZERO))
+            })
+            .layer(axum::middleware::from_fn(deadline));
+        let request = Request::get("/v1/sync?since=0")
+            .header(TIMEOUT_HEADER, "1000")
+            .body(Body::empty())
+            .unwrap();
+        deadline::scoped(Some(tokio::time::Instant::now()), router.oneshot(request))
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn a_follower_preserves_the_leaders_protocol_and_error_body() {
