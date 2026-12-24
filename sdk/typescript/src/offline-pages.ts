@@ -148,6 +148,9 @@ export function watchPages<P, A, T, E>(
     try {
       if (!version || typeof version !== "string") throw new Error("Missing page version");
       if (plan.matchesScope?.(value) === false) return restart(pageScopeChanged);
+      // The server fixes the history when it opens the stream. During startup
+      // even a single-page route needs a new subscription to learn its incarnation.
+      if (!history) return restart(transportError(new Error("Watch history is not ready")));
       if (page.cursor !== null) plan.onSyncing?.();
       const result = await plan.collect(value, next);
       if (signal.aborted) return;

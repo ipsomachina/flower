@@ -160,6 +160,29 @@ for (const [reason, change] of [
   });
 }
 
+test("a startup watch keeps the saved view until the server has a history", async (t) => {
+  const { streams, requests, snapshots, errors, subscription } = open(t);
+  streams[0].onSnapshot(head("saved"));
+  await settled();
+  const prior = subscription.latest;
+  for (const [i, missing] of [undefined, null].entries()) {
+    streams[i].onSnapshot(head("startup", i ? "more" : null, { history: missing }));
+    await settled();
+    assert.equal(subscription.latest, prior);
+    assert.deepEqual(snapshots, [prior]);
+    assert.deepEqual(requests, []);
+    assert.equal(errors[i].reconnecting, true);
+    assert.equal(streams[i].cancel.mock.callCount(), 1);
+    t.mock.timers.tick(retryDelayMs * 2 ** i - 1);
+    assert.equal(streams.length, i + 1);
+    t.mock.timers.tick(1);
+  }
+  const ready = head("ready", null, { history: { ...history, incarnation: "13" }, revision: 1n });
+  streams[2].onSnapshot(ready);
+  await settled();
+  assert.deepEqual(snapshots, [prior, { ...ready, value: ["ready"] }]);
+});
+
 test("a missing first-page version stops before reading any continuation", async (t) => {
   const { streams, requests, snapshots, errors } = open(t);
   const invalid = head("a", "next");

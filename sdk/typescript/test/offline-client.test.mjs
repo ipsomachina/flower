@@ -49,7 +49,7 @@ test("the first page and stream reconnects respect route backoff and Retry-After
       if (attempts === 5) {
         // A snapshot followed by EOF resets the next reconnect to the initial delay.
         return new Response(
-          'event: snapshot\ndata: {"revision":1,"value":{"version":"v1","cursor":null}}\n\n',
+          'event: snapshot\ndata: {"revision":1,"history":{"group":"routes","incarnation":"12"},"value":{"version":"v1","cursor":null}}\n\n',
           { headers: { "content-type": "text/event-stream" } },
         );
       }
@@ -90,7 +90,11 @@ test("a timed-out page body preserves Retry-After before restarting the watch", 
           status: 429,
           headers: { "Retry-After": "120" },
         });
-      const event = { revision: 1, value: { version: "v1", cursor: "next" } };
+      const event = {
+        revision: 1,
+        history: { group: "routes", incarnation: "12" },
+        value: { version: "v1", cursor: "next" },
+      };
       return new Response(
         new ReadableStream({
           start(controller) {

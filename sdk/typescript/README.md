@@ -348,7 +348,7 @@ const screen = mountDeliveryScreen(document.getElementById("routes")!, {
 
 [Build and serve the model](#query-saved-data-with-a-rust-model) for local search and preview counts. The first page carries a per-driver version. Assignments, reassignments and deliveries update the affected drivers’ versions in the same transaction. This wakes a watch even if only a later page changes.
 
-The browser sends the saved driver when opening or reconnecting a watch and the first page’s driver with each cursor. It checks the database history, driver and version of each response. If the guest reports `DRIVER_CHANGED`, or a first page or a route saved by another tab names a different driver, the screen clears the old account’s saved views immediately. A newer first page cancels the previous download. Only a finished traversal or an explicitly byte-limited result replaces the saved view. An access refusal clears it.
+The browser sends the saved driver when opening or reconnecting a watch and the first page’s driver with each cursor. It checks the database history, driver and version of each response. If the server is still establishing its history, the browser keeps the saved route and retries the watch, even for a single page. If the guest reports `DRIVER_CHANGED`, or a first page or a route saved by another tab names a different driver, the screen clears the old account’s saved views immediately. A newer first page cancels the previous download. Only a finished traversal or an explicitly byte-limited result replaces the saved view. An access refusal clears it.
 
 The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass any of these positive integer settings to `mountDeliveryScreen`.
 
