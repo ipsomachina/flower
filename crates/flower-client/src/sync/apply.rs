@@ -41,6 +41,7 @@ impl SyncClient {
         entries: impl ExactSizeIterator<Item = io::Result<E>>,
         adopt: &mut Option<u64>,
         covered: u64,
+        batch_incarnation: u64,
     ) -> Result<(), FlowerError> {
         let pending = Pending::load(engine)?;
         pending.reconcile(engine)?;
@@ -64,7 +65,7 @@ impl SyncClient {
             let last = i + 1 == count;
             let through = if last { covered } else { entry.borrow().index };
             if size.is_none() && !matches!(entry.borrow().write, WireWrite::Batch { .. }) {
-                self.apply_control(engine, entry.borrow(), adopt, through)?;
+                self.apply_control(engine, entry.borrow(), adopt, through, batch_incarnation)?;
                 continue;
             }
             // Mixed batches always commit alone.

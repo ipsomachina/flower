@@ -122,6 +122,47 @@ async fn groups_bound_durable_writes_and_never_retry_a_failed_commit() {
 }
 
 #[tokio::test]
+async fn only_the_first_established_incarnation_must_match_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let client =
+        SyncClient::test_device(GroupStore::create(dir.path().join("device.redb")).unwrap());
+    let proposal = |incarnation| WireWrite::Incarnation {
+        incarnation,
+        proposed_ms: 10,
+    };
+    // Both a fresh replica and one which synced before the group
+    // established its history must reject contradictory labels.
+    for since in [0, 1] {
+        let mut delta = batch(since, 1);
+        delta.entries[0].write = proposal(12);
+        assert!(matches!(
+            client.apply_batch(&delta).await,
+            Err(FlowerError::Decode(_))
+        ));
+        assert_eq!(client.position().await.unwrap(), since);
+        assert_eq!(client.incarnation().await.unwrap(), 0);
+        let read = client.engine.lock().await.store().begin_read().unwrap();
+        assert_eq!(
+            read.meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)
+                .unwrap(),
+            0
+        );
+        if since == 0 {
+            delta.entries.clear();
+            delta.incarnation = 0;
+            client.apply_batch(&delta).await.unwrap();
+        }
+    }
+
+    // A competing proposal can follow the winner in a valid log.
+    let mut delta = batch(1, 2);
+    delta.entries[0].write = proposal(11);
+    delta.entries[1].write = proposal(12);
+    client.apply_batch(&delta).await.unwrap();
+    check(&client, 3, 0, Head::Entry(3), 10).await;
+}
+
+#[tokio::test]
 async fn only_an_applied_removal_registers_the_database_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("device.redb");

@@ -61,14 +61,12 @@ fn check_names(dbs: &[Vec<u8>]) -> Result<HashSet<&[u8]>, FlowerError> {
 }
 
 fn check_image(read: &ReadTxn, names: &HashSet<&[u8]>, adopt: u64) -> Result<(), FlowerError> {
-    if !names.contains(CLUSTER_DB) {
-        return Ok(());
-    }
-    // Both image formats include a view for each registered database.
     // Establishing a history labels every name in this registry.
-    for db in replication::registered(read).map_err(image_error)? {
-        if db == CLUSTER_DB || !names.contains(db.as_slice()) {
-            return Err(FlowerError::Decode("invalid snapshot registry".into()));
+    if names.contains(CLUSTER_DB) {
+        for db in replication::registered(read).map_err(image_error)? {
+            if db == CLUSTER_DB || !names.contains(db.as_slice()) {
+                return Err(FlowerError::Decode("invalid snapshot registry".into()));
+            }
         }
     }
     let expected = if adopt != 0 {
@@ -77,12 +75,15 @@ fn check_image(read: &ReadTxn, names: &HashSet<&[u8]>, adopt: u64) -> Result<(),
         read.meta_u64(SYNC_DB, SYNC_INCARNATION)
             .map_err(engine_err)?
     };
-    // An older image may predate the first incarnation entry.
-    let actual = read
-        .meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)
-        .map_err(image_error)?;
-    if expected != 0 && actual != 0 && actual != expected {
-        return Err(FlowerError::Decode("snapshot incarnation mismatch".into()));
+    // An older image may predate the first incarnation entry. Check
+    // every existing label before registration can overwrite any of them.
+    for db in names {
+        let actual = read
+            .meta_u64(db, meta::HISTORY_INCARNATION)
+            .map_err(image_error)?;
+        if actual != 0 && actual != expected {
+            return Err(FlowerError::Decode("snapshot incarnation mismatch".into()));
+        }
     }
     Ok(())
 }
@@ -967,11 +968,28 @@ mod tests {
             .unwrap();
         replication::register(&write, b"one").unwrap();
         write.commit().unwrap();
-        let snapshot = batch(9, image(&source, views, 9, false));
-        assert!(matches!(
-            client.apply_batch(&snapshot).await,
-            Err(FlowerError::Decode(_))
-        ));
+        let mut snapshot = batch(9, image(&source, views, 9, false));
+        for claimed in [11, 0] {
+            snapshot.incarnation = claimed;
+            assert!(matches!(
+                client.apply_batch(&snapshot).await,
+                Err(FlowerError::Decode(_))
+            ));
+        }
+        // The group label now agrees, but its database still belongs
+        // to history 12. Registration must never silently relabel it.
+        let write = source.begin_write().unwrap();
+        write
+            .set_meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION, 11)
+            .unwrap();
+        write.commit().unwrap();
+        for names in [views, &views[..1]] {
+            let snapshot = batch(9, image(&source, names, 9, false));
+            assert!(matches!(
+                client.apply_batch(&snapshot).await,
+                Err(FlowerError::Decode(_))
+            ));
+        }
         assert_eq!(client.position().await.unwrap(), 0);
         let read = client.engine.lock().await.store().begin_read().unwrap();
         assert!(read.meta(SYNC_DB, SYNC_INSTALL).unwrap().is_none());

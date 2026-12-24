@@ -457,7 +457,7 @@ impl SyncClient {
         self.restore_catalog(engine, position)?;
         let current = batch.current;
         let applied = entries.len();
-        self.apply_entries(engine, entries, &mut adopt, current)
+        self.apply_entries(engine, entries, &mut adopt, current, batch.incarnation)
             .inspect_err(|_| engine.invalidate_change_journal())?;
         // A range of blanks or membership changes has no data commit.
         if applied == 0 && current > position {
@@ -515,6 +515,7 @@ impl SyncClient {
         entry: &WireEntry,
         adopt: &mut Option<u64>,
         through: u64,
+        batch_incarnation: u64,
     ) -> Result<(), FlowerError> {
         let mut register = None;
         if let WireWrite::Deploy {
@@ -614,15 +615,21 @@ impl SyncClient {
                 engine.drop_key_readers(write, db).map_err(engine_err)?;
             }
             WireWrite::Incarnation { incarnation, .. } => {
-                replication::establish(write, *incarnation).map_err(engine_err)?;
-                if *incarnation != 0
+                // The batch names the established history. A later
+                // competing proposal can name a different one and lose.
+                let established =
+                    replication::establish(write, *incarnation).map_err(engine_err)?;
+                if established != batch_incarnation {
+                    return Err(FlowerError::Decode("sync incarnation mismatch".into()));
+                }
+                if established != 0
                     && write
                         .meta_u64(SYNC_DB, SYNC_INCARNATION)
                         .map_err(engine_err)?
                         == 0
                 {
                     write
-                        .set_meta_u64(SYNC_DB, SYNC_INCARNATION, *incarnation)
+                        .set_meta_u64(SYNC_DB, SYNC_INCARNATION, established)
                         .map_err(engine_err)?;
                 }
             }
