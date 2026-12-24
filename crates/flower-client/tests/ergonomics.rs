@@ -330,6 +330,32 @@ async fn buffered_watch_frames_keep_the_history_of_their_own_snapshot() {
 }
 
 #[tokio::test]
+async fn resync_after_a_patch_gap_cannot_compare_unidentified_histories() {
+    let mock = MockTransport::scripted([
+        MockReply::events(concat!(
+            "event: snapshot\ndata: {\"revision\":100,\"id\":1,\"value\":1}\n\n",
+            "event: patch\ndata: {\"revision\":102,\"id\":3,\"base\":2,\"patch\":[]}\n\n",
+        )),
+        MockReply::events(concat!(
+            "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"value\":2}\n\n",
+            "event: snapshot\ndata: {\"revision\":2,\"id\":2,\"value\":3}\n\n",
+        )),
+    ]);
+    let options = SubscribeOptions {
+        monotonic: true,
+        max_reconnects: Some(0),
+        ..SubscribeOptions::default()
+    };
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    for (revision, reset) in [(100, true), (1, true), (2, false)] {
+        let update = subscription.next().await.unwrap().unwrap();
+        assert_eq!((update.revision, update.reset), (revision, reset));
+    }
+}
+
+#[tokio::test]
 async fn suppressed_snapshots_do_not_consume_the_reset_or_refresh_the_reconnect_budget() {
     let frame = |revision: u64| {
         let body = json!({

@@ -903,6 +903,10 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             };
             let history = self.deltas.as_ref().and_then(|d| d.history.clone());
             let changed = self.history != history;
+            // DeltaStream can reconnect after a patch gap without going
+            // through connect(). Its reset also starts a new comparison
+            // when neither side identified the history.
+            self.fresh |= reset || changed;
             if changed || (self.fresh && history.is_none()) {
                 self.max_revision = None;
             }
@@ -910,7 +914,6 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             // A lagging member may send older snapshots before catching
             // up. Only a delivered value consumes the reset and renews
             // the reconnect budget.
-            self.fresh |= reset || changed;
             if self.options.monotonic && self.max_revision.is_some_and(|max| revision < max) {
                 continue;
             }
