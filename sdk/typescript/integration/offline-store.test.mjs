@@ -332,6 +332,22 @@ test("failed erasures survive reopen and only revoke the intended generations", 
     });
     return page;
   }
+  // Playwright can finish an evaluation in the writing tab before another
+  // renderer has seen its Web Storage update. Start each replay only once
+  // the reader can see the failed erase it is meant to recover.
+  const journalKey = "flower.offline-pending-erasures.v1";
+  async function queued(page) {
+    const journal = await page.evaluate((key) => localStorage.getItem(key), journalKey);
+    assert.ok(journal);
+    return journal;
+  }
+  async function waitForJournal(page, expected = null) {
+    await page.waitForFunction(
+      ([key, value]) => localStorage.getItem(key) === value,
+      [journalKey, expected],
+      { polling: 10, timeout: 5000 },
+    );
+  }
   const offline = await tab();
   const other = await tab();
   const leases = await offline.evaluate(async () => {
@@ -362,6 +378,8 @@ test("failed erasures survive reopen and only revoke the intended generations", 
     /Temporary erase failure/,
   );
   assert.deepEqual(await offline.evaluate(() => window.erasePhase), [false, null]);
+  const first = await queued(offline);
+  await waitForJournal(other, first);
   const checks = await other.evaluate(async ({ alice, sibling, otherAccount }) => {
     async function stale(operation) {
       try {
@@ -397,6 +415,7 @@ test("failed erasures survive reopen and only revoke the intended generations", 
   });
   await offline.close();
   const fresh = await tab();
+  await waitForJournal(fresh, first);
   const next = await fresh.evaluate((lease) => store.claim(lease.scope, lease.key), alice);
   assert.notDeepEqual(next, alice);
   assert.equal(await fresh.evaluate((lease) => store.read(lease), next), undefined);
@@ -404,11 +423,13 @@ test("failed erasures survive reopen and only revoke the intended generations", 
 
   // The issuer of a delayed scope-change error was signed out and re-admitted.
   // Restoring its queued conditional erase must leave both new and sibling views intact.
+  await waitForJournal(other);
   await other.evaluate(() => window.outage(true));
   await assert.rejects(
     other.evaluate((lease) => store.invalidateScope(lease.scope, lease), alice),
     /Temporary erase failure/,
   );
+  await waitForJournal(fresh, await queued(other));
   assert.deepEqual(
     await fresh.evaluate((lease) => store.claim(lease.scope, lease.key), sibling),
     sibling,
@@ -416,21 +437,24 @@ test("failed erasures survive reopen and only revoke the intended generations", 
   assert.equal(await fresh.evaluate((lease) => store.current(lease), next), true);
 
   // A watch that started without IndexedDB can later receive a real denial.
+  await waitForJournal(other);
   assert.equal(
     await other.evaluate(() => store.invalidateUnleased("a", "route-v1", () => false)),
     false,
   );
-  assert.equal(await fresh.evaluate(() => localStorage.length), 0);
+  assert.equal(await other.evaluate(() => localStorage.length), 0);
   await assert.rejects(
     other.evaluate(() => store.invalidateUnleased("a", "route-v1", () => true)),
     /Temporary erase failure/,
   );
+  await waitForJournal(fresh, await queued(other));
   const reacquired = await fresh.evaluate(() => store.claim("a", "route-v1"));
   assert.equal(await fresh.evaluate((lease) => store.current(lease), next), false);
   assert.equal(await fresh.evaluate((lease) => store.current(lease), sibling), true);
 
   // Two failed operations share the same issuing lease. Replaying a narrow
   // denial must not remove the guard before the whole-scope erase is evaluated.
+  await waitForJournal(other);
   await assert.rejects(
     other.evaluate((lease) => store.invalidateView(lease), sibling),
     /Temporary erase failure/,
@@ -440,8 +464,10 @@ test("failed erasures survive reopen and only revoke the intended generations", 
     /Temporary erase failure/,
   );
   // Race two admissions after the earlier pages have shut down.
+  const combined = await queued(other);
   await other.close();
   const another = await tab();
+  await Promise.all([waitForJournal(fresh, combined), waitForJournal(another, combined)]);
   const recovered = await Promise.all(
     [fresh, another].map((page) => page.evaluate(() => store.claim("a", "route-v2"))),
   );
@@ -450,6 +476,7 @@ test("failed erasures survive reopen and only revoke the intended generations", 
   assert.equal(await fresh.evaluate((lease) => store.current(lease), reacquired), false);
   assert.equal(await fresh.evaluate((lease) => store.read(lease), recovered[0]), undefined);
   assert.equal(await fresh.evaluate((lease) => store.current(lease), otherAccount), true);
+  await waitForJournal(fresh);
   assert.equal(await fresh.evaluate(() => localStorage.length), 0);
 });
 
