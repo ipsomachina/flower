@@ -116,6 +116,77 @@ async fn durable_unknown_delivery_recovers_the_exact_command_and_caches_the_rece
 }
 
 #[tokio::test]
+async fn journal_wrappers_do_not_reduce_the_depth_of_a_durable_command() {
+    use flower_sdk::Value;
+    const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
+    // Both the prepared command and the call envelope fit serde_json's
+    // default limit. Nesting either in the file journal adds two containers.
+    let leaf = Value::String(r#"quoted \" [[[[[[[[[[[ {"#.into());
+    let args = (0..126).fold(leaf, |v, _| Value::Array(vec![v]));
+    let json = flower_protocol::json::to_json(&args).unwrap();
+    let mock = MockTransport::scripted([MockReply::ok(json)]);
+    let scope = mock.client().database("db").module("app");
+    let command = scope
+        .prepare_with_identity(
+            &ECHO,
+            &args,
+            &RetryIdentity {
+                incarnation: 9,
+                epoch: 2,
+                min_epoch: 1,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    open().enqueue(&scope, &ECHO, &command).await.unwrap();
+    for _ in 0..2 {
+        let handle = open()
+            .resume(&scope, &ECHO, command.request_id())
+            .await
+            .unwrap();
+        let outcome = handle.execute(&CommandOptions::new()).await.unwrap();
+        assert_eq!(outcome.value, args);
+    }
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn unreadable_reconciliation_evidence_does_not_break_journal_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let mock = MockTransport::scripted([MockReply::failure("epoch_retired", "expired", None)]);
+    let scope = mock.client().database("db").module("app");
+    let command = prepare(&scope);
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    let handle = open().enqueue(&scope, &PUT, &command).await.unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap_err();
+    let before = std::fs::read(&path).unwrap();
+    let result = CommandResult {
+        value: (0..=flower_sdk::value::MAX_VALUE_DEPTH).fold(serde_json::Value::Null, |v, _| {
+            serde_json::Value::Array(vec![v])
+        }),
+        revision: Revision(7),
+        position: LogPosition(12),
+        duplicate: true,
+        request_id: command.request_id().into(),
+        read_token: None,
+    };
+    assert!(matches!(
+        handle
+            .resolve(Resolution::Succeeded(Box::new(result)), "lookup")
+            .await,
+        Err(OutboxError::Store(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let records = open().records().await.unwrap();
+    assert_eq!(records[0].status, CommandStatus::Unresolved);
+}
+
+#[tokio::test]
 async fn durable_commands_preserve_literal_json_in_arguments_and_results() {
     use flower_sdk::Value;
     const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
