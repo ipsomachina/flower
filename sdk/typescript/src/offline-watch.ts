@@ -14,6 +14,7 @@ import {
   readErasureFence,
   StaleView,
   type StoredView,
+  sameHistory,
   superseded,
   type ViewLease,
 } from "./offline-store.js";
@@ -130,6 +131,8 @@ export function startOfflineWatch<T, E>(
   let writing = false;
   let resetBaseline = false;
   let missingPeerBaseline = false;
+  let savedHistory: WatchSnapshot<T>["history"];
+  let awaitingReset = false;
   let pending: StoredView<T> | undefined;
   let latest: OfflineView<T> | undefined;
   let watch: WatchSubscription<T> | undefined;
@@ -213,14 +216,14 @@ export function startOfflineWatch<T, E>(
   }
 
   async function refresh() {
-    if (!active || refused || !lease || writing || pending) return;
+    if (!active || refused || !lease || writing || pending || awaitingReset) return;
     // A live view already fills this tab's download budget. Only a cached
     // view can benefit from wider coverage at the same revision.
     const projectionOrder = () => (latest?.kind === "confirmed" ? latest.snapshot : order);
     // A peer can save a newer view while the read is in flight. Check again
     // against our latest in-memory order before publishing the disk copy.
     await restore((entry) => {
-      if (!entry || writing || pending) return false;
+      if (!entry || writing || pending || awaitingReset) return false;
       const { snapshot } = entry;
       const next = options.coverage
         ? { ...snapshot, coverage: options.coverage(snapshot.value) }
@@ -324,14 +327,35 @@ export function startOfflineWatch<T, E>(
     show: (entry?: StoredView<T>) => boolean = () => !received,
     newerThan?: typeof order,
   ) {
-    let entry: StoredView<T> | undefined;
+    const displayed = latest;
+    let entry: StoredView<T> | null | undefined;
     try {
       if (lease) entry = await store.read<T>(lease, newerThan);
     } catch (error) {
       if (error instanceof StaleView) return clearStaleLease();
       storageError(error);
     }
-    if (!active || refused || !show(entry)) return;
+    if (!active || refused) return;
+    if (entry === null) {
+      // A peer may have saved the destination route and discarded the
+      // receipt covering the source route between two journal polls. Do
+      // not adopt an unrelated history or let the old stream revive it.
+      // A failed save of our own reset can leave the previous history
+      // on disk, which is not evidence that a peer replaced the new one.
+      if (
+        options.refreshOnProjection &&
+        latest === displayed &&
+        !pending &&
+        !writing &&
+        !awaitingReset &&
+        sameHistory(order.history, savedHistory)
+      ) {
+        awaitingReset = true;
+        publish({ kind: "empty" });
+      }
+      return;
+    }
+    if (!show(entry)) return;
     if (!entry) {
       // Peer ordering metadata can outlive an evicted payload. A failed
       // refresh cannot discard the already known result on this device.
@@ -342,6 +366,7 @@ export function startOfflineWatch<T, E>(
     await deliver("disk", () => {
       if (show(cached) && matchesSavedScope(cached.snapshot)) {
         missingPeerBaseline = false;
+        savedHistory = cached.snapshot.history;
         rememberOrder(cached.snapshot);
         publish({ kind: "cached", ...cached });
       }
@@ -368,6 +393,7 @@ export function startOfflineWatch<T, E>(
             if (active && !refused) await restore(() => !pending);
             continue;
           }
+          if (lease) savedHistory = entry.snapshot.history;
         } catch (error) {
           resetBaseline ||= reset;
           if (error instanceof StaleView) return clearStaleLease();
@@ -517,7 +543,8 @@ export function startOfflineWatch<T, E>(
       if (!active || refused || streamEnded) return;
       // Preserve the last accepted ordering even if the next put fails or
       // IndexedDB is disabled. A reset may still switch to another history.
-      if (superseded(snapshot, order)) return;
+      if ((awaitingReset && !snapshot.reset) || superseded(snapshot, order)) return;
+      awaitingReset = false;
       rememberOrder(snapshot);
       received = true;
       connected = true;

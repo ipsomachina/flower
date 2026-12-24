@@ -416,6 +416,40 @@ test("a wider cached route cannot downgrade a live result at the same revision",
   assert.deepEqual(view.subscription.latest.snapshot.value, []);
 });
 
+test("a replacement history retires the source projection until a live reset", async (t) => {
+  const store = memoryStore({ snapshot: snapshot(["source"], 5n), confirmedAt: 12 });
+  const view = openWatch(t, store, undefined, "routes", undefined, { refreshOnProjection: true });
+  await view.firstState;
+  assert.equal(view.subscription.latest.kind, "cached");
+  store.read = async () => null; // Another tab saved a different history.
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "empty");
+  view.events.onSnapshot({ ...snapshot(["late"], 6n), reset: false });
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+  assert.deepEqual(store.entry.snapshot.value, ["source"]);
+
+  view.events.onSnapshot(snapshot(["destination"], 1n, "2"));
+  await settled();
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  assert.deepEqual(view.subscription.latest.snapshot.value, ["destination"]);
+});
+
+test("a failed reset save cannot let a poll retire the live replacement", async (t) => {
+  const store = memoryStore({ snapshot: snapshot(["source"], 5n), confirmedAt: 12 });
+  const view = openWatch(t, store, undefined, "routes", undefined, { refreshOnProjection: true });
+  await view.firstState;
+  store.save = async () => {
+    throw new Error("Quota exceeded");
+  };
+  view.events.onSnapshot(snapshot(["destination"], 1n, "2"));
+  await settled();
+  store.read = async () => null; // The source is still on disk.
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  assert.deepEqual(view.subscription.latest.snapshot.value, ["destination"]);
+});
+
 test("a saved route for a different driver revokes the scope before publication or receipt removal", async (t) => {
   for (const when of ["opening", "poll", "superseded write", "receipt removal"]) {
     const saved = (driver, revision) => ({

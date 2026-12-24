@@ -519,6 +519,28 @@ async function disconnectedRouteTab(page, proxy) {
   return idle;
 }
 
+async function pauseProjection(idle) {
+  await idle.evaluate(async () => {
+    const { actionStore } = await import("/sdk/action-store.js");
+    const heads = actionStore.heads;
+    const started = Promise.withResolvers();
+    const paused = Promise.withResolvers();
+    window.resumePoll = paused.resolve;
+    actionStore.heads = async (...args) => {
+      started.resolve();
+      await paused.promise;
+      return heads(...args);
+    };
+    window.dispatchEvent(new Event("focus"));
+    await started.promise;
+  });
+  return () =>
+    idle.evaluate(() => {
+      window.resumePoll();
+      window.dispatchEvent(new Event("focus"));
+    });
+}
+
 test("a disconnected tab catches up after missing both a delivery and its removal", {
   timeout: 45_000,
 }, async (t) => {
@@ -534,29 +556,13 @@ test("a disconnected tab catches up after missing both a delivery and its remova
   await button.waitFor();
   // Hold the next projection read until the journal looks identical to the
   // previous poll. No broadcast or back/forward cache event prompts a reload.
-  await idle.evaluate(async () => {
-    const { actionStore } = await import("/sdk/action-store.js");
-    const heads = actionStore.heads;
-    const started = Promise.withResolvers();
-    const paused = Promise.withResolvers();
-    window.resumePoll = paused.resolve;
-    actionStore.heads = async (...args) => {
-      started.resolve();
-      await paused.promise;
-      return heads(...args);
-    };
-    window.dispatchEvent(new Event("focus"));
-    await started.promise;
-  });
+  const resume = await pauseProjection(idle);
   await page.getByRole("button", { name: "Marquer livré" }).click();
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Effacer du journal" }).click();
   await page.getByText(/Action effacée du journal local/).waitFor();
   assert.equal(await button.count(), 1);
-  await idle.evaluate(() => {
-    window.resumePoll();
-    window.dispatchEvent(new Event("focus"));
-  });
+  await resume();
   await idle.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
   assert.equal(await button.count(), 0);
   assert.equal(proxy.mutationCount, 1);
@@ -600,23 +606,48 @@ test("an offline tab on the old history cannot discard a new delivery confirmati
   assert.equal(await offline.getByRole("button", { name: "Marquer livré" }).count(), 0);
 });
 
-test("a moved partition's receipt hides a delivery on the disconnected source route", async (t) => {
-  const { browser, proxy, parcel } = await fixture(t);
-  const page = browser.page;
-  await page.evaluate(() => {
+async function acceptAtDestination(page, reconnect = false) {
+  await page.evaluate((reconnect) => {
     // Simulate the destination accepting the source's f1 key. Flower returns
     // a token from the group that handled the request, even on replay.
     const request = window.fetch.bind(window);
+    let destination;
     window.fetch = async (url, init) => {
+      const path = new URL(url, location.href).pathname;
+      if (destination && reconnect && path.endsWith("/v1/watch")) {
+        const { group, incarnation, revision } = destination;
+        const frame = {
+          history: { group, incarnation },
+          revision: Number(revision),
+          value: { version: "2", driver: "Alice", cursor: null, parcels: [] },
+        };
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify(frame)}\n\n`),
+              );
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
       const response = await request(url, init);
-      if (!new URL(url, location.href).pathname.endsWith("/v1/mutate")) return response;
+      if (!path.endsWith("/v1/mutate")) return response;
       const reply = await response.json();
       const token = reply.read_token;
       token.group += "-destination";
       token.incarnation = token.incarnation === "1" ? "2" : "1";
+      destination = token;
       return Response.json(reply);
     };
-  });
+  }, reconnect);
+}
+
+test("a moved partition's receipt hides a delivery on the disconnected source route", async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const page = browser.page;
+  await acceptAtDestination(page);
   await mountExample(page);
   await page.getByText("Tournée confirmée par Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
@@ -641,6 +672,45 @@ test("a moved partition's receipt hides a delivery on the disconnected source ro
   await source.getByText("Tournée confirmée par Flower").waitFor();
   await source.getByText(/Livraison confirmée/).waitFor();
   assert.equal(await source.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+  assert.equal(await count(parcel), 1);
+});
+
+test("a source tab that misses a move and receipt removal cannot offer the delivery again", async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const page = browser.page;
+  await acceptAtDestination(page, true);
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  const idle = await disconnectedRouteTab(page, proxy);
+  await mountExample(idle, { ...sessionAlice, credentials: undefined });
+  await idle.getByRole("searchbox").fill(parcel);
+  const deliver = idle.getByRole("button", { name: "Marquer livré" });
+  await deliver.waitFor();
+  proxy.disconnect();
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  const held = proxy.delayNextMutation(tokens.actionAlice);
+  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await held.arrived;
+  await idle.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const pending = idle
+    .locator("main > ul")
+    .first()
+    .getByText(/En attente de confirmation/);
+  await pending.waitFor();
+  const resume = await pauseProjection(idle);
+  held.release();
+  await page.getByText(/Livraison confirmée/).waitFor();
+  // Reconnect to the destination after the delivery. Only the source tab
+  // still holds the old route, with the original pending action.
+  await page.evaluate(() => window.screenHandle.credentialsChanged());
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Effacer du journal" }).click();
+  await page.getByText(/Action effacée du journal local/).waitFor();
+  assert.equal(await pending.count(), 1);
+  await resume();
+  await idle.getByText("Aucune tournée enregistrée.").waitFor();
+  assert.equal(await deliver.count(), 0);
   assert.equal(await count(parcel), 1);
 });
 

@@ -62,7 +62,7 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
         IDBObjectStore.prototype.get = get;
       }
     }, first),
-    { same: undefined, other: undefined, newer: first.view, payloadReads: 1 },
+    { same: undefined, other: null, newer: first.view, payloadReads: 1 },
   );
 
   // The stale tab keeps its lease. Re-admitting the same user and view must
