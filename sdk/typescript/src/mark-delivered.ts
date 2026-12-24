@@ -195,6 +195,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   const summary = element("output");
   summary.dataset.testid = "route-preview";
   const modelLifetime = new AbortController();
+  const modelSource = options.model ?? new URL("/sdk/route-model.wasm", location.origin);
   let model: RouteProjector | undefined;
   let modelFailed = false;
   const updated = element("p");
@@ -231,7 +232,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   // identity and the search text together identify one projection request.
   type ProjectionRequest = { heads: typeof heads; filter: string };
   let projecting: ProjectionRequest | undefined;
-  let projected: (ProjectionRequest & { matches: string[] }) | undefined;
+  let projected: (ProjectionRequest & { matches: string[]; failed: boolean }) | undefined;
   let stopHeads: (() => void) | undefined;
   const recording = new Set<string>();
   let stop = () => {};
@@ -430,7 +431,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       summary.textContent = `Aperçu indisponible. Tournée sans filtre.${partial}`;
       matches = unfiltered(current);
     }
-    projected = { ...request, matches };
+    projected = { ...request, matches, failed: !result };
     return matches;
   }
 
@@ -766,22 +767,35 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     visible = pageSize;
     if (active()) render();
   };
-  void loadRouteRuntime(options.model ?? new URL("/sdk/route-model.wasm", location.origin), {
-    signal: modelLifetime.signal,
-    maxBytes: maxModelBytes,
-    sharedWorker,
-  }).then(
-    (loaded) => {
+  async function loadModel() {
+    modelFailed = false;
+    try {
+      const loaded = await loadRouteRuntime(modelSource, {
+        signal: modelLifetime.signal,
+        maxBytes: maxModelBytes,
+        sharedWorker,
+      });
       if (!active()) return;
       model = loaded;
-      render();
-    },
-    () => {
+    } catch {
       if (!active()) return;
       modelFailed = true;
-      render();
-    },
-  );
+    }
+    render();
+  }
+  function retryPreview() {
+    if (!active()) return;
+    if (modelFailed) {
+      void loadModel();
+    } else if (projected?.failed) {
+      // The worker may have disconnected while its local fallback was offline.
+      // Retry the same search even if the cached route and journal haven't changed.
+      projected = undefined;
+      renderRoute();
+    }
+  }
+  window.addEventListener("online", retryPreview, { signal: modelLifetime.signal });
+  void loadModel();
   try {
     openPage();
     openRoute();

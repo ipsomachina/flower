@@ -4,12 +4,18 @@ import test from "node:test";
 import { call, profile, routes } from "./action-harness.mjs";
 import { harness } from "./harness.mjs";
 
-async function mount(page, session, maxRouteBytes) {
+async function mount(page, session, maxRouteBytes, sharedWorker = false) {
   await page.evaluate(
-    async ({ session, maxRouteBytes }) => {
+    async ({ session, maxRouteBytes, sharedWorker }) => {
       const { mountDeliveryScreen } = await import("/sdk/mark-delivered.js");
       const request = window.fetch.bind(window);
       window.fetch = async (url, options) => {
+        if (
+          window.missingModel &&
+          !navigator.onLine &&
+          new URL(url, location.href).pathname === "/sdk/route-model.wasm"
+        )
+          throw new TypeError("Model missing from the offline shell");
         if (window.denyNextPage && new URL(url, location.href).pathname === "/v1/query") {
           const { name, args } = JSON.parse(options.body);
           if (name === "route_page" && args.after) {
@@ -42,6 +48,7 @@ async function mount(page, session, maxRouteBytes) {
         signal: new AbortController().signal,
         pageSize: 2,
         maxRouteBytes,
+        sharedWorker,
       });
       const list = main.querySelector("ul");
       window.stops = () => Array.from(list.children, (li) => li.firstChild.textContent.trim());
@@ -50,7 +57,7 @@ async function mount(page, session, maxRouteBytes) {
         childList: true,
       });
     },
-    { session, maxRouteBytes },
+    { session, maxRouteBytes, sharedWorker },
   );
 }
 
@@ -84,6 +91,54 @@ async function routeFixture(t) {
   const session = { account: driver, credentials };
   return { browser, proxy, session, stops, grant, extend: () => assign(stops.slice(2)) };
 }
+
+test("a cached route regains filtering when the missing model comes back online", async (t) => {
+  const { browser, session, stops } = await routeFixture(t);
+  await mount(browser.page, session);
+  await displayed(browser.page, stops.slice(0, 2));
+  const page = await browser.open(true);
+  await page.evaluate(() => {
+    window.missingModel = true;
+  });
+  await mount(page, { account: session.account });
+  await page.getByText("Aperçu hors ligne indisponible.", { exact: true }).waitFor();
+  const filter = page.getByRole("searchbox");
+  assert.ok(await filter.isDisabled());
+  assert.deepEqual(await page.evaluate(() => window.stops()), stops.slice(0, 2));
+
+  await page.context().setOffline(false);
+  await displayed(page, stops.slice(0, 2));
+  await filter.fill(stops[1]);
+  await displayed(page, [stops[1]]);
+});
+
+test("reconnecting retries the current search after the worker and local fallback fail", async (t) => {
+  const { browser, session, stops } = await routeFixture(t);
+  await mount(browser.page, session);
+  await displayed(browser.page, stops.slice(0, 2));
+  const page = await browser.open();
+  await page.evaluate(() => {
+    window.missingModel = true;
+    window.SharedWorker = class extends SharedWorker {
+      constructor(...args) {
+        super(...args);
+        this.port.addEventListener("message", ({ data }) => {
+          if (data.type === "loaded") window.modelWorker = this;
+        });
+      }
+    };
+  });
+  await mount(page, { account: session.account }, undefined, true);
+  await displayed(page, stops.slice(0, 2));
+  await page.context().setOffline(true);
+  await page.evaluate(() =>
+    window.modelWorker.dispatchEvent(new ErrorEvent("error", { cancelable: true })),
+  );
+  await page.getByRole("searchbox").fill(stops[1]);
+  await page.getByText("Aperçu indisponible. Tournée sans filtre.", { exact: true }).waitFor();
+  await page.context().setOffline(false);
+  await displayed(page, [stops[1]]);
+});
 
 test("a locally signed-in tab can read the cache without revoking an authenticated tab", async (t) => {
   const { browser, session, stops, extend } = await routeFixture(t);
