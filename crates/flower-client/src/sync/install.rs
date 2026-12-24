@@ -60,8 +60,7 @@ fn check_names(dbs: &[Vec<u8>]) -> Result<HashSet<&[u8]>, FlowerError> {
     Ok(seen)
 }
 
-fn check_image(read: &ReadTxn, dbs: &[Vec<u8>], adopt: u64) -> Result<(), FlowerError> {
-    let names = check_names(dbs)?;
+fn check_image(read: &ReadTxn, names: &HashSet<&[u8]>, adopt: u64) -> Result<(), FlowerError> {
     if !names.contains(CLUSTER_DB) {
         return Ok(());
     }
@@ -228,8 +227,25 @@ impl SyncClient {
         adopt: u64,
         dbs: &[Vec<u8>],
     ) -> Result<(), ReloadError> {
+        let names = check_names(dbs)?;
+        let mut removed = Vec::new();
+        if let Some(staged) = &staged
+            && names.contains(CLUSTER_DB)
+        {
+            // The snapshot replaces the group registry. Read the old one
+            // before commit so an unlabelled device adopting a history
+            // cannot keep serving databases absent from the new group.
+            let old = engine.store().begin_read().map_err(engine_err)?;
+            for db in replication::registered(&old).map_err(engine_err)? {
+                if !names.contains(db.as_slice()) {
+                    super::check_remote_db(&db)?;
+                    staged.write().clear_database(&db).map_err(engine_err)?;
+                    removed.push(db);
+                }
+            }
+        }
         let prepare = |read: &ReadTxn| {
-            check_image(read, dbs, adopt)?;
+            check_image(read, &names, adopt)?;
             self.prepare_modules(read, dbs, None)
         };
         // Builders may consult the old catalog. A failed retry leaves
@@ -267,6 +283,9 @@ impl SyncClient {
         Pending::install(engine, &staged)?;
         engine.exclusive(|engine| {
             staged.commit().map_err(engine_err)?;
+            for db in removed {
+                engine.forget_database(&db);
+            }
             for db in dbs {
                 engine.forget_database(db);
                 if db != CLUSTER_DB {
@@ -876,6 +895,50 @@ mod tests {
             assert_eq!(client.position().await.unwrap(), 0);
             assert_eq!(client.incarnation().await.unwrap(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_group_snapshot_removes_databases_missing_from_the_new_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let mut client = device(&dir);
+        client.build_runtime = Arc::new(|_, _, _| {
+            Ok(Box::new(flower_engine::runtime::ClosureRuntime::new(
+                |_, _, _, _, _| unreachable!(),
+            )))
+        });
+        // A device can follow an unlabelled group before adopting a
+        // history. Only a snapshot may replace that whole state.
+        let write = source.begin_write().unwrap();
+        add_module(&write);
+        replication::register(&write, b"one").unwrap();
+        write.commit().unwrap();
+        let mut initial = batch(7, image(&source, &[b"one", CLUSTER_DB], 7, false));
+        initial.incarnation = 0;
+        client.apply_batch(&initial).await.unwrap();
+        assert!(client.engine.lock().await.is_deployed(b"one", "app"));
+        let write = client.engine.lock().await.store().begin_write().unwrap();
+        write.set_meta(INTENT_DB, b"queue", b"pending").unwrap();
+        write.commit().unwrap();
+
+        let write = source.begin_write().unwrap();
+        write
+            .delete_meta(CLUSTER_DB, &replication::registry_name(b"one"))
+            .unwrap();
+        replication::establish(&write, 11).unwrap();
+        replication::register(&write, b"two").unwrap();
+        write.commit().unwrap();
+        let mut next = batch(9, image(&source, &[b"two", CLUSTER_DB], 9, false));
+        next.since = 7;
+        client.apply_batch(&next).await.unwrap();
+        assert_eq!(client.incarnation().await.unwrap(), 11);
+        let engine = client.engine.lock().await;
+        let read = engine.store().begin_read().unwrap();
+        assert_eq!(replication::registered(&read).unwrap(), [b"two"]);
+        assert_eq!(read.meta(b"two", b"data").unwrap().unwrap(), b"new");
+        assert_eq!(read.meta(INTENT_DB, b"queue").unwrap().unwrap(), b"pending");
+        assert!(read.meta(b"one", b"data").unwrap().is_none());
+        assert!(!engine.is_deployed(b"one", "app"));
     }
 
     #[tokio::test]
