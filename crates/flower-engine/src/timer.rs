@@ -408,47 +408,24 @@ fn for_each_in_class(
 
 /// Encode a timer value as canonical JSON bytes.
 pub(crate) fn encode_timer(timer: &Timer) -> Result<Vec<u8>, Error> {
-    let mut fields = serde_json::Map::new();
-    fields.insert("v".to_string(), serde_json::Value::from(1));
-    fields.insert("id".to_string(), serde_json::Value::from(timer.id.clone()));
-    fields.insert(
-        "module".to_string(),
-        serde_json::Value::from(timer.module.clone()),
-    );
-    fields.insert(
-        "handler".to_string(),
-        serde_json::Value::from(timer.handler.clone()),
-    );
-    fields.insert(
-        "args".to_string(),
-        flower_protocol::json::to_json(&timer.args).map_err(|_| Error::corrupt("timer args"))?,
-    );
-    fields.insert(
-        "state".to_string(),
-        serde_json::Value::from(timer.state.name()),
-    );
-    fields.insert(
-        "attempts".to_string(),
-        serde_json::Value::from(timer.attempts),
-    );
-    fields.insert(
-        "max_attempts".to_string(),
-        serde_json::Value::from(timer.max_attempts),
-    );
-    fields.insert(
-        "enqueued_ms".to_string(),
-        serde_json::Value::from(timer.enqueued_ms),
-    );
-    let bytes = serde_json::to_vec(&serde_json::Value::Object(fields))
-        .map_err(|_| Error::corrupt("timer is not JSON"))?;
-    crate::json::canonicalize(&bytes)
+    crate::json::render_record(std::collections::BTreeMap::from([
+        ("v", Value::Number(1.0)),
+        ("id", Value::String(timer.id.clone())),
+        ("module", Value::String(timer.module.clone())),
+        ("handler", Value::String(timer.handler.clone())),
+        ("args", timer.args.clone()),
+        ("state", Value::from(timer.state.name())),
+        ("attempts", Value::Number(timer.attempts as f64)),
+        ("max_attempts", Value::Number(timer.max_attempts as f64)),
+        ("enqueued_ms", Value::Number(timer.enqueued_ms as f64)),
+    ]))
 }
 
 /// Decode a timer value plus its state-row key's state and due time.
 pub(crate) fn decode_timer(key: &[u8], bytes: &[u8]) -> Result<Timer, Error> {
     let (state, key_module, due_ms, key_id) = decode_state_key(key)?;
-    let value = flower_protocol::json::parse_json(bytes)
-        .map_err(|_| Error::corrupt("timer is not JSON"))?;
+    let value =
+        crate::json::parse_record(bytes).map_err(|_| Error::corrupt("timer is not JSON"))?;
     let get = |name: &str| {
         value
             .get(name)

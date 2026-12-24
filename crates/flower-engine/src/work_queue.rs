@@ -440,6 +440,11 @@ impl QueueConfig {
 
     /// Check a value against every contract of one kind.
     fn check(schemas: &[Schema], value: &Value, what: &str) -> Result<(), Failure> {
+        // Schema::parse checks the guest value bound before the item is
+        // cloned. Native queues without declarations need that check too.
+        if schemas.is_empty() {
+            return value.validate();
+        }
         for schema in schemas {
             if let Err(error) = schema.parse(value) {
                 return Err(fail(
@@ -896,87 +901,44 @@ fn for_each_timed(
 
 /// Encode an item value as canonical JSON bytes.
 pub(crate) fn encode_item(item: &QueueItem) -> Result<Vec<u8>, Error> {
-    let json = |value: &Value| {
-        flower_protocol::json::to_json(value).map_err(|_| Error::corrupt("queue value"))
-    };
-    let text = |value: &Option<String>| {
-        value
-            .clone()
-            .map(serde_json::Value::from)
-            .unwrap_or(serde_json::Value::Null)
-    };
-    let mut fields = serde_json::Map::new();
-    fields.insert("v".to_string(), serde_json::Value::from(3));
-    fields.insert("payload".to_string(), json(&item.payload)?);
-    fields.insert(
-        "state".to_string(),
-        serde_json::Value::from(item.state.name()),
-    );
-    fields.insert(
-        "attempts".to_string(),
-        serde_json::Value::from(item.attempts),
-    );
-    fields.insert(
-        "max_attempts".to_string(),
-        serde_json::Value::from(item.max_attempts),
-    );
-    fields.insert(
-        "claimed_until_ms".to_string(),
-        serde_json::Value::from(item.claimed_until_ms),
-    );
-    fields.insert("token".to_string(), text(&item.token));
-    fields.insert(
-        "enqueued_ms".to_string(),
-        serde_json::Value::from(item.enqueued_ms),
-    );
-    fields.insert("due_ms".to_string(), serde_json::Value::from(item.due_ms));
-    fields.insert(
-        "scope".to_string(),
-        serde_json::Value::from(item.scope.as_str()),
-    );
-    fields.insert(
-        "priority".to_string(),
-        serde_json::Value::from(item.priority),
-    );
-    fields.insert("turn".to_string(), serde_json::Value::from(item.turn));
-    fields.insert("group".to_string(), text(&item.group));
-    fields.insert("name".to_string(), text(&item.name));
-    fields.insert("fence".to_string(), serde_json::Value::from(item.fence));
-    fields.insert("owner".to_string(), text(&item.owner));
-    fields.insert(
-        "result".to_string(),
-        match &item.result {
-            Some(result) => json(result)?,
-            None => serde_json::Value::Null,
-        },
-    );
-    fields.insert(
-        "has_result".to_string(),
-        serde_json::Value::from(item.result.is_some()),
-    );
-    // In decimal text: incarnations are random 64-bit values, which a
-    // row's numbers (doubles) would round.
-    fields.insert(
-        "incarnation".to_string(),
-        item.incarnation
-            .map(|incarnation| serde_json::Value::from(incarnation.to_string()))
-            .unwrap_or(serde_json::Value::Null),
-    );
-    fields.insert(
-        "updated_ms".to_string(),
-        serde_json::Value::from(item.updated_ms),
-    );
-    let bytes = serde_json::to_vec(&serde_json::Value::Object(fields))
-        .map_err(|_| Error::corrupt("queue item is not JSON"))?;
-    crate::json::canonicalize(&bytes)
+    let text = |value: &Option<String>| value.clone().map_or(Value::Null, Value::String);
+    // Incarnations are random 64-bit values, which numbers would round.
+    let incarnation = item
+        .incarnation
+        .map_or(Value::Null, |id| Value::String(id.to_string()));
+    crate::json::render_record(BTreeMap::from([
+        ("v", Value::Number(3.0)),
+        ("payload", item.payload.clone()),
+        ("state", Value::from(item.state.name())),
+        ("attempts", Value::Number(item.attempts as f64)),
+        ("max_attempts", Value::Number(item.max_attempts as f64)),
+        (
+            "claimed_until_ms",
+            Value::Number(item.claimed_until_ms as f64),
+        ),
+        ("token", text(&item.token)),
+        ("enqueued_ms", Value::Number(item.enqueued_ms as f64)),
+        ("due_ms", Value::Number(item.due_ms as f64)),
+        ("scope", Value::String(item.scope.clone())),
+        ("priority", Value::Number(item.priority as f64)),
+        ("turn", Value::Number(item.turn as f64)),
+        ("group", text(&item.group)),
+        ("name", text(&item.name)),
+        ("fence", Value::Number(item.fence as f64)),
+        ("owner", text(&item.owner)),
+        ("result", item.result.clone().unwrap_or(Value::Null)),
+        ("has_result", Value::Bool(item.result.is_some())),
+        ("incarnation", incarnation),
+        ("updated_ms", Value::Number(item.updated_ms as f64)),
+    ]))
 }
 
 /// Decode an item value stored under `key`. Items stored before scopes,
 /// fences, turns or names lack those fields and read with defaults.
 fn decode_item(key: &[u8], bytes: &[u8]) -> Result<QueueItem, Error> {
     let (class, id) = decode_state_key(key)?;
-    let value = flower_protocol::json::parse_json(bytes)
-        .map_err(|_| Error::corrupt("queue item is not JSON"))?;
+    let value =
+        crate::json::parse_record(bytes).map_err(|_| Error::corrupt("queue item is not JSON"))?;
     let get = |name: &str| {
         value
             .get(name)

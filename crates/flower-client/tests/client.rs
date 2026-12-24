@@ -893,6 +893,50 @@ async fn watch_unknown_definition_fails_clean() {
 }
 
 #[tokio::test]
+async fn queue_and_timer_envelopes_preserve_the_guest_depth_limit() {
+    let server = Restartable::start().await;
+    let client = admin_client(&server.base);
+    let options = RequestOptions::default();
+    let now = now_ms();
+    let payload = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+        .fold(s("leaf"), |value, _| Value::Array(vec![value]));
+    let expected = flower_protocol::json::to_json(&payload).unwrap();
+    {
+        let engine = server.node.engine().lock().await;
+        engine.enqueue(b"db", "jobs", &payload, 0, 5, now).unwrap();
+        engine
+            .schedule_timer(b"db", "t1", "app", "fire", &payload, u64::MAX, 1, now)
+            .unwrap();
+    }
+
+    let claims = client
+        .poll_queue("db", "jobs", Some(1), Some(60_000), &options)
+        .await
+        .unwrap();
+    let claim = &claims[0];
+    assert_eq!(claim.payload, expected);
+    let complete = |result| {
+        client.complete_queue_with("db", "jobs", &claim.id, &claim.token, result, &options)
+    };
+    let too_deep = serde_json::Value::Array(vec![expected.clone()]);
+    let error = complete(&too_deep).await.unwrap_err();
+    assert_eq!(error.problem().unwrap().status, 400);
+    complete(&expected).await.unwrap();
+    let item = client
+        .get_queue_item("db", "jobs", &claim.id, &options)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.payload, expected);
+    assert_eq!(item.result, expected);
+    let timers = client
+        .list_timers("db", None, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(timers[0].args, expected);
+}
+
+#[tokio::test]
 async fn work_queue_roundtrip_via_client() {
     let server = Restartable::start().await;
     let client = admin_client(&server.base);

@@ -151,7 +151,7 @@ async fn the_http_envelope_does_not_reduce_the_depth_of_a_guest_result() {
 
 #[tokio::test]
 async fn deeply_nested_refusal_details_keep_the_recorded_receipt() {
-    let details = (0..flower_sdk::value::MAX_VALUE_DEPTH - 2)
+    let details = (0..flower_sdk::value::MAX_VALUE_DEPTH)
         .fold(json!(null), |v, _| serde_json::Value::Array(vec![v]));
     let body = json!({
         "ok": false, "code": "declined", "message": "no", "details": details,
@@ -169,6 +169,28 @@ async fn deeply_nested_refusal_details_keep_the_recorded_receipt() {
         .unwrap_err();
     assert!(matches!(error, FlowerError::Business {
         receipt_recorded: true, details: Some(value), ..
+    } if value == details));
+}
+
+#[tokio::test]
+async fn watch_open_preserves_deep_business_failure_details() {
+    let details = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+        .fold(json!(null), |v, _| serde_json::Value::Array(vec![v]));
+    let body = json!({"ok": false, "code": "declined", "message": "no", "details": details});
+    let mock = MockTransport::scripted([MockReply::json(422, &body)]);
+    let error = mock
+        .client()
+        .watch_deltas(
+            "db",
+            "app",
+            "get",
+            &json!({}),
+            &watch::WatchOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, FlowerError::Business {
+        details: Some(value), ..
     } if value == details));
 }
 

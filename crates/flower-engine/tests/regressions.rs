@@ -1456,9 +1456,13 @@ fn planned_patch(
 }
 
 fn literal_json_fields() -> Value {
+    // Both the literal keys and the deepest allowed child are application
+    // data. The queue item or timer enclosing them is storage metadata.
+    let deep = (1..flower_sdk::value::MAX_VALUE_DEPTH).fold(Value::Null, |v, _| arr(vec![v]));
     arr(vec![
         obj(vec![("$serde_json::private::RawValue", s("null"))]),
         obj(vec![("$serde_json::private::Number", s("2.5"))]),
+        deep,
     ])
 }
 
@@ -1470,7 +1474,15 @@ fn queue_payloads_and_results_preserve_literal_json_fields() {
     let id = engine.enqueue(b"db", "jobs", &payload, 0, 1, 0).unwrap();
     let claims = engine.poll_queue(b"db", "jobs", 1, 1, 1000).unwrap();
     assert_eq!(claims[0].payload, payload);
-    let result = obj(vec![("$serde_json::private::RawValue", n(42.0))]);
+    let result = (1..flower_sdk::value::MAX_VALUE_DEPTH).fold(
+        obj(vec![("$serde_json::private::RawValue", n(42.0))]),
+        |v, _| obj(vec![("child", v)]),
+    );
+    let too_deep = arr(vec![result.clone()]);
+    let failure = engine
+        .complete_queue_with(b"db", "jobs", &id, &claims[0].token, &too_deep, 2)
+        .unwrap_err();
+    assert_eq!(failure.code, flower_sdk::error::codes::DEPTH_LIMIT);
     engine
         .complete_queue_with(b"db", "jobs", &id, &claims[0].token, &result, 2)
         .unwrap();

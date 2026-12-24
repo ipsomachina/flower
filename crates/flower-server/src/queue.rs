@@ -16,6 +16,7 @@ use flower_engine::work_queue::JobRef;
 use flower_sdk::Failure;
 
 use crate::api::{ApiError, AppState, engine_read, value_to_json};
+use crate::telemetry::TimedJson;
 
 /// Default claim lease: 30 s.
 const DEFAULT_LEASE_MS: u64 = 30_000;
@@ -275,7 +276,7 @@ async fn post_heartbeat(
 
 async fn post_complete(
     State(state): State<AppState>,
-    Json(body): Json<ReportRequest>,
+    TimedJson(body): TimedJson<ReportRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
     // A result keeps the item as completed with it; none deletes it.
     let result = match &body.result {

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use flower_protocol::json::decode_record;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -275,7 +276,7 @@ pub(crate) enum Method {
 fn status_error(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> FlowerError {
     let problem = flower_protocol::Problem::from_body(status, body, retry_after_ms);
     if status == 422
-        && let Ok(envelope) = serde_json::from_slice::<Envelope>(body)
+        && let Ok(envelope) = decode_record::<Envelope>(body)
         && !envelope.ok
         && envelope.code.is_some()
         && envelope.message.is_some()
@@ -314,8 +315,8 @@ fn limit_replay(body: &[u8]) -> Option<CallResponse> {
 /// Decode a 200 body whose envelope reports `ok`: business failures
 /// surface as [`FlowerError::Business`], successes decode as `T`.
 pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerError> {
-    let envelope: Envelope = serde_json::from_slice(body)
-        .map_err(|error| FlowerError::Decode(format!("envelope: {error}")))?;
+    let envelope: Envelope =
+        decode_record(body).map_err(|error| FlowerError::Decode(format!("envelope: {error}")))?;
     if !envelope.ok {
         if envelope.code.is_none() || envelope.message.is_none() {
             return Err(FlowerError::Decode(
@@ -331,7 +332,7 @@ pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerErr
             details: envelope.details,
         });
     }
-    serde_json::from_slice(body).map_err(|error| FlowerError::Decode(format!("body: {error}")))
+    decode_record(body).map_err(|error| FlowerError::Decode(format!("body: {error}")))
 }
 
 /// Return an already decoded JSON tree as-is for dynamic calls (including
@@ -650,7 +651,7 @@ async fn stream_body(
         body.extend_from_slice(&chunk);
     }
     if response.status == 503
-        && let Ok(envelope) = serde_json::from_slice::<Envelope>(&body)
+        && let Ok(envelope) = decode_record::<Envelope>(&body)
         && envelope.code.as_deref() == Some("forward")
     {
         return Err(forward_error(
@@ -809,8 +810,7 @@ pub(crate) async fn send_call(
                 503 => {
                     // Forwards name a leader and never retry on one
                     // URL; other 503s (quorum, overload) retry.
-                    let envelope: Envelope =
-                        serde_json::from_slice(&response.body).unwrap_or_default();
+                    let envelope: Envelope = decode_record(&response.body).unwrap_or_default();
                     if envelope.code.as_deref() == Some("forward") {
                         let forward =
                             forward_error(envelope.leader, &response.body, response.retry_after_ms);

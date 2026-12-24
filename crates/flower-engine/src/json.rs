@@ -46,6 +46,35 @@ pub fn render(value: &Value) -> Result<Vec<u8>> {
         })
 }
 
+/// Render storage metadata around separately bounded guest values. The
+/// enclosing object never crosses the guest ABI.
+pub(crate) fn render_record(
+    fields: std::collections::BTreeMap<&'static str, Value>,
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![b'{'];
+    for (name, value) in fields {
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        serde_json::to_writer(&mut bytes, name)
+            .map_err(|error| Error::corrupt(format!("invalid record field: {error}")))?;
+        bytes.push(b':');
+        bytes.extend_from_slice(&render(&value)?);
+    }
+    bytes.push(b'}');
+    Ok(bytes)
+}
+
+/// Read one storage object, preserving integer metadata such as legacy
+/// numeric queue incarnations until each field is interpreted.
+pub(crate) fn parse_record(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Record(
+        #[serde(deserialize_with = "flower_protocol::json::literal_object")] serde_json::Value,
+    );
+    flower_protocol::json::decode_record(bytes).map(|Record(value)| value)
+}
+
 /// Whether a canonical key fits before rendering it or retaining a dependency.
 /// Policy operands can come from the principal and exceed the entire SQL budget.
 pub(crate) fn key_fits(value: &Value, limit: usize) -> bool {
@@ -149,6 +178,19 @@ fn numbers_are_exact(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_records_keep_canonical_bytes_and_read_legacy_integer_metadata() {
+        let fields = std::collections::BTreeMap::from([
+            ("payload", Value::Number(-0.0)),
+            ("attempts", Value::Number(1.0)),
+            ("token", Value::from("a\"b")),
+        ]);
+        let row = render_record(fields).unwrap();
+        assert_eq!(row, br#"{"attempts":1,"payload":-0,"token":"a\"b"}"#);
+        let legacy = parse_record(br#"{"incarnation":18446744073709551615}"#).unwrap();
+        assert_eq!(legacy["incarnation"].as_u64(), Some(u64::MAX));
+    }
 
     #[test]
     fn canonical_lookup_key_limits_include_escapes_and_composite_framing() {

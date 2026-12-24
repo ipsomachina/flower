@@ -242,22 +242,7 @@ pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     );
     map.insert("status", encode_status(&intent.status)?);
     map.insert("enqueued_ms", counter(intent.enqueued_ms));
-    // The intent row is storage metadata. Charge the guest depth bound
-    // to each field separately, including the status that wraps a refusal
-    // in the same two levels as its ABI envelope. All keys above are
-    // fixed ASCII names in canonical order.
-    let mut bytes = vec![b'{'];
-    for (name, value) in map {
-        if bytes.len() > 1 {
-            bytes.push(b',');
-        }
-        bytes.push(b'"');
-        bytes.extend_from_slice(name.as_bytes());
-        bytes.extend_from_slice(b"\":");
-        bytes.extend_from_slice(&crate::json::render(&value)?);
-    }
-    bytes.push(b'}');
-    Ok(bytes)
+    crate::json::render_record(map)
 }
 
 /// Decode an intent, rejecting malformed rows as corruption: the log is
