@@ -122,6 +122,7 @@ export function startOfflineWatch<T, E>(
   scope: string,
   key: string,
   identity: AbortSignal,
+  canRestore: (identity: AbortSignal) => boolean,
   subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
   options: Pick<
     OfflineWatchOptions<T, E>,
@@ -435,7 +436,8 @@ export function startOfflineWatch<T, E>(
     }
     const cached = entry;
     await deliver("disk", () => {
-      if (show(cached) && matchesSavedScope(cached.snapshot.value)) {
+      if (!show(cached) || !canRestore(identity) || !active) return;
+      if (matchesSavedScope(cached.snapshot.value)) {
         missingPeerBaseline = false;
         savedHistory = cached.snapshot.history;
         rememberOrder(cached.snapshot);

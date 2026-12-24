@@ -238,6 +238,17 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     }
   }
 
+  // The login can change while IndexedDB reads the saved view, including
+  // when a cache-only watch has no live request to recheck the credentials.
+  function canRestore(session: AbortSignal) {
+    try {
+      return currentCredentials().owner === session && !session.aborted;
+    } catch {
+      // currentCredentials already retired the old session.
+      return false;
+    }
+  }
+
   function body(
     name: string,
     args: unknown,
@@ -516,6 +527,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         scope,
         key,
         request.owner,
+        canRestore,
         (observer, onAccessRefused) => watchPayload(request, observer, onAccessRefused, scope),
         options,
         signal,
@@ -542,6 +554,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         scope,
         key,
         session,
+        canRestore,
         (observer, denied) => {
           if (cacheOnly) return { latest: undefined, cancel() {} };
           return watchPages<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>(

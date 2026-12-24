@@ -319,6 +319,45 @@ test("a credential change while acquiring an offline view prevents the first req
   assert.deepEqual(states, [{ kind: "empty" }]);
 });
 
+test("offline watches recheck the login before revealing a saved driver", async (t) => {
+  const send = t.mock.fn(() => new Promise(() => {}));
+  const checkDriver = t.mock.fn(() => true);
+  t.mock.method(offlineStore, "claim", async (scope, key) => ({ scope, key, generation: "one" }));
+  t.mock.method(offlineStore, "read", async () => ({
+    snapshot: { value: { driver: "Alice" }, revision: 1n, reset: true },
+    confirmedAt: 123,
+  }));
+  let credential;
+  t.mock.method(offlineStore, "ifCurrent", async (_lease, effect) => {
+    // Login changed while the database was checking the cached payload.
+    credential = "Karim";
+    effect();
+    return true;
+  });
+  for (const mode of ["paged", "cache-only", "ordinary"]) {
+    credential = mode === "cache-only" ? undefined : "Alice";
+    const app = createPagingClient({ ...address, credentials: () => credential, fetch: send });
+    const states = [];
+    const options = { ...view, onState: (state) => states.push(state) };
+    const sub =
+      mode === "ordinary"
+        ? app.watchOffline("route", {}, options)
+        : app.watchOfflinePages("route", () => ({}), {
+            ...options,
+            cacheArgs: {},
+            requireCredentials: true,
+            matchesScope: checkDriver,
+          });
+    t.after(() => sub.cancel());
+    await settled();
+    assert.deepEqual(states, [{ kind: "empty" }]);
+    assert.deepEqual(sub.latest, { kind: "empty" });
+    assert.equal(checkDriver.mock.callCount(), 0);
+    // Only the ordinary watch races a live request against the cache read.
+    assert.equal(send.mock.callCount(), mode === "ordinary" ? 1 : 0);
+  }
+});
+
 test("a credential provider unavailable on reconnect clears the screen and preserves the saved view", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const entry = { snapshot: { value: ["saved"], revision: 1n, reset: true }, confirmedAt: 123 };

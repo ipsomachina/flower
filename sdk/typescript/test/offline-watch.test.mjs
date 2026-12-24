@@ -90,6 +90,7 @@ function openWatch(t, store, signal, key = "routes", render = () => {}, policy =
     "local-alice",
     key,
     identity.signal,
+    () => true,
     (callbacks, denied) => {
       events = callbacks;
       accessRefused = denied;
@@ -1219,6 +1220,7 @@ test("unobserved disconnects check storage only when they downgrade a confirmed 
     "local-alice",
     "routes",
     new AbortController().signal,
+    () => true,
     (observer) => {
       events = observer;
       return { cancel() {}, latest: undefined };
