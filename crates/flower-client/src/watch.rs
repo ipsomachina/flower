@@ -501,7 +501,9 @@ enum Frame {
     Activity,
 }
 
-/// What reopening a watch connection needs.
+/// Keep refusal headers on the request while reading its body. A caller
+/// can stop polling next() at any await point, including during resync.
+#[derive(Clone)]
 struct Reopen {
     client: FlowerClient,
     db: String,
@@ -509,6 +511,83 @@ struct Reopen {
     name: String,
     args: serde_json::Value,
     options: WatchOptions,
+    interrupted: Option<(u16, Option<u64>)>,
+}
+
+impl Reopen {
+    fn new(
+        client: &FlowerClient,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &serde_json::Value,
+        options: &WatchOptions,
+    ) -> Self {
+        Self {
+            client: client.clone(),
+            db: db.to_string(),
+            module: module.to_string(),
+            name: name.to_string(),
+            args: args.clone(),
+            options: options.clone(),
+            interrupted: None,
+        }
+    }
+
+    fn interrupted_refusal(&mut self) -> Option<FlowerError> {
+        let (status, delay) = self.interrupted.take()?;
+        Some(FlowerError::Http(Box::new(
+            flower_protocol::Problem::from_body(status, b"watch refusal body interrupted", delay),
+        )))
+    }
+
+    async fn open(&mut self, deltas: bool) -> Result<ByteStream, FlowerError> {
+        if let Some(error) = self.interrupted_refusal() {
+            return Err(error);
+        }
+        let body = watch_body(&self.db, &self.module, &self.name, &self.args, deltas)?;
+        let timeout = self.options.timeout.unwrap_or(self.client.timeout);
+        let credentials = self
+            .options
+            .credentials
+            .as_ref()
+            .or(self.client.credentials.as_ref());
+        // Opening includes reading a refusal body. A successful response
+        // hands off the stream immediately to the watch's stall timer.
+        let request = tokio::time::timeout(timeout, async {
+            let response = self
+                .client
+                .transport
+                .post_stream("/v1/watch", &body, credentials)
+                .await?;
+            // Keep the status and delay across timeout, transport failure
+            // and cancellation of next() by a competing select! branch.
+            if matches!(response.status, 401 | 403)
+                || (response.status != 200 && response.retry_after_ms.is_some())
+            {
+                self.interrupted = Some((response.status, response.retry_after_ms));
+            }
+            stream_body(response).await
+        });
+        let response = if let Some(cancel) = &self.options.cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(FlowerError::Cancelled),
+                response = request => response,
+            }
+        } else {
+            request.await
+        };
+        match response.unwrap_or(Err(FlowerError::Timeout)) {
+            Err(error @ (FlowerError::Timeout | FlowerError::Transport(_))) => {
+                Err(self.interrupted_refusal().unwrap_or(error))
+            }
+            result => {
+                self.interrupted = None;
+                result
+            }
+        }
+    }
 }
 
 enum Connection {
@@ -719,20 +798,10 @@ impl DeltaStream {
     async fn resync(&mut self) -> Result<(), FlowerError> {
         let reopen = self
             .reopen
-            .as_ref()
+            .as_mut()
             .expect("resync requires a watch request");
         let deltas = self.deltas && self.gaps < MAX_GAPS;
-        let stream = reopen
-            .client
-            .open_watch(
-                &reopen.db,
-                &reopen.module,
-                &reopen.name,
-                &reopen.args,
-                &reopen.options,
-                deltas,
-            )
-            .await?;
+        let stream = reopen.open(deltas).await?;
         self.connection = Connection::Open(stream);
         self.deltas = deltas;
         self.resynced = true;
@@ -778,11 +847,7 @@ impl<T: DeserializeOwned + 'static> ValueWatch<T> {
 
 /// A reconnecting typed subscription.
 pub struct Subscription<T> {
-    client: FlowerClient,
-    db: String,
-    module: String,
-    name: String,
-    args: serde_json::Value,
+    request: Reopen,
     options: SubscribeOptions,
     deltas: Option<DeltaStream>,
     max_revision: Option<u64>,
@@ -790,6 +855,7 @@ pub struct Subscription<T> {
     fresh: bool,
     reconnects: u32,
     backoff: Option<Pin<Box<tokio::time::Sleep>>>,
+    waiting_since: Option<tokio::time::Instant>,
     done: bool,
     marker: PhantomData<T>,
 }
@@ -869,7 +935,12 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                         // timeout, just like the initial connection.
                         Ok(deltas.next_frame().await)
                     } else {
-                        tokio::time::timeout(self.options.stall_timeout, deltas.next_frame()).await
+                        // Dropping next() in a select! loop is not stream activity.
+                        let start = self
+                            .waiting_since
+                            .get_or_insert_with(tokio::time::Instant::now);
+                        let left = self.options.stall_timeout.saturating_sub(start.elapsed());
+                        tokio::time::timeout(left, deltas.next_frame()).await
                     }
                 };
                 if let Some(cancel) = &self.options.watch.cancel {
@@ -878,6 +949,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                     next.await
                 }
             };
+            self.waiting_since = None;
             let frame = match frame {
                 Ok(frame) => frame,
                 Err(_) => {
@@ -959,7 +1031,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                     reset: std::mem::take(&mut self.fresh),
                     read_token: history
                         .as_ref()
-                        .map(|history| watch_token(&self.db, history, revision)),
+                        .map(|history| watch_token(&self.request.db, history, revision)),
                     history,
                 }
             }));
@@ -967,16 +1039,9 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
     }
 
     /// Open one watch connection.
-    async fn connect(&self) -> Result<DeltaStream, FlowerError> {
-        self.client
-            .watch_deltas(
-                &self.db,
-                &self.module,
-                &self.name,
-                &self.args,
-                &self.options.watch,
-            )
-            .await
+    async fn connect(&mut self) -> Result<DeltaStream, FlowerError> {
+        let stream = self.request.open(true).await?;
+        Ok(DeltaStream::new(stream, Some(self.request.clone()), true))
     }
 
     /// Spend one reconnect, if budgeted.
@@ -1015,60 +1080,9 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<DeltaStream, FlowerError> {
-        let stream = self
-            .open_watch(db, module, name, args, options, true)
-            .await?;
-        let reopen = Reopen {
-            client: self.clone(),
-            db: db.to_string(),
-            module: module.to_string(),
-            name: name.to_string(),
-            args: args.clone(),
-            options: options.clone(),
-        };
-        Ok(DeltaStream::new(stream, Some(reopen), true))
-    }
-
-    /// Open one watch connection's body, asking for deltas when
-    /// `deltas`.
-    async fn open_watch(
-        &self,
-        db: &str,
-        module: &str,
-        name: &str,
-        args: &serde_json::Value,
-        options: &WatchOptions,
-        deltas: bool,
-    ) -> Result<ByteStream, FlowerError> {
-        let body = watch_body(db, module, name, args, deltas)?;
-        let timeout = options.timeout.unwrap_or(self.timeout);
-        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
-        // Opening includes reading a refusal body. A successful response
-        // hands off the stream immediately to the watch's stall timer.
-        let mut denial = None;
-        let request = tokio::time::timeout(timeout, async {
-            let response = self
-                .transport
-                .post_stream("/v1/watch", &body, credentials)
-                .await?;
-            if matches!(response.status, 401 | 403) {
-                denial = Some(response.status);
-            }
-            stream_body(response).await
-        });
-        let response = if let Some(cancel) = &options.cancel {
-            tokio::select! {biased;()=cancel.cancelled()=>return Err(FlowerError::Cancelled),response=request=>response}
-        } else {
-            request.await
-        };
-        // Keep the peer's details when possible. A broken or stalled
-        // refusal body cannot turn an access denial into a reconnect.
-        match (denial, response.unwrap_or(Err(FlowerError::Timeout))) {
-            (Some(status), Err(FlowerError::Timeout | FlowerError::Transport(_))) => {
-                Err(crate::client::status_error(status, b"watch access refused"))
-            }
-            (_, result) => result,
-        }
+        let mut request = Reopen::new(self, db, module, name, args, options);
+        let stream = request.open(true).await?;
+        Ok(DeltaStream::new(stream, Some(request), true))
     }
 
     /// Open one typed watch: yields decoded values until it ends.
@@ -1101,11 +1115,7 @@ impl FlowerClient {
         options: &SubscribeOptions,
     ) -> Subscription<T> {
         Subscription {
-            client: self.clone(),
-            db: db.to_string(),
-            module: module.to_string(),
-            name: name.to_string(),
-            args: args.clone(),
+            request: Reopen::new(self, db, module, name, args, &options.watch),
             options: options.clone(),
             deltas: None,
             max_revision: None,
@@ -1113,6 +1123,7 @@ impl FlowerClient {
             fresh: true,
             reconnects: 0,
             backoff: None,
+            waiting_since: None,
             done: false,
             marker: PhantomData,
         }

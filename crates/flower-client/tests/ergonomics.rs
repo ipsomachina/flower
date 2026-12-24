@@ -715,7 +715,12 @@ async fn watch_denials_end_the_subscription_even_with_conflicting_retry_advice()
 
 #[tokio::test(start_paused = true)]
 async fn an_incomplete_watch_denial_still_ends_the_subscription() {
-    for (status, gap) in [(401, false), (403, true)] {
+    for (status, gap, drop_poll) in [
+        (401, false, false),
+        (403, true, false),
+        (401, false, true),
+        (403, true, true),
+    ] {
         let (mut refusal, handle) = MockReply::event_stream("{");
         refusal.status = status;
         let mut replies = Vec::new();
@@ -723,7 +728,7 @@ async fn an_incomplete_watch_denial_still_ends_the_subscription() {
             replies.push(MockReply::events(
                 "event: patch\ndata: {\"revision\":2,\"id\":2,\"base\":1,\"patch\":[]}\n\n",
             ));
-        } else {
+        } else if !drop_poll {
             handle.fail("body interrupted");
         }
         replies.push(refusal);
@@ -743,12 +748,65 @@ async fn an_incomplete_watch_denial_still_ends_the_subscription() {
         let mut subscription =
             mock.client()
                 .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+        if drop_poll {
+            // A competing select! branch wins after the headers arrived.
+            let mut next = std::pin::pin!(subscription.next());
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
         let error = subscription.next().await.unwrap().unwrap_err();
         assert!(error.is_auth(), "{error:?}");
         assert_eq!(error.problem().unwrap().status, status);
         assert!(subscription.next().await.is_none());
         assert_eq!(mock.requests().len(), if gap { 2 } else { 1 });
         assert!(!handle.open());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_poll_does_not_restart_the_watch_stall_timeout() {
+    let (silent, handle) = MockReply::event_stream("");
+    let mock = MockTransport::scripted([silent]);
+    let options = SubscribeOptions {
+        stall_timeout: Duration::from_secs(5),
+        max_reconnects: Some(0),
+        ..Default::default()
+    };
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    let start = tokio::time::Instant::now();
+    for _ in 0..4 {
+        let mut next = std::pin::pin!(subscription.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert!(subscription.next().await.unwrap().unwrap_err().is_timeout());
+    assert!(!handle.open());
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(6));
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_reconnect_keeps_retry_after_on_forwards_and_interrupted_bodies() {
+    let (mut truncated, handle) = MockReply::event_stream("{");
+    truncated.status = 429;
+    handle.fail("truncated");
+    for mut reply in [truncated, MockReply::forward(Some(2))] {
+        reply.retry_after_ms = Some(5_000);
+        let mock = MockTransport::scripted([
+            reply,
+            MockReply::events("event: snapshot\ndata: {\"revision\":1,\"value\":7}\n\n"),
+        ]);
+        let mut subscription = mock.client().subscribe::<u64>(
+            "db",
+            "app",
+            "get",
+            &json!({}),
+            &SubscribeOptions::default(),
+        );
+        let start = tokio::time::Instant::now();
+        assert_eq!(subscription.next().await.unwrap().unwrap().value, 7);
+        assert!(start.elapsed() >= Duration::from_secs(5));
     }
 }
 
