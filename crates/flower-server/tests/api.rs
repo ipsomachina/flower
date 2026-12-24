@@ -221,6 +221,61 @@ async fn deploy_db(http: &reqwest::Client, base: &str, db: &str) -> serde_json::
 }
 
 #[tokio::test]
+async fn deployment_manifests_preserve_literal_policy_operands() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    let mut manifest = manifest();
+    manifest["collections"][0]["access"] = serde_json::json!({
+        "read": {"eq": [
+            {"ref": ["principal", "claims", "metadata"]},
+            {"value": [
+                {"$serde_json::private::RawValue": "null"},
+                {"$serde_json::private::Number": "42"},
+                2.5
+            ]}
+        ]}
+    });
+    let canonical =
+        flower_engine::json::canonicalize(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let expected = flower_crypto::hash::content_identity(b"{}", &canonical);
+    let mut body = serde_json::json!({
+        "db": "direct", "module": "app", "wasm_b64": "e30=", "manifest": manifest
+    });
+    let deployed = http
+        .post(format!("{}/v1/deploy", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deployed.status(), 200);
+    let listing = served.node.modules(Some(b"direct")).await.unwrap();
+    assert_eq!(listing[0].modules[0].identity, Some(expected));
+
+    body["operation"] = "stage".into();
+    body["db"] = "staged".into();
+    let staged = http
+        .post(format!("{}/v1/admin/deployments", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staged.status(), 200);
+    let response: serde_json::Value = staged.json().await.unwrap();
+    assert_eq!(response["identity"], flower_engine::hex::encode(&expected));
+
+    body.as_object_mut().unwrap().remove("manifest");
+    let missing = http
+        .post(format!("{}/v1/admin/deployments", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 422);
+    let problem: serde_json::Value = missing.json().await.unwrap();
+    assert_eq!(problem["code"], "MISSING_FIELD");
+}
+
+#[tokio::test]
 async fn transaction_commits_two_databases() {
     let (_dir, served) = serve_node().await;
     let http = reqwest::Client::new();

@@ -1312,6 +1312,7 @@ struct DeployRequest {
     /// Wasm bundle, standard base64.
     wasm_b64: String,
     /// Module manifest as JSON.
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     manifest: serde_json::Value,
 }
 
