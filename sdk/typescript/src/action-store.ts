@@ -988,16 +988,17 @@ export const actionStore = {
 
   setGate(
     scope: string,
-    gate: ActionGate | undefined,
+    input: ActionGate | undefined | (() => ActionGate | undefined),
     current: Guard = allowed,
     expected?: ActionGate,
     scopeGeneration?: string,
   ): Promise<void> {
-    if (gate !== undefined && !validGate(gate)) throw new Error("Invalid action queue gate");
     return transaction("readwrite", async (tx) => {
       const m = await meta(tx, scope);
-      guard(current);
       if (scopeGeneration !== undefined && scopeGeneration !== m.generation) return;
+      const gate = typeof input === "function" ? input() : input;
+      guard(current);
+      if (gate !== undefined && !validGate(gate)) throw new Error("Invalid action queue gate");
       const previous = m.gate;
       if (gate === undefined) {
         // A successful probe or token rotation may clear only the hold it read.

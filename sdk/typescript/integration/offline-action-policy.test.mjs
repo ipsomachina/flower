@@ -827,6 +827,49 @@ test("renewing credentials leaves another contract's authentication wait intact"
   assert.deepEqual(result, ["auth", true, "confirmed", 2]);
 });
 
+for (const seconds of [0, 3]) {
+  test(`renewal during an identity denial write honors Retry-After of ${seconds}s`, async (t) => {
+    const page = await policyPage(t);
+    const result = await page.evaluate(async (seconds) => {
+      const { actionStore } = await import("/sdk/action-store.js");
+      const writing = Promise.withResolvers();
+      const inspected = Promise.withResolvers();
+      const { setGate, gate } = actionStore;
+      actionStore.setGate = async (...args) => {
+        actionStore.setGate = setGate;
+        writing.resolve();
+        await inspected.promise;
+        return setGate(...args);
+      };
+      actionStore.gate = async (...args) => {
+        const current = await gate(...args);
+        inspected.resolve();
+        return current;
+      };
+      window.mode = "probe-denied";
+      window.retrySeconds = String(seconds);
+      const row = await q.enqueue("deliver", {});
+      const first = q.resume();
+      await writing.promise;
+      window.mode = "ok";
+      login.credentials = "renewed";
+      await Promise.all([q.credentialsChanged(), first]);
+      q.pause();
+      const hold = await q.waiting();
+      const early = calls.length;
+      window.offset += 4000;
+      await drain();
+      return [hold?.reason, early, (await q.get("deliver", row.id)).status, calls[0]?.credential];
+    }, seconds);
+    assert.deepEqual(result, [
+      seconds ? "retry_after" : undefined,
+      seconds ? 0 : 1,
+      "confirmed",
+      "renewed",
+    ]);
+  });
+}
+
 test("renewing credentials keeps just the server floor of a longer local authorization wait", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {

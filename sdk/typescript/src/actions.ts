@@ -910,19 +910,28 @@ export function createActionQueue<M extends Contract<M>>(
       }
     } catch {
       if (!active()) return;
-      if (denied && generation !== credentialGeneration && credentials() !== undefined) {
-        if (floor === 0n) return;
-        denied = false; // A late denial can still carry a server-imposed wait.
-      }
       const failures = Math.min(8, (gate?.failures ?? 0) + 1);
+      const wait = scopeWait(
+        denied ? "authorization_wait" : unavailable,
+        failures,
+        delay(failures, floor),
+        floor,
+      );
       await actionStore.setGate(
         scope,
-        scopeWait(
-          denied ? "authorization_wait" : unavailable,
-          failures,
-          delay(failures, floor),
-          floor,
-        ),
+        () => {
+          // A renewal can inspect the gate while this write is waiting for
+          // IndexedDB. Recheck under the lock and keep any server deadline.
+          if (
+            wait.reason === "authorization_wait" &&
+            generation !== credentialGeneration &&
+            credentials() !== undefined
+          ) {
+            if (wait.retryAfterUntil === undefined) return;
+            return { reason: "retry_after", failures, nextAt: wait.retryAfterUntil };
+          }
+          return wait;
+        },
         active,
         undefined,
         probe.generation,
