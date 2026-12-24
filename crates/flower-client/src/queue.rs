@@ -283,7 +283,8 @@ impl IntentQueue {
     /// effects. Transport failures, timeouts, exhausted overload
     /// retries and forwards stop the run with the intent still pending.
     /// A first delivery known not to have started returns to the queue.
-    /// Auth, server and decode failures abort the run.
+    /// Auth, server and decode failures abort the run. If sync already
+    /// settled the intent, a late auth refusal stops the run with that outcome.
     /// If another run is already submitting from this device, report
     /// the pending count without sending any requests.
     pub async fn submit_pending(&self, limit: usize) -> Result<SubmitSummary, FlowerError> {
@@ -379,9 +380,10 @@ impl IntentQueue {
                         && problem.code == "outcome_unavailable"
             );
             let transient = error.is_transient();
+            let deferred = unavailable || transient || error.is_auth();
             let mut engine = self.engine.lock().await;
             let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
-                if unavailable || transient || matches!(error, FlowerError::Business { .. }) {
+                if deferred || matches!(error, FlowerError::Business { .. }) {
                     break;
                 }
                 return Err(error);
@@ -389,7 +391,7 @@ impl IntentQueue {
             // Sync can settle a session intent while the retry is in flight.
             // Count the original receipt and stop on the failed retry. A
             // conflicting recorded reply must still surface as an error.
-            if unavailable || transient || error.unrecorded_refusal() {
+            if deferred || error.unrecorded_refusal() {
                 match row.status {
                     IntentStatus::Acknowledged | IntentStatus::Committed { .. } => {
                         submitted += 1;
@@ -680,6 +682,22 @@ mod tests {
             assert_eq!(queue.submit_pending(2).await.unwrap().submitted, 1);
             assert_eq!(mock.requests()[2].json()["idempotency_key"], later);
         }
+    }
+
+    #[tokio::test]
+    async fn an_auth_refusal_without_a_synced_outcome_still_aborts_submission() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        let mut engine = Engine::new(store);
+        let (first, _) = enqueue_pair(&mut engine, None);
+        let engine = Arc::new(tokio::sync::Mutex::new(engine));
+        let mock = MockTransport::scripted([MockReply::error(403, "forbidden", "denied")]);
+        let queue = IntentQueue::new(mock.client(), engine.clone());
+        assert!(queue.submit_pending(2).await.unwrap_err().is_auth());
+        assert_eq!(mock.requests().len(), 1);
+        let device = engine.lock().await;
+        let row = device.get_intent(first.as_bytes()).unwrap().unwrap();
+        assert_eq!(row.status, IntentStatus::Queued);
     }
 
     #[tokio::test]

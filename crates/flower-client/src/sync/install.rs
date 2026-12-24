@@ -691,6 +691,9 @@ mod tests {
         use flower_sdk::{Value, fail};
 
         for (status, code, failed, prune) in [
+            (401, "unauthorized", false, false),
+            (403, "forbidden", true, false),
+            (403, "forbidden", false, true),
             (422, "retry_session_forbidden", false, false),
             (422, "retry_session_forbidden", false, true),
             (422, "deadline_exceeded", true, false),
