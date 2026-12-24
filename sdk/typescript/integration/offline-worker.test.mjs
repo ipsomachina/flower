@@ -154,6 +154,38 @@ test("a peer wakes the elected sender and takes over when it pauses", {
   assert.equal(proxy.mutationCount, 2);
 });
 
+test("resuming during an automatic turn request takes over on the next pass", {
+  timeout: 30_000,
+}, async (t) => {
+  const proxy = await harness(t);
+  const [a, b] = await pair(t, proxy);
+  await queue(a);
+  await a.waitForFunction(() => window.requests.length);
+  await b.evaluate(() => {
+    const resumed = Promise.withResolvers();
+    window.resumed = resumed.promise;
+    window.turns = [];
+    window.SharedWorker = class extends SharedWorker {
+      constructor(...args) {
+        super(...args);
+        this.port.addEventListener("message", ({ data }) => {
+          if (data.type !== "turn") return;
+          window.turns.push(data.granted);
+          // Both calls race the first reply, before the SDK handles it.
+          if (window.turns.length === 1)
+            resumed.resolve(Promise.all([window.q.resume(), window.q.resume()]));
+        });
+      }
+    };
+  });
+  await queue(b);
+  const turns = await b.evaluate(async () => {
+    await window.resumed;
+    return window.turns;
+  });
+  assert.deepEqual(turns, [false, true]);
+});
+
 test("the delivery screen shares a saved route and retires a receipt across two tabs", {
   timeout: 45_000,
 }, async (t) => {

@@ -948,9 +948,13 @@ export function createActionQueue<M extends Contract<M>>(
     if (running) {
       if (freshBatch || runningWorker?.aborted) {
         // The running batch may have read its rows before an explicitly
-        // resumed gesture was recorded. Coalesce callers onto the next pass.
+        // resumed gesture was recorded. Preserve the request for a turn
+        // and let simultaneous resumes share the same follow-up batch.
         const owner = controller.signal;
-        return running.then(() => (owner.aborted ? undefined : pump()));
+        return running.then(() => {
+          if (owner.aborted) return;
+          return running ?? pump(freshBatch);
+        });
       }
       requested = true;
       return running;
