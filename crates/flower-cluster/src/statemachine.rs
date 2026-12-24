@@ -344,9 +344,10 @@ impl StateMachine {
                     .meta_u64(CLUSTER_DB, RESTORED_SYNC_V2)
                     .map_err(fail_map_read)?
                     == 1;
-            for db in registered(&read).map_err(fail_map_read)? {
+            let dbs = registered(&read).map_err(fail_map_read)?;
+            for db in &dbs {
                 if matches!(
-                    flower_engine::placement::read(&read, &db).map_err(fail_map_read)?,
+                    flower_engine::placement::read(&read, db).map_err(fail_map_read)?,
                     Some(flower_engine::placement::Placement::Importing { .. })
                 ) {
                     if restored_v2 {
@@ -354,12 +355,19 @@ impl StateMachine {
                     }
                     return Err(poison(format!(
                         "finish importing database `{}` on wire 10 before upgrading",
-                        String::from_utf8_lossy(&db)
+                        String::from_utf8_lossy(db)
                     )));
                 }
-                flower_engine::staging::check_indexes(&read, &db).map_err(fail_map_read)?;
+                flower_engine::staging::check_indexes(&read, db).map_err(fail_map_read)?;
             }
             flower_engine::txn::check_prepared_indexes(engine.store()).map_err(fail_map_read)?;
+            if applied.is_none()
+                && (!dbs.is_empty() || Self::expiry_clock_in(&read).map_err(fail_read)? != 0)
+            {
+                // This flag must survive a restart between creating the log
+                // and publishing the first image at a positive position.
+                logs.mark_restored_base()?;
+            }
             if applied.is_none() || logs.last_purged()? == applied {
                 logs.finish_sync_upgrade()?;
                 return Ok(None);

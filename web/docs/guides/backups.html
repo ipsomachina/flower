@@ -88,7 +88,7 @@ start the node with --bootstrap to serve the restored state</code></pre>
 
 <ul>
   <li>Scoped request IDs (<code>f1:</code>/<code>f2:</code>), retry sessions and queue claims minted in the old history are refused with <code>wrong_history</code>; plain idempotency keys replay from restored receipts.</li>
-  <li>Log positions restart; synced device replicas see <code>HistoryChanged</code> and must rebuild.</li>
+  <li>Log positions restart. Synced replicas see <code>HistoryChanged</code> and must rebuild. Each restored member takes a snapshot after bootstrap so new devices and members receive the restored data. While that snapshot is being built, a request to sync from position zero or add a new member may return HTTP 503. Retry after the indicated delay.</li>
   <li>Everything after the target is gone — including work your workers already did in the outside world. Fence the old deployment (it keeps running if you restored elsewhere), and reconcile external effects.</li>
   <li>Groups restore independently: a restore is not atomic across groups.</li>
 </ul>

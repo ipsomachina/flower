@@ -667,6 +667,8 @@ pub struct Node {
     /// The startup serving fence, when this member opened with its log
     /// past its state (see [`crate::recovery`]).
     recovery: Option<Arc<RecoveryFence>>,
+    /// This member opened before its restored base had snapshot coverage.
+    pending_restore: bool,
     /// Files opened with fsync off, which shutdown syncs and unmarks.
     unsynced: Vec<PathBuf>,
     /// Fresh-read proofs: lease, rounds, fences, staleness.
@@ -900,6 +902,9 @@ impl Node {
             .upgrade_sync()
             .await
             .map_err(|error| NodeError::coded("sync", error))?;
+        let pending_restore = logs
+            .pending_restore()
+            .map_err(|error| NodeError::coded("sync", error))?;
         let incarnation = machine.incarnation_handle();
         let files_released = machine.files_released();
         // OpenRaft re-applies the remembered committed prefix in here.
@@ -919,6 +924,16 @@ impl Node {
             fence.watch(raft.clone());
         }
         let (lifetime, alive) = tokio::sync::watch::channel(());
+        if pending_restore {
+            let raft = raft.clone();
+            let mut closed = alive.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = Self::snapshot_restored_base(raft) => {}
+                    _ = closed.changed() => {}
+                }
+            });
+        }
         let apply_flusher = tokio::spawn(run_apply_flusher(
             Arc::downgrade(&engine),
             logs.downgrade(),
@@ -996,6 +1011,7 @@ impl Node {
             files_released,
             accounting,
             recovery,
+            pending_restore,
             unsynced: Vec::new(),
             reads,
             desk,
@@ -1018,6 +1034,58 @@ impl Node {
     /// The group's instruments on this member (see [`crate::telemetry`]).
     pub fn observer(&self) -> &Arc<Observer> {
         &self.observer
+    }
+
+    /// Once the new history advances past zero, give devices a starting
+    /// image on each restored member. Keep the new log available for backup.
+    async fn snapshot_restored_base(raft: Raft<TypeConfig>) {
+        let mut metrics = raft.metrics();
+        if metrics
+            .wait_for(|m| m.last_applied.is_some_and(|id| id.index > 0) || m.running_state.is_err())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        // A concurrent build covering only the initial membership can
+        // absorb a trigger. Retry until a positive position is published.
+        let ready = |m: &openraft::RaftMetrics<NodeId, BasicNode>| {
+            m.snapshot.is_some_and(|id| id.index > 0) || m.running_state.is_err()
+        };
+        while !ready(&metrics.borrow()) {
+            if raft.trigger().snapshot().await.is_err() {
+                return;
+            }
+            if let Ok(Err(_)) =
+                tokio::time::timeout(Duration::from_secs(1), metrics.wait_for(ready)).await
+            {
+                return;
+            }
+        }
+        // A new learner also needs the base. Purging just the bootstrap
+        // membership forces a snapshot without deleting an archive entry.
+        if metrics.borrow().running_state.is_ok() {
+            let _ = raft.trigger().purge_log(0).await;
+        }
+    }
+
+    /// Do not start replicating to an empty learner while the bootstrap
+    /// entry is still available in a restored history.
+    async fn wait_for_restore(&self) -> Result<(), NodeError> {
+        if self.pending_restore {
+            self.raft
+                .wait(Some(RECOVERY_WAIT))
+                .metrics(
+                    |m| m.purged.is_some() && m.snapshot.is_some_and(|id| id.index > 0),
+                    "snapshot the restored base",
+                )
+                .await
+                .map_err(|_| NodeError::Overloaded {
+                    message: "waiting for the first snapshot after restore".into(),
+                    retry_after_ms: 1000,
+                })?;
+        }
+        Ok(())
     }
 
     /// Flush this member's log and group file as `settings` say (see
@@ -2586,6 +2654,7 @@ impl Node {
     ) -> Result<ClientWriteResponse<TypeConfig>, NodeError> {
         self.check_storage()?;
         let _operation = self.membership_ops.lock().await;
+        self.wait_for_restore().await?;
         for (id, node) in &members {
             if node.addr.is_empty() {
                 continue;
@@ -2635,7 +2704,7 @@ impl Node {
         try_open_since(&self.logs, since, limit, applied, incarnation, SYNC_BYTES)
             .map_err(|error| NodeError::coded("sync", error))?
             .ok_or_else(|| NodeError::Overloaded {
-                message: "snapshot is ahead of the applied position".into(),
+                message: "snapshot is not ready at the applied position".into(),
                 retry_after_ms: 1000,
             })
     }

@@ -123,6 +123,9 @@ const CONTRACT_KEY: &[u8] = b"contract";
 /// All entries still available for replication use the wire 11 JSON rules.
 /// Older logs acquire this mark only after snapshotting their applied prefix.
 const SYNC_V2_KEY: &[u8] = b"sync_v2";
+/// A fresh log above a restored group has no entries for its initial
+/// rows. A device starting at zero needs an image even before any purge.
+const RESTORED_BASE_KEY: &[u8] = b"restored_base";
 
 /// OpenRaft's snapshot metadata for this cluster.
 pub type RaftSnapshotMeta = openraft::SnapshotMeta<NodeId, openraft::BasicNode>;
@@ -163,8 +166,9 @@ impl SnapshotImage {
 pub(crate) struct SyncLogView {
     /// The last purged log ID, if any.
     pub purged: Option<LogId<NodeId>>,
-    /// The stored snapshot, loaded only when the requested position
-    /// fell below the purge point.
+    /// The request starts before a restored base.
+    pub restored: bool,
+    /// The stored snapshot, loaded only when the log alone cannot suffice.
     pub snapshot: Option<crate::sync::DeviceImage>,
     /// Retained entries in the requested range, otherwise.
     pub entries: Vec<Entry<TypeConfig>>,
@@ -1021,7 +1025,8 @@ impl LogStore {
 
     /// One consistent view for sync-down serving after `since`: the
     /// purge point, then either the recorded snapshot (when `since` fell
-    /// below it) or the retained entries in `(since, last]`, all from
+    /// below it or starts at zero over restored data) or the retained
+    /// entries in `(since, last]`, all from
     /// one read transaction so a concurrent purge cannot open a silent
     /// gap between them. A snapshot replaced between reading its record
     /// and opening its file is read again from the new record.
@@ -1035,7 +1040,8 @@ impl LogStore {
             let read = self.inner.db.begin_read().map_err(read_logs)?;
             let meta = read.open_table(META).map_err(read_logs)?;
             let purged = purged_in(&meta)?;
-            if purged.is_some_and(|purged| since < purged.index) {
+            let restored = since == 0 && meta.get(RESTORED_BASE_KEY).map_err(read_logs)?.is_some();
+            if restored || purged.is_some_and(|purged| since < purged.index) {
                 let record = image_in(&read.open_table(SNAPSHOT).map_err(read_logs)?)?;
                 drop(read);
                 let snapshot = match record {
@@ -1047,6 +1053,7 @@ impl LogStore {
                 };
                 return Ok(SyncLogView {
                     purged,
+                    restored,
                     snapshot,
                     entries: Vec::new(),
                 });
@@ -1059,6 +1066,7 @@ impl LogStore {
             };
             return Ok(SyncLogView {
                 purged,
+                restored,
                 snapshot: None,
                 entries,
             });
@@ -1260,6 +1268,22 @@ impl LogStore {
 
     pub(crate) fn finish_sync_upgrade(&self) -> Result<(), StorageIOError<NodeId>> {
         self.set_mark(SYNC_V2_KEY, true)
+    }
+
+    pub(crate) fn mark_restored_base(&self) -> Result<(), StorageIOError<NodeId>> {
+        self.set_mark(RESTORED_BASE_KEY, true)
+    }
+
+    /// Retry after a restart if the first post-restore snapshot or the
+    /// purge of the initial membership entry didn't finish.
+    pub(crate) fn pending_restore(&self) -> Result<bool, StorageIOError<NodeId>> {
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let meta = read.open_table(META).map_err(read_logs)?;
+        Ok(meta.get(RESTORED_BASE_KEY).map_err(read_logs)?.is_some()
+            && (purged_in(&meta)?.is_none()
+                || image_in(&read.open_table(SNAPSHOT).map_err(read_logs)?)?
+                    .and_then(|image| image.meta.last_log_id)
+                    .is_none_or(|id| id.index == 0)))
     }
 
     /// Whether this file holds any Raft state: a vote, an entry, a purge

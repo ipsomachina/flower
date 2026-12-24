@@ -1207,6 +1207,63 @@ async fn restores_reopen_partial_imports_only_from_upgraded_members() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_learner_gets_the_restored_base_after_a_restart() {
+    use flower_cluster::network::{InProcessFactory, Registry};
+    use flower_cluster::node::{MembershipChange, Node};
+
+    let history = History::record(&[&[("a", "1")]]).await;
+    let store = Arc::new(InMemory::new());
+    let logs = history.logs();
+    let driver = history.driver(0, &store, &logs);
+    driver.backup_now().await.unwrap();
+    let target = history.target("restored");
+    driver.restore_latest(&target).await.unwrap();
+
+    let registry = Registry::new();
+    let open = |id, path: PathBuf| {
+        let registry = registry.clone();
+        async move {
+            let node = Node::open(
+                id,
+                &path,
+                Arc::new(openraft::Config::default()),
+                InProcessFactory::new(registry.clone()),
+                Arc::new(TestFactory),
+            )
+            .await
+            .unwrap();
+            registry.register_peer(node.peer_service());
+            node
+        }
+    };
+    let root = target.parent().unwrap().to_path_buf();
+    // Restart before bootstrap. The fresh log must still remember its base.
+    let first = open(1, root.clone()).await;
+    registry.unregister(1);
+    first.shutdown().await.unwrap();
+    let leader = open(1, root).await;
+    leader.initialize(BTreeSet::from([1])).await.unwrap();
+    wait_until("a leader", || leader.status().leader == Some(1)).await;
+    let history_id = leader.establish_incarnation().await.unwrap();
+    let learner = open(2, history.dir.path().join("learner")).await;
+    let membership = leader
+        .reconfigure(MembershipChange {
+            members: [(1, String::new()), (2, String::new())].into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_until("learner applies membership", || {
+        learner.status().last_applied >= membership.log_id.map(|id| id.index)
+    })
+    .await;
+    assert_eq!(learner.incarnation(), history_id);
+    assert_eq!(learner.reader().revision(b"db").unwrap(), 1);
+    learner.shutdown().await.unwrap();
+    leader.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn archive_resumes_in_a_new_history_after_restore() {
     use flower_cluster::network::{InProcessFactory, Registry};
     use flower_cluster::node::Node;
@@ -1258,6 +1315,36 @@ async fn archive_resumes_in_a_new_history_after_restore() {
     assert_eq!((waiting.from, waiting.to, waiting.segments), (0, 0, 0));
     let incarnation = node.establish_incarnation().await.unwrap();
     assert_ne!(incarnation, history.incarnation);
+    // Nothing in the fresh log can reproduce the deployed app or the
+    // five restored writes. Even before Raft purges, a new device must
+    // start from a snapshot. The member may still be building it.
+    let mut batch = None;
+    wait_until("the first sync after restore", || {
+        match node.sync_since(0, 100) {
+            Err(flower_cluster::node::NodeError::Overloaded { .. }) => false,
+            result => {
+                batch = Some(result.unwrap());
+                true
+            }
+        }
+    })
+    .await;
+    let batch = batch.unwrap();
+    assert_eq!(batch.incarnation, incarnation);
+    let image = batch
+        .snapshot
+        .expect("the restored base must reach devices");
+    let device = GroupStore::create(target.with_file_name("device.redb")).unwrap();
+    flower_engine::snapshot::transport::visit::<std::io::Error>(
+        &image.bytes,
+        batch.current,
+        |meta, payload| {
+            flower_engine::snapshot::apply_snapshot_from(&device, meta, payload)
+                .map_err(std::io::Error::other)
+        },
+    )
+    .unwrap();
+    assert_eq!(Engine::new(device).reader().revision(b"db").unwrap(), 5);
     node.mutate(
         b"db",
         "app",
@@ -1272,6 +1359,13 @@ async fn archive_resumes_in_a_new_history_after_restore() {
         .unwrap()
         .index;
     assert!(applied < history.applied(0));
+    wait_until("apply the next delta", || {
+        node.status().last_applied == Some(applied)
+    })
+    .await;
+    let delta = node.sync_since(batch.current, 100).unwrap();
+    assert!(delta.snapshot.is_none());
+    assert_eq!(delta.entries.last().unwrap().index, applied);
 
     // Archiving starts over in the new history's own namespace.
     let resumed = driver.archive_now().await.unwrap();

@@ -110,8 +110,9 @@ pub(crate) const SYNC_BYTES: u64 = 16 << 20;
 /// hence committed, ship, so a device never applies a write a new
 /// leader could still overwrite. Purge point, snapshot and entries come
 /// from one consistent read, and the covered range is checked gapless.
-/// Positions below the purge point fall back to the latest snapshot; a
-/// purged log without a stored snapshot is a loud invariant violation.
+/// Positions below the purge point and position zero after a restore
+/// fall back to the latest snapshot. A purged log without a stored
+/// snapshot is a loud invariant violation.
 /// The batch carries `incarnation`, the member's applied incarnation
 /// read no earlier than `applied`.
 pub fn serve_since(
@@ -156,11 +157,11 @@ pub fn open_since(
     incarnation: u64,
 ) -> Result<PreparedSync<DeviceImage>, StorageIOError<NodeId>> {
     try_open_since(logs, since, limit, applied, incarnation, SYNC_BYTES)?
-        .ok_or_else(|| invariant(format!("snapshot ahead of applied index {applied}")))
+        .ok_or_else(|| invariant(format!("snapshot not ready at applied index {applied}")))
 }
 
-/// A pending install may already have published its file. The node can
-/// ask a device to retry once the applied watermark catches up.
+/// A pending install may already have published its file, or a fresh
+/// history may still be snapshotting its restored base. Retry either.
 pub(crate) fn try_open_since(
     logs: &LogStore,
     since: u64,
@@ -173,20 +174,25 @@ pub(crate) fn try_open_since(
     let last = applied.min(since.saturating_add(limit));
     let mut remaining = budget.max(1);
     let view = logs.open_sync_view(since, last, Some(&mut remaining))?;
-    if let Some(purged) = view.purged
-        && since < purged.index
-    {
+    let purged = view.purged.map_or(0, |id| id.index);
+    if view.restored || since < purged {
+        if purged == 0
+            && view
+                .snapshot
+                .as_ref()
+                .is_none_or(|image| image.last_index() == 0)
+        {
+            return Ok(None);
+        }
         let Some(stored) = view.snapshot else {
             return Err(invariant(format!(
-                "log purged through {} but no snapshot is stored",
-                purged.index
+                "log purged through {purged} but no snapshot is stored"
             )));
         };
         let last_index = stored.last_index();
-        if last_index < purged.index {
+        if last_index < purged {
             return Err(invariant(format!(
-                "snapshot at {last_index} behind purge point {}",
-                purged.index
+                "snapshot at {last_index} behind purge point {purged}"
             )));
         }
         if last_index > applied {
