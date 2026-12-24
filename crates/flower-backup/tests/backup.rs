@@ -1049,6 +1049,50 @@ async fn latest_stays_newest_when_reencryption_races_a_backup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replaying_the_active_code_closes_its_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("a leader", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [9; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let staged = node
+        .stage_deployment(b"db", "app", [9; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    assert!(staged.status.unwrap().ready);
+
+    // The base still holds the ready staging. Only the archived activation
+    // tells restore to close it without deploying the same code again.
+    let driver = Driver::new(
+        Arc::new(InMemory::new()),
+        &dir.path().join("keystore.json"),
+        kek(),
+        node.engine().clone(),
+        node.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    let activation = node.activate_deployment(b"db", "app").await.unwrap();
+    driver.archive_now().await.unwrap();
+    let target = restore_target(dir.path(), "replayed");
+    let replay = driver
+        .restore_to_index(&target, activation.position, None)
+        .await
+        .unwrap();
+    assert_eq!(replay.replayed, 1);
+    let restored = Engine::new(GroupStore::open(&target).unwrap());
+    assert_eq!(
+        restored.staging_status(b"db", "app").unwrap(),
+        node.reader().staging_status(b"db", "app").unwrap()
+    );
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restores_reopen_partial_imports_only_from_upgraded_members() {
     use flower_cluster::network::{InProcessFactory, Registry};
     use flower_cluster::node::Node;

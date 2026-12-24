@@ -1249,7 +1249,13 @@ impl Driver {
                     advance_clock(engine, *proposed_ms, index)?;
                     return Ok(());
                 }
-                if !matches!(active, Some(bytes) if bytes.as_slice() == identity.as_slice()) {
+                if active.as_deref() == Some(identity.as_slice()) {
+                    // Raft closes any open staging even when the code is
+                    // already active. The backup may predate that cleanup.
+                    engine
+                        .cancel_open_staging(db, module)
+                        .map_err(BackupError::engine)?;
+                } else {
                     let runtime =
                         build_runtime(db, module, wasm, &value).map_err(BackupError::Engine)?;
                     let activation = Activation {
