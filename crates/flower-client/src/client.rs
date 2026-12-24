@@ -1270,8 +1270,10 @@ fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, Flower
         // A replayed coordinator abort has ordering metadata (both can be
         // zero) and a duplicate flag. The receipt marker is mutation-only.
         let replayed_abort = matches!(kind, CallKind::Transaction) && call.duplicate;
-        // Only recorded refusals require write coordinates. Earlier failures can omit them.
-        call.validate((mutation && call.receipt_recorded) || replayed_abort)
+        // A precondition refusal can report just the current revision.
+        // A claimed receipt, including a legacy replay, needs both coordinates.
+        let mutation_receipt = mutation && (call.receipt_recorded || call.duplicate);
+        call.validate(mutation_receipt || replayed_abort)
             .map_err(FlowerError::Decode)?;
         let receipt_recorded = recorded_refusal(reply, &call, mutation || replayed_abort)?;
         let error = FlowerError::Business {

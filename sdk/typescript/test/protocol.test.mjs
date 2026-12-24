@@ -320,6 +320,29 @@ for (const code of ["identity_conflict", "retry_session_forbidden"]) {
   });
 }
 
+test("replayed guest refusals override legacy admission advice on direct writes", () => {
+  for (const [status, code, origin] of [
+    [422, "overloaded", "admission"],
+    [413, "transaction_too_large", "protocol"],
+    [422, "queue_purging"],
+  ]) {
+    const message = "guest declined";
+    const receipt = { ok: false, code, message, revision: 3, position: 0, duplicate: true };
+    const problem = { status, code, message, origin, execution: "not_started", retryable: false };
+    for (const body of origin ? [receipt, { ...receipt, problem }] : [receipt]) {
+      const { error } = decodeCall(JSON.stringify(body), http(status), true);
+      assert.equal(error.execution, "decided", code);
+      assert.equal(error.retryable, false);
+      assert.equal(error.kind, "business");
+      assert.equal(error.origin, "application");
+      assert.deepEqual(error.declared(code), { code, message });
+      if (body.problem) assert.equal(error.reportedExecution, "not_started");
+      const first = decodeCall(JSON.stringify({ ...body, duplicate: false }), http(status), true);
+      assert.equal(first.error.execution, "not_started");
+    }
+  }
+});
+
 test("a shorter problem hint cannot erase a longer wait on the envelope", () => {
   const code = "overloaded";
   const message = "full";
@@ -554,6 +577,13 @@ test("a mutation token describes its receipt; a duplicate can omit the position 
   };
   for (const ok of [true, false]) {
     const fields = ok ? { ok, value: null } : { ok, code: "REFUSED", message: "refused" };
+    const missing = decodeCall(
+      JSON.stringify({ ...fields, read_token: token }),
+      http(ok ? 200 : 422),
+      true,
+    );
+    assert.equal(missing.error.kind, "invalid-response");
+    assert.equal(missing.error.execution, "unknown");
     for (const [duplicate, t, valid] of [
       [false, token, true],
       [true, { ...token, position: "0" }, true],

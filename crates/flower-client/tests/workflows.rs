@@ -391,6 +391,33 @@ async fn an_uncertified_history_refusal_does_not_decide_a_native_outbox_command(
 }
 
 #[tokio::test]
+async fn partial_replay_receipts_cannot_reject_an_outbox_command() {
+    for fields in [
+        json!({"duplicate": true, "position": 11}),
+        json!({"duplicate": true}),
+        json!({"duplicate": true, "revision": 3}),
+    ] {
+        let mut body = json!({"ok": false, "code": "declined", "message": "refused"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mock = MockTransport::scripted([MockReply::json(422, &body)]);
+        let scope = mock.client().database("db").module("app");
+        let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+            .enqueue(&scope, &PUT, &prepare(&scope))
+            .await
+            .unwrap();
+        handle.execute(&CommandOptions::new()).await.unwrap_err();
+        let record = handle.status().await.unwrap();
+        assert_eq!(record.status, CommandStatus::Unknown, "{body}");
+        assert!(matches!(
+            record.failure.unwrap().source,
+            FlowerError::Decode(_)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn contradictory_proof_cannot_decide_a_native_mutation() {
     for (status, code, origin, explicit) in [
         (422, "wrong_history", "admission", false),

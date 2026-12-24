@@ -38,7 +38,7 @@ interface FailureInfo extends CallMetadata {
   retryAfterMs?: bigint | null;
   /** Native advice when the HTTP header asks for a longer wait. */
   reportedRetryAfterMs?: bigint | null;
-  /** Native certainty when a receipt refusal leaves the original delivery unresolved. */
+  /** Native certainty when receipt evidence changes the reported execution. */
   reportedExecution?: Execution;
   leader?: bigint | null;
 }
@@ -429,7 +429,6 @@ export function decodeFailure<E>(
   if (
     write &&
     !recorded &&
-    problem &&
     info.duplicate === true &&
     [200, 413, 422].includes(response.status) &&
     parsed.origin !== "authorization"
@@ -440,13 +439,29 @@ export function decodeFailure<E>(
         code === "transaction_too_large" &&
         parsed.origin === "protocol") ||
         (response.status === 422 && code === "overloaded" && parsed.origin === "admission"));
-    if (!oldMapping && (parsed.origin !== "application" || parsed.execution !== "decided"))
+    if (
+      problem &&
+      !oldMapping &&
+      (parsed.origin !== "application" || parsed.execution !== "decided")
+    )
       throw new TypeError("Contradictory duplicate refusal");
+    // A replay of a complete mutation receipt settles the original write.
+    // Legacy envelopes can infer admission from the guest's code alone.
+    if (
+      info.revision != null &&
+      info.position != null &&
+      (response.status !== 413 || code === "transaction_too_large")
+    ) {
+      if (problem && oldMapping) info.reportedExecution = parsed.execution;
+      info.origin = "application";
+      info.execution = "decided";
+      info.retryable = false;
+    }
   }
   const decidedReceipt =
     (response.status === 422 || response.status === 200) &&
-    parsed.origin === "application" &&
-    parsed.execution === "decided" &&
+    info.origin === "application" &&
+    info.execution === "decided" &&
     info.revision != null &&
     info.position != null &&
     (info.position !== 0n || info.duplicate === true);
@@ -483,7 +498,7 @@ export function decodeFailure<E>(
   if (parsed.origin === "authorization" || response.status === 401 || response.status === 403) {
     return { ...info, kind: "authorization" };
   }
-  if (parsed.origin === "application") {
+  if (info.origin === "application") {
     const failure = {
       code: parsed.code,
       message: parsed.message,
@@ -597,7 +612,7 @@ export function decodeCall<T, E>(
       ) {
         throw new TypeError("Mutation outcome has no revision or position");
       }
-      if (write && error.revision != null && error.position != null) checkReceiptToken(error);
+      if (write) checkReceiptToken(error);
       return { ok: false, error };
     }
     if ("receipt_recorded" in body && body.receipt_recorded !== false)

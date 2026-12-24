@@ -386,11 +386,8 @@ export function classifyReply(
   // an admission error. Some nodes choose the HTTP status from that code.
   const replay =
     error.duplicate === true &&
-    ((failureEnvelope &&
-      (error.kind === "business" ||
-        error.code === "queue_purging" ||
-        error.code === "overloaded")) ||
-      (response.status === 413 && error.code === "transaction_too_large"));
+    error.kind === "business" &&
+    (failureEnvelope || (response.status === 413 && error.code === "transaction_too_large"));
   if (
     error.code !== undefined &&
     (error.receiptRecorded ||
