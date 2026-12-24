@@ -38,14 +38,14 @@ async function policyPage(t) {
       };
       return { entered: entered.promise, release: release.resolve };
     };
-    window.brokenReply = () =>
+    window.brokenReply = (status = 503) =>
       new Response(
         new ReadableStream({
           start(controller) {
             controller.error(new TypeError("disconnected"));
           },
         }),
-        { status: 503, headers: { "retry-after": "77" } },
+        { status, headers: { "retry-after": "77" } },
       );
     window.calls = [];
     window.probes = 0;
@@ -97,6 +97,16 @@ async function policyPage(t) {
             );
           }
           if (window.mode === "broken-mutation") return window.brokenReply();
+          if (window.mode === "broken-refusal") return window.brokenReply(413);
+          if (window.mode === "incompatible")
+            return new Response(
+              new ReadableStream({
+                cancel() {
+                  window.cancelled = true;
+                },
+              }),
+              { headers: { "x-flower-protocol-version": "2" } },
+            );
           if (window.mode === "hook-timeout")
             return Response.json(
               { ok: false, code: "deadline_exceeded", message: "hook timed out" },
@@ -1075,6 +1085,26 @@ test("HTTP wait advice survives a failed response stream on a probe and on a mut
     return [probe?.reason, mutation?.reason, saved.certainty, calls.length];
   });
   assert.deepEqual(result, ["retry_after", "retry_after", "unknown", 1]);
+});
+
+test("a broken refusal or incompatible reply stops redelivery across queue reopen", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const outcomes = [];
+    for (const mode of ["broken-refusal", "incompatible"]) {
+      window.mode = mode;
+      const saved = await q.enqueue("deliver", {});
+      await drain();
+      openQueue();
+      window.offset += 90_000;
+      window.mode = "ok";
+      await drain();
+      const row = await q.get("deliver", saved.id);
+      outcomes.push([row.status, row.certainty, row.attempts]);
+    }
+    return [outcomes, calls.length, window.cancelled];
+  });
+  assert.deepEqual(result, [Array(2).fill(["verify", "unknown", 1]), 2, true]);
 });
 
 test("a live pause before fetch releases its claim, and in-place credential rotation cannot send an old token", async (t) => {

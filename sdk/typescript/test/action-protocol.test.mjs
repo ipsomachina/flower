@@ -255,6 +255,35 @@ test("timeouts, undecodable replies, repeated not_started and auth refusals reta
   }
 });
 
+test("an unreadable mutation reply respects HTTP refusals and protocol mismatches", () => {
+  for (const [status, version, state] of [
+    [200, "1", "retry"],
+    [400, "1", "verify"],
+    [404, undefined, "verify"],
+    [413, undefined, "verify"],
+    [422, "1", "verify"],
+    [429, undefined, "retry"],
+    [502, undefined, "retry"],
+    [503, "1", "retry"],
+    [504, undefined, "retry"],
+    [200, "2", "verify"],
+    [503, "2", "verify"],
+  ]) {
+    const headers = {
+      "retry-after": "9",
+      ...(version && { "x-flower-protocol-version": version }),
+    };
+    for (const prior of [true, false]) {
+      assert.deepEqual(reply("", status, prior, headers), {
+        state,
+        uncertain: true,
+        reason: "invalid_response",
+        retryAfterMs: 9000n,
+      });
+    }
+  }
+});
+
 test("direct, prepared and queued requests use the same credentials snapshot", async () => {
   const keys = [];
   const credentials = {

@@ -6,6 +6,8 @@ import {
   decodeCall,
   hasUnpairedSurrogate,
   parseWireObject,
+  retryableStatus,
+  unsupportedProtocol,
 } from "./protocol.js";
 
 export interface RetryIdentity {
@@ -348,9 +350,22 @@ export function classifyReply(
       ? { retryAfterMs: result.error.retryAfterMs }
       : {};
   const wrongDb = metadata.readToken && metadata.readToken.database !== db;
-  if (wrongDb) return { state: "retry", uncertain: true, reason: "invalid_response", ...wait };
+  function invalidReply(): ActionDecision {
+    // A broken body leaves execution unknown. Replay a lost success or a
+    // temporary gateway failure, but respect a refusal or incompatible peer.
+    const retry =
+      !unsupportedProtocol(response) &&
+      (response.status === 200 || retryableStatus(response.status));
+    return {
+      state: retry ? "retry" : "verify",
+      uncertain: true,
+      reason: "invalid_response",
+      ...wait,
+    };
+  }
+  if (wrongDb) return invalidReply();
   if (result.ok) {
-    if (!hasReceipt(result)) return { state: "retry", uncertain: true, reason: "invalid_response" };
+    if (!hasReceipt(result)) return invalidReply();
     return {
       state: "confirmed",
       uncertain: false,
@@ -434,8 +449,7 @@ export function classifyReply(
     };
   }
   const uncertain = previouslyUncertain || error.execution !== "not_started";
-  if (error.kind === "invalid-response")
-    return { state: "retry", uncertain: true, reason: "invalid_response", ...wait };
+  if (error.kind === "invalid-response") return invalidReply();
   // Keep protocol diagnostics free of arbitrary body texts, policy headers
   // and transport exceptions. Only a correlated business refusal exposes data.
   if (error.retryable) return { state: "retry", uncertain, reason: "server_retry", ...wait };

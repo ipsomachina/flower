@@ -697,9 +697,9 @@ export function createActionQueue<M extends Contract<M>>(
         request(new URL(url), { ...init, signal: abort, redirect: "error", cache: "no-store" }),
         interrupted,
       ]);
-      if (init.method === "GET" && (response.status !== 200 || unsupportedProtocol(response))) {
-        // Only a complete, compatible identity can bind a durable request ID.
-        // Keep the status and Retry-After without waiting for a refused body.
+      if (unsupportedProtocol(response) || (init.method === "GET" && response.status !== 200)) {
+        // An incompatible body cannot establish an identity or a receipt.
+        // Keep the status and Retry-After without waiting for that body.
         void response.body?.cancel().catch(() => {});
         return { response, raw: "" };
       }

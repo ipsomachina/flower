@@ -295,6 +295,8 @@ When redelivery recovers a scoped business refusal, Flower returns its original 
 
 A guest can also return an error code that Flower uses for routing or admission. A current node identifies a durably recorded refusal with `receipt_recorded: true` and its commit coordinates. The queue can then display the business refusal and its details on the first response as well as on replay. Without this evidence or a matching duplicate receipt, reserved codes retain their conservative recovery semantics.
 
+If a mutation reply is unreadable, the queue can retry HTTP 200, 429, 502, 503 and 504 with the original request ID. A terminal HTTP refusal with an unreadable body or an unsupported Flower protocol version leaves the action in `verify` for reconciliation. Neither supplies a receipt.
+
 ```ts
 const checked = await app.query("delivery_evidence", { intent });
 const pending = await queue.get("mark_delivered", saved.id);
