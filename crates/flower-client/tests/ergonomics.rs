@@ -728,6 +728,28 @@ async fn typed_lease_operations_keep_the_queue_and_secret_bound_to_the_claim() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_watch_backs_off_when_connections_end_without_a_snapshot() {
+    let mock = MockTransport::scripted([
+        MockReply::events(""),
+        MockReply::events(": heartbeat\n\n"),
+        MockReply::events("event: snapshot\ndata: {\"revision\":1,\"value\":7}\n\n"),
+    ]);
+    let options = SubscribeOptions {
+        retry: RetryPolicy::default()
+            .delays(Duration::from_secs(2), Duration::from_secs(2))
+            .into(),
+        ..Default::default()
+    };
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    let start = tokio::time::Instant::now();
+    assert_eq!(subscription.next().await.unwrap().unwrap().value, 7);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_reconnect_respects_a_longer_delay_in_the_refusal_body() {
     let mut reply = MockReply::json(
         503,

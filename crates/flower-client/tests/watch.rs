@@ -451,6 +451,13 @@ async fn repeated_gaps_stop_asking_for_deltas() {
     for _ in 0..=MAX_GAPS {
         next(&mut watch).await;
     }
+    // The last stream was asked for full values. A peer that keeps
+    // sending patches must not trigger unbounded gap recovery.
+    assert!(matches!(
+        watch.next_event().await,
+        Some(Err(flower_client::FlowerError::Decode(_)))
+    ));
+    assert!(watch.next_event().await.is_none());
     let paths = transport.paths.lock().unwrap().clone();
     assert_eq!(paths.len(), MAX_GAPS as usize + 1);
     for (connect, path) in paths.iter().enumerate() {

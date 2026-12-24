@@ -663,6 +663,14 @@ impl DeltaStream {
     /// awaiting a new stream so a dropped poll cannot reuse the old one.
     async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
+            // After repeated gaps we explicitly request snapshots only.
+            // Another patch would otherwise reopen the same broken stream forever.
+            if !self.deltas && matches!(wire, Ok(Wire::Patch { .. })) {
+                self.finish();
+                return Some(Frame::Event(Err(FlowerError::Decode(
+                    "unexpected patch on a snapshot-only watch".into(),
+                ))));
+            }
             return match self.absorb(wire) {
                 Ok(event) => Some(Frame::Event(Ok(event))),
                 Err(Gap::Event(error)) => {
@@ -957,12 +965,15 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             let event = match frame {
                 Some(Frame::Activity) => continue,
                 None => {
-                    // Clean EOF (a lagged drop or server close):
-                    // reconnect immediately for a fresh snapshot.
+                    // Recover immediately after a previously live stream
+                    // closes. Back off if it ended before a usable snapshot.
                     self.deltas = None;
                     if !self.spend_reconnect() {
                         self.done = true;
                         return None;
+                    }
+                    if self.fresh {
+                        self.schedule_backoff(None);
                     }
                     continue;
                 }
