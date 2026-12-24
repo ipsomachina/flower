@@ -24,6 +24,7 @@ import {
   encodeReadBound,
   invalidResponse,
   type ReadToken,
+  responseBytes,
   transportError,
   unsupportedProtocol,
   type WriteResult,
@@ -385,12 +386,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         void reply.body?.cancel().catch(() => {});
         return { ok: false, error: incompatible };
       }
-      // Tie body consumption to the same signal even for injected response streams.
-      const bytes = reply.body
-        ? await new Response(
-            reply.body.pipeThrough(new TransformStream(), { signal: controller.signal }),
-          ).arrayBuffer()
-        : new ArrayBuffer(0);
+      const bytes = await responseBytes(reply, controller.signal);
       let raw: string;
       try {
         raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);

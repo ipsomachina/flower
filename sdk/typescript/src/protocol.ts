@@ -549,6 +549,13 @@ export function invalidResponse(message: string, response?: HttpResponse): CallE
   };
 }
 
+// An injected fetch may ignore the request signal. Bind the response stream
+// to it as well so cancellation releases an in-progress body.
+export async function responseBytes(response: Response, signal: AbortSignal) {
+  if (!response.body) return new ArrayBuffer(0);
+  return new Response(response.body.pipeThrough(new TransformStream(), { signal })).arrayBuffer();
+}
+
 export function unsupportedProtocol(response: HttpResponse) {
   const version = response.headers.get("x-flower-protocol-version");
   if (version !== null && version !== "1")

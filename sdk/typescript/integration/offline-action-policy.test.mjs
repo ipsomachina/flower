@@ -64,7 +64,8 @@ async function policyPage(t) {
             window.probes++;
             if (window.mode === "held-probe") {
               window.sent.resolve();
-              await window.answer.promise;
+              const reply = await window.answer.promise;
+              if (reply) return reply;
             }
             if (window.mode === "broken-probe") return window.brokenReply();
             if (window.mode === "probe-denied")
@@ -1255,6 +1256,44 @@ test("renewing credentials on a paused queue waits for explicit resume", async (
     return [paused, calls.map((c) => c.credential), (await q.get("deliver", row.id)).status];
   });
   assert.deepEqual(result, [[0, "queued"], ["renewed"], "confirmed"]);
+});
+
+test("pause cancels stalled and late response bodies even if fetch ignores abort", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    window.mode = "held-probe";
+    const cancelled = [];
+    for (const phase of ["reading", "waiting"]) {
+      window.sent = Promise.withResolvers();
+      window.answer = Promise.withResolvers();
+      const reading = Promise.withResolvers();
+      const reply = new Response(
+        new ReadableStream(
+          {
+            pull() {
+              reading.resolve();
+            },
+            cancel() {
+              cancelled.push(phase);
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+      const run = q.resume();
+      await sent.promise;
+      if (phase === "reading") {
+        answer.resolve(reply);
+        await reading.promise;
+      }
+      q.pause();
+      await run;
+      if (phase === "waiting") answer.resolve(reply);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return cancelled;
+  });
+  assert.deepEqual(result, ["reading", "waiting"]);
 });
 
 test("an explicit pause supersedes earlier renewal, and resume waits for the replacement worker", async (t) => {

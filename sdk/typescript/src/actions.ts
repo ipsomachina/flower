@@ -39,6 +39,7 @@ import {
   httpInfo,
   type ReadToken,
   readToken,
+  responseBytes,
   unsupportedProtocol,
 } from "./protocol.js";
 
@@ -691,26 +692,36 @@ export function createActionQueue<M extends Contract<M>>(
       end = () => reject(new Error("action_exchange_interrupted"));
       abort.addEventListener("abort", end, { once: true });
     });
-    try {
-      dispatch?.();
-      const response = await Promise.race([
-        request(new URL(url), { ...init, signal: abort, redirect: "error", cache: "no-store" }),
-        interrupted,
-      ]);
+    let response: Response | undefined;
+    async function receive() {
+      const reply = await request(new URL(url), {
+        ...init,
+        signal: abort,
+        redirect: "error",
+        cache: "no-store",
+      });
+      if (abort.aborted) {
+        void reply.body?.cancel().catch(() => {});
+        throw abort.reason;
+      }
+      response = reply;
       if (unsupportedProtocol(response) || (init.method === "GET" && response.status !== 200)) {
         // An incompatible body cannot establish an identity or a receipt.
         // Keep the status and Retry-After without waiting for that body.
         void response.body?.cancel().catch(() => {});
         return { response, raw: "" };
       }
-      try {
-        const bytes = await Promise.race([response.arrayBuffer(), interrupted]);
-        return { response, raw: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
-      } catch {
-        // Keep HTTP advice even if the body disconnects, times out or is invalid UTF-8.
-        // An empty body cannot be interpreted as a mutation receipt.
-        return { response, raw: "" };
-      }
+      const bytes = await responseBytes(response, abort);
+      return { response, raw: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+    }
+    try {
+      dispatch?.();
+      return await Promise.race([receive(), interrupted]);
+    } catch (error) {
+      if (!response) throw error;
+      // Keep HTTP advice even if the body disconnects, times out or is invalid UTF-8.
+      // An empty body cannot be interpreted as a mutation receipt.
+      return { response, raw: "" };
     } finally {
       abort.removeEventListener("abort", end);
     }
