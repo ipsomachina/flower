@@ -214,6 +214,9 @@ export function startOfflineWatch<T, E>(
 
   async function refresh() {
     if (!active || refused || !lease || writing || pending) return;
+    // A live view already fills this tab's download budget. Only a cached
+    // view can benefit from wider coverage at the same revision.
+    const projectionOrder = () => (latest?.kind === "confirmed" ? latest.snapshot : order);
     // A peer can save a newer view while the read is in flight. Check again
     // against our latest in-memory order before publishing the disk copy.
     await restore((entry) => {
@@ -222,8 +225,8 @@ export function startOfflineWatch<T, E>(
       const next = options.coverage
         ? { ...snapshot, coverage: options.coverage(snapshot.value) }
         : snapshot;
-      return newerInHistory(next, order);
-    }, order);
+      return newerInHistory(next, projectionOrder());
+    }, projectionOrder());
   }
 
   async function recheck(matchingErasure = false, resumed = false) {

@@ -396,6 +396,26 @@ test("journal polling leaves unrelated live watches in the same scope confirmed"
   assert.equal(view.subscription.latest.snapshot.value, "live");
 });
 
+test("a wider cached route cannot downgrade a live result at the same revision", async (t) => {
+  const store = memoryStore();
+  const view = openWatch(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+    coverage: (parcels) => parcels.length,
+  });
+  await view.firstState;
+  view.events.onSnapshot(snapshot(["a"], 5n));
+  await settled();
+  store.entry = { snapshot: snapshot(["a", "b"], 5n), confirmedAt: 12 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  assert.deepEqual(view.subscription.latest.snapshot.value, ["a"]);
+
+  store.entry = { snapshot: snapshot([], 6n), confirmedAt: 13 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "cached");
+  assert.deepEqual(view.subscription.latest.snapshot.value, []);
+});
+
 test("a saved route for a different driver revokes the scope before publication or receipt removal", async (t) => {
   for (const when of ["opening", "poll", "superseded write", "receipt removal"]) {
     const saved = (driver, revision) => ({

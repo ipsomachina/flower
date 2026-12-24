@@ -622,6 +622,14 @@ export const offlineStore = {
       const key = address(lease);
       const views = tx.objectStore(VIEWS);
       if (superseded(view.snapshot, previous, resetBaseline)) return false;
+      // The live result is current, but a peer may have saved more of this
+      // revision. Keep that payload unless it was evicted since the last save.
+      if (
+        coverage !== undefined &&
+        newerInHistory(previous, { history, revision, coverage }) &&
+        (await result(views.getKey(key))) !== undefined
+      )
+        return true;
       if (
         previous.history === undefined ||
         !sameHistory(history, previous.history) ||

@@ -107,13 +107,12 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
   const bounds = await b.evaluate(async (second) => {
     const { offlineStore } = await import("/sdk/offline-store.js");
     const held = await offlineStore.claim("karim", "0");
+    const history = { group: "route", incarnation: "1" };
     const created = [];
     for (let i = 0; i < 65; i++) {
       const lease = await offlineStore.claim("karim", String(i));
-      await offlineStore.save(lease, {
-        snapshot: { value: i, revision: BigInt(i), reset: true },
-        confirmedAt: i,
-      });
+      const snapshot = { value: i, revision: BigInt(i), history, reset: true };
+      await offlineStore.save(lease, { snapshot, confirmedAt: i }, false, 2);
       created.push(lease);
     }
     const views = await Promise.all(created.map((lease) => offlineStore.read(lease)));
@@ -135,15 +134,19 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
     const admitted = await offlineStore.claim("overflow", "extra");
     const oldest = await offlineStore.read(held);
     // The newly written key sorts first among confirmations tied at 1.
-    await offlineStore.save(held, {
-      snapshot: { value: "returned", revision: 1n, reset: true },
-      confirmedAt: 1,
-    });
+    // Its old, wider lease must not prevent restoring an evicted payload.
+    const snapshot = { value: "returned", revision: 0n, history, reset: true };
+    await offlineStore.save(held, { snapshot, confirmedAt: 1 }, false, 1);
+    const keptOnTie = (await offlineStore.read(held))?.snapshot.value;
+    // At a newer revision even a zero-stop route replaces the saved view.
+    const newer = { ...snapshot, value: "updated", revision: 1n };
+    await offlineStore.save(held, { snapshot: newer, confirmedAt: 2 }, false, 0);
     return {
       count: views.filter(Boolean).length,
       oldest,
       newest: views.at(-1)?.snapshot.value,
-      keptOnTie: (await offlineStore.read(held))?.snapshot.value,
+      keptOnTie,
+      replaced: (await offlineStore.read(held))?.snapshot.value,
       allAdmitted,
       full,
       released: await offlineStore.current(admitted),
@@ -155,6 +158,7 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
     oldest: undefined,
     newest: 64,
     keptOnTie: "returned",
+    replaced: "updated",
     allAdmitted: true,
     full: true,
     released: true,

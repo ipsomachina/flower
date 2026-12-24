@@ -133,6 +133,15 @@ test("a cache-only tab picks up the first saved route and wider coverage at the 
   await displayed(peer, stops.slice(0, 2));
   await displayed(idle, stops.slice(0, 2));
   assert.equal(watches.length, 0);
+
+  // A smaller download at this revision must leave the wider route on disk.
+  await peer.reload();
+  await mount(peer, session, Buffer.byteLength(JSON.stringify(subset)));
+  await peer.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await displayed(peer, subset, true);
+  const offline = await browser.open(true);
+  await mount(offline, session);
+  await displayed(offline, stops.slice(0, 2));
 });
 
 test("a cache-only tab follows a reassignment after the last parcel departs", async (t) => {
