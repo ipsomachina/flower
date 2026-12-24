@@ -12,19 +12,19 @@
 data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":4,"id":3,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
+data: {"revision":4,"id":2,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
+data: {"revision":5,"id":3,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
 
 <ul>
   <li>The first event is always a <code>snapshot</code> of the current value. Then each change to the result produces one event carrying the <code>revision</code> it was computed at, and an <code>id</code> naming the value.</li>
   <li>With <code>"deltas":true</code> in the body, a change may arrive as a <code>patch</code>: an RFC 6902 JSON Patch (<code>add</code>, <code>remove</code>, <code>replace</code>) against the value whose <code>id</code> is <code>base</code> — always the last one delivered. Patches are sent only when smaller than the whole value:
 <pre><code class="language-sse">event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
+data: {"revision":4,"id":2,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
 
 event: patch
-data: {"revision":5,"id":4,"base":3,"patch":[{"op":"remove","path":"/1"}]}</code></pre></li>
+data: {"revision":5,"id":3,"base":2,"patch":[{"op":"remove","path":"/1"}]}</code></pre></li>
   <li>A watch that cannot start answers like the query would, with an ordinary error response: 404 <code>UNKNOWN_METHOD</code> for a name the module does not expose over HTTP, 403 when the authorization hook refuses, 422 when the query itself fails, 400 for a body that is not a query's (<code>args</code> is required; send <code>{}</code>).</li>
   <li>Once streaming, an <code>error</code> event (<code>{"code","message"}</code>, plus <code>details</code> when the query's own failure carries them) ends the stream. Reconnect, unless the code says you should not (<code>unauthorized</code>).</li>
   <li>An idle stream gets a <code>: watching</code> comment every 15 seconds, to keep proxies from closing it.</li>

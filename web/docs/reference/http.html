@@ -177,12 +177,12 @@
 data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
+data: {"revision":4,"id":2,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}
+
+: watching
 
 event: error
-data: {"code":"unauthorized","message":"…"}
-
-: watching</code></pre>
+data: {"code":"unauthorized","message":"…"}</code></pre>
 
 <ul>
   <li><code>snapshot</code> carries a whole value; it is always first. <code>patch</code> (with <code>deltas</code>) applies RFC 6902 <code>add</code>/<code>remove</code>/<code>replace</code> operations to the value whose <code>id</code> is <code>base</code>, whenever the patch is smaller than the value.</li>
