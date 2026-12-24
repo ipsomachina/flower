@@ -494,6 +494,7 @@ dependencies = [
  "flower-crypto",
  "flower-engine",
  "flower-openraft",
+ "flower-protocol",
  "flower-sdk",
  "flower-server",
  "hyper-util",
