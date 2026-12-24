@@ -952,6 +952,18 @@ impl FlowerClient {
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
         let response = self.execute("/v1/mutate", &body, &options.base).await?;
         response.validate(true).map_err(FlowerError::Decode)?;
+        // A replay can carry a receipt from the previous group, so Flower
+        // may omit its position fence. The revision still names the write.
+        if let Some(token) = &response.read_token
+            && (token.database != db
+                || Some(token.revision.0) != response.revision
+                || (Some(token.position.0) != response.position
+                    && !(response.duplicate && token.position.0 == 0)))
+        {
+            return Err(FlowerError::Decode(
+                "read token disagrees with mutation receipt".into(),
+            ));
+        }
         Ok(MutationResult {
             value: response.value.expect("validated value"),
             revision: response.revision.unwrap_or(0),

@@ -681,6 +681,46 @@ async fn journal_repairs_torn_tails_but_refuses_complete_corruption_and_serializ
 }
 
 #[tokio::test]
+async fn causal_sessions_only_observe_tokens_consistent_with_the_mutation_receipt() {
+    let reply = |db: &str, revision: u64, position: u64, duplicate: bool| {
+        let mut observed = token(db, revision);
+        observed.position = LogPosition(position);
+        MockReply::json(
+            200,
+            &json!({
+                "ok": true, "value": "done", "revision": 3, "position": 6,
+                "duplicate": duplicate, "read_token": observed,
+            }),
+        )
+    };
+    let mock = MockTransport::scripted([
+        reply("db", 2, 6, false),
+        reply("db", 3, 0, false),
+        reply("db", 3, 5, true),
+        reply("other", 3, 6, false),
+        reply("db", 3, 0, true),
+    ]);
+    let session = mock.client().causal_session();
+    let scope = session.database("db").module("app");
+    let command = prepare(&scope);
+    for _ in 0..4 {
+        let error = scope
+            .execute(&command, &CommandOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(session.token("db").await, None);
+    }
+    let result = scope
+        .execute(&command, &CommandOptions::new())
+        .await
+        .unwrap();
+    assert!(result.duplicate);
+    assert_eq!(result.position, LogPosition(6));
+    assert_eq!(session.token("db").await.unwrap().position, LogPosition(0));
+}
+
+#[tokio::test]
 async fn causal_sessions_join_commit_tokens_and_keep_databases_separate() {
     let committed = token("db", 3);
     let write = MockReply::json(
