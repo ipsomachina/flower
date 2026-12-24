@@ -69,6 +69,12 @@ fn handler(seen: Seen) -> Handler {
                     if session.is_null() {
                         return Err(fail("UNAUTHENTICATED", "unknown session"));
                     }
+                    if field(&session, "role").as_str() == Some("io_error") {
+                        return Err(fail(
+                            flower_engine::error::IO_FAILURE,
+                            "session read failed",
+                        ));
+                    }
                     let now = hc(host, HostOp::Now, vec![])?.as_f64().unwrap_or(0.0);
                     if field(&session, "expires_ms").as_f64().unwrap_or(0.0) <= now {
                         return Err(fail("UNAUTHENTICATED", "session expired"));
@@ -497,6 +503,16 @@ async fn a_revoked_caller_never_replays_its_idempotent_result() {
     assert_eq!(body["code"], "unauthorized");
 }
 
+async fn watch_error(response: &mut reqwest::Response) -> serde_json::Value {
+    let text = read_until_end(response, "event: error").await;
+    let data = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap();
+    serde_json::from_str(data).unwrap()
+}
+
 #[tokio::test]
 async fn a_watch_ends_when_its_credentials_are_revoked() {
     let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
@@ -507,8 +523,28 @@ async fn a_watch_ends_when_its_credentials_are_revoked() {
     assert_eq!(response.status(), 200);
     assert!(read_dispatch(&mut response).await.contains("\"ada\""));
     served.revoke("t1").await;
-    let text = read_until_end(&mut response, "event: error").await;
-    assert!(text.contains("unauthorized"), "{text}");
+    let event = watch_error(&mut response).await;
+    assert_eq!(event["code"], "unauthorized");
+    assert_eq!(event["problem"]["status"], 403);
+    assert_eq!(event["problem"]["retryable"], false);
+}
+
+#[tokio::test]
+async fn a_failed_session_read_during_refresh_is_retryable() {
+    let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
+    served
+        .grant("t1", "ada", "reader", now_ms() + HOUR_MS)
+        .await;
+    let mut response = served.watch(Some("t1")).await;
+    assert!(read_dispatch(&mut response).await.contains("\"reader\""));
+    served
+        .grant("t1", "ada", "io_error", now_ms() + HOUR_MS)
+        .await;
+    let event = watch_error(&mut response).await;
+    assert_eq!(event["code"], flower_engine::error::IO_FAILURE);
+    assert_eq!(event["problem"]["status"], 503);
+    assert_eq!(event["problem"]["origin"], "host");
+    assert_eq!(event["problem"]["retryable"], true);
 }
 
 #[tokio::test]

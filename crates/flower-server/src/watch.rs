@@ -228,16 +228,6 @@ impl HubMessage {
         }
     }
 
-    /// The terminal message for a subscriber access now refuses.
-    fn denied(failure: &Failure) -> Self {
-        HubMessage::Error {
-            status: 403,
-            code: failure.code.clone(),
-            message: failure.message.clone(),
-            details: None,
-        }
-    }
-
     /// The terminal message for a subscriber now running as someone else.
     fn scope_changed() -> Self {
         HubMessage::Error {
@@ -737,7 +727,9 @@ impl Round {
                 }
             };
             let verdict = match decision {
-                Err(failure) => Verdict::End(HubMessage::denied(&failure)),
+                // End only this subscriber, preserving the same distinction
+                // between denial and host failure as the initial snapshot.
+                Err(failure) => Verdict::End(HubMessage::from_error(&failed(failure))),
                 Ok((decision, _)) if decision.principal() != self.principal.as_ref() => {
                     Verdict::End(HubMessage::scope_changed())
                 }
