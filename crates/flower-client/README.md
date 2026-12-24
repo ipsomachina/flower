@@ -273,7 +273,9 @@ Dropping the active run releases the device for a retry.
 
 Retired epochs, lost history and legacy unscoped intents become `Unresolved`.
 The same applies when Flower returns `identity_conflict`, `retry_session_forbidden`
-or `outcome_unavailable` without recording the outcome.
+or `outcome_unavailable` without recording the outcome, unless sync already
+settled the intent. If a matching session receipt arrives while a retry is
+in flight, the queue counts the synced outcome even if the retry is refused.
 A retry under a different principal cannot establish what happened to the
 original delivery. After a lost reply, an unrecorded `stale_revision` also
 requires explicit resolution when the server has advanced past the command's

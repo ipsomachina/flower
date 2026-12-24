@@ -659,6 +659,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_synced_session_receipt_outweighs_a_late_retry_refusal() {
+        use crate::{IntentQueue, SubmitSummary, queue::receipt_identity};
+        use flower_engine::{
+            intent::IntentStatus,
+            retention::request_fingerprint,
+            retry::{Committed, FailureData, Outcome, Receipt},
+        };
+        use flower_sdk::{Value, fail};
+
+        for (status, code, failed) in [
+            (422, "retry_session_forbidden", false),
+            (422, "deadline_exceeded", true),
+            (500, "outcome_unavailable", true),
+            (503, "overloaded", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = source(&dir);
+            let client = device(&dir);
+            let key = flower_protocol::session_request_id(11, 2, &[8; 16], 1);
+            let id = key.as_bytes();
+            let fingerprint = request_fingerprint("app", "put", &Value::Null, None).unwrap();
+            {
+                let mut engine = client.engine.lock().await;
+                engine
+                    .enqueue_intent(b"one", "app/put", &Value::Null, id, &fingerprint, None, 1)
+                    .unwrap();
+                engine.mark_intent(id, IntentStatus::Submitted).unwrap();
+            }
+            // The first reply was lost. Hold the retry open while the
+            // device learns the original outcome from the replica.
+            let (mut refusal, held) = MockReply::event_stream(
+                &serde_json::json!({"ok":false, "code":code, "message":"retry refused"})
+                    .to_string(),
+            );
+            refusal.status = status;
+            let transport = MockTransport::scripted([refusal]);
+            let queue = IntentQueue::new(transport.client(), client.engine.clone());
+            let mut run = std::pin::pin!(queue.submit_pending(1));
+            assert!(futures_util::poll!(&mut run).is_pending());
+
+            let receipt = Receipt {
+                result: Some(if failed {
+                    Outcome::Failure(FailureData {
+                        code: "declined".into(),
+                        message: "rejected".into(),
+                        details: None,
+                    })
+                } else {
+                    Outcome::Value(b"null".to_vec())
+                }),
+                fingerprint,
+                floor: 2,
+                expires_at: 0,
+                committed: Some(Committed {
+                    revision: 5,
+                    position: 11,
+                }),
+            };
+            let write = source.begin_write().unwrap();
+            write.set_meta_u64(b"one", meta::REVISION, 5).unwrap();
+            write.set_meta_u64(b"one", meta::APPLIED_LOG, 11).unwrap();
+            write
+                .put_receipt(
+                    b"one",
+                    &receipt_identity(id).unwrap(),
+                    &receipt.encode().unwrap(),
+                )
+                .unwrap();
+            write.commit().unwrap();
+            client
+                .apply_batch(&batch(11, image(&source, &[b"one"], 11, false)))
+                .await
+                .unwrap();
+            drop(held);
+            assert_eq!(
+                run.await.unwrap(),
+                SubmitSummary {
+                    submitted: usize::from(!failed),
+                    failed_business: usize::from(failed),
+                    still_pending: 0,
+                },
+                "{code}"
+            );
+            let row = client.engine.lock().await.get_intent(id).unwrap().unwrap();
+            assert_eq!(
+                row.status,
+                if failed {
+                    IntentStatus::Failed {
+                        failure: fail("declined", "rejected"),
+                    }
+                } else {
+                    IntentStatus::Committed { revision: 5 }
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_snapshot_can_cover_an_authorized_write_after_receipt_collection() {
         use crate::IntentQueue;
         use flower_engine::intent::IntentStatus;

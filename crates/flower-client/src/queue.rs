@@ -324,63 +324,90 @@ impl IntentQueue {
             }
             // A lost reply can precede this run or an automatic retry
             // within it. Apply the same rules to both kinds of refusal.
-            let (result, uncertain) = match self
+            let (error, uncertain) = match self
                 .client
                 .mutate_value(&db, module, name, &args, &options)
                 .await
             {
+                Ok(result) => {
+                    self.acknowledge(intent, result).await?;
+                    submitted += 1;
+                    continue;
+                }
                 Err(FlowerError::RetryFailed {
                     last,
                     execution: flower_protocol::Execution::Unknown,
                     ..
-                }) if last.unrecorded_refusal() => (Err(*last), true),
-                result => (result, intent.status == IntentStatus::Submitted),
+                }) if last.unrecorded_refusal() => (*last, true),
+                Err(error) => (error, intent.status == IntentStatus::Submitted),
             };
-            match result {
-                Ok(result) => {
-                    self.acknowledge(intent, result).await?;
-                    submitted += 1;
-                }
-                // Some peers report a missing replay receipt as a host
-                // failure. Its original delivery is equally uncertain.
-                Err(FlowerError::Http(problem))
+            // Some peers report a missing replay receipt as a host failure.
+            let unavailable = matches!(
+                &error, FlowerError::Http(problem)
                     if problem.execution == flower_protocol::Execution::Unknown
-                        && problem.code == "outcome_unavailable" =>
-                {
-                    let failure = fail(problem.code, problem.message);
-                    self.mark(intent, IntentStatus::Unresolved { failure })
-                        .await?;
+                        && problem.code == "outcome_unavailable"
+            );
+            let transient = error.is_transient();
+            let mut engine = self.engine.lock().await;
+            let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
+                if unavailable || transient || matches!(error, FlowerError::Business { .. }) {
                     break;
                 }
-                Err(error) if error.execution() == flower_protocol::Execution::NotStarted => {
-                    if !uncertain {
-                        self.requeue_unstarted(intent).await?;
+                return Err(error);
+            };
+            // Sync can settle a session intent while the retry is in flight.
+            // Count the original receipt and stop on the failed retry. A
+            // conflicting recorded reply must still surface as an error.
+            if unavailable || transient || error.unrecorded_refusal() {
+                match row.status {
+                    IntentStatus::Acknowledged | IntentStatus::Committed { .. } => {
+                        submitted += 1;
+                        break;
                     }
-                    if !error.is_transient() {
+                    IntentStatus::Failed { .. } => {
+                        failed_business += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match error {
+                FlowerError::Http(problem) if unavailable => {
+                    let failure = fail(problem.code, problem.message);
+                    Self::mark_current(&mut engine, &row, IntentStatus::Unresolved { failure })?;
+                    break;
+                }
+                error if error.execution() == flower_protocol::Execution::NotStarted => {
+                    if !uncertain && row.status == IntentStatus::Submitted {
+                        let read = engine.store().begin_read().map_err(engine_err)?;
+                        if !row.awaiting_authorization(&read).map_err(engine_err)? {
+                            Self::mark_current(&mut engine, &row, IntentStatus::Queued)?;
+                        }
+                    }
+                    if !transient {
                         return Err(error);
                     }
                     break;
                 }
-                Err(error) if error.is_transient() => break,
-                Err(FlowerError::Business {
+                _ if transient => break,
+                FlowerError::Business {
                     code,
                     message,
                     details,
                     revision,
                     receipt_recorded,
                     ..
-                }) => {
+                } => {
                     let mut failure = fail(&code, &message);
                     failure.details = details.as_ref().map(crate::typed::json_value).transpose()?;
                     if !receipt_recorded && flower_protocol::unresolved_outcome(&code) {
-                        self.mark(intent, IntentStatus::Unresolved { failure })
-                            .await?;
+                        Self::mark_current(
+                            &mut engine,
+                            &row,
+                            IntentStatus::Unresolved { failure },
+                        )?;
                         break;
                     }
-                    let mut engine = self.engine.lock().await;
-                    let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
-                        break;
-                    };
                     // Authorization can fail before the server looks up a
                     // receipt. That refusal says nothing about an earlier
                     // submission, or a receipt synced during this POST.
@@ -410,7 +437,7 @@ impl IntentQueue {
                     Self::mark_current(&mut engine, &row, IntentStatus::Failed { failure })?;
                     failed_business += 1;
                 }
-                Err(error) => return Err(error),
+                error => return Err(error),
             }
         }
         Ok(SubmitSummary {
@@ -472,22 +499,6 @@ impl IntentQueue {
             }
         }
         Ok(dropped)
-    }
-
-    // Admission refused this first delivery. Sync may still have learned
-    // about a receipt for the same command while the POST was in flight.
-    async fn requeue_unstarted(&self, intent: &Intent) -> Result<(), FlowerError> {
-        let mut engine = self.engine.lock().await;
-        let Some(row) = current(&engine, &intent.identity, intent.sequence)? else {
-            return Ok(());
-        };
-        if row.status == IntentStatus::Submitted {
-            let read = engine.store().begin_read().map_err(engine_err)?;
-            if !row.awaiting_authorization(&read).map_err(engine_err)? {
-                Self::mark_current(&mut engine, &row, IntentStatus::Queued)?;
-            }
-        }
-        Ok(())
     }
 
     async fn acknowledge(
@@ -964,7 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_replies_preserve_synced_outcomes_and_report_conflicts() {
-        for failed in [false, true] {
+        for (failed, conflict) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
             let mut engine = Engine::new(store);
@@ -989,22 +1000,30 @@ mod tests {
                     device.mark_intent(id, IntentStatus::Acknowledged).unwrap();
                 }
                 device.mark_intent(id, synced.clone()).unwrap();
-                if failed {
+                if conflict {
+                    MockReply::json(
+                        422,
+                        &serde_json::json!({
+                            "ok": false, "code": "different", "message": "another outcome",
+                            "revision": 17, "position": 20, "receipt_recorded": true
+                        }),
+                    )
+                } else if failed {
                     MockReply::failure("declined", "rejected", None)
                 } else {
                     MockReply::ok(serde_json::json!(true))
                 }
             });
             let queue = IntentQueue::new(mock.client(), engine.clone());
-            let summary = queue.submit_pending(1).await.unwrap();
-            assert_eq!(summary.submitted, usize::from(!failed));
-            assert_eq!(summary.failed_business, usize::from(failed));
-            assert_eq!(summary.still_pending, 0);
-            let conflict = IntentStatus::Failed {
-                failure: fail("different", "another outcome"),
-            };
-            let intent = engine.lock().await.get_intent(id).unwrap().unwrap();
-            assert!(queue.mark(&intent, conflict).await.is_err());
+            let result = queue.submit_pending(1).await;
+            if conflict {
+                assert!(matches!(result, Err(FlowerError::Engine(_))));
+            } else {
+                let summary = result.unwrap();
+                assert_eq!(summary.submitted, usize::from(!failed));
+                assert_eq!(summary.failed_business, usize::from(failed));
+                assert_eq!(summary.still_pending, 0);
+            }
             assert_eq!(
                 engine.lock().await.get_intent(id).unwrap().unwrap().status,
                 expected
