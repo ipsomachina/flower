@@ -524,6 +524,12 @@ export function invalidResponse(message: string, response?: HttpResponse): CallE
   };
 }
 
+export function unsupportedProtocol(response: HttpResponse) {
+  const version = response.headers.get("x-flower-protocol-version");
+  if (version !== null && version !== "1")
+    return invalidResponse(`Unsupported protocol version ${version}`, response);
+}
+
 export function decodeCall<T, E>(
   text: string,
   response: HttpResponse,
@@ -540,9 +546,8 @@ export function decodeCall<T, E>(
   write: boolean,
 ): CallResult<T, E> {
   try {
-    const version = response.headers.get("x-flower-protocol-version");
-    if (version !== null && version !== "1")
-      throw new TypeError(`Unsupported protocol version ${version}`);
+    const error = unsupportedProtocol(response);
+    if (error) return { ok: false, error };
     if (response.status >= 200 && response.status < 300 && response.status !== 200) {
       throw new TypeError(`Unexpected HTTP ${response.status} for a Flower call outcome`);
     }

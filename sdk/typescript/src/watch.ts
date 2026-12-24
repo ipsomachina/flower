@@ -8,6 +8,7 @@ import {
   invalidResponse,
   parseWireObject,
   transportError,
+  unsupportedProtocol,
 } from "./protocol.js";
 import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
 
@@ -125,10 +126,10 @@ async function consume<T, E>(
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
       return invalidResponse("Watch fetch did not return an HTTP response");
     }
-    const version = response.headers.get("x-flower-protocol-version");
-    if (version !== null && version !== "1") {
+    const incompatible = unsupportedProtocol(response);
+    if (incompatible) {
       void response.body?.cancel().catch(() => {});
-      return invalidResponse(`Unsupported protocol version ${version}`, response);
+      return incompatible;
     }
     if (response.status !== 200) {
       const text = await readErrorText(response.body, signal);

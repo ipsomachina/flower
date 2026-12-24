@@ -25,6 +25,7 @@ import {
   invalidResponse,
   type ReadToken,
   transportError,
+  unsupportedProtocol,
   type WriteResult,
 } from "./protocol.js";
 import {
@@ -363,6 +364,13 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
             retryable: false,
           },
         };
+      }
+      // A stalled body must not turn a known protocol mismatch into a
+      // retryable timeout on a page request.
+      const incompatible = unsupportedProtocol(reply);
+      if (incompatible) {
+        void reply.body?.cancel().catch(() => {});
+        return { ok: false, error: incompatible };
       }
       // Tie body consumption to the same signal even for injected response streams.
       const bytes = reply.body

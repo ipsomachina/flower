@@ -77,19 +77,17 @@ test("the first page and stream reconnects respect route backoff and Retry-After
   }
 });
 
-test("a timed-out page body preserves Retry-After before restarting the watch", async (t) => {
+async function stalledPage(t, status, headers) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const requests = [];
   const errors = [];
+  const cancel = t.mock.fn();
   const app = createPagingClient({
     ...address,
     fetch: async (url) => {
       requests.push(url.pathname);
       if (url.pathname === "/v1/query")
-        return new Response(new ReadableStream(), {
-          status: 429,
-          headers: { "Retry-After": "120" },
-        });
+        return new Response(new ReadableStream({ cancel }), { status, headers });
       const event = {
         revision: 1,
         history: { group: "routes", incarnation: "12" },
@@ -115,15 +113,33 @@ test("a timed-out page body preserves Retry-After before restarting the watch", 
     maxRetryDelayMs: 100,
     collect: (first, next) => next({ cursor: first.cursor }),
     onState() {},
-    onError: (error) => errors.push(error),
+    onError: (error, reconnecting) => errors.push({ error, reconnecting }),
   });
   t.after(() => sub.cancel());
   await settled();
   assert.deepEqual(requests, ["/v1/watch", "/v1/query"]);
+  return { requests, errors, cancel };
+}
+
+test("an unsupported page protocol stops without waiting for a stalled body", async (t) => {
+  const { requests, errors, cancel } = await stalledPage(t, 503, {
+    "x-flower-protocol-version": "2",
+  });
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal(errors[0].error.kind, "invalid-response");
+  assert.equal(errors[0].reconnecting, false);
+  t.mock.timers.tick(1000);
+  await settled();
+  assert.equal(requests.length, 2);
+});
+
+test("a timed-out page body preserves Retry-After before restarting the watch", async (t) => {
+  const { requests, errors } = await stalledPage(t, 429, { "Retry-After": "120" });
   t.mock.timers.tick(30);
   await settled();
-  assert.equal(errors[0].status, 429);
-  assert.equal(errors[0].retryAfterMs, 120_000n);
+  assert.equal(errors[0].error.status, 429);
+  assert.equal(errors[0].error.retryAfterMs, 120_000n);
+  assert.equal(errors[0].reconnecting, true);
   t.mock.timers.tick(119_999);
   await settled();
   assert.equal(requests.length, 2);
