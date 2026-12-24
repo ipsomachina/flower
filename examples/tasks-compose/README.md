@@ -40,7 +40,9 @@ The app records the original driver with every delivery. Flower refuses the gest
 
 A confirmed delivery disappears from the route even if the watch disconnects before sending the new route. A later reassignment can bring the parcel back. Under **Mes actions**, choose **Effacer du journal** to free space by removing a settled entry from this device. A confirmed delivery can be removed once the displayed and saved routes catch up in the same database history. A restored database starts a new history, so earlier confirmations stay protected. The journal holds up to 4,096 actions or 32 MiB per profile.
 
-Rebuild the guest, app and browser model together when upgrading. The new screen keeps older deliveries without a recorded driver on hold. Use **Classer sans livraison** for a gesture known to have had no effect. If a submission may have succeeded, use **Rechercher la preuve de livraison** and check the driver in the proof before confirming.
+Before upgrading, resolve any outstanding deliveries with the build that recorded them. The new screen cannot retry or reconcile older deliveries without a recorded driver. They appear as **À vérifier · action incompatible** and continue to hold their place in the queue. Rebuild the guest, app and browser model together.
+
+For a blocked delivery recorded with the current build, use **Classer sans livraison** when the gesture is known to have had no effect. If a submission may have succeeded, use **Rechercher la preuve de livraison**. The app checks the driver, parcel, intent and database history before confirming.
 
 ## Change the demo
 
