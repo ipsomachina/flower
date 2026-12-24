@@ -492,9 +492,13 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function renderRoute() {
     const matches = preview();
     if (!matches) {
-      // Old buttons must disappear before the asynchronous projection starts.
+      // Keep the last complete route readable until its replacement is
+      // ready. No stop on that list can accept another delivery meanwhile.
       more.hidden = true;
-      route.replaceChildren();
+      for (const button of route.querySelectorAll("button")) {
+        button.disabled = true;
+        button.remove();
+      }
       return;
     }
     more.hidden = matches.length <= visible;
