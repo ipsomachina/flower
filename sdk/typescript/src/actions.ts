@@ -39,6 +39,7 @@ import {
   httpInfo,
   type ReadToken,
   readToken,
+  unsupportedProtocol,
 } from "./protocol.js";
 
 export interface ActionSession extends OfflineScope {
@@ -696,8 +697,9 @@ export function createActionQueue<M extends Contract<M>>(
         request(new URL(url), { ...init, signal: abort, redirect: "error", cache: "no-store" }),
         interrupted,
       ]);
-      if (init.method === "GET" && !response.ok) {
-        // Retention errors need only status and Retry-After.
+      if (init.method === "GET" && (response.status !== 200 || unsupportedProtocol(response))) {
+        // Only a complete, compatible identity can bind a durable request ID.
+        // Keep the status and Retry-After without waiting for a refused body.
         void response.body?.cancel().catch(() => {});
         return { response, raw: "" };
       }
@@ -895,7 +897,7 @@ export function createActionQueue<M extends Contract<M>>(
         worker,
       );
       floor = httpInfo(response).retryAfterMs ?? 0n;
-      if (!response.ok) {
+      if (!raw) {
         denied = response.status === 401 || response.status === 403;
         throw new Error("retry_identity_unavailable");
       }

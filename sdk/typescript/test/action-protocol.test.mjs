@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createActionQueue } from "@flower-local/browser/actions";
 import {
   actionBody,
   classifyReply,
@@ -14,6 +15,7 @@ import {
   scopedKey,
   usableIdentity,
 } from "../dist/action-protocol.js";
+import { actionStore } from "../dist/action-store.js";
 import { createClient } from "../dist/index.js";
 import { freezeArgs } from "../dist/json.js";
 
@@ -108,6 +110,52 @@ test("discovery preserves exact counters; local date or retention policy changes
     wire.replace('"epoch":', '"epoch":0,"epoch":'),
   ])
     assert.throws(() => decodeRetryIdentity(bad));
+});
+
+test("retry discovery never binds actions to an incompatible or partial response", async (t) => {
+  const identity = {
+    initialized: true,
+    incarnation: source.incarnation,
+    epoch: 4,
+    min_epoch: 2,
+    epoch_ms: null,
+  };
+  t.mock.method(actionStore, "probeScope", async () => ({ generation: "one" }));
+  t.mock.method(actionStore, "due", async () => []);
+  const remember = t.mock.method(actionStore, "remember", async () => true);
+  const hold = t.mock.method(actionStore, "setGate", async () => {});
+  let response;
+  const queue = createActionQueue({
+    endpoint: "https://flower.test",
+    db: "parcels",
+    module: "routes",
+    contract: "1",
+    session: () => ({ account: "driver", credentials: "online" }),
+    fetch: async () => response,
+  });
+  t.after(() => queue.lock());
+  queue.pause();
+  for (const [status, version] of [
+    [200, "2"],
+    [206, "1"],
+  ]) {
+    response = Response.json(identity, {
+      status,
+      headers: { "x-flower-protocol-version": version, "retry-after": "120" },
+    });
+    const cancel = t.mock.method(response.body, "cancel");
+    const start = Date.now();
+    await queue.resume();
+    queue.pause();
+    assert.equal(remember.mock.callCount(), 0);
+    assert.equal(cancel.mock.callCount(), 1);
+    const gate = hold.mock.calls.at(-1).arguments[1]();
+    assert.ok(gate.nextAt >= start + 120_000);
+  }
+  response = Response.json(identity, { headers: { "x-flower-protocol-version": "1" } });
+  await queue.resume();
+  assert.equal(remember.mock.callCount(), 1);
+  assert.deepEqual(remember.mock.calls[0].arguments[1], source);
 });
 
 test("prepare and enqueue freeze the args member once under its true JSON key", async () => {
