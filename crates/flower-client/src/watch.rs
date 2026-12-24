@@ -1010,17 +1010,21 @@ impl FlowerClient {
         let body = watch_body(db, module, name, args, deltas)?;
         let timeout = options.timeout.unwrap_or(self.timeout);
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
-        let request = tokio::time::timeout(
-            timeout,
-            self.transport.post_stream("/v1/watch", &body, credentials),
-        );
+        // Opening includes reading a refusal body. A successful response
+        // hands off the stream immediately to the watch's stall timer.
+        let request = tokio::time::timeout(timeout, async {
+            let response = self
+                .transport
+                .post_stream("/v1/watch", &body, credentials)
+                .await?;
+            stream_body(response).await
+        });
         let response = if let Some(cancel) = &options.cancel {
             tokio::select! {biased;()=cancel.cancelled()=>return Err(FlowerError::Cancelled),response=request=>response}
         } else {
             request.await
         };
-        let response = response.map_err(|_| FlowerError::Timeout)??;
-        stream_body(response).await
+        response.map_err(|_| FlowerError::Timeout)?
     }
 
     /// Open one typed watch: yields decoded values until it ends.

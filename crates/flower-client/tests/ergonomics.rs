@@ -419,6 +419,37 @@ async fn typed_lease_operations_keep_the_queue_and_secret_bound_to_the_claim() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn watch_connect_limits_include_a_stalled_error_body() {
+    for cancel in [false, true] {
+        let (mut reply, handle) = MockReply::event_stream("{");
+        reply.status = 503;
+        let client = MockTransport::scripted([reply]).client();
+        let token = CancellationToken::new();
+        let timeout = Duration::from_secs(2);
+        let options = watch::WatchOptions {
+            timeout: Some(timeout),
+            cancel: Some(token.clone()),
+            ..Default::default()
+        };
+        let args = json!({});
+        let mut opening = std::pin::pin!(client.watch_deltas("db", "app", "get", &args, &options));
+        assert!(futures_util::poll!(&mut opening).is_pending());
+        if cancel {
+            token.cancel();
+        } else {
+            tokio::time::advance(timeout).await;
+        }
+        let result = futures_util::poll!(&mut opening);
+        assert!(matches!(
+            (cancel, result),
+            (true, std::task::Poll::Ready(Err(FlowerError::Cancelled)))
+                | (false, std::task::Poll::Ready(Err(FlowerError::Timeout)))
+        ));
+        assert!(!handle.open());
+    }
+}
+
 #[tokio::test]
 async fn cancelling_a_watch_closes_its_stream_and_ends_after_one_error() {
     let (reply, handle) =
