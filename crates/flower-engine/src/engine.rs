@@ -1504,6 +1504,9 @@ impl ReadView {
         args: &Value,
         options: &CallOptions,
     ) -> HostResult<(Authorized, Certificate)> {
+        // As in run_query, check placement before resolving an alias.
+        // A watch can reach the old owner after its modules are gone.
+        serving(&self.read, db)?;
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         authorize_certified(
             Some(&self.shared.recall(&self.catalog, db, self.mark)),

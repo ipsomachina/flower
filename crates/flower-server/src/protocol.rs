@@ -6,13 +6,14 @@ use axum::{
     response::Response,
 };
 
+pub(crate) const VERSION_HEADER: &str = "x-flower-protocol-version";
+
 pub async fn decorate(request: Request, next: Next) -> Response {
     let operation = request.uri().path().to_owned();
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        "x-flower-protocol-version",
-        axum::http::HeaderValue::from_static("1"),
-    );
+    response
+        .headers_mut()
+        .insert(VERSION_HEADER, axum::http::HeaderValue::from_static("1"));
     let status = response.status().as_u16();
     let inspect = status >= 400
         || operation.starts_with("/v1/queue/")

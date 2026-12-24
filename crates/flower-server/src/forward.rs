@@ -59,7 +59,8 @@ const REQUEST_HEADERS: [&str; 5] = [
     flower_protocol::AT_LEAST_HEADER,
 ];
 /// The response headers relayed from the leader.
-const RESPONSE_HEADERS: [&str; 10] = [
+const RESPONSE_HEADERS: [&str; 11] = [
+    crate::protocol::VERSION_HEADER,
     flower_protocol::AT_LEAST_HEADER,
     flower_protocol::TOKEN_HEADER,
     flower_protocol::CONSISTENCY_HEADER,

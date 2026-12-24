@@ -512,17 +512,38 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
         serde_json::from_value(receipt["read_token"].clone()).unwrap();
     assert!(bound.position.0 > 0);
     let encoded = bound.encode().unwrap();
+    let query = serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": key});
     let read = async || {
+        // A bound that cannot be carried as text must fail just as it
+        // would at the owner, never turn into an unconstrained read.
+        for header in [
+            flower_protocol::AT_LEAST_HEADER,
+            flower_server::forward::MAX_STALENESS,
+        ] {
+            let invalid = http
+                .post(format!("{one}/v1/query"))
+                .bearer_auth("secret")
+                .header(
+                    header,
+                    reqwest::header::HeaderValue::from_bytes(b"\x80").unwrap(),
+                )
+                .json(&query)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(invalid.status(), 400, "{header}");
+        }
         let reply = http
             .post(format!("{one}/v1/query"))
             .bearer_auth("secret")
             .header(flower_protocol::AT_LEAST_HEADER, &encoded)
-            .json(&serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": key}))
+            .json(&query)
             .send()
             .await
             .unwrap()
             .error_for_status()
             .unwrap();
+        assert_eq!(reply.headers()["x-flower-protocol-version"], "1");
         assert_eq!(
             reply.headers()[flower_protocol::AT_LEAST_HEADER],
             encoded.as_str()
@@ -579,6 +600,19 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
     assert_eq!(destination.group, "root");
     assert_ne!(destination.incarnation, bound.incarnation);
     assert_eq!(destination.position.0, 0);
+    // A client still routed to the previous owner needs to retry the
+    // watch. The move has already unloaded the old owner's aliases.
+    let old = http
+        .post(format!("{one}/v1/watch?group=east"))
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 503);
+    assert_eq!(
+        old.json::<serde_json::Value>().await.unwrap()["code"],
+        "partition_moved"
+    );
     // Quiet now: streams on every process cost no group a read proof or
     // a forward.
     tokio::time::sleep(Duration::from_millis(500)).await;

@@ -541,13 +541,17 @@ async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
     let Ok(body) = String::from_utf8(bytes.to_vec()) else {
         return ApiError::BadRequest("request bodies are UTF-8 JSON".to_string()).into_response();
     };
-    let mut headers: Vec<(String, String)> = FORWARD_HEADERS
-        .iter()
-        .filter_map(|name| {
-            let value = parts.headers.get(*name)?.to_str().ok()?;
-            Some((name.to_string(), value.to_string()))
-        })
-        .collect();
+    // The peer protocol carries text headers. Silently dropping a value
+    // it cannot represent could turn a bounded query into an unbounded one.
+    let mut headers = Vec::new();
+    for name in FORWARD_HEADERS {
+        if let Some(value) = parts.headers.get(name) {
+            let Ok(value) = value.to_str() else {
+                return ApiError::BadRequest(format!("invalid {name} header")).into_response();
+            };
+            headers.push((name.to_string(), value.to_string()));
+        }
+    }
     headers.push((GROUP_HEADER.to_string(), route.group.name.to_string()));
     headers.push((FORWARDED_BY.to_string(), api.host.id().to_string()));
     if let Some(left) = flower_cluster::deadline::remaining() {
