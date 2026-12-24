@@ -2331,6 +2331,21 @@ impl WriteTxn {
         }
     }
 
+    /// Read just the manifest during index collection without copying the Wasm bundle.
+    pub(crate) fn code_manifest(
+        &self,
+        db: &[u8],
+        hash: &[u8; HASH_LEN],
+    ) -> Result<Option<Vec<u8>>> {
+        let table = self.table(CODE)?;
+        let key = encode_code_key(db, hash)?;
+        let Some(row) = ReadableTable::get(&table, key.as_slice()).map_err(storage)? else {
+            return Ok(None);
+        };
+        let (_, manifest) = codec::code_slices(row.value())?;
+        Ok(Some(manifest.to_vec()))
+    }
+
     /// Store one code artifact.
     pub fn put_code(
         &self,

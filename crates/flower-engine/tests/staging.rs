@@ -1437,8 +1437,22 @@ fn replicated_staging_builds_alike_on_every_member() {
 
 #[test]
 fn cancelling_a_redeployment_preserves_the_removed_modules_indexes() {
+    check_cancel_redeployment(false, true);
+}
+
+#[test]
+fn cancelling_a_wire_10_redeployment_preserves_indexes_through_collection() {
+    check_cancel_redeployment(true, true);
+}
+
+#[test]
+fn cancelling_a_wire_10_redeployment_preserves_indexes_before_collection() {
+    check_cancel_redeployment(true, false);
+}
+
+fn check_cancel_redeployment(legacy: bool, collect: bool) {
     use flower_engine::staging::StagingCommand;
-    let (mut engine, path) = setup("keep-removed-index");
+    let (mut engine, path) = setup(&format!("keep-removed-index-{legacy}-{collect}"));
     let manifest = cells_manifest(true);
     engine
         .deploy(
@@ -1456,15 +1470,42 @@ fn cancelling_a_redeployment_preserves_the_removed_modules_indexes() {
         .prepare_stage(b"db", "app", [2; 32], b"v2", &manifest)
         .unwrap()
         .unwrap();
-    let cancel = StagingCommand::Cancel {
+    let mut steps = Vec::new();
+    if legacy {
+        // Wire 10 ignored the removed module's declarations when planning
+        // a replicated backfill. Recreate that persisted plan.
+        let removed = flower_engine::purge::removed_key("app");
+        let write = engine.store().begin_write().unwrap();
+        write.delete_meta(b"db", &removed).unwrap();
+        write.commit().unwrap();
+        apply_steps(&engine, &[stage])[0].as_ref().unwrap();
+        let write = engine.store().begin_write().unwrap();
+        write.set_meta(b"db", &removed, &[1; 32]).unwrap();
+        write.commit().unwrap();
+        assert_eq!(
+            engine
+                .staging_status(b"db", "app")
+                .unwrap()
+                .unwrap()
+                .planned,
+            1
+        );
+        flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db")
+            .unwrap();
+    } else {
+        steps.push(stage);
+    }
+    steps.push(StagingCommand::Cancel {
         module: "app".into(),
         identity: [2; 32],
-    };
-    let collect = StagingCommand::Collect {
-        module: "app".into(),
-        keys: 10,
-    };
-    for result in apply_steps(&engine, &[stage, cancel, collect]) {
+    });
+    if collect {
+        steps.push(StagingCommand::Collect {
+            module: "app".into(),
+            keys: 10,
+        });
+    }
+    for result in apply_steps(&engine, &steps) {
         result.unwrap();
     }
     flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db").unwrap();

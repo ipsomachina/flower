@@ -168,6 +168,7 @@ pub(crate) fn gc_in(
         RetiredKind::Collection => {
             write.delete_record_prefix(db, next.id, after.as_deref(), budget)?
         }
+        RetiredKind::Index if super::retained_index(write, db, module, next.id)? => (0, None),
         RetiredKind::Index => write.delete_index_prefix(db, next.id, after.as_deref(), budget)?,
         RetiredKind::Derived => {
             let page = write.scan_derived(db, next.id, after.as_deref(), budget)?;

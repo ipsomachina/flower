@@ -232,6 +232,31 @@ impl StagingStatus {
     }
 }
 
+/// Wire 10 could include an index kept by a removed module in a replicated
+/// backfill plan. Cancelling that plan (even before the upgrade) put the
+/// index on the retirement list. Check ownership before either collector
+/// can delete it. A later deployment reuses these entries without a scan.
+fn retained_index(write: &WriteTxn, db: &[u8], module: &str, index: u32) -> Result<bool, Error> {
+    let Some(identity) = write.meta(db, &crate::purge::removed_key(module))? else {
+        return Ok(false);
+    };
+    let identity = identity
+        .try_into()
+        .map_err(|_| Error::corrupt("a removed module's identity has the wrong length"))?;
+    let manifest = write
+        .code_manifest(db, &identity)?
+        .ok_or_else(|| Error::corrupt("a removed module's code is missing"))?;
+    let defs = load_module(&parse_value(&manifest)?)?;
+    let name = write
+        .intern_name(db, index)?
+        .ok_or_else(|| Error::corrupt("a retired index is not interned"))?;
+    Ok(defs.collections.iter().any(|collection| {
+        collection.indexes.iter().any(|index| {
+            crate::host::qualify_index(module, &collection.name, &index.name).as_bytes() == name
+        })
+    }))
+}
+
 /// Purge the retired entries of structures `target` re-adds: a re-added
 /// collection or index reuses its interned ID, so stale rows must go
 /// before the fresh backfill, and the retirement must go with them or
@@ -265,7 +290,9 @@ fn purge_readded(
             if let Some(index_id) = id(qualified)?
                 && held(retired, RetiredKind::Index, index_id)
             {
-                purge_index(write, db, index_id)?;
+                if !retained_index(write, db, module, index_id)? {
+                    purge_index(write, db, index_id)?;
+                }
                 retired.retain(|retired| {
                     !(retired.kind == RetiredKind::Index && retired.id == index_id)
                 });
