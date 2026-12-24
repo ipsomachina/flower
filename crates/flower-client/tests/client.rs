@@ -2518,6 +2518,55 @@ async fn assert_retry_stays_unresolved(
 }
 
 #[tokio::test]
+async fn new_intents_use_the_latest_retry_epoch_even_when_sync_lags() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let options = RequestOptions::new();
+    let old = client.retry_identity("db", &options).await.unwrap();
+    let sync = sync_client(&served.base, engine, device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+
+    for (round, keys) in [["one", "two"], ["three", "four"]].into_iter().enumerate() {
+        let epoch = old.epoch + round as u64;
+        let advance = serde_json::json!({
+            "operation": "advance", "from_epoch": epoch,
+            "current_epoch": epoch + 1, "min_epoch": epoch + 1,
+        });
+        client
+            .control_retention("db", advance, &options)
+            .await
+            .unwrap();
+        if round == 0 {
+            // The leader probe has caught up before the replica.
+            assert_eq!(
+                queue.initialize("db", &options).await.unwrap().epoch,
+                epoch + 1
+            );
+        } else {
+            // Now the replica has caught up before the next probe.
+            sync.sync_catch_up(64).await.unwrap();
+        }
+        for key in keys {
+            let args = obj(vec![("key", s(&k(key))), ("title", s(key))]);
+            queue
+                .enqueue(b"db", "app", "put", &args, None)
+                .await
+                .unwrap();
+            // A late reply to an earlier probe must not roll the queue back.
+            queue.bind_identity(b"db", &old).await.unwrap();
+        }
+        let summary = queue.submit_pending(2).await.unwrap();
+        assert_eq!(summary.submitted, 2, "{summary:?}");
+        sync.sync_catch_up(64).await.unwrap();
+        assert_eq!(queue.prune_finished(0).await.unwrap(), 2);
+    }
+}
+
+#[tokio::test]
 async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
     let (dir, served) = serve_node(true).await;
     let client = admin_client(&served.base);

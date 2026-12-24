@@ -11,8 +11,9 @@
 use std::sync::Arc;
 
 use flower_engine::engine::Engine;
-use flower_engine::intent::{Intent, IntentAcknowledgement, IntentStatus};
+use flower_engine::intent::{INTENT_DB, Intent, IntentAcknowledgement, IntentStatus};
 use flower_engine::json::render;
+use flower_engine::retention::MetaRead;
 use flower_engine::retry::unscoped_identity_key;
 use flower_sdk::{Value, fail};
 use sha2::{Digest, Sha256};
@@ -49,6 +50,20 @@ fn request_id(identity: &[u8]) -> String {
         return text.to_owned();
     }
     hex(identity)
+}
+
+fn identity_key(db: &[u8]) -> Vec<u8> {
+    [b"retry_identity\0".as_slice(), db].concat()
+}
+
+fn bound_identity(
+    read: &impl MetaRead,
+    key: &[u8],
+) -> Result<Option<crate::RetryIdentity>, FlowerError> {
+    read.meta_row(INTENT_DB, key)
+        .map_err(engine_err)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|e| FlowerError::Decode(e.to_string())))
+        .transpose()
 }
 
 /// The encoded scoped identity or a legacy unscoped idempotency key.
@@ -159,11 +174,17 @@ impl IntentQueue {
         }
         let engine = self.engine.lock().await;
         let write = engine.store().begin_write().map_err(engine_err)?;
-        let mut key = b"retry_identity\0".to_vec();
-        key.extend_from_slice(db);
+        let key = identity_key(db);
+        // Concurrent leader probes can finish out of order.
+        if let Some(previous) = bound_identity(&write, &key)?
+            && previous.incarnation == identity.incarnation
+            && previous.epoch > identity.epoch
+        {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec(identity).map_err(|e| FlowerError::Decode(e.to_string()))?;
         write
-            .set_meta(flower_engine::intent::INTENT_DB, &key, &bytes)
+            .set_meta(INTENT_DB, &key, &bytes)
             .map_err(engine_err)?;
         write.commit().map_err(engine_err)
     }
@@ -211,27 +232,28 @@ impl IntentQueue {
             let history = flower_engine::placement::History::read(&read, db).map_err(engine_err)?;
             let retention =
                 flower_engine::retention::Retention::read(&read, db).map_err(engine_err)?;
+            let bound = bound_identity(&read, &identity_key(db))?;
             let identity = if let Some(retention) = retention.filter(|_| history.incarnation != 0) {
+                // Sync and leader probes advance independently. Epochs are
+                // comparable only within the same history.
+                let epoch = bound
+                    .filter(|id| id.incarnation == history.incarnation)
+                    .map_or(retention.current_epoch, |id| {
+                        id.epoch.max(retention.current_epoch)
+                    });
                 crate::RetryIdentity {
                     incarnation: history.incarnation,
-                    epoch: retention.current_epoch,
+                    epoch,
                     min_epoch: retention.min_epoch,
                     epoch_ms: retention.rotation.map(|r| r.epoch_ms),
                     initialized: true,
                 }
             } else {
-                let mut key = b"retry_identity\0".to_vec();
-                key.extend_from_slice(db);
-                let bytes = read
-                    .meta(flower_engine::intent::INTENT_DB, &key)
-                    .map_err(engine_err)?
-                    .ok_or_else(|| {
-                        FlowerError::Unsupported(
-                            "bind a cloud retry identity before enqueueing offline intents".into(),
-                        )
-                    })?;
-                let identity: crate::RetryIdentity = serde_json::from_slice(&bytes)
-                    .map_err(|e| FlowerError::Decode(e.to_string()))?;
+                let identity = bound.ok_or_else(|| {
+                    FlowerError::Unsupported(
+                        "bind a cloud retry identity before enqueueing offline intents".into(),
+                    )
+                })?;
                 if history.incarnation != 0 && !history.holds(identity.incarnation) {
                     return Err(FlowerError::HistoryChanged {
                         local: identity.incarnation,
