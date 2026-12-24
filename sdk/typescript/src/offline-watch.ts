@@ -17,6 +17,7 @@ import {
   sameHistory,
   superseded,
   type ViewLease,
+  type ViewOrder,
 } from "./offline-store.js";
 import type { CallError } from "./protocol.js";
 import {
@@ -123,7 +124,7 @@ export function startOfflineWatch<T, E>(
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
   let streamEnded = false;
   let received = false;
-  const order: { history?: WatchSnapshot<T>["history"]; revision?: bigint; coverage?: number } = {};
+  const order: ViewOrder = {};
   let connected = false;
   let baseline = 0;
   let reportingError = false;
@@ -169,6 +170,7 @@ export function startOfflineWatch<T, E>(
   }
 
   function rememberOrder(snapshot: WatchSnapshot<T>) {
+    delete order.missing;
     order.history = snapshot.history ?? null;
     order.revision = snapshot.revision;
     if (options.coverage) order.coverage = options.coverage(snapshot.value);
@@ -325,15 +327,17 @@ export function startOfflineWatch<T, E>(
 
   async function restore(
     show: (entry?: StoredView<T>) => boolean = () => !received,
-    newerThan?: typeof order,
+    newerThan?: ViewOrder,
   ) {
     const displayed = latest;
     let entry: StoredView<T> | undefined;
     let diskHistory: WatchSnapshot<T>["history"];
+    let diskRevision: bigint | undefined;
     try {
       if (lease) {
-        entry = await store.read<T>(lease, newerThan, (history) => {
+        entry = await store.read<T>(lease, newerThan, (history, revision) => {
           diskHistory = history;
+          diskRevision = revision;
         });
       }
     } catch (error) {
@@ -365,11 +369,23 @@ export function startOfflineWatch<T, E>(
       // ordinary frames no longer need permission to change histories.
       savedHistory = diskHistory;
       if (sameHistory(diskHistory, order.history)) resetBaseline = false;
+      // A peer may have forgotten receipts covered by the saved route.
+      // Even on first open, an evicted route's revision is a lower bound.
+      if (
+        !entry &&
+        diskRevision !== undefined &&
+        newerInHistory({ history: diskHistory, revision: diskRevision }, order)
+      ) {
+        order.history = diskHistory;
+        order.revision = diskRevision;
+        order.missing = true;
+        if (latest?.kind !== "empty") publish({ kind: "empty" });
+        return;
+      }
     }
     if (!show(entry)) return;
     if (!entry) {
-      // Peer ordering metadata can outlive an evicted payload. A failed
-      // refresh cannot discard the already known result on this device.
+      // A failed refresh alone cannot discard an already known result.
       if (!latest) publish({ kind: "empty" });
       return;
     }

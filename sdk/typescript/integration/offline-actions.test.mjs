@@ -544,9 +544,7 @@ async function pauseProjection(idle) {
     });
 }
 
-test("a disconnected tab catches up after missing both a delivery and its removal", {
-  timeout: 45_000,
-}, async (t) => {
+async function missedReceipt(t, evict) {
   const { browser, proxy, parcel } = await fixture(t);
   const page = browser.page;
   await mountExample(page);
@@ -565,11 +563,56 @@ test("a disconnected tab catches up after missing both a delivery and its remova
   await page.getByRole("button", { name: "Effacer du journal" }).click();
   await page.getByText(/Action effacée du journal local/).waitFor();
   assert.equal(await button.count(), 1);
+  if (evict) {
+    // The limit is shared by all scopes. Eviction removes the updated payload
+    // but leaves the route lease and its newer revision in IndexedDB.
+    await page.evaluate(async () => {
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      for (let i = 0; i < 64; i++) {
+        const lease = await offlineStore.claim("otherScope", String(i));
+        await offlineStore.save(lease, {
+          confirmedAt: Date.now(),
+          snapshot: {
+            value: i,
+            revision: 1n,
+            reset: true,
+            history: { group: "g", incarnation: "1" },
+          },
+        });
+      }
+    });
+  }
   await resume();
+  if (evict) {
+    await idle.getByText("Aucune tournée enregistrée.").waitFor();
+    assert.equal(await button.count(), 0);
+    // Refill the cache without another mutation or reconnecting the idle tab.
+    await page.reload();
+    await mountExample(page);
+    await page.getByText("Tournée confirmée par Flower").waitFor();
+    await idle.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await idle.getByText(/Dernière tournée enregistrée/).waitFor();
+  }
   await idle.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
   assert.equal(await button.count(), 0);
   assert.equal(proxy.mutationCount, 1);
-});
+}
+
+test(
+  "a disconnected tab catches up after missing both a delivery and its removal",
+  {
+    timeout: 45_000,
+  },
+  (t) => missedReceipt(t, false),
+);
+
+test(
+  "an evicted newer route still retires a stale delivery after receipt removal",
+  {
+    timeout: 45_000,
+  },
+  (t) => missedReceipt(t, true),
+);
 
 test("an offline tab on the old history cannot discard a new delivery confirmation", async (t) => {
   const { browser, mounts, proxy, parcel } = await fixture(t);

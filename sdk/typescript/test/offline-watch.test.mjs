@@ -50,8 +50,8 @@ function memoryStore(initial) {
       effect();
       return true;
     },
-    async read(_lease, newerThan, observeHistory) {
-      observeHistory?.(this.entry?.snapshot.history);
+    async read(_lease, newerThan, observeOrder) {
+      observeOrder?.(this.entry?.snapshot.history, this.entry?.snapshot.revision);
       if (newerThan && this.entry && !newerInHistory(this.entry.snapshot, newerThan)) return;
       return this.entry;
     },
@@ -415,6 +415,58 @@ test("a wider cached route cannot downgrade a live result at the same revision",
   store.entry = { snapshot: snapshot([], 6n), confirmedAt: 13 };
   await refreshProjectedViews("local-alice");
   assert.equal(view.subscription.latest.kind, "cached");
+  assert.deepEqual(view.subscription.latest.snapshot.value, []);
+});
+
+test("eviction clears only a superseded projection and accepts a refill at the same revision", async (t) => {
+  const original = { snapshot: snapshot(["parcel"], 5n), confirmedAt: 12 };
+  const store = memoryStore(original);
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+  });
+  const read = store.read.bind(store);
+  let savedRevision = 5n;
+  store.read = async (_lease, _newerThan, observeOrder) => {
+    observeOrder(original.snapshot.history, savedRevision);
+  };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "cached");
+  savedRevision = 7n;
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "empty");
+  view.events.onSnapshot(snapshot(["late"], 6n));
+  await settled();
+  await refreshProjectedViews("local-alice");
+  assert.deepEqual(
+    view.states.map((state) => state.kind),
+    ["cached", "empty"],
+  );
+
+  store.read = read;
+  store.entry = { snapshot: snapshot([], savedRevision), confirmedAt: 13 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "cached");
+  assert.deepEqual(view.subscription.latest.snapshot.value, []);
+});
+
+test("reopening an evicted route rejects a late reset even if the cache write fails", async (t) => {
+  const store = memoryStore();
+  store.read = async (_lease, _newerThan, observeOrder) => {
+    observeOrder(snapshot([], 7n).history, 7n);
+  };
+  store.save = async () => {
+    throw new DOMException("Storage full", "QuotaExceededError");
+  };
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+    matchesScope: () => true,
+  });
+  view.events.onSnapshot(snapshot(["late"], 6n));
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+  view.events.onSnapshot(snapshot([], 7n));
+  await settled();
+  assert.equal(view.subscription.latest.kind, "confirmed");
   assert.deepEqual(view.subscription.latest.snapshot.value, []);
 });
 

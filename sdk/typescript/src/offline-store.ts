@@ -482,7 +482,10 @@ async function evictionKey(views: IDBObjectStore, savedKey: string[], count: num
 }
 
 type SnapshotOrder = Pick<WatchSnapshot<unknown>, "history" | "revision" | "reset">;
-type ViewOrder = Pick<LeaseRecord, "history" | "revision" | "coverage">;
+export type ViewOrder = Pick<LeaseRecord, "history" | "revision" | "coverage"> & {
+  /** The lease has a revision, but the screen needs its payload. */
+  missing?: boolean;
+};
 
 export function sameHistory(a: SnapshotOrder["history"], b: SnapshotOrder["history"]) {
   return a?.group === b?.group && a?.incarnation === b?.incarnation;
@@ -492,16 +495,14 @@ export function newerInHistory(next: ViewOrder, previous: ViewOrder) {
   // An empty lease can adopt its first identified result. Once a baseline
   // exists, only a live reset can change histories.
   if (previous.history === undefined && previous.revision === undefined) return !!next.history;
+  if (!next.history || !sameHistory(next.history, previous.history)) return false;
+  if (next.revision === undefined || previous.revision === undefined) return false;
+  if (next.revision !== previous.revision) return next.revision > previous.revision;
   return (
-    !!next.history &&
-    sameHistory(next.history, previous.history) &&
-    next.revision !== undefined &&
-    previous.revision !== undefined &&
-    (next.revision > previous.revision ||
-      (next.revision === previous.revision &&
-        next.coverage !== undefined &&
-        previous.coverage !== undefined &&
-        next.coverage > previous.coverage))
+    previous.missing === true ||
+    (next.coverage !== undefined &&
+      previous.coverage !== undefined &&
+      next.coverage > previous.coverage)
   );
 }
 
@@ -597,17 +598,17 @@ export const offlineStore = {
     });
   },
 
-  // The lease records the saved history even when the payload was evicted
+  // The lease records the saved order even when the payload was evicted
   // or the projecting tab already has this revision in memory.
   read<T>(
     lease: ViewLease,
     newerThan?: ViewOrder,
-    observeHistory?: (history: ViewOrder["history"]) => void,
+    observeOrder?: (history: ViewOrder["history"], revision: bigint | undefined) => void,
   ): Promise<StoredView<T> | undefined> {
     return transaction([LEASES, VIEWS], "readonly", async (tx) => {
       const owner = await requireCurrent(tx, lease);
       // Projection polls normally need only the compact lease, even for large views.
-      observeHistory?.(owner.history);
+      observeOrder?.(owner.history, owner.revision);
       if (newerThan && !newerInHistory(owner, newerThan)) return undefined;
       const record: StoredView<T> | undefined = await result(
         tx.objectStore(VIEWS).get(address(lease)),
