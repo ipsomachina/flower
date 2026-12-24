@@ -1250,7 +1250,9 @@ impl LogStore {
         Ok(claimed)
     }
 
-    pub(crate) fn needs_sync_upgrade(&self) -> Result<bool, StorageIOError<NodeId>> {
+    /// Whether this member still needs to cross the sync v2 upgrade
+    /// boundary. Backups preserve that distinction when replacing Raft.
+    pub fn needs_sync_upgrade(&self) -> Result<bool, StorageIOError<NodeId>> {
         let read = self.inner.db.begin_read().map_err(read_logs)?;
         let meta = read.open_table(META).map_err(read_logs)?;
         Ok(meta.get(SYNC_V2_KEY).map_err(read_logs)?.is_none())

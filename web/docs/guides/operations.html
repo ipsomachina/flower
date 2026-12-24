@@ -143,6 +143,8 @@ cargo flower membership \
 
 <p>On first startup, wire 11 refuses a member with unapplied wire 10 entries. If that happens, use the saved directories to bring the group up on wire 10 and let it catch up. A member with retained entries builds a snapshot of its applied state before starting Raft. Allow time and disk space for that build. The member then advances the Raft purge point through the snapshot so new peers and devices cannot replay those entries with different JSON rules. Backup holds still apply. Take a fresh backup after upgrading and use wire 10 for point-in-time recovery from earlier archives.</p>
 
+<p>Backups taken after the upgrade record that the member completed the index checks. When restoring from one of these backups, the group can start even during a partition import. The partition stays unavailable until the move completes. If an older backup contains an unfinished import, restore it on wire 10 and finish the move before upgrading.</p>
+
 <p>Members and devices recompute cached derived values and aggregates from wire 10 on first use, including those restored from snapshots. Pins survive the upgrade. The first reads of large aggregates may take longer.</p>
 
 <p>Devices check indexes when installing a version 1 snapshot or resuming from a pre-upgrade local position. If the check fails, the device keeps its position and pending intents. Once the upgraded group has published a snapshot and advanced its purge point past that position, retry sync to receive the replacement snapshot.</p>

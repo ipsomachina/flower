@@ -645,13 +645,17 @@ impl Driver {
     /// compress, seal and upload each in parts as it goes, then the
     /// manifest. Applies go on meanwhile. The views, covered index,
     /// expiry clock, incarnation and head form one cut because they
-    /// come from one read. `$cluster` never backs up: a fresh ordering
-    /// rebuilds it from the restored registry and the manifest's clock.
+    /// come from one read. Restore rebuilds `$cluster` from the registry
+    /// and manifest. The sync upgrade marker is fixed before Raft starts.
     pub async fn backup_now(&self) -> Result<BackupSummary, BackupError> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| BackupError::Refused("offline driver cannot back up".to_string()))?;
+        let (Some(engine), Some(logs)) = (&self.engine, &self.logs) else {
+            return Err(BackupError::Refused(
+                "offline driver cannot back up".to_string(),
+            ));
+        };
+        let sync_v2 = !logs
+            .needs_sync_upgrade()
+            .map_err(|error| BackupError::Store(error.to_string()))?;
         let mut read = {
             let engine = engine.lock().await;
             engine.store().begin_read().map_err(BackupError::engine)?
@@ -684,6 +688,7 @@ impl Driver {
             expiry_clock,
             incarnation,
             head: Some(head),
+            sync_v2,
             supersedes: None,
             objects,
         };
@@ -926,13 +931,7 @@ impl Driver {
         let needed = chain.spans.into_iter().filter(|span| span.first <= index);
         let segments = self.download_segments(needed).await?;
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(
-            group_path,
-            views,
-            base.expiry_clock,
-            base.head,
-            Some(base.incarnation),
-        )?;
+        let mut engine = self.install_views(group_path, views, &base, true)?;
         let replay =
             self.replay_segments(&mut engine, &segments, &base, |entry| entry.index > index)?;
         Ok(IndexRestoreSummary {
@@ -1036,7 +1035,7 @@ impl Driver {
         manifest: &BackupManifest,
     ) -> Result<RestoreSummary, BackupError> {
         let views = self.download_views(manifest, group_path).await?;
-        self.install_views(group_path, views, manifest.expiry_clock, None, None)?;
+        self.install_views(group_path, views, manifest, false)?;
         Ok(RestoreSummary {
             backup_id: manifest.backup_id.clone(),
             manifest: name.to_string(),
@@ -1091,13 +1090,7 @@ impl Driver {
         target_ms: u64,
     ) -> Result<PitrSummary, BackupError> {
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(
-            group_path,
-            views,
-            base.expiry_clock,
-            base.head,
-            Some(base.incarnation),
-        )?;
+        let mut engine = self.install_views(group_path, views, &base, true)?;
         let segments = self
             .load_segments_after(base.incarnation, base.covered_index)
             .await?;
@@ -2148,18 +2141,15 @@ impl Driver {
     /// Raft log is removed: the restored node must re-bootstrap
     /// membership before serving.
     ///
-    /// A restore that replays the archive (`replay`: the backed-up
-    /// history's incarnation) keeps that history until replay ends it
-    /// ([`Driver::replay_segments`]): its archived entries apply as its
-    /// members applied them, scoped identities and sessions included,
-    /// which a new history would refuse.
+    /// A restore that replays the archive keeps the backed-up history
+    /// until [`Driver::replay_segments`] ends it. Archived entries see
+    /// the same scoped identities and sessions they saw on live members.
     fn install_views(
         &self,
         group_path: &Path,
         views: Vec<SpooledView>,
-        expiry_clock: u64,
-        head: Option<Head>,
-        replay: Option<u64>,
+        base: &BackupManifest,
+        replay: bool,
     ) -> Result<Engine, BackupError> {
         if group_path.exists() {
             std::fs::remove_file(group_path).map_err(|error| BackupError::Io(error.to_string()))?;
@@ -2176,10 +2166,10 @@ impl Driver {
             .claim_contract(flower_cluster::compat::storage_contract())
             .map_err(BackupError::engine)?
             .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
-        if let Some(incarnation) = replay {
+        if replay {
             // Registering labels each database with it.
             let txn = store.begin_write().map_err(BackupError::engine)?;
-            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
+            StateMachine::adopt_history(&txn, base.incarnation).map_err(BackupError::engine)?;
             txn.commit().map_err(BackupError::engine)?;
         }
         let mut dbs = Vec::with_capacity(views.len());
@@ -2195,15 +2185,18 @@ impl Driver {
         // from the backup's clock rather than from zero. The head is
         // the cut's, for replay; without replay, a new history's.
         let txn = store.begin_write().map_err(BackupError::engine)?;
-        match replay {
-            Some(_) => StateMachine::restart_positions(&txn),
-            None => StateMachine::restart_history(&txn),
+        if base.sync_v2 {
+            StateMachine::mark_restored_sync_v2(&txn).map_err(BackupError::engine)?;
         }
-        .map_err(BackupError::engine)?;
-        StateMachine::advance_expiry_clock(&txn, expiry_clock).map_err(BackupError::engine)?;
-        head.unwrap_or(Head::Entry(0))
-            .record(&txn)
-            .map_err(BackupError::engine)?;
+        let head = if replay {
+            StateMachine::restart_positions(&txn).map_err(BackupError::engine)?;
+            base.head.unwrap_or(Head::Entry(0))
+        } else {
+            StateMachine::restart_history(&txn).map_err(BackupError::engine)?;
+            Head::Entry(0)
+        };
+        StateMachine::advance_expiry_clock(&txn, base.expiry_clock).map_err(BackupError::engine)?;
+        head.record(&txn).map_err(BackupError::engine)?;
         txn.commit().map_err(BackupError::engine)?;
         let mut engine = Engine::new(store);
         for db in &dbs {
@@ -2228,6 +2221,11 @@ fn reload_modules(
 ) -> Result<(), BackupError> {
     {
         let read = engine.store().begin_read().map_err(BackupError::engine)?;
+        // As in live recovery, a partial import may already have the
+        // deployed identities but still be waiting for their code.
+        if !flower_engine::placement::modules_ready(&read, db).map_err(BackupError::engine)? {
+            return Ok(());
+        }
         let rows = read
             .scan_meta_prefix(db, CODE_IDENTITY_PREFIX)
             .map_err(BackupError::engine)?;

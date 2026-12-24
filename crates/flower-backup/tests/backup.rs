@@ -1049,6 +1049,120 @@ async fn latest_stays_newest_when_reencryption_races_a_backup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn restores_reopen_partial_imports_only_from_upgraded_members() {
+    use flower_cluster::network::{InProcessFactory, Registry};
+    use flower_cluster::node::Node;
+    use flower_engine::movement::{encode_changes, export_page};
+    use flower_engine::placement::{self, Placement, PlacementCommand, Stage};
+    use flower_engine::storage::SnapshotTable;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("a leader", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    let store = Arc::new(InMemory::new());
+    let keystore = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        node.engine().clone(),
+        node.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    node.place(
+        b"db",
+        PlacementCommand::ImportBegin {
+            epoch: 2,
+            op: "move".into(),
+            source: "east".into(),
+            stage: Stage::Base,
+            keep: false,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Point-in-time recovery can stop just after ImportBegin.
+    let cut = driver.archive_now().await.unwrap().to;
+    let replayed = restore_target(dir.path(), "replayed");
+    let replay = driver.restore_to_index(&replayed, cut, None).await.unwrap();
+    assert_eq!(replay.replayed, 1);
+
+    // Take a base between the rows identifying a module and its code.
+    let source = fixture(dir.path());
+    let read = source.store().begin_read().unwrap();
+    let mut page = export_page(&read, b"db", None, usize::MAX).unwrap();
+    page.changes.retain(|row| row.table != SnapshotTable::Code);
+    node.place(
+        b"db",
+        PlacementCommand::ImportRows {
+            epoch: 2,
+            op: "move".into(),
+            page: 0,
+            rows: flower_engine::hex::encode(&encode_changes(&page.changes)),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let base = driver.backup_now().await.unwrap();
+    let restored = restore_target(dir.path(), "restored");
+    driver
+        .restore_backup(&restored, &base.manifest)
+        .await
+        .unwrap();
+
+    // The same partial database must still stop startup when its
+    // manifest predates the upgrade marker.
+    let key = BackupKey::open(&keystore, kek()).unwrap();
+    let object = ObjPath::from(base.manifest.as_str());
+    let bytes = store.get(&object).await.unwrap().bytes().await.unwrap();
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&key.open_sealed(&bytes).unwrap()).unwrap();
+    assert_eq!(
+        old.as_object_mut().unwrap().remove("sync_v2"),
+        Some(true.into())
+    );
+    let (_, sealed) = key
+        .seal_current(&serde_json::to_vec(&old).unwrap())
+        .unwrap();
+    store.put(&object, sealed.into()).await.unwrap();
+    let legacy = restore_target(dir.path(), "legacy");
+    driver
+        .restore_backup(&legacy, &base.manifest)
+        .await
+        .unwrap();
+
+    for (path, expected_pages) in [(replayed, Some(0)), (restored, Some(1)), (legacy, None)] {
+        let opened = Node::open(
+            1,
+            path.parent().unwrap(),
+            Arc::new(openraft::Config::default()),
+            InProcessFactory::new(Registry::new()),
+            Arc::new(TestFactory),
+        )
+        .await;
+        if let Some(expected) = expected_pages {
+            let member = opened.unwrap();
+            let read = member.engine().lock().await.store().begin_read().unwrap();
+            assert!(matches!(
+                placement::read(&read, b"db").unwrap(),
+                Some(Placement::Importing { pages, .. }) if pages == expected
+            ));
+            member.shutdown().await.unwrap();
+        } else {
+            let error = opened.err().expect("legacy import must block startup");
+            assert!(error.to_string().contains("finish importing"), "{error}");
+        }
+    }
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn archive_resumes_in_a_new_history_after_restore() {
     use flower_cluster::network::{InProcessFactory, Registry};
     use flower_cluster::node::Node;

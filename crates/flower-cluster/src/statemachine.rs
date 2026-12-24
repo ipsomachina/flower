@@ -88,6 +88,8 @@ use crate::types::{
 const GROUP_APPLIED: &[u8] = b"group_applied";
 /// Meta row holding the last applied membership as JSON.
 const GROUP_MEMBERSHIP: &[u8] = b"group_membership";
+/// A restore rebuilt this group from a base taken after the sync v2 upgrade.
+const RESTORED_SYNC_V2: &[u8] = b"restored_sync_v2";
 /// I/O buffer for reading and writing images: not a size limit.
 const IMAGE_BUFFER: usize = 256 * 1024;
 
@@ -334,11 +336,22 @@ impl StateMachine {
             // Even a fully purged group may contain keys computed by the old
             // decoder. Check before publishing any image or marking the upgrade.
             let read = engine.store().begin_read().map_err(fail_map_read)?;
+            // Restore starts with a fresh Raft file. Its sealed base tells us
+            // whether a partial import came from an upgraded member. An import
+            // can hold records without their indexes until the last page.
+            let restored_v2 = applied.is_none()
+                && read
+                    .meta_u64(CLUSTER_DB, RESTORED_SYNC_V2)
+                    .map_err(fail_map_read)?
+                    == 1;
             for db in registered(&read).map_err(fail_map_read)? {
                 if matches!(
                     flower_engine::placement::read(&read, &db).map_err(fail_map_read)?,
                     Some(flower_engine::placement::Placement::Importing { .. })
                 ) {
+                    if restored_v2 {
+                        continue;
+                    }
                     return Err(poison(format!(
                         "finish importing database `{}` on wire 10 before upgrading",
                         String::from_utf8_lossy(&db)
@@ -1163,6 +1176,14 @@ impl StateMachine {
     /// [`Self::incarnation`] from a caller's pinned read.
     pub fn incarnation_in(read: &ReadTxn) -> Result<u64, Failure> {
         read.meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)
+            .map_err(Failure::from)
+    }
+
+    /// Record the sync v2 provenance of a backup before opening its
+    /// restored group with a new Raft log.
+    pub fn mark_restored_sync_v2(write: &WriteTxn) -> Result<(), Failure> {
+        write
+            .set_meta_u64(CLUSTER_DB, RESTORED_SYNC_V2, 1)
             .map_err(Failure::from)
     }
 
