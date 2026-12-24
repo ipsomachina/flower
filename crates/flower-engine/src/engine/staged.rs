@@ -32,7 +32,7 @@ use crate::staging::{
 };
 use crate::storage::codec::{DerivedOutcome, decode_outcome};
 use crate::storage::keys::{DEP_DERIVED, HASH_LEN, decode_derived_key, encode_record_key};
-use crate::storage::{ReadTxn, WriteTxn, meta};
+use crate::storage::{ReadTxn, StagedWrite, WriteTxn, meta};
 
 /// The failure code of a refused staging step, and of operator steps
 /// that do not fit the staging they name.
@@ -540,15 +540,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Commit one replicated staging step into `write`, as every member,
+    /// Commit one replicated staging step into `staged`, as every member,
     /// device and restore replay does. The outer error is the store's;
     /// the inner one a deterministic refusal that changed nothing.
     pub(crate) fn commit_staging(
         &self,
-        write: &WriteTxn,
+        staged: &StagedWrite,
         db: &[u8],
         command: &StagingCommand,
     ) -> HostResult<HostResult<Value>> {
+        let write = staged.write();
         let module = command.module();
         let row = row_in(write, db, module).map_err(Failure::from)?;
         match command {
@@ -560,7 +561,7 @@ impl Engine {
                 counter_before,
                 ..
             } => self.stage_in(
-                write,
+                staged,
                 db,
                 module,
                 row,
@@ -667,7 +668,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn stage_in(
         &self,
-        write: &WriteTxn,
+        staged: &StagedWrite,
         db: &[u8],
         module: &str,
         row: Option<StagingState>,
@@ -675,6 +676,7 @@ impl Engine {
         bindings: &[(Vec<u8>, u32)],
         counter_before: u32,
     ) -> HostResult<HostResult<Value>> {
+        let write = staged.write();
         if module.is_empty() || module.contains('\0') || module.starts_with('$') {
             return Ok(Err(refused("invalid module identity")));
         }
@@ -739,6 +741,29 @@ impl Engine {
                 colliding.insert(known);
             }
         }
+        // Removal without a purge leaves the old indexes available for
+        // reuse. Only new indexes belong to this staging and may be
+        // collected on cancellation. Check the plan against the proposed
+        // bindings before abandoning another staging or writing any rows.
+        let previous = self.previous_def(&staged.read(), db, module)?;
+        let proposed: HashMap<_, _> = bindings
+            .iter()
+            .map(|(name, id)| (name.as_slice(), *id))
+            .collect();
+        let plan = match diff_plan(
+            previous.as_ref(),
+            &target,
+            &|name| match proposed.get(name.as_bytes()) {
+                Some(id) => Ok(Some(*id)),
+                None => write.intern_id(db, name.as_bytes()),
+            },
+            &|collection| crate::host::qualify_collection(module, collection),
+            &|collection, index| crate::host::qualify_index(module, collection, index),
+        ) {
+            Ok((plan, _)) => plan,
+            Err(Error::Manifest(message)) => return Ok(Err(refused(message))),
+            Err(error) => return Err(error.into()),
+        };
         for (staged, state) in &open {
             if staged == module || state.local.iter().any(|id| colliding.contains(id)) {
                 let rest = abandon_staging(write, db, state.clone()).map_err(Failure::from)?;
@@ -758,14 +783,6 @@ impl Engine {
             .map_err(Failure::from)?;
         let active = self.active_def(db, module);
         let bound = |name: &str| write.intern_id(db, name.as_bytes());
-        let (plan, _) = diff_plan(
-            active,
-            &target,
-            &bound,
-            &|collection| crate::host::qualify_collection(module, collection),
-            &|collection, index| crate::host::qualify_index(module, collection, index),
-        )
-        .map_err(Failure::from)?;
         let mut names: Vec<&String> = target.def_kinds.keys().collect();
         names.sort();
         let mut graph = Vec::new();

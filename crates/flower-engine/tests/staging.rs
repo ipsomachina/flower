@@ -963,16 +963,6 @@ fn activate_requires_ready() {
 #[test]
 fn staging_rejects_changed_index_fields() {
     let (mut engine, path) = setup("fields");
-    engine
-        .deploy(
-            b"db",
-            "app",
-            [1u8; 32],
-            b"v1",
-            &cells_manifest(true),
-            Box::new(versioned_runtime("v1")),
-        )
-        .unwrap();
     let mut narrower = cells_manifest(true);
     let Value::Object(map) = &mut narrower else {
         panic!("manifest is not an object");
@@ -991,6 +981,21 @@ fn staging_rejects_changed_index_fields() {
         panic!("index is not an object");
     };
     first.insert("fields".to_string(), arr(vec![s("v"), s("v")]));
+    // Prepare before the conflicting declaration exists.
+    let stage = engine
+        .prepare_stage(b"db", "app", [2; 32], b"v2", &narrower)
+        .unwrap()
+        .unwrap();
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1u8; 32],
+            b"v1",
+            &cells_manifest(true),
+            Box::new(versioned_runtime("v1")),
+        )
+        .unwrap();
     let failure = engine
         .deploy_staged(b"db", "app", [2u8; 32], b"v2", &narrower)
         .unwrap_err();
@@ -998,6 +1003,21 @@ fn staging_rejects_changed_index_fields() {
         failure.message.contains("changed its fields"),
         "{failure:?}"
     );
+    // Applying a replicated staging must refuse the command cleanly too,
+    // including after a removal that kept this index for redeployment.
+    for removed in [false, true] {
+        if removed {
+            engine.remove_module(b"db", "app", false).unwrap().unwrap();
+        }
+        let failure = apply_steps(&engine, std::slice::from_ref(&stage))
+            .remove(0)
+            .unwrap_err();
+        assert!(
+            failure.message.contains("changed its fields"),
+            "{failure:?}"
+        );
+        assert!(staging_row(&engine, "app").is_none());
+    }
     teardown(engine, path);
 }
 
@@ -1416,11 +1436,56 @@ fn replicated_staging_builds_alike_on_every_member() {
 }
 
 #[test]
-fn a_cancelled_replicated_staging_is_collected_alike() {
+fn cancelling_a_redeployment_preserves_the_removed_modules_indexes() {
+    use flower_engine::staging::StagingCommand;
+    let (mut engine, path) = setup("keep-removed-index");
+    let manifest = cells_manifest(true);
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1; 32],
+            b"v1",
+            &manifest,
+            Box::new(versioned_runtime("v1")),
+        )
+        .unwrap();
+    seed_cells(&mut engine, &[("saved", 4.0)]);
+    engine.remove_module(b"db", "app", false).unwrap().unwrap();
+    let stage = engine
+        .prepare_stage(b"db", "app", [2; 32], b"v2", &manifest)
+        .unwrap()
+        .unwrap();
+    let cancel = StagingCommand::Cancel {
+        module: "app".into(),
+        identity: [2; 32],
+    };
+    let collect = StagingCommand::Collect {
+        module: "app".into(),
+        keys: 10,
+    };
+    for result in apply_steps(&engine, &[stage, cancel, collect]) {
+        result.unwrap();
+    }
+    flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db").unwrap();
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [3; 32],
+            b"v3",
+            &manifest,
+            Box::new(versioned_runtime("v3")),
+        )
+        .unwrap();
+    assert_eq!(row_keys(&probe(&engine, vec!["4"])), ["saved"]);
+    teardown(engine, path);
+}
+
+fn cancel_partial_backfill(leader: &Engine, follower: &Engine) {
     use flower_engine::staging::{StagingCommand, StagingPhase};
-    let (leader, leader_path, follower, follower_path) = two_members("replicated-cancel");
     let stage = leader
-        .prepare_stage(b"db", "app", [2u8; 32], b"v2", &cells_manifest(true))
+        .prepare_stage(b"db", "app", [2u8; 32], b"wasm", &cells_manifest(true))
         .unwrap()
         .unwrap();
     let advance = StagingCommand::Advance {
@@ -1432,7 +1497,7 @@ fn a_cancelled_replicated_staging_is_collected_alike() {
         module: "app".to_string(),
         identity: [2u8; 32],
     };
-    for member in [&leader, &follower] {
+    for member in [leader, follower] {
         for outcome in apply_steps(member, &[stage.clone(), advance.clone(), cancel.clone()]) {
             outcome.unwrap();
         }
@@ -1440,7 +1505,38 @@ fn a_cancelled_replicated_staging_is_collected_alike() {
         assert_eq!(phase(member), Some(StagingPhase::Gc));
     }
     // Cancelling twice refuses: nothing is staged for that target.
-    assert!(apply_steps(&leader, std::slice::from_ref(&cancel))[0].is_err());
+    assert!(apply_steps(leader, std::slice::from_ref(&cancel))[0].is_err());
+}
+
+#[test]
+fn applying_the_cancelled_target_rebuilds_its_partial_backfill() {
+    let (mut leader, leader_path, mut follower, follower_path) = two_members("replicated-retry");
+    cancel_partial_backfill(&leader, &follower);
+    // A one-call deployment restages locally. The follower has only
+    // the cancelled target's partial index and pending collection.
+    let target = cells_manifest(true);
+    let activation = stage_on(&mut leader, "app", [2; 32], &target);
+    follower
+        .apply_activation(
+            b"db",
+            "app",
+            b"wasm",
+            &target,
+            &activation,
+            Box::new(versioned_runtime("v2")),
+        )
+        .unwrap();
+    assert_eq!(row_keys(&probe(&follower, vec!["2"])), ["t2"]);
+    assert!(staging_row(&follower, "app").is_none());
+    teardown(leader, leader_path);
+    teardown(follower, follower_path);
+}
+
+#[test]
+fn a_cancelled_replicated_staging_is_collected_alike() {
+    use flower_engine::staging::StagingCommand;
+    let (leader, leader_path, follower, follower_path) = two_members("replicated-cancel");
+    cancel_partial_backfill(&leader, &follower);
     let collect = StagingCommand::Collect {
         module: "app".to_string(),
         keys: 1,

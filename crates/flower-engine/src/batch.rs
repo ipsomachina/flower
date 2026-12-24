@@ -509,7 +509,7 @@ impl Engine {
                     let result =
                         match crate::txn::unwritable(&staged.read(), db).map_err(Failure::from)? {
                             Some(refusal) => Err(refusal),
-                            None => self.commit_staging(staged.write(), db, command)?,
+                            None => self.commit_staging(staged, db, command)?,
                         };
                     Applied::Staging {
                         db: db.clone(),

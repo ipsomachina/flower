@@ -2191,9 +2191,11 @@ impl Engine {
                 }
             },
         };
+        // A cancelled staging may still name this target while its
+        // partial backfill awaits collection. Rebuild it on this member.
         let needs_row = !matches!(
             existing,
-            Some(ref state) if state.identity == activation.identity
+            Some(ref state) if state.phase != StagingPhase::Gc && state.identity == activation.identity
         );
         // Once removed, what it ran last: its data and indexes stayed.
         let previous = self.previous_def(&read, db, module)?;
