@@ -366,7 +366,7 @@ pub(crate) struct Call<'a> {
 /// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
     status: u16,
-    /// Attempt count if an earlier mutation attempt may have committed.
+    /// Attempt count if an earlier write attempt may have committed.
     uncertain_attempts: Option<u32>,
     /// Response body.
     pub(crate) body: Vec<u8>,
@@ -420,7 +420,7 @@ impl Reply {
 }
 
 // A retry can fail authorization before the peer even looks up the
-// original mutation. Only a recorded refusal can settle that delivery.
+// original write. Only a recorded refusal can settle that delivery.
 fn retry_refusal(error: FlowerError, uncertain_attempts: Option<u32>) -> FlowerError {
     use flower_protocol::Execution;
     if let Some(attempts) = uncertain_attempts
@@ -659,6 +659,7 @@ pub(crate) async fn send_call(
 ) -> Result<Reply, FlowerError> {
     let attempts = policy.map(|policy| policy.attempts.max(1)).unwrap_or(1);
     let write = call.method == Method::Post && call.path != "/v1/query";
+    let track_outcome = matches!(call.path, "/v1/mutate" | "/v1/transaction");
     // Tokio's clock, so paused-time tests see the budget pass.
     let deadline = bounds.deadline.map(tokio::time::Instant::from_std);
     let started = tokio::time::Instant::now();
@@ -711,7 +712,7 @@ pub(crate) async fn send_call(
                 routing.learn(call.db, headers);
             }
         }
-        let uncertain_attempts = (uncertain && call.path == "/v1/mutate").then_some(attempt + 1);
+        let uncertain_attempts = (uncertain && track_outcome).then_some(attempt + 1);
         let (error, misrouted, overloaded) = match outcome {
             Err(_) => (FlowerError::Timeout, true, false),
             Ok(Err(error)) if error.retryable() => (error, true, false),
@@ -771,6 +772,14 @@ pub(crate) async fn send_call(
                             overloaded,
                         )
                     }
+                }
+                413 if call.path == "/v1/transaction" && replayed_size_abort(&response.body) => {
+                    // The coordinator already decided this transaction. Keep the
+                    // HTTP size error, including its details, on a replay.
+                    let mut problem =
+                        flower_protocol::Problem::from_body(413, &response.body, None);
+                    problem.execution = flower_protocol::Execution::Decided;
+                    return Err(FlowerError::Http(Box::new(problem)));
                 }
                 status => {
                     return Err(retry_refusal(
@@ -954,7 +963,7 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
             .await?;
-        let response = decode_call(&reply, None)?;
+        let response = decode_call(&reply, CallKind::Other)?;
         response.validate(false).map_err(FlowerError::Decode)?;
         let mut staleness = reply
             .headers
@@ -1013,7 +1022,7 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, "/v1/mutate", Some(&body), &[], &options.base)
             .await?;
-        let response = decode_call(&reply, Some(db))?;
+        let response = decode_call(&reply, CallKind::Mutation(db))?;
         response.validate(true).map_err(FlowerError::Decode)?;
         Ok(MutationResult {
             value: response.value.expect("validated value"),
@@ -1147,7 +1156,7 @@ impl FlowerClient {
 
     /// POST a call through the retry loop and decode its envelope:
     /// business failures surface as [`FlowerError::Business`].
-    async fn execute(
+    pub(crate) async fn execute(
         &self,
         path: &str,
         body: &serde_json::Value,
@@ -1156,19 +1165,39 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, path, Some(body), &[], options)
             .await?;
-        decode_call(&reply, None)
+        let kind = if path == "/v1/transaction" {
+            CallKind::Transaction
+        } else {
+            CallKind::Other
+        };
+        decode_call(&reply, kind)
     }
+}
+
+enum CallKind<'a> {
+    Mutation(&'a str),
+    Transaction,
+    Other,
+}
+
+fn replayed_size_abort(body: &[u8]) -> bool {
+    serde_json::from_slice::<CallResponse>(body).is_ok_and(|call| {
+        !call.ok
+            && call.duplicate
+            && call.code.as_deref() == Some("transaction_too_large")
+            && call.validate(true).is_ok()
+    })
 }
 
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
-fn decode_call(reply: &Reply, mutation_db: Option<&str>) -> Result<CallResponse, FlowerError> {
+fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, FlowerError> {
     let mut call: CallResponse = serde_json::from_slice(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
     // Both successes and recorded refusals can settle a durable command.
     // A replay can carry a receipt from the previous group, so Flower
     // may omit its position fence. The revision still names the write.
-    if let Some(db) = mutation_db {
+    if let CallKind::Mutation(db) = kind {
         call.read_token = reply.read_token(db, call.read_token, false)?;
         if let Some(token) = &call.read_token
             && (Some(token.revision.0) != call.revision
@@ -1183,11 +1212,14 @@ fn decode_call(reply: &Reply, mutation_db: Option<&str>) -> Result<CallResponse,
     if call.ok {
         Ok(call)
     } else {
-        let mutation = mutation_db.is_some();
+        let mutation = matches!(kind, CallKind::Mutation(_));
+        // A replayed coordinator abort has ordering metadata (both can be
+        // zero) and a duplicate flag. The receipt marker is mutation-only.
+        let replayed_abort = matches!(kind, CallKind::Transaction) && call.duplicate;
         // Only recorded refusals require write coordinates. Earlier failures can omit them.
-        call.validate(mutation && call.receipt_recorded)
+        call.validate((mutation && call.receipt_recorded) || replayed_abort)
             .map_err(FlowerError::Decode)?;
-        let receipt_recorded = recorded_refusal(reply, &call, mutation)?;
+        let receipt_recorded = recorded_refusal(reply, &call, mutation || replayed_abort)?;
         let error = FlowerError::Business {
             code: call.code.unwrap_or_else(|| "business".to_string()),
             message: call.message.unwrap_or_default(),
@@ -1202,13 +1234,9 @@ fn decode_call(reply: &Reply, mutation_db: Option<&str>) -> Result<CallResponse,
 
 // Before the receipt marker, two guest codes could be reported as
 // not_started even when a duplicate proved the original mutation ran.
-fn recorded_refusal(
-    reply: &Reply,
-    call: &CallResponse,
-    mutation: bool,
-) -> Result<bool, FlowerError> {
+fn recorded_refusal(reply: &Reply, call: &CallResponse, write: bool) -> Result<bool, FlowerError> {
     use flower_protocol::{Execution, Origin};
-    let replay = mutation && call.duplicate && call.revision.is_some() && call.position.is_some();
+    let replay = write && call.duplicate && call.revision.is_some() && call.position.is_some();
     let invalid = || FlowerError::Decode("contradictory recorded refusal".into());
     if reply.status == 413 && (call.receipt_recorded || !replay) {
         return Err(invalid());

@@ -33,7 +33,8 @@ pub enum FlowerError {
         revision: Option<u64>,
         /// Applied log position, when reported.
         position: Option<u64>,
-        /// The mutation response proves its own refusal was durably recorded.
+        /// A mutation receipt or replayed transaction decision proves the
+        /// refusal was durably recorded.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         receipt_recorded: bool,
         /// Structured details, when the failure carries any (a declared

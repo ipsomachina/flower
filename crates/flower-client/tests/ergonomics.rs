@@ -575,6 +575,69 @@ async fn typed_transactions_preserve_the_result_tuple_and_validate_participants(
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn transaction_retry_refusals_cannot_rule_out_an_earlier_commit() {
+    let tx = TypedTransaction::new()
+        .step("db", "app", &PUT, &Args { key: "a".into() })
+        .unwrap();
+    for status in [403, 422, 200, 413] {
+        let mock = MockTransport::scripted([
+            MockReply::error(502, "bad_gateway", "lost reply"),
+            MockReply::error(status, "denied", "refused before looking up the request"),
+        ]);
+        let error = tx
+            .execute(&mock.client(), &CommandOptions::retrying())
+            .await
+            .unwrap_err();
+        assert_eq!(error.execution, Execution::Unknown, "status {status}");
+        assert_eq!(error.source.is_auth(), status == 403);
+        assert!(matches!(
+            error.source.as_ref(),
+            FlowerError::RetryFailed {
+                reason: error::RetryStop::Refused,
+                attempts: 2,
+                ..
+            }
+        ));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].json(), requests[1].json());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayed_transaction_abort_settles_a_lost_reply() {
+    let tx = TypedTransaction::new()
+        .step("db", "app", &PUT, &Args { key: "a".into() })
+        .unwrap();
+    for (status, code) in [(422, "declined"), (413, "transaction_too_large")] {
+        let mock = MockTransport::scripted([
+            MockReply::error(502, "bad_gateway", "lost reply"),
+            MockReply::json(
+                status,
+                &json!({
+                    "ok":false, "code":code, "message":"aborted", "duplicate":true,
+                    "revision":0, "position":0
+                }),
+            ),
+        ]);
+        let error = tx
+            .execute(&mock.client(), &CommandOptions::retrying())
+            .await
+            .unwrap_err();
+        assert_eq!(error.execution, Execution::Decided);
+        assert_eq!(error.source.code(), Some(code));
+        if status == 413 {
+            assert_eq!(error.source.problem().unwrap().status, 413);
+        } else {
+            assert!(matches!(
+                error.source.as_ref(),
+                FlowerError::Business { .. }
+            ));
+        }
+    }
+}
+
 /// The old headerless transport must fail before discarding a consistency constraint.
 struct Headerless;
 #[async_trait::async_trait]

@@ -217,6 +217,10 @@ reconciliation or explicit migration with their original contract; never prepare
 a replacement identity to recover uncertain work. These local checks do not
 change the server's transaction receipt-retention guarantees.
 
+If a transaction reply goes missing and a retry is refused before the server
+looks up the request ID, execution remains `Unknown`. Keep the original ID
+for recovery. A replayed coordinator decision settles the transaction.
+
 Scoped `watch` and `subscribe` accept query descriptors. Subscriptions deliver
 values, revisions, history identity, reset markers and read tokens. Reconnects
 start from a new snapshot; this is a value subscription, not an event-history

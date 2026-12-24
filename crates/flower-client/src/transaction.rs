@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 
 use crate::client::{FlowerClient, RequestOptions};
 use crate::error::FlowerError;
-use crate::work::post;
 
 /// One transaction step: a mutation against one database.
 pub use flower_protocol::request::TransactionStep;
@@ -49,9 +48,6 @@ pub struct TransactionResult {
     pub request_id: String,
 }
 
-/// Transaction response on the wire.
-type TransactionResponse = flower_protocol::CallEnvelope;
-
 impl FlowerClient {
     /// Run a multi-database transaction: one mutation per step, each
     /// step against a different database, committed atomically.
@@ -83,8 +79,9 @@ impl FlowerClient {
             credentials: None,
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response: TransactionResponse =
-            post(self, "/v1/transaction", &body, &options.base).await?;
+        let response = self
+            .execute("/v1/transaction", &body, &options.base)
+            .await?;
         response.validate(true).map_err(FlowerError::Decode)?;
         let values = match response.value {
             Some(serde_json::Value::Array(values)) if values.len() == steps.len() => values,
