@@ -151,8 +151,10 @@ try {
           },
         });
         const iterations = { mutate: 600, watch: 200, watchOffline: 40 };
+        let warmed;
         async function loop(name, op) {
           for (let i = 0; i < 5; i++) await op();
+          if (name === "watchOffline") warmed = snapshot();
           const start = performance.now();
           for (let i = 0; i < iterations[name]; i++) await op();
           return (performance.now() - start) / iterations[name];
@@ -185,6 +187,7 @@ try {
             .finally(() => sub.cancel());
         }
         const watchMs = await loop("watch", () => onceWatch(false));
+        const beforeOffline = snapshot();
         const offlineMs = await loop("watchOffline", () => onceWatch(true));
         const operations = snapshot();
         // Loading the opt-in module without creating a queue is inert too.
@@ -195,6 +198,8 @@ try {
           watchMs,
           offlineMs,
           importEffects,
+          beforeOffline,
+          warmed,
           operations,
           afterOptional: snapshot(),
           iterations,
@@ -223,11 +228,26 @@ try {
       const sample = await measure(label);
       assert.deepEqual(sample.importEffects, empty);
       assert.equal(sample.operations.retry, 0);
-      assert.deepEqual(Object.keys(sample.operations.opens), ["flower.offline-views"]);
+      assert.deepEqual(sample.beforeOffline.opens, {});
+      // Only the first offline watch can open the shared database and
+      // retire the old view store. The ordinary entry must remain inert.
+      const legacy = { "flower.offline-views": 1 };
+      const unified = { "flower.offline-actions": 1, ...legacy };
+      const expected =
+        label === "candidate" || sample.warmed.opens["flower.offline-actions"] ? unified : legacy;
+      assert.deepEqual(sample.warmed.opens, expected);
+      assert.deepEqual(sample.operations.opens, expected);
       assert.deepEqual(sample.afterOptional, sample.operations);
       samples[label].push(sample);
     }
-    assert.deepEqual(samples.base[i].operations, samples.candidate[i].operations);
+    const [base, candidate] = [samples.base[i], samples.candidate[i]];
+    assert.deepEqual(base.beforeOffline, candidate.beforeOffline);
+    // Compare steady-state counters separately from database initialization.
+    const delta = ({ operations, warmed }) =>
+      Object.entries(operations)
+        .filter(([name]) => name !== "opens")
+        .map(([name, value]) => [name, value - warmed[name]]);
+    assert.deepEqual(delta(base), delta(candidate));
   }
   function spread(values) {
     const sorted = values.toSorted((a, b) => a - b);

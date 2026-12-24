@@ -1,4 +1,15 @@
 import {
+  CONFIRMATIONS,
+  GUARDS,
+  LATEST_ERASURE,
+  LEASES,
+  openOfflineDatabase,
+  result,
+  transact,
+  UNPUBLISHED_ERASURE,
+  VIEWS,
+} from "./offline-database.js";
+import {
   type EraseTarget,
   finishErasures,
   parseErasureFence,
@@ -6,6 +17,7 @@ import {
   rememberErasure,
   seenErasureKey,
 } from "./offline-erasure.js";
+import { newerInHistory, sameHistory, superseded } from "./offline-transitions.js";
 import { decimalCounter } from "./protocol.js";
 import type { WatchSnapshot } from "./watch.js";
 
@@ -26,18 +38,8 @@ export class StaleView extends Error {
   }
 }
 
-const DB_NAME = "flower.offline-views";
-const LEASES = "leases";
-const GUARDS = "guards";
-const UNPUBLISHED_ERASURE = "unpublished";
-const LATEST_ERASURE = "latest";
-const VIEWS = "views";
-const CONFIRMATIONS = "confirmations";
 const MAX_VIEWS = 64;
 const MAX_LEASES = 512;
-const TIMEOUT_MS = 5_000;
-
-let connection: Promise<IDBDatabase> | undefined;
 
 // A pending caller captures its last observed durable fence before it waits
 // for a lock. A new caller may acknowledge a previously unseen erase and
@@ -63,101 +65,12 @@ function acknowledgeErasure(fence: string | undefined) {
   }
 }
 
-function open(): Promise<IDBDatabase> {
-  if (connection) return connection;
-  const opening = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    let abandoned = false;
-    function fail(error: unknown) {
-      abandoned = true;
-      clearTimeout(timer);
-      reject(error);
-    }
-    const timer = setTimeout(
-      () => fail(new Error("Opening offline storage timed out")),
-      TIMEOUT_MS,
-    );
-    request.onerror = () => fail(request.error);
-    request.onblocked = () => fail(new Error("Opening offline storage is blocked"));
-    request.onupgradeneeded = () => {
-      if (abandoned) {
-        request.transaction?.abort();
-        return;
-      }
-      const db = request.result;
-      db.createObjectStore(GUARDS);
-      // Leases and views are keyed by [scope, view]. Only views hold payloads.
-      db.createObjectStore(LEASES);
-      db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
-    };
-    request.onsuccess = () => {
-      clearTimeout(timer);
-      const db = request.result;
-      if (abandoned) {
-        db.close();
-        return;
-      }
-      function disconnect() {
-        db.close();
-        if (connection === opening) connection = undefined;
-      }
-      db.onversionchange = disconnect;
-      db.onclose = disconnect;
-      resolve(db);
-    };
-  });
-  connection = opening;
-  void opening.catch(() => {
-    if (connection === opening) connection = undefined;
-  });
-  return opening;
-}
-
-function result<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-// Work may await only IndexedDB requests inside this transaction. A successful
-// request can still be rolled back, e.g. if the browser reports a quota failure.
 async function transaction<T>(
   stores: string[],
   mode: IDBTransactionMode,
   work: (tx: IDBTransaction) => Promise<T>,
 ): Promise<T> {
-  const db = await open();
-  // Every transaction can check durable erasure guards.
-  const tx = db.transaction([...stores, GUARDS], mode);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const done = new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error ?? new Error("Offline storage transaction aborted"));
-    timer = setTimeout(() => {
-      try {
-        tx.abort();
-      } catch {
-        // A commit can win the timer race before its completion event runs.
-        // Only the ensuing complete/abort event can tell us its outcome.
-        return;
-      }
-      reject(new Error("Offline storage transaction timed out"));
-    }, TIMEOUT_MS);
-  });
-  try {
-    const [value] = await Promise.all([work(tx), done]);
-    return value;
-  } catch (error) {
-    try {
-      tx.abort();
-    } catch {
-      // Already aborted or completed.
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+  return transact(await openOfflineDatabase(true), [...stores, GUARDS], mode, work);
 }
 
 type Address = Pick<ViewLease, "scope" | "key">;
@@ -460,6 +373,29 @@ function storedView<T>(record: StoredView<T> | undefined): StoredView<T> | undef
   };
 }
 
+/** Minimum saved state required before discarding a confirmation. */
+export interface SavedViewRequirement {
+  readonly lease: ViewLease;
+  readonly history: NonNullable<WatchSnapshot<unknown>["history"]>;
+  readonly revision: bigint;
+  readonly accepts?: (value: unknown) => boolean;
+}
+
+export async function savedViewMatches(tx: IDBTransaction, required: SavedViewRequirement) {
+  const { lease, history, revision, accepts } = required;
+  const owner = await checkedRecord(tx, lease);
+  if (!owner || !history || !sameHistory(owner.history, history) || !u64(revision)) return false;
+  const stored = storedView(await result(tx.objectStore(VIEWS).get(address(lease))));
+  return (
+    !!stored &&
+    sameHistory(stored.snapshot.history, history) &&
+    owner.revision === stored.snapshot.revision &&
+    stored.snapshot.revision >= revision &&
+    (await journalAllows(tx, lease, owner)) &&
+    (!accepts || accepts(stored.snapshot.value) === true)
+  );
+}
+
 async function evictionKey(views: IDBObjectStore, savedKey: string[], count: number) {
   const ordered = views.index(CONFIRMATIONS);
   if ((await result(ordered.count())) < count) {
@@ -481,44 +417,12 @@ async function evictionKey(views: IDBObjectStore, savedKey: string[], count: num
   return first !== undefined && indexedDB.cmp(first, savedKey) === 0 ? second : first;
 }
 
-type SnapshotOrder = Pick<WatchSnapshot<unknown>, "history" | "revision" | "reset">;
 export type ViewOrder = Pick<LeaseRecord, "history" | "revision" | "coverage"> & {
   /** The lease has a revision, but the screen needs its payload. */
   missing?: boolean;
 };
 
-export function sameHistory(a: SnapshotOrder["history"], b: SnapshotOrder["history"]) {
-  return a?.group === b?.group && a?.incarnation === b?.incarnation;
-}
-
-export function newerInHistory(next: ViewOrder, previous: ViewOrder) {
-  // An empty lease can adopt its first identified result. Once a baseline
-  // exists, only a live reset can change histories.
-  if (previous.history === undefined && previous.revision === undefined) return !!next.history;
-  if (!next.history || !sameHistory(next.history, previous.history)) return false;
-  if (next.revision === undefined || previous.revision === undefined) return false;
-  if (next.revision !== previous.revision) return next.revision > previous.revision;
-  return (
-    previous.missing === true ||
-    (next.coverage !== undefined &&
-      previous.coverage !== undefined &&
-      next.coverage > previous.coverage)
-  );
-}
-
-// Only a reset may switch subscriptions, including to/from a server without
-// history metadata. Two unidentified revisions are incomparable.
-export function superseded(
-  snapshot: SnapshotOrder,
-  previous: ViewOrder,
-  resetBaseline = false,
-): boolean {
-  if (previous.history === undefined) return false;
-  if (!sameHistory(snapshot.history, previous.history)) return !snapshot.reset && !resetBaseline;
-  return (
-    !!snapshot.history && previous.revision !== undefined && snapshot.revision < previous.revision
-  );
-}
+export { newerInHistory, sameHistory, superseded };
 
 export const offlineStore = {
   async claim(

@@ -223,7 +223,7 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
   const validation = await b.evaluate(async (lease) => {
     const { offlineStore } = await import("/sdk/offline-store.js");
     const db = await new Promise((resolve, reject) => {
-      const req = indexedDB.open("flower.offline-views");
+      const req = indexedDB.open("flower.offline-actions");
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
@@ -832,7 +832,7 @@ test("an inaccessible erasure journal cannot disclose a denied view or prevent p
     }
 
     const remaining = await new Promise((resolve, reject) => {
-      const open = indexedDB.open("flower.offline-views");
+      const open = indexedDB.open("flower.offline-actions");
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db = open.result;

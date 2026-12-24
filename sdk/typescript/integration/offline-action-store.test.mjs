@@ -314,7 +314,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const upgraded = await b.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("flower.offline-actions", 5);
+        const req = indexedDB.open("flower.offline-actions", 6);
         req.onupgradeneeded = () => req.result.createObjectStore("future");
         req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
         req.onerror = () => reject(req.error);
@@ -332,7 +332,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const count = await b.evaluate(
     () =>
       new Promise((resolve) => {
-        const req = indexedDB.open("flower.offline-actions", 5);
+        const req = indexedDB.open("flower.offline-actions", 6);
         req.onsuccess = () => {
           const db = req.result;
           const count = db.transaction("records").objectStore("records").count();
@@ -1087,4 +1087,241 @@ test("numeric quota and dispatch metadata cannot silently drift after a commit",
     return { denied, preserved, after: (await store.enqueue(makeInput("fresh"))).sequence };
   });
   assert.deepEqual(x, { denied: true, preserved: ["one"], after: 1 });
+});
+
+test("the v4 journal and v1 views survive interruptions during migration and cleanup", async (t) => {
+  const [a, b] = await pages(t, 2);
+  const { claimBefore, lease, entry, fence } = await a.evaluate(async () => {
+    const read = (req) =>
+      new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    // Start from real dispatch bytes so the outstanding request ID and lane
+    // must survive the upgrade without any decoding or replacement.
+    const claimBefore = await claim(
+      await store.enqueue(makeInput("one", { orderKey: "parcel" })),
+      1000,
+    );
+    const journal = "flower.offline-actions";
+    const current = await read(indexedDB.open(journal));
+    const tables = ["scopes", "bindings", "records"];
+    const tx = current.transaction(tables);
+    const old = await Promise.all(
+      tables.map(async (name) => {
+        const table = tx.objectStore(name);
+        const [keys, values] = await Promise.all([read(table.getAllKeys()), read(table.getAll())]);
+        return { name, keys, values };
+      }),
+    );
+    current.close();
+    await read(indexedDB.deleteDatabase(journal));
+    const open = indexedDB.open(journal, 4);
+    open.onupgradeneeded = () => {
+      for (const { name, keys, values } of old) {
+        if (name === "records") {
+          const records = open.result.createObjectStore(name, { keyPath: ["scope", "id"] });
+          records.createIndex("page", ["scope", "sequence"], { unique: true });
+          records.createIndex("intent", ["scope", "intentId"], { unique: true });
+          records.createIndex("lane", ["scope", "lane", "sequence"]);
+          records.createIndex("status", ["scope", "data.status", "sequence"]);
+          records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
+          for (const value of values) records.put(value);
+        } else {
+          const table = open.result.createObjectStore(name);
+          for (const [i, key] of keys.entries()) table.put(values[i], key);
+        }
+      }
+    };
+    (await read(open)).close();
+
+    const views = indexedDB.open("flower.offline-views", 1);
+    const lease = { scope: "alice", key: "route", generation: "generation" };
+    const key = [lease.scope, lease.key];
+    const history = { group: "routes", incarnation: "4" };
+    const revision = 18446744073709551615n;
+    const entry = {
+      snapshot: { history, revision, value: ["parcel"], reset: true },
+      confirmedAt: 12,
+    };
+    const fence = "1-2-3-4:7";
+    views.onupgradeneeded = () => {
+      const db = views.result;
+      const guards = db.createObjectStore("guards");
+      guards.put(fence, "latest");
+      guards.put(fence, "unpublished");
+      db.createObjectStore("leases").put({ generation: lease.generation, history, revision }, key);
+      const cache = db.createObjectStore("views");
+      cache.createIndex("confirmations", "confirmedAt");
+      cache.put(entry, key);
+    };
+    window.oldCache = await read(views);
+    return { claimBefore, lease, entry, fence };
+  });
+  // A tab still using the old layout can delay the view migration without
+  // blocking access to a dispatch that already left this device.
+  await assert.rejects(
+    b.evaluate(async (lease) => {
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      await offlineStore.read(lease);
+    }, lease),
+    /Cannot open/,
+  );
+  assert.deepEqual(await b.evaluate(() => store.get("alice", "one")), claimBefore);
+  await a.evaluate(() => window.oldCache.close());
+  const interrupted = await a.evaluate(async (lease) => {
+    const { offlineStore } = await import("/sdk/offline-store.js");
+    async function abort(method, name) {
+      const original = IDBObjectStore.prototype[method];
+      IDBObjectStore.prototype[method] = function (...args) {
+        const request = original.apply(this, args);
+        if (this.name === name) request.addEventListener("success", () => this.transaction.abort());
+        return request;
+      };
+      try {
+        await offlineStore.read(lease);
+        return false;
+      } catch {
+        return true;
+      } finally {
+        IDBObjectStore.prototype[method] = original;
+      }
+    }
+    return {
+      copy: await abort("put", "leases"),
+      afterCopy: await store.get("alice", "one"),
+      cleanup: await abort("clear", "views"),
+      afterCleanup: await store.get("alice", "one"),
+    };
+  }, lease);
+  assert.deepEqual(interrupted, {
+    copy: true,
+    afterCopy: claimBefore,
+    cleanup: true,
+    afterCleanup: claimBefore,
+  });
+
+  const recover = (page) =>
+    page.evaluate(
+      async ({ lease, fence }) => {
+        const { offlineStore } = await import("/sdk/offline-store.js");
+        return [
+          await offlineStore.read(lease),
+          await offlineStore.ifErasureCurrent(fence, () => {}, fence),
+        ];
+      },
+      { lease, fence },
+    );
+  assert.deepEqual(await Promise.all([recover(a), recover(b)]), [
+    [entry, true],
+    [entry, true],
+  ]);
+  const restored = await b.evaluate(async () => {
+    const read = (req) =>
+      new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    const old = await read(indexedDB.open("flower.offline-views"));
+    const counts = await Promise.all(
+      Array.from(old.objectStoreNames, (table) =>
+        read(old.transaction(table).objectStore(table).count()),
+      ),
+    );
+    old.close();
+    const stale = await read(indexedDB.open("flower.offline-views", 1)).then(
+      () => false,
+      (error) => error.name === "VersionError",
+    );
+    const next = await store.enqueue(makeInput("two", { orderKey: "parcel" }));
+    const due = await store.due("alice", "1", 1001, 10);
+    return { counts, stale, next: next.sequence, due: due.map((r) => r.id) };
+  });
+  assert.deepEqual(restored, { counts: [0, 0, 0], stale: true, next: 2, due: ["one"] });
+});
+
+test("receipt removal checks the saved payload and lease in the journal write transaction", async (t) => {
+  const [page] = await pages(t, 1);
+  const results = await page.evaluate(async () => {
+    const { offlineStore: views } = await import("/sdk/offline-store.js");
+    const lease = await views.claim("alice", "route");
+    const history = { group: "routes", incarnation: "18446744073709551615" };
+    const revision = 18446744073709551615n;
+    const save = (at, generation = history) =>
+      views.save(lease, {
+        confirmedAt: 12,
+        snapshot: { value: { driver: "Alice" }, history: generation, revision: at, reset: true },
+      });
+    const row = await finish(await claim(await store.enqueue(makeInput("one")), 1000));
+    const required = { lease, history, revision, accepts: (value) => value.driver === "Alice" };
+    const forget = (override = {}) =>
+      store.forget("alice", row.id, undefined, { ...required, ...override });
+    await save(revision - 1n);
+    const behind = await forget();
+    const beforeReceipt = await forget({ revision: revision - 1n });
+    await save(revision, { ...history, group: "other" });
+    const otherHistory = await forget();
+    await save(revision);
+    const otherGeneration = await forget({ lease: { ...lease, generation: "other" } });
+    const otherDriver = await forget({ accepts: () => false });
+    await journal((table) => {
+      table.delete([lease.scope, lease.key]);
+    }, "views");
+    const evicted = await forget();
+    await save(revision);
+
+    // Check both requests hold the same write lock. Abort after the delete
+    // succeeds to ensure neither the record nor its accounting is lost.
+    const get = IDBObjectStore.prototype.get;
+    const remove = IDBObjectStore.prototype.delete;
+    let readTx;
+    let sameTransaction = false;
+    IDBObjectStore.prototype.get = function (...args) {
+      if (this.name === "views") readTx = this.transaction;
+      return get.apply(this, args);
+    };
+    IDBObjectStore.prototype.delete = function (...args) {
+      const request = remove.apply(this, args);
+      if (this.name === "records") {
+        sameTransaction = readTx === this.transaction;
+        request.addEventListener("success", () => this.transaction.abort());
+      }
+      return request;
+    };
+    let aborted = false;
+    try {
+      await forget();
+    } catch {
+      aborted = true;
+    } finally {
+      IDBObjectStore.prototype.get = get;
+      IDBObjectStore.prototype.delete = remove;
+    }
+    const kept = (await store.get("alice", row.id)).status;
+    const removed = await forget();
+    return {
+      behind,
+      beforeReceipt,
+      otherHistory,
+      otherGeneration,
+      otherDriver,
+      evicted,
+      sameTransaction,
+      aborted,
+      kept,
+      removed,
+    };
+  });
+  assert.deepEqual(results, {
+    behind: false,
+    beforeReceipt: false,
+    otherHistory: false,
+    otherGeneration: false,
+    otherDriver: false,
+    evicted: false,
+    sameTransaction: true,
+    aborted: true,
+    kept: "confirmed",
+    removed: true,
+  });
 });

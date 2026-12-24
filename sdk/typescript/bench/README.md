@@ -2,7 +2,7 @@
 
 Reference commit `024da0bedff710a6148a13ec0f31b9fe7278ed43`. Measured candidate commit `1da028433b6dbde9081857af3cfce79cf4f28ae4`. Its installed archive had SHA-256 `8f34465fa1f0a23e9e0df7f5018614b3d2ae503a6c18f883cf1ec4a654ced7f2`. Measured on 2 December 2026 on an Apple M4 with 10 CPU cores, 16 GiB RAM and macOS 27.0.1. Node 24.20.0, npm 11.19.0, Chrome 158.0.8127.89 and Rust 1.99.1. Timed runs were run successively on the same host. The server used the local debug CLI and deployed release Wasm. Values cover this host, browser and loopback deployment.
 
-The measurements below predate the post-review journal, authorization and receipt fixes.
+The measurements below predate the post-review journal, authorization and receipt fixes. The current SDK opens the unified database and checks for a legacy cache on the first offline watch. The benchmark records this initialization separately and compares counters for ordinary calls and warmed offline watches.
 
 ## Ordinary SDK entry point
 

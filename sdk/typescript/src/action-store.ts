@@ -8,6 +8,16 @@ import {
   usableIdentity,
 } from "./action-protocol.js";
 import { parseSortedJson } from "./json.js";
+import {
+  BINDINGS,
+  META,
+  openOfflineDatabase,
+  RECORDS,
+  result as read,
+  transact,
+  viewStores,
+} from "./offline-database.js";
+import { type SavedViewRequirement, savedViewMatches } from "./offline-store.js";
 import { decimalCounter, type ReadToken, readToken } from "./protocol.js";
 
 /** Only data crossing this boundary may be written to the journal. */
@@ -68,11 +78,6 @@ export const actionLimits = {
   dispatches: 4,
 } as const;
 
-const DATABASE = "flower.offline-actions";
-const SCHEMA_VERSION = 4;
-const BINDINGS = "bindings";
-const RECORDS = "records";
-const META = "scopes";
 const states = [
   "queued",
   "sending",
@@ -143,90 +148,15 @@ interface Scope {
   identity?: RetryIdentity;
 }
 
-let connection: Promise<IDBDatabase> | undefined;
-function open(): Promise<IDBDatabase> {
-  if (connection) return connection;
-  const opening = new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(DATABASE, SCHEMA_VERSION);
-    let abandoned = false;
-    const fail = () => {
-      abandoned = true;
-      clearTimeout(timer);
-      reject(new Error("Cannot open the offline action journal"));
-    };
-    const timer = setTimeout(fail, 5_000);
-    req.onerror = req.onblocked = fail;
-    req.onupgradeneeded = ({ oldVersion }) => {
-      if (abandoned || oldVersion !== 0) {
-        req.transaction?.abort();
-        return;
-      }
-      clearTimeout(timer);
-      const db = req.result;
-      const records = db.createObjectStore(RECORDS, { keyPath: ["scope", "id"] });
-      records.createIndex("page", ["scope", "sequence"], { unique: true });
-      records.createIndex("intent", ["scope", "intentId"], { unique: true });
-      records.createIndex("lane", ["scope", "lane", "sequence"]);
-      records.createIndex("status", ["scope", "data.status", "sequence"]);
-      // Share ordering across contracts, but select this worker's commands before the batch limit.
-      records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
-      db.createObjectStore(META);
-      db.createObjectStore(BINDINGS);
-    };
-    req.onsuccess = () => {
-      clearTimeout(timer);
-      const db = req.result;
-      if (abandoned) {
-        db.close();
-        return;
-      }
-      db.onversionchange = db.onclose = () => {
-        if (connection === opening) connection = undefined;
-        db.close();
-      };
-      resolve(db);
-    };
-  });
-  connection = opening;
-  void opening.catch(() => {
-    if (connection === opening) connection = undefined;
-  });
-  return opening;
-}
-
-function read<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(new Error("Action journal request failed"));
-  });
-}
-
 async function transaction<T>(
   mode: IDBTransactionMode,
   work: (tx: IDBTransaction) => Promise<T>,
+  withViews = false,
 ): Promise<T> {
-  const db = await open();
-  const tx = db.transaction(
-    [META, RECORDS, BINDINGS],
-    mode,
-    mode === "readwrite" ? { durability: "strict" } : {},
-  );
-  const done = new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(new Error("Action journal transaction aborted"));
-  });
-  // An individual put can succeed even if quota/disk failure aborts the commit.
-  try {
-    const [value] = await Promise.all([work(tx), done]);
-    return value;
-  } catch (error) {
-    try {
-      tx.abort();
-    } catch {
-      /* Already settled. */
-    }
-    throw error;
-  }
+  const db = await openOfflineDatabase(withViews);
+  const stores = [META, RECORDS, BINDINGS];
+  if (withViews) stores.push(...viewStores);
+  return transact(db, stores, mode, work, { strict: true, timeout: false });
 }
 
 function uint(n: unknown): n is number {
@@ -1116,23 +1046,50 @@ export const actionStore = {
     });
   },
 
-  forget(scope: string, id: string, current: Guard = allowed): Promise<boolean> {
-    return transaction("readwrite", async (tx) => {
-      const records = tx.objectStore(RECORDS);
-      const e: Envelope | undefined = await read(records.get([scope, id]));
-      if (!e) return false;
-      const r = unpack(e);
-      if (!terminal(r)) return false;
-      const m = await meta(tx, scope);
-      guard(current);
-      if (!m.count || m.bytes < charge(e)) throw new Error("Invalid action journal accounting");
-      records.delete([scope, id]);
-      const bindings = tx.objectStore(BINDINGS);
-      bindings.delete([scope, "page", r.sequence, id]);
-      if (r.intentId) bindings.delete([scope, "intent", r.intentId, id]);
-      saveScope(tx, scope, { ...m, count: m.count - 1, bytes: m.bytes - charge(e) });
-      return true;
-    });
+  forget(
+    scope: string,
+    id: string,
+    current: Guard = allowed,
+    required?: SavedViewRequirement,
+  ): Promise<boolean> {
+    return transaction(
+      "readwrite",
+      async (tx) => {
+        const records = tx.objectStore(RECORDS);
+        const e: Envelope | undefined = await read(records.get([scope, id]));
+        if (!e) return false;
+        const r = unpack(e);
+        if (!terminal(r)) return false;
+        const m = await meta(tx, scope);
+        if (required) {
+          guard(current);
+          const token = r.proofToken ?? r.receipt?.metadata?.readToken;
+          const revision = token ? BigInt(token.revision) : r.receipt?.metadata?.revision;
+          if (
+            required.lease.scope !== scope ||
+            r.status !== "confirmed" ||
+            revision == null ||
+            revision > required.revision ||
+            (token
+              ? token.group !== required.history.group ||
+                token.incarnation !== required.history.incarnation
+              : r.source?.incarnation !==
+                BigInt(required.history.incarnation).toString(16).padStart(16, "0")) ||
+            !(await savedViewMatches(tx, required))
+          )
+            return false;
+        }
+        guard(current);
+        if (!m.count || m.bytes < charge(e)) throw new Error("Invalid action journal accounting");
+        records.delete([scope, id]);
+        const bindings = tx.objectStore(BINDINGS);
+        bindings.delete([scope, "page", r.sequence, id]);
+        if (r.intentId) bindings.delete([scope, "intent", r.intentId, id]);
+        saveScope(tx, scope, { ...m, count: m.count - 1, bytes: m.bytes - charge(e) });
+        return true;
+      },
+      required !== undefined,
+    );
   },
 
   purge(scope: string, current: Guard = allowed): Promise<void> {
