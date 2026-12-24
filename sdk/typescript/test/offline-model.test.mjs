@@ -101,11 +101,10 @@ test("a failed compilation can be retried at the same model URL", async (t) => {
   assert.equal(compile.mock.callCount(), 2);
 });
 
-test("after worker loss a failed local download can recover on the next evaluation", async (t) => {
+function interruptWorker(t) {
   const { module } = echoModel(t);
   t.mock.method(WebAssembly, "compile", async () => module);
   const request = t.mock.method(globalThis, "fetch", async () => new Response(Uint8Array.of(1)));
-  request.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
   const login = new AbortController();
   const { port1, port2 } = new MessageChannel();
   globalThis.SharedWorker = class {
@@ -115,7 +114,7 @@ test("after worker loss a failed local download can recover on the next evaluati
         if (data.type === "model") port2.postMessage({ type: "loaded" });
         if (data.type === "evaluate") this.onerror(new Event("error"));
       };
-      port2.postMessage({ type: "ready", models: true });
+      port2.postMessage({ type: "ready", models: true, jsonInput: true });
     }
   };
   t.after(() => {
@@ -123,6 +122,26 @@ test("after worker loss a failed local download can recover on the next evaluati
     port2.close();
     delete globalThis.SharedWorker;
   });
+  return { request, login };
+}
+
+test("a worker interruption retries the original model input even after the caller edits it", async (t) => {
+  const { login } = interruptWorker(t);
+  const model = await loadWorkerModel(new URL("https://app.example/input.wasm"), {
+    signal: login.signal,
+  });
+  assert.equal(model.worker, true);
+  const input = { snapshot: ["a"], actions: [], query: { prefix: "a" } };
+  const result = model.evaluate(input);
+  input.snapshot.push("b");
+  input.query.prefix = "b";
+  assert.deepEqual(await result, { snapshot: ["a"], actions: [], query: { prefix: "a" } });
+  assert.equal(model.worker, false);
+});
+
+test("after worker loss a failed local download can recover on the next evaluation", async (t) => {
+  const { request, login } = interruptWorker(t);
+  request.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
   const model = await loadWorkerModel(new URL("https://app.example/fallback.wasm"), {
     signal: login.signal,
   });

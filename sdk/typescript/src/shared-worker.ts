@@ -1,6 +1,6 @@
 import type { ClientMessage, CoordinatorMessage, WatchRequest } from "./coordinator.js";
 import { subscribeModel } from "./offline-artifact.js";
-import { compileModel, loadOfflineModel, type OfflineModel } from "./offline-model.js";
+import { compileModel, loadModelInstance, type ModelInstance } from "./offline-model.js";
 import { type Journal, projectRoute, type Route, type RouteModel } from "./route-projection.js";
 import { startWatch, type WatchSnapshot, type WatchSubscription, watchFailure } from "./watch.js";
 
@@ -74,7 +74,7 @@ function subscribe(request: WatchRequest, subscriber: Subscriber) {
 }
 
 function attach(port: MessagePort) {
-  let instance: OfflineModel<unknown, unknown, unknown, unknown> | undefined;
+  let instance: ModelInstance<unknown, unknown, unknown, unknown> | undefined;
   let route: Route | undefined;
   let group: string | undefined;
   let unsubscribe: (() => void) | undefined;
@@ -128,7 +128,7 @@ function attach(port: MessagePort) {
             try {
               if (!bytes) throw new Error("Missing model");
               const module = await compileModel(data.url, bytes);
-              const loaded = await loadOfflineModel<unknown, unknown, unknown, unknown>(module, {
+              const loaded = await loadModelInstance(module, {
                 signal,
                 maxBytes: data.maxBytes,
               });
@@ -155,7 +155,10 @@ function attach(port: MessagePort) {
             route = input.snapshot ?? route;
             if (!route) throw new Error("Missing route");
             value = projectRoute(instance as RouteModel, route, input.prefix, input.journal);
+          } else if (typeof data.input === "string") {
+            value = instance.evaluateJson(data.input);
           } else {
+            // An older tab can join a worker installed by a newer tab.
             value = instance.evaluate(data.input as Parameters<typeof instance.evaluate>[0]);
           }
           subscriber.send({ type: "result", id: data.id, value });
@@ -209,7 +212,7 @@ function attach(port: MessagePort) {
         break;
     }
   };
-  subscriber.send({ type: "ready", models: true });
+  subscriber.send({ type: "ready", models: true, jsonInput: true });
 }
 
 // Keep DOM types on the public SDK. Only this entry runs in a shared worker.

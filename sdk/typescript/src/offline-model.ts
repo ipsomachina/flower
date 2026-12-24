@@ -10,6 +10,17 @@ export interface OfflineModel<Snapshot, Action, Query, Result> {
   evaluate(input: { snapshot: Snapshot; actions: readonly Action[]; query: Query }): Result;
 }
 
+export interface ModelInstance<S, A, Q, R> extends OfflineModel<S, A, Q, R> {
+  evaluateJson(input: string): R;
+}
+
+interface ModelOptions<Result> {
+  signal?: AbortSignal;
+  decode?: (result: unknown) => Result;
+  /** Independent limit on each encoded input and output. Defaults to 1 MiB. */
+  maxBytes?: number;
+}
+
 /** Default limit for each JSON request and response, measured in UTF-8 bytes. */
 export const defaultOfflineModelBytes = 1 << 20;
 const encoder = new TextEncoder();
@@ -50,13 +61,15 @@ export async function compileModel(key: string, data: ArrayBuffer): Promise<WebA
  */
 export async function loadOfflineModel<Snapshot = Json, Action = Json, Query = Json, Result = Json>(
   source: URL | WebAssembly.Module,
-  options: {
-    signal?: AbortSignal;
-    decode?: (result: unknown) => Result;
-    /** Independent limit on each encoded input and output. Defaults to 1 MiB. */
-    maxBytes?: number;
-  } = {},
+  options: ModelOptions<Result> = {},
 ): Promise<OfflineModel<Snapshot, Action, Query, Result>> {
+  return loadModelInstance<Snapshot, Action, Query, Result>(source, options);
+}
+
+export async function loadModelInstance<S, A, Q, R>(
+  source: URL | WebAssembly.Module,
+  options: ModelOptions<R>,
+): Promise<ModelInstance<S, A, Q, R>> {
   const { signal, decode, maxBytes = defaultOfflineModelBytes } = options;
   signal?.throwIfAborted();
   if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > 0x7fff_ffff)
@@ -87,26 +100,30 @@ export async function loadOfflineModel<Snapshot = Json, Action = Json, Query = J
   if (flower_configure(maxBytes) !== 1)
     throw new RangeError("Offline model refused the byte limit");
 
+  const evaluateJson = (input: string): R => {
+    signal?.throwIfAborted();
+    const bytes = encoder.encode(input);
+    if (bytes.length > maxBytes) throw new RangeError(`Offline model input exceeds ${limit}`);
+    const start = flower_input(bytes.length);
+    if (start !== (start | 0) || start === 0) throw new Error("Offline model refused input");
+    // wasm32 pointers arrive as signed i32 values, including offsets above 2 GiB.
+    new Uint8Array(memory.buffer, start >>> 0, bytes.length).set(bytes);
+    const length = flower_evaluate();
+    if (!Number.isInteger(length) || length <= 0)
+      throw new Error("Offline model could not evaluate this view");
+    if (length > maxBytes) throw new RangeError(`Offline model output exceeds ${limit}`);
+    // Either call may grow memory and detach the preceding buffer.
+    const offset = flower_output();
+    if (offset !== (offset | 0) || offset === 0) throw new Error("Missing offline model output");
+    const value = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, offset >>> 0, length)));
+    return decode ? decode(value) : value;
+  };
   return {
     transitions: offlineTransitions(exports),
+    evaluateJson,
     evaluate({ snapshot, actions, query }) {
       signal?.throwIfAborted();
-      const bytes = encoder.encode(serialize({ snapshot, actions, query }));
-      if (bytes.length > maxBytes) throw new RangeError(`Offline model input exceeds ${limit}`);
-      signal?.throwIfAborted();
-      const start = flower_input(bytes.length);
-      if (start !== (start | 0) || start === 0) throw new Error("Offline model refused input");
-      // wasm32 pointers arrive as signed i32 values, including offsets above 2 GiB.
-      new Uint8Array(memory.buffer, start >>> 0, bytes.length).set(bytes);
-      const length = flower_evaluate();
-      if (!Number.isInteger(length) || length <= 0)
-        throw new Error("Offline model could not evaluate this view");
-      if (length > maxBytes) throw new RangeError(`Offline model output exceeds ${limit}`);
-      // Either call may grow memory and detach the preceding buffer.
-      const offset = flower_output();
-      if (offset !== (offset | 0) || offset === 0) throw new Error("Missing offline model output");
-      const value = JSON.parse(decoder.decode(new Uint8Array(memory.buffer, offset >>> 0, length)));
-      return decode ? decode(value) : value;
+      return evaluateJson(serialize({ snapshot, actions, query }));
     },
   };
 }

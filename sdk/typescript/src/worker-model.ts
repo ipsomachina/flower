@@ -1,6 +1,10 @@
 import { type CoordinatorMessage, connect, type SharedWorkerOption } from "./coordinator.js";
-import type { Json } from "./json.js";
-import { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from "./offline-model.js";
+import { type Json, serialize } from "./json.js";
+import {
+  defaultOfflineModelBytes,
+  loadModelInstance,
+  type ModelInstance,
+} from "./offline-model.js";
 import type { OfflineTransitions } from "./offline-transitions.js";
 import {
   type Gesture,
@@ -64,7 +68,7 @@ function openInstance(
   }
   function receive(message: CoordinatorMessage) {
     if (message.type === "ready") {
-      if (!message.models) return close();
+      if (!message.models || !message.jsonInput) return close();
       clearTimeout(timer);
       timer = setTimeout(close, 30000);
       connection?.send({ type: "model", url, maxBytes });
@@ -115,11 +119,11 @@ async function runtime<S, A, Q, R>(source: URL | WebAssembly.Module, options: Wo
     sharedWorker && artifact instanceof URL
       ? openInstance(artifact.href, sharedWorker, maxBytes, signal)
       : undefined;
-  let local: OfflineModel<S, A, Q, R> | undefined;
-  let loading: Promise<OfflineModel<S, A, Q, R>> | undefined;
+  let local: ModelInstance<S, A, Q, R> | undefined;
+  let loading: Promise<ModelInstance<S, A, Q, R>> | undefined;
   function fallback() {
     signal.throwIfAborted();
-    loading ??= loadOfflineModel<S, A, Q, R>(artifact, { signal, maxBytes }).then(
+    loading ??= loadModelInstance<S, A, Q, R>(artifact, { signal, maxBytes }).then(
       (model) => {
         local = model;
         return model;
@@ -148,7 +152,7 @@ async function runtime<S, A, Q, R>(source: URL | WebAssembly.Module, options: Wo
     run(
       operation: Operation,
       input: unknown,
-      runLocal: (model: OfflineModel<S, A, Q, R>) => R,
+      runLocal: (model: ModelInstance<S, A, Q, R>) => R,
     ): R | Promise<R> {
       signal.throwIfAborted();
       if (local) return runLocal(local);
@@ -179,7 +183,12 @@ export async function loadWorkerModel<S = Json, A = Json, Q = Json, R = Json>(
       return model.worker;
     },
     async evaluate(input) {
-      const result = await model.run("evaluate", input, (local) => local.evaluate(input));
+      options.signal.throwIfAborted();
+      // Capture the same wire data for both paths. A retry may run long after
+      // the caller edits the inputs, and structured cloning loses JSON hooks.
+      const { snapshot, actions, query } = input;
+      const wire = serialize({ snapshot, actions, query });
+      const result = await model.run("evaluate", wire, (local) => local.evaluateJson(wire));
       options.signal.throwIfAborted();
       return options.decode ? options.decode(result) : result;
     },

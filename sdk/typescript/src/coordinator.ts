@@ -12,7 +12,7 @@ export type ClientMessage =
   | { type: "release" | "ping" | "close" | "ack" | "clearRoute" };
 
 export type CoordinatorMessage =
-  | { type: "ready"; models?: boolean }
+  | { type: "ready"; models?: boolean; jsonInput?: boolean }
   | { type: "loaded" | "unavailable" }
   | { type: "result"; id: number; value: unknown }
   | { type: "failed"; id: number; range: boolean; message: string }

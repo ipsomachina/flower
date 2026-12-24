@@ -178,10 +178,23 @@ test("the SharedWorker compiles once, isolates login memory and recovers after a
   );
   const expected = { remaining: ["a"], pending: [], complete: true };
   assert.deepEqual(await page.evaluate(() => window.model.evaluate(window.input)), expected);
+  // A class's JSON representation can differ from its own enumerable fields.
+  // The worker and the synchronous model should run the same query.
+  const search = () =>
+    page.evaluate(() => {
+      class Search {
+        toJSON() {
+          return { prefix: "a" };
+        }
+      }
+      return window.model.evaluate({ ...window.input, query: new Search() });
+    });
+  assert.deepEqual(await search(), expected);
+  assert.equal(await page.evaluate(() => window.model.worker), true);
   await page.evaluate(() =>
     window.worker.dispatchEvent(new ErrorEvent("error", { cancelable: true })),
   );
-  assert.deepEqual(await page.evaluate(() => window.model.evaluate(window.input)), expected);
+  assert.deepEqual(await search(), expected);
   assert.equal(await page.evaluate(() => window.model.worker), false);
   assert.equal(
     await peer.evaluate(async () => {
