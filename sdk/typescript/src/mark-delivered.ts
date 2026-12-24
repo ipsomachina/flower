@@ -454,7 +454,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   // Only the first outstanding gesture for each parcel can be previewed.
   // Read these independently of the visible page of the action journal.
   function preview(): string[] | undefined {
-    prefix.disabled = !model || !snapshot || heads.size !== snapshot.parcels.length;
+    // Disabling a focused search loses keystrokes on every route refresh.
+    // Keep accepting text while the journal read holds back the results.
+    prefix.disabled = !model || !snapshot;
     if (!snapshot) {
       summary.textContent = "";
       return [];

@@ -99,6 +99,21 @@ async function routeFixture(t) {
   return { browser, proxy, session, stops, grant, extend: () => assign(stops.slice(2)) };
 }
 
+test("a driver can keep typing a parcel prefix as the route goes offline", async (t) => {
+  const { browser, proxy, session, stops } = await routeFixture(t);
+  const page = browser.page;
+  await mount(page, session);
+  await displayed(page, stops.slice(0, 2));
+  const search = page.getByRole("searchbox");
+  await search.fill(stops[1].slice(0, -1));
+  proxy.disconnect();
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  // Continue typing without clicking or otherwise refocusing the field.
+  await page.keyboard.type("1");
+  assert.equal(await search.inputValue(), stops[1]);
+  await displayed(page, [stops[1]]);
+});
+
 test("a cached route regains filtering when the missing model comes back online", async (t) => {
   const { browser, session, stops } = await routeFixture(t);
   await mount(browser.page, session);
