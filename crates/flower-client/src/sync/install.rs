@@ -1130,36 +1130,26 @@ mod tests {
         assert_eq!(client.incarnation().await.unwrap(), 11);
     }
 
-    #[tokio::test]
-    async fn a_replacement_keeps_receipt_arrivals_from_a_failed_reload() {
-        use flower_engine::{
-            intent::IntentStatus,
-            retry::{Committed, Outcome, Receipt},
-        };
+    fn submit_standalone(engine: &mut Engine, id: &[u8]) {
+        use flower_engine::intent::IntentStatus;
 
-        let dir = tempfile::tempdir().unwrap();
-        let source = source(&dir);
-        let mut client = device(&dir);
-        client.build_runtime = Arc::new(|_, _, _| Err("unavailable".into()));
-        // The standalone POST lost its reply. Only sync has seen the receipt.
-        let id = flower_protocol::request_id(11, 1, &[7; 32]);
-        let id = id.as_bytes();
-        let key = crate::queue::receipt_identity(id).unwrap();
-        {
-            let mut engine = client.engine.lock().await;
-            engine
-                .enqueue_intent(
-                    b"two",
-                    "app/put",
-                    &flower_sdk::Value::Null,
-                    id,
-                    &[0; 32],
-                    None,
-                    1,
-                )
-                .unwrap();
-            engine.mark_intent(id, IntentStatus::Submitted).unwrap();
-        }
+        engine
+            .enqueue_intent(
+                b"two",
+                "app/put",
+                &flower_sdk::Value::Null,
+                id,
+                &[0; 32],
+                None,
+                1,
+            )
+            .unwrap();
+        engine.mark_intent(id, IntentStatus::Submitted).unwrap();
+    }
+
+    fn put_standalone_receipt(write: &WriteTxn, key: &[u8]) {
+        use flower_engine::retry::{Committed, Outcome, Receipt};
+
         let receipt = Receipt {
             result: Some(Outcome::Value(b"null".to_vec())),
             fingerprint: [42; 32],
@@ -1170,13 +1160,73 @@ mod tests {
                 position: 8,
             }),
         };
-        let write = source.begin_write().unwrap();
-        add_module(&write);
         write.set_meta_u64(b"two", meta::REVISION, 5).unwrap();
         write.set_meta_u64(b"two", meta::APPLIED_LOG, 8).unwrap();
         write
-            .put_receipt(b"two", &key, &receipt.encode().unwrap())
+            .put_receipt(b"two", key, &receipt.encode().unwrap())
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replacement_reconciles_legacy_receipts_before_collection() {
+        use flower_engine::intent::IntentStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let client = device(&dir);
+        let id = flower_protocol::request_id(11, 1, &[7; 32]);
+        let id = id.as_bytes();
+        let key = crate::queue::receipt_identity(id).unwrap();
+        let write = source.begin_write().unwrap();
+        put_standalone_receipt(&write, &key);
+        write.commit().unwrap();
+        let views: &[&[u8]] = &[b"two"];
+        client
+            .apply_batch(&batch(9, image(&source, views, 9, false)))
+            .await
+            .unwrap();
+
+        // An older device can have both the receipt and an acknowledged
+        // intent without the coordinates introduced for snapshot coverage.
+        {
+            let mut engine = client.engine.lock().await;
+            submit_standalone(&mut engine, id);
+            engine.mark_intent(id, IntentStatus::Acknowledged).unwrap();
+        }
+        drop(client);
+
+        let write = source.begin_write().unwrap();
+        write.delete_receipt(b"two", &key).unwrap();
+        write.commit().unwrap();
+        let client =
+            SyncClient::test_device(GroupStore::open(dir.path().join("device.redb")).unwrap());
+        let mut next = batch(12, image(&source, views, 12, false));
+        next.since = 9;
+        client.apply_batch(&next).await.unwrap();
+        let engine = client.engine.lock().await;
+        assert_eq!(
+            engine.get_intent(id).unwrap().unwrap().status,
+            IntentStatus::Committed { revision: 5 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replacement_keeps_receipt_arrivals_from_a_failed_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let mut client = device(&dir);
+        client.build_runtime = Arc::new(|_, _, _| Err("unavailable".into()));
+        // The standalone POST lost its reply. Only sync has seen the receipt.
+        let id = flower_protocol::request_id(11, 1, &[7; 32]);
+        let id = id.as_bytes();
+        let key = crate::queue::receipt_identity(id).unwrap();
+        {
+            let mut engine = client.engine.lock().await;
+            submit_standalone(&mut engine, id);
+        }
+        let write = source.begin_write().unwrap();
+        add_module(&write);
+        put_standalone_receipt(&write, &key);
         write.commit().unwrap();
         let views: &[&[u8]] = &[b"one", b"two"];
         let snapshot = batch(9, image(&source, views, 9, false));

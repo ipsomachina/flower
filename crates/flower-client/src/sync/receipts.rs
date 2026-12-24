@@ -81,9 +81,14 @@ impl Pending {
     /// Publish the snapshot and the corresponding preview changes together.
     /// A crash between separate commits could leave an old overlay on disk.
     pub(super) fn install(engine: &Engine, staged: &StagedWrite) -> Result<(), FlowerError> {
-        let read = staged.read();
-        Self::load_in(engine, &read)?
-            .reconcile_in(&read, |id, next| Engine::settle_intent_in(staged, id, next))
+        // A replacement may be the first pull after an upgrade. Reconcile
+        // receipts left by the old client before the new image removes them.
+        let old = engine.store().begin_read().map_err(engine_err)?;
+        let pending = Self::load_in(engine, &old)?;
+        let settle = |id: &[u8], next| Engine::settle_intent_in(staged, id, next);
+        pending.reconcile_in(&old, settle).map_err(engine_err)?;
+        pending
+            .reconcile_in(&staged.read(), settle)
             .map_err(engine_err)
     }
 
