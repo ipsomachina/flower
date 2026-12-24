@@ -12,7 +12,7 @@ description = "Versioned Flower wire contracts, ordering tokens and value codecs
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 serde = { version = "1", features = ["derive"] }
 # Older arbitrary_precision decoders lose the sign of -0 in stored index keys.
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "unbounded_depth"] }
 base64 = "0.23.1"
 sha2 = "0.11"
 

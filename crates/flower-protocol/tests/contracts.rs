@@ -1,6 +1,25 @@
 use flower_protocol::*;
 
 #[test]
+fn stored_and_wire_json_accept_the_full_guest_depth() {
+    use flower_sdk::{Value, value::MAX_VALUE_DEPTH};
+
+    let value = (0..MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    let text = value.canonical_json().unwrap();
+    assert_eq!(json::parse_value(text.as_bytes()).unwrap(), value);
+    assert_eq!(
+        json::from_json(&json::to_json(&value).unwrap()).unwrap(),
+        value
+    );
+
+    let too_deep = format!("[{text}]");
+    assert!(json::parse_value(too_deep.as_bytes()).is_err());
+    assert!(json::parse_json(too_deep.as_bytes()).is_err());
+    assert!(json::parse_value(b"null true").is_err());
+    assert!(json::parse_json(b"null true").is_err());
+}
+
+#[test]
 fn numbers_and_literal_fields_stay_distinct_even_with_arbitrary_precision() {
     let bytes = br#"[
         2.5, 1e-4, -0, 18446744073709551615,

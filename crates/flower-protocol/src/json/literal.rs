@@ -11,12 +11,22 @@ use super::Value;
 
 /// Decode stored bytes directly into the guest model.
 pub fn parse_value(bytes: &[u8]) -> serde_json::Result<Value> {
-    serde_json::from_slice::<Literal<Value>>(bytes).map(|literal| literal.0)
+    parse(bytes)
 }
 
 /// Decode wire JSON, preserving full-width integer counters.
 pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Json> {
-    serde_json::from_slice::<Literal<Json>>(bytes).map(|literal| literal.0)
+    parse(bytes)
+}
+
+fn parse<T: Target>(bytes: &[u8]) -> serde_json::Result<T> {
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    // serde_json rejects the 128th container. The guest accepts a value
+    // with 128 enclosing containers. Read checks that bound on every child.
+    input.disable_recursion_limit();
+    let Literal(value) = Literal::deserialize(&mut input)?;
+    input.end()?;
+    Ok(value)
 }
 
 pub(crate) struct Literal<T>(pub T);
