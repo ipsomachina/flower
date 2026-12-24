@@ -151,6 +151,20 @@ Use `onStorageError` to report a quota failure or inaccessible storage. A server
 
 A failed server-triggered erase calls `onStorageError`. When Web Storage and Web Locks are available, the SDK can queue up to 64 pending deletions and retries matching ones before reopening a saved view. An explicit scope invalidation resolves only after the records have been deleted.
 
+### Upgrading existing installations
+
+The browser stores the journal and saved views in separate object stores in version 5 of `flower.offline-actions`. Version 4 actions, request IDs and dispatch leases stay in place. The first offline watch freezes the older `flower.offline-views` database, copies one view at a time and clears the old records after the copy commits. An interrupted upgrade resumes on the next open. An old tab can delay the upgrade, and copying can temporarily require as much additional disk space as the old cache. Close old tabs and free space if needed. Keep both databases intact during recovery.
+
+Use `queue.forget(alias, id, { coveredBy: subscription })` with the active offline watch for a confirmed action whose receipt protects that view. The SDK checks the displayed revision, the saved payload, the history and the current view generation in the transaction that removes the receipt. A missing, evicted or replaced view leaves the receipt in the journal. The application still chooses which view establishes the outcome. Use the two-argument form only when the entry can be discarded unconditionally.
+
+## Coordinate tabs with a SharedWorker
+
+Set `sharedWorker: true` on `createClient` and `createActionQueue`, or once on `mountDeliveryScreen` to coordinate both and run the Rust model in the worker. The tasks demo enables it. Without this option, clients and queues run locally. The asynchronous `loadWorkerModel` loader uses the worker by default. Serve the installed ESM files together, including `shared-worker.js`, or pass a same-origin URL for your worker module. Bundlers can use `@flower-local/browser/shared-worker.js` as a separate module entry point. Include the worker and its imports in your offline shell.
+
+- The worker opens one event stream for watches with the same scope, URL and serialized request, including credentials and page arguments. A joining tab receives the latest full result as a reset. Each tab checks its login again on reconnect, follows its own cursors and applies its own download budget. Cancelling one watch leaves other subscribers connected.
+- For each scope and contract the worker selects one signed-in tab for automatic dispatch. Other tabs can enqueue and wake it. The selected tab reads its credential provider immediately before sending. A pause releases the turn, and another tab can take over after six seconds without a renewal. Explicit resume and credential renewal can request a turn immediately. IndexedDB dispatch claims and the original request IDs also protect recovery when two senders overlap.
+- If the worker cannot start, the SDK runs locally. Providing a custom `fetch` keeps that client or queue local. Work resumes from IndexedDB when the application reopens. Closing every tab stops background processing.
+
 ## Query saved data with a Rust model
 
 The delivery example lets a driver search for a prefix they have never tried before, even after restarting offline. The screen watches the first `route_page` for the authenticated driver and follows cursors to the end of the route. IndexedDB stores the assembled route and keeps pending deliveries in a separate journal. A small Wasm module combines the two in memory for each search. The server uses the same Rust functions for `search_route` and `mark_delivered`.
@@ -163,8 +177,10 @@ cargo build --locked -p flower-route-model --features browser --lib --release --
 
 Use the generated contract for the routes guest. Create one instance per login. Pass the value from a cached or confirmed watch, the pending action arguments in submission order and the current search text.
 
+Use `loadWorkerModel` to fetch, compile and run the Rust model in the SharedWorker. Pass the login's abort signal and await each evaluation. The worker shares simultaneous downloads and compiled code across tabs, but gives each login its own instance, byte budget and memory. It caches up to four compiled models of at most 2 MiB each and checks the fetched bytes on every load. The delivery screen keeps the route in the worker across searches and ignores results superseded by a new prefix, route or journal.
+
 ```ts
-import { loadOfflineModel } from "@flower-local/browser";
+import { loadWorkerModel } from "@flower-local/browser";
 import type { Queries, Mutations } from "./routes.js";
 
 type Route = Queries["route_snapshot"]["result"];
@@ -172,7 +188,7 @@ type Action = Mutations["mark_delivered"]["args"];
 type Search = Queries["search_route"];
 
 export async function openRouteSearch(signal: AbortSignal) {
-  const model = await loadOfflineModel<Route, Action, Search["args"], Search["result"]>(
+  const model = await loadWorkerModel<Route, Action, Search["args"], Search["result"]>(
     new URL("/sdk/route-model.wasm", location.origin),
     { signal },
   );
@@ -187,7 +203,11 @@ export async function openRouteSearch(signal: AbortSignal) {
 
 For another application, put the pure rules in a shared Rust crate. Export a function of type `fn(Input) -> Option<Output>` with `flower_offline::export!(evaluate)` in its browser build. Deserialize `{ snapshot, actions, query }` with Serde, validate the inputs and return `None` if they cannot be evaluated. Keep authorization, storage and side effects in the server guest. See the [route model](https://github.com/ipsomachina/flower/tree/main/sdk/typescript/integration/route-model) and [browser adapter](https://github.com/ipsomachina/flower/tree/main/crates/flower-offline).
 
-Use trusted application code. The loader accepts a same-origin URL or compiled `WebAssembly.Module` with no host imports. Calls are synchronous. Pass `{ maxBytes }` to `loadOfflineModel` to set the UTF-8 byte budget for each JSON request and response. It defaults to `defaultOfflineModelBytes` (1 MiB). A failed evaluation throws. Use the optional `decode` callback to validate the result at runtime. Show the saved view with a warning if the model is unavailable.
+Use trusted application code. With a same-origin URL, `loadWorkerModel` starts a module worker and sends plain data through a message port. Its `worker` property reports whether it is running there. If the worker cannot start or is interrupted, the SDK evaluates locally. Passing a precompiled `WebAssembly.Module` or setting `sharedWorker: false` also selects local execution. Aborting the login rejects pending work and releases the worker instance.
+
+Use `loadOfflineModel` for synchronous evaluations in the calling context. A local model built with the current `flower_offline::export!` also supplies revision ordering and dispatch decisions. Pass `transitions: () => model?.transitions` to an offline watch and its action queue to use those rules. The SDK has equivalent TypeScript rules for synchronous decisions when the model lives in another context or lacks these exports.
+
+Both loaders require a module with no host imports. Pass `{ maxBytes }` to set the UTF-8 byte budget for each JSON request and response. It defaults to `defaultOfflineModelBytes` (1 MiB). Use the optional `decode` callback to validate the result at runtime. Show the saved view with a warning if the model is unavailable.
 
 ## Mutation outcomes and recovery
 
@@ -337,6 +357,7 @@ import { mountDeliveryScreen } from "@flower-local/browser/examples/mark-deliver
 const screen = mountDeliveryScreen(document.getElementById("routes")!, {
   endpoint: new URL("/flower/", location.origin),
   model: new URL("/sdk/route-model.wasm", location.origin),
+  sharedWorker: true,
   pageSize: 250,
   maxRouteBytes: 4 * 1024 * 1024,
   db: "sdk",

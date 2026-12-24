@@ -2,21 +2,27 @@ import { ActionJournalFull, actionLimits } from "./action-store.js";
 import { type ActionSession, createActionQueue, type ListedAction } from "./actions.js";
 import { createPagingClient } from "./client.js";
 import type { Json } from "./json.js";
-import { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from "./offline-model.js";
+import { defaultOfflineModelBytes } from "./offline-model.js";
 import type { VersionedPage } from "./offline-pages.js";
 import type { SavedViewSubscription } from "./offline-watch.js";
+import type {
+  Gesture,
+  Head,
+  Projection,
+  Receipt,
+  Route,
+  RouteProjector,
+  RouteResult,
+  Search,
+} from "./route-projection.js";
+import { loadRouteRuntime } from "./worker-model.js";
 
 // Public subset of the routes guest. The pack test checks this signature against
 // the generated manifest. A production app imports its own generated contract.
 type Delivery = { parcel: string; intent: string; driver: string };
 type DeliveryEvidence = Delivery & { assigned_here: boolean };
-type Route = { driver: string; parcels: string[]; complete: boolean };
 type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
 type PageArgs = { limit: number; after?: string | null; expected_driver?: string | null };
-type Gesture = { parcel: string; intent: string; driver: string };
-type Search = { prefix: string };
-type RouteResult = { remaining: string[]; pending: string[]; complete: boolean };
-type RouteModel = OfflineModel<Route, Gesture, Search, RouteResult>;
 type Refusal = {
   code:
     | "INVALID_DELIVERY"
@@ -61,6 +67,8 @@ export interface DeliveryScreenOptions extends Partial<DeliverySettings> {
   session: () => ActionSession | undefined;
   /** Defaults to /sdk/route-model.wasm on the application origin. */
   model?: URL | WebAssembly.Module;
+  /** Share live watches and automatic dispatch across tabs. */
+  sharedWorker?: boolean | URL;
   /** The sign-in flow aborts this signal before changing account or deployment. */
   signal: AbortSignal;
 }
@@ -132,43 +140,6 @@ async function collectRoute(
   }
 }
 
-// Stops are independent in this model. A smaller Wasm budget should change
-// the number of evaluations, never which stops a prefix can find.
-function projectRoute(
-  model: RouteModel,
-  snapshot: Route,
-  actions: Gesture[],
-  query: Search,
-): RouteResult {
-  try {
-    return model.evaluate({ snapshot, actions, query });
-  } catch (error) {
-    if (!(error instanceof RangeError) || snapshot.parcels.length < 2) throw error;
-    const midpoint = Math.floor(snapshot.parcels.length / 2);
-    const left = snapshot.parcels.slice(0, midpoint);
-    const right = snapshot.parcels.slice(midpoint);
-    const first = new Set(left);
-    const a = projectRoute(
-      model,
-      { ...snapshot, parcels: left },
-      actions.filter((action) => first.has(action.parcel)),
-      query,
-    );
-    const b = projectRoute(
-      model,
-      { ...snapshot, parcels: right },
-      actions.filter((action) => !first.has(action.parcel)),
-      query,
-    );
-    const pending = new Set(a.pending.concat(b.pending));
-    return {
-      remaining: a.remaining.concat(b.remaining),
-      pending: actions.map((action) => action.parcel).filter((id) => pending.has(id)),
-      complete: a.complete && b.complete,
-    };
-  }
-}
-
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -187,7 +158,8 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     retryDelayMs,
     maxRetryDelayMs,
   } = deliverySettings(options);
-  const destination = { endpoint: String(options.endpoint), db, module };
+  const sharedWorker = options.sharedWorker ?? false;
+  const destination = { endpoint: String(options.endpoint), db, module, sharedWorker };
   const readSession = options.session.bind(options);
   const session = readSession();
   if (!session || signal.aborted) throw new Error("Session requise");
@@ -223,7 +195,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   const summary = element("output");
   summary.dataset.testid = "route-preview";
   const modelLifetime = new AbortController();
-  let model: RouteModel | undefined;
+  let model: RouteProjector | undefined;
   let modelFailed = false;
   const updated = element("p");
   const actions = element("ul");
@@ -242,6 +214,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     signal,
     session: currentSession,
     contract,
+    transitions: () => model?.transitions,
     onError: () => {
       if (active()) notice.textContent = "Le journal local est indisponible.";
     },
@@ -251,9 +224,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   let group: string | undefined;
   let revision = 0n;
   // Keep the latest known assignment even if a more up-to-date tab clears its journal.
-  const assignments = new Map<string, { at: bigint; assigned: boolean }>();
+  let receipts: Receipt[] = [];
   let page: Action[] = [];
   let heads: ReadonlyMap<string, Action | undefined> = new Map();
+  // Every watch reset and journal update installs a new heads map. Its
+  // identity and the search text together identify one projection request.
+  type ProjectionRequest = { heads: typeof heads; filter: string };
+  let projecting: ProjectionRequest | undefined;
+  let projected: (ProjectionRequest & { matches: string[] }) | undefined;
   let stopHeads: (() => void) | undefined;
   const recording = new Set<string>();
   let stop = () => {};
@@ -362,6 +340,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function observeRoute() {
     stopHeads?.();
     heads = new Map();
+    projected = undefined;
     // A peer may save the first route or a reassignment while this tab
     // has no credentials for a watch.
     stopHeads = queue.observeProjection(
@@ -370,6 +349,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       (current, confirmed) => {
         if (!active() || !snapshot) return;
         heads = current;
+        const updates: Receipt[] = [];
         for (const row of confirmed) {
           const gesture = gestureOf(row);
           if (!gesture || gesture.driver !== snapshot.driver) continue;
@@ -377,8 +357,6 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
           // move. Its receipt also supersedes the stale source route, but
           // only a saved destination route can release that receipt.
           if (!confirmedHere(row) && !(row.metadata?.readToken && sameHistory(row))) continue;
-          const at = confirmedRevision(row);
-          if (at <= (assignments.get(gesture.parcel)?.at ?? revision)) continue;
           // A receipt dates the delivery. A proof token dates the later lookup,
           // which can already see this parcel assigned back to the driver.
           const value = row.receipt?.state === "confirmed" ? row.receipt.value : undefined;
@@ -387,8 +365,13 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             matchesGesture(value, gesture) &&
             "assigned_here" in value &&
             value.assigned_here === true;
-          assignments.set(gesture.parcel, { at, assigned });
+          updates.push({
+            parcel: gesture.parcel,
+            at: confirmedRevision(row).toString(),
+            ...(assigned && { assigned_here: true }),
+          });
         }
+        receipts = receipts.concat(updates);
         render();
       },
       pageSize,
@@ -417,6 +400,43 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!row.requestId) return row.expectedIncarnation === incarnation;
     return row.requestId.startsWith(`f1:${BigInt(incarnation).toString(16).padStart(16, "0")}:`);
   }
+  // Keep the unfiltered route usable during Wasm startup or a model outage.
+  // Never offer a previously delivered stop just because its preview failed.
+  function unfiltered(route: Route) {
+    const latest = new Map<string, Receipt>();
+    for (const receipt of receipts) {
+      const previous = latest.get(receipt.parcel);
+      if (BigInt(receipt.at) > (previous ? BigInt(previous.at) : revision))
+        latest.set(receipt.parcel, receipt);
+    }
+    receipts = [...latest.values()];
+    return route.parcels.filter((id) => !latest.has(id) || latest.get(id)?.assigned_here);
+  }
+
+  function remember(request: ProjectionRequest, current: Route, result?: Projection) {
+    const partial = current.complete ? "" : " · Tournée partielle";
+    let matches: string[];
+    if (result) {
+      receipts = result.receipts;
+      summary.textContent = `À livrer : ${result.remaining.length} · En attente : ${result.pending.length}${partial}`;
+      matches = result.remaining.concat(result.pending);
+    } else {
+      summary.textContent = `Aperçu indisponible. Tournée sans filtre.${partial}`;
+      matches = unfiltered(current);
+    }
+    projected = { ...request, matches };
+    return matches;
+  }
+
+  function finish(request: ProjectionRequest, result?: Projection) {
+    if (projecting !== request || !active()) return;
+    projecting = undefined;
+    if (snapshot && request.heads === heads && request.filter === prefix.value)
+      remember(request, snapshot, result);
+    // At most one request in flight. If a newer journal, route or prefix
+    // superseded this one, evaluate just the most recent combination.
+    renderRoute();
+  }
   // Only the first outstanding gesture for each parcel can be previewed.
   // Read these independently of the visible page of the action journal.
   function preview(): string[] | undefined {
@@ -430,53 +450,51 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       summary.textContent = `Lecture du journal local…${partial}`;
       return;
     }
-    const route = assignments.size
-      ? {
-          ...snapshot,
-          parcels: snapshot.parcels.filter((parcel) => assignments.get(parcel)?.assigned !== false),
-        }
-      : snapshot;
     if (!model) {
       summary.textContent =
         (modelFailed ? "Aperçu hors ligne indisponible." : "Chargement de l’aperçu…") + partial;
-      return route.parcels;
+      return unfiltered(snapshot);
     }
-    const outstanding: { sequence: number; gesture: Gesture }[] = [];
+    if (projected?.heads === heads && projected.filter === prefix.value) return projected.matches;
+    projected = undefined;
+    summary.textContent = `Calcul de l’aperçu…${partial}`;
+    if (projecting) return;
+    const request = { heads, filter: prefix.value };
+    const outstanding: (Head & { sequence: number })[] = [];
     for (const [parcel, row] of heads) {
-      if (
-        !row ||
-        assignments.get(parcel)?.assigned === false ||
-        row.status === "blocked" ||
-        row.status === "verify"
-      )
-        continue;
+      if (!row || !sameHistory(row)) continue;
       const gesture = gestureOf(row);
-      if (gesture?.parcel !== parcel || gesture.driver !== snapshot.driver || !sameHistory(row))
-        continue;
-      outstanding.push({ sequence: row.sequence, gesture });
+      if (gesture?.parcel !== parcel) continue;
+      outstanding.push({ sequence: row.sequence, status: row.status, gesture });
     }
     try {
-      const result = projectRoute(
-        model,
-        route,
-        outstanding.sort((a, b) => a.sequence - b.sequence).map(({ gesture }) => gesture),
-        { prefix: prefix.value },
-      );
-      summary.textContent = `À livrer : ${result.remaining.length} · En attente : ${result.pending.length}${partial}`;
-      return result.remaining.concat(result.pending);
+      const result = model.project(snapshot, request.filter, {
+        revision: revision.toString(),
+        heads: outstanding
+          .sort((a, b) => a.sequence - b.sequence)
+          .map(({ gesture, status }) => ({ gesture, status })),
+        receipts,
+      });
+      if ("then" in result) {
+        projecting = request;
+        void result.then(
+          (projection) => finish(request, projection),
+          () => finish(request),
+        );
+        return;
+      }
+      return remember(request, snapshot, result);
     } catch {
-      summary.textContent = `Aperçu indisponible. Tournée sans filtre.${partial}`;
-      return route.parcels;
+      return remember(request, snapshot);
     }
   }
 
   function renderRoute() {
     const matches = preview();
     if (!matches) {
-      // Keep the last projected list read-only until its replacement is
-      // ready. A cold start must never expose unprojected saved stops.
+      // Old buttons must disappear before the asynchronous projection starts.
       more.hidden = true;
-      for (const button of route.querySelectorAll("button")) button.disabled = true;
+      route.replaceChildren();
       return;
     }
     more.hidden = matches.length <= visible;
@@ -495,7 +513,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         const button = element("button", "Marquer livré");
         button.disabled = !incarnation || !heads.has(parcel) || recording.has(parcel);
         button.onclick = async () => {
-          if (!active() || !incarnation || !snapshot || recording.has(parcel)) return;
+          if (
+            !active() ||
+            !incarnation ||
+            !snapshot ||
+            !route.contains(button) ||
+            recording.has(parcel)
+          )
+            return;
           recording.add(parcel);
           button.disabled = true;
           const intent = crypto.randomUUID();
@@ -565,18 +590,17 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             )
               return;
             try {
-              if (row.status === "confirmed") {
-                const saved = await watch?.isSaved();
-                if (!active()) return;
-                if (!saved || !canForget(row)) {
-                  notice.textContent = "Actualisez la tournée avant d’effacer cette livraison.";
-                  return;
-                }
+              const saved = row.status === "confirmed" && watch ? { coveredBy: watch } : undefined;
+              if (row.status === "confirmed" && (!saved || !canForget(row))) {
+                notice.textContent = "Actualisez la tournée avant d’effacer cette livraison.";
+                return;
               }
-              await queue.forget("mark_delivered", row.id);
+              await queue.forget("mark_delivered", row.id, saved);
               if (active()) notice.textContent = "Action effacée du journal local.";
-            } catch {
-              showError();
+            } catch (error) {
+              if (active() && error instanceof Error && error.message === "action_cannot_forget")
+                notice.textContent = "Actualisez la tournée avant d’effacer cette livraison.";
+              else showError();
             }
           };
           li.append(button);
@@ -613,6 +637,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         requireCredentials: true,
         scopeChangeCode: "DRIVER_CHANGED",
         refreshOnProjection: true,
+        transitions: () => model?.transitions,
         coverage: (value) => value?.parcels?.length,
         cacheArgs: {},
         pageTimeoutMs,
@@ -658,11 +683,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             history?.incarnation !== incarnation ||
             history?.group !== group
           ) {
-            assignments.clear();
+            projecting = undefined;
+            model?.clear();
+            receipts = [];
             route.replaceChildren();
-          } else {
-            for (const [parcel, { at }] of assignments)
-              if (at <= revision) assignments.delete(parcel);
           }
           incarnation = history?.incarnation;
           group = history?.group;
@@ -687,8 +711,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!wasOpen) return;
     modelLifetime.abort();
     model = undefined;
+    projecting = undefined;
+    projected = undefined;
     snapshot = undefined;
-    assignments.clear();
+    receipts = [];
     heads = new Map();
     page = [];
     queue.lock();
@@ -729,10 +755,11 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     visible = pageSize;
     if (active()) render();
   };
-  void loadOfflineModel<Route, Gesture, Search, RouteResult>(
-    options.model ?? new URL("/sdk/route-model.wasm", location.origin),
-    { signal: modelLifetime.signal, maxBytes: maxModelBytes },
-  ).then(
+  void loadRouteRuntime(options.model ?? new URL("/sdk/route-model.wasm", location.origin), {
+    signal: modelLifetime.signal,
+    maxBytes: maxModelBytes,
+    sharedWorker,
+  }).then(
     (loaded) => {
       if (!active()) return;
       model = loaded;

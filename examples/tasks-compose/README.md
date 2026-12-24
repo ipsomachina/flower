@@ -34,6 +34,8 @@ Open <http://127.0.0.1:8080> in two tabs. Wait for **Live** in both, add a task 
 
 Alice and Karim are intentionally selectable identities for this loopback demo. Switching profiles clears the outgoing profile’s saved views and locks its action journal. Returning to that profile reopens its journal, including pending and decided actions. The service worker caches the route page and SDK assets. Flower responses stay outside that cache. Only the server and deployment processes read the operator credential.
 
+The demo enables a SharedWorker for open tabs. Open the saved route in two tabs with the same driver to share the live watch. Either tab can record a delivery. One tab sends queued requests and a peer can take over if it closes. Each login has its own Rust/Wasm instance for search, receipt reconciliation and delivery previews. When a SharedWorker is unavailable, tabs coordinate through IndexedDB. The separate service worker keeps the application shell available offline.
+
 The app records the original driver with every delivery. Flower refuses the gesture if the login now belongs to another driver, even when that driver has the parcel. If five submissions fail, choose **Réessayer la livraison** to retry with the same request ID.
 
 A confirmed delivery disappears from the route even if the watch disconnects before sending the new route. A later reassignment can bring the parcel back. Under **Mes actions**, choose **Effacer du journal** to free space by removing a settled entry from this device. A confirmed delivery can be removed once the displayed and saved routes catch up in the same database history. A restored database starts a new history, so earlier confirmations stay protected. The journal holds up to 4,096 actions or 32 MiB per profile.

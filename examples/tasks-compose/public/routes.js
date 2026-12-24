@@ -14,6 +14,7 @@ function open(name) {
   const session = { account: name, credentials: "demo-driver:" + name };
   const screen = mountDeliveryScreen(root, {
     ...settings,
+    sharedWorker: true,
     endpoint: location.origin, db: "demo", module: "routes",
     session: () => session, signal: controller.signal,
   });

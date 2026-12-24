@@ -34,12 +34,15 @@ export async function testRoutes(url, browser, profileDir) {
     context = await launch();
     await context.setOffline(true);
     const resumed = await context.newPage();
-    const [model] = await Promise.all([
-      resumed.waitForResponse(`${url}/sdk/route-model.wasm`),
-      resumed.goto(`${url}/routes.html#Alice`),
-    ]);
-    assert.ok(model.ok() && model.fromServiceWorker());
-    assert.equal(model.headers()["content-type"], "application/wasm");
+    await resumed.goto(`${url}/routes.html#Alice`);
+    // A SharedWorker's requests are not attributed to the page. Check the
+    // shell directly and exercise the cached code through the preview below.
+    const assets = await resumed.evaluate(async () => {
+      const model = await caches.match("/sdk/route-model.wasm");
+      const worker = await caches.match("/sdk/shared-worker.js");
+      return { type: model?.headers.get("content-type"), worker: worker?.ok };
+    });
+    assert.deepEqual(assets, { type: "application/wasm", worker: true });
     await resumed.getByText(/Dernière tournée enregistrée/).waitFor();
     const journal = resumed.locator("#route ul").nth(1);
     await journal.getByText(/COLIS-001 · En attente de confirmation/).waitFor();
