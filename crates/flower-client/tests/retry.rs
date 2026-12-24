@@ -243,6 +243,33 @@ async fn retries_wait_at_least_what_the_server_asks() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn terminal_refusals_report_the_longer_retry_hint_without_retrying() {
+    for (header, body) in [(1000, 100), (1000, 2000)] {
+        let transport = Scripted::new(vec![
+            Step::Reply(
+                410,
+                Some(header),
+                serde_json::json!({
+                    "ok": false, "code": "partition_retired", "message": "moved",
+                    "retry_after_ms": body
+                }),
+            ),
+            ok(),
+        ]);
+        let error = query(
+            &client(transport.clone()),
+            &RequestOptions::default().retry(fast(2)),
+        )
+        .await
+        .unwrap_err();
+        let problem = error.problem().unwrap();
+        assert_eq!(problem.status, 410);
+        assert_eq!(problem.retry_after_ms, Some(header.max(body)));
+        assert_eq!(transport.sent().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn retries_honor_the_problem_when_there_is_no_retry_after_header() {
     for status in [429, 502, 503, 504] {
         let refusal = |retryable| {

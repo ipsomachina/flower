@@ -272,8 +272,8 @@ pub(crate) enum Method {
 /// Map a non-success status outside the retry set to an error,
 /// preferring the envelope's code and message. A 422 is the call's own
 /// failure, a business failure; every other status is the server's.
-pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
-    let problem = flower_protocol::Problem::from_body(status, body, None);
+fn status_error(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> FlowerError {
+    let problem = flower_protocol::Problem::from_body(status, body, retry_after_ms);
     if status == 422
         && let Ok(envelope) = serde_json::from_slice::<Envelope>(body)
         && !envelope.ok
@@ -640,11 +640,11 @@ async fn stream_body(
             response.retry_after_ms,
         ));
     }
-    let mut error = status_error(response.status, &body);
-    if let FlowerError::Http(problem) = &mut error {
-        problem.retry_after_ms = response.retry_after_ms.max(problem.retry_after_ms);
-    }
-    Err(error)
+    Err(status_error(
+        response.status,
+        &body,
+        response.retry_after_ms,
+    ))
 }
 
 /// Resolve `future` unless `cancel` fires first.
@@ -810,14 +810,17 @@ pub(crate) async fn send_call(
                 413 if call.path == "/v1/transaction" && replayed_size_abort(&response.body) => {
                     // The coordinator already decided this transaction. Keep the
                     // HTTP size error, including its details, on a replay.
-                    let mut problem =
-                        flower_protocol::Problem::from_body(413, &response.body, None);
+                    let mut problem = flower_protocol::Problem::from_body(
+                        413,
+                        &response.body,
+                        response.retry_after_ms,
+                    );
                     problem.execution = flower_protocol::Execution::Decided;
                     return Err(FlowerError::Http(Box::new(problem)));
                 }
                 status => {
                     return Err(retry_refusal(
-                        status_error(status, &response.body),
+                        status_error(status, &response.body, response.retry_after_ms),
                         uncertain_attempts,
                     ));
                 }
