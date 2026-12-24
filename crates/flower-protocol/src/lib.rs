@@ -282,7 +282,7 @@ impl Problem {
             },
             retryable: matches!(status, 429 | 502 | 503 | 504) && json["code"] != "unavailable",
             details: json.get("details").cloned(),
-            retry_after_ms: retry_after_ms.or_else(|| json["retry_after_ms"].as_u64()),
+            retry_after_ms: None,
         };
         if let Some(value) = json.get("problem")
             && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
@@ -290,8 +290,13 @@ impl Problem {
             && explicit.status == status
         {
             problem = explicit;
-            problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
         }
+        // A proxy can supply a shorter Retry-After than Flower asked for.
+        // Both delays are lower bounds, for legacy and extended replies.
+        let advice = problem
+            .retry_after_ms
+            .or_else(|| json["retry_after_ms"].as_u64());
+        problem.retry_after_ms = retry_after_ms.max(advice);
         let recorded_refusal = decided
             && json["receipt_recorded"] == true
             && json["revision"].as_u64().is_some()

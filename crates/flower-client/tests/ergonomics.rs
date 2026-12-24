@@ -606,6 +606,25 @@ async fn typed_lease_operations_keep_the_queue_and_secret_bound_to_the_claim() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn watch_reconnect_respects_a_longer_delay_in_the_refusal_body() {
+    let mut reply = MockReply::json(
+        503,
+        &json!({"ok":false, "code":"overloaded", "message":"full", "retry_after_ms":2500}),
+    );
+    reply.retry_after_ms = Some(1000);
+    let mock = MockTransport::scripted([
+        reply,
+        MockReply::events("event: snapshot\ndata: {\"revision\":1,\"value\":7}\n\n"),
+    ]);
+    let mut subscription =
+        mock.client()
+            .subscribe::<u64>("db", "app", "get", &json!({}), &Default::default());
+    let start = tokio::time::Instant::now();
+    assert_eq!(subscription.next().await.unwrap().unwrap().value, 7);
+    assert!(start.elapsed() >= Duration::from_millis(2500));
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_connect_limits_include_a_stalled_error_body() {
     for cancel in [false, true] {
         let (mut reply, handle) = MockReply::event_stream("{");

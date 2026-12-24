@@ -242,6 +242,77 @@ async fn retries_wait_at_least_what_the_server_asks() {
     assert!(waited >= Duration::from_secs(1), "{waited:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn retries_honor_the_problem_when_there_is_no_retry_after_header() {
+    for status in [429, 502, 503, 504] {
+        let refusal = |retryable| {
+            Step::Reply(
+                status,
+                None,
+                serde_json::json!({
+                    "ok": false, "code": "busy", "message": "busy",
+                    "problem": {
+                        "status": status, "code": "busy", "message": "busy",
+                        "origin": "host", "execution": "unknown", "retryable": retryable,
+                        "retry_after_ms": 1000
+                    }
+                }),
+            )
+        };
+        let transport = Scripted::new(vec![refusal(true), refusal(false), ok()]);
+        let client = client(transport.clone());
+        let start = tokio::time::Instant::now();
+        let error = query(&client, &RequestOptions::default().retry(fast(3)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.problem().unwrap().status, status);
+        assert_eq!(transport.sent().len(), 2);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_width_retry_advice_exhausts_the_budget_without_overflow() {
+    let refusal = Step::Reply(
+        503,
+        None,
+        serde_json::json!({
+            "ok": false, "code": "overloaded", "message": "busy", "retry_after_ms": u64::MAX
+        }),
+    );
+    let transport = Scripted::new(vec![refusal, ok()]);
+    let client = client(transport.clone());
+    let error = query(&client, &RequestOptions::default().retry(fast(2)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.problem().unwrap().retry_after_ms, Some(u64::MAX));
+    assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_wakeup_cannot_send_a_retry_past_its_cutoff() {
+    let cutoff = Duration::from_secs(1);
+    for policy in [
+        fast(2).until((tokio::time::Instant::now() + cutoff).into_std()),
+        fast(2).overload_budget(cutoff),
+    ] {
+        let transport = Scripted::new(vec![overloaded(Some(50)), ok()]);
+        let client = client(transport.clone());
+        let options = RequestOptions::default().retry(policy);
+        let mut call = std::pin::pin!(query(&client, &options));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        // The timer is due after 50 ms, but the task is not polled until the cutoff.
+        tokio::time::advance(cutoff).await;
+        let error = call.await.unwrap_err();
+        assert_eq!(error.code(), Some("overloaded"));
+        assert!(matches!(
+            error,
+            FlowerError::RetryFailed { attempts: 1, .. }
+        ));
+        assert_eq!(transport.sent().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn a_deadline_bounds_the_whole_call() {
     // Every attempt hangs: the deadline, not the 20 s attempt timeout,

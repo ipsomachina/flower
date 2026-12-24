@@ -592,7 +592,7 @@ pub(crate) async fn stream_body(
     }
     let mut error = status_error(response.status, &body);
     if let FlowerError::Http(problem) = &mut error {
-        problem.retry_after_ms = response.retry_after_ms.or(problem.retry_after_ms);
+        problem.retry_after_ms = response.retry_after_ms.max(problem.retry_after_ms);
     }
     Err(error)
 }
@@ -645,8 +645,7 @@ pub(crate) async fn send_call(
     let write = call.method == Method::Post && call.path != "/v1/query";
     // Tokio's clock, so paused-time tests see the budget pass.
     let deadline = bounds.deadline.map(tokio::time::Instant::from_std);
-    let overload_until = tokio::time::Instant::now()
-        + policy.map_or(Duration::ZERO, |policy| policy.overload_budget);
+    let started = tokio::time::Instant::now();
     // `attempt` grows the backoff with every retry; `failed` is what the
     // attempt cap counts: refusals for load do not when the policy goes
     // on through them.
@@ -692,9 +691,9 @@ pub(crate) async fn send_call(
             routing.learn(call.db, headers);
         }
         let uncertain_attempts = (uncertain && call.path == "/v1/mutate").then_some(attempt + 1);
-        let (error, retry_after_ms, misrouted, overloaded) = match outcome {
-            Err(_) => (FlowerError::Timeout, None, true, false),
-            Ok(Err(error)) if error.retryable() => (error, None, true, false),
+        let (error, misrouted, overloaded) = match outcome {
+            Err(_) => (FlowerError::Timeout, true, false),
+            Ok(Err(error)) if error.retryable() => (error, true, false),
             Ok(Err(error)) => return Err(retry_refusal(error, uncertain_attempts)),
             Ok(Ok((response, headers))) => match response.status {
                 // A call's own failure is an answer too: its envelope
@@ -719,7 +718,6 @@ pub(crate) async fn send_call(
                         &response.body,
                         response.retry_after_ms,
                     ))),
-                    response.retry_after_ms,
                     response.status != 429,
                     response.status == 429,
                 ),
@@ -737,7 +735,7 @@ pub(crate) async fn send_call(
                         }
                         // The routed leader stopped leading: the next
                         // attempt goes through the main URL.
-                        (forward, None, true, false)
+                        (forward, true, false)
                     } else {
                         let overloaded = envelope.code.as_deref() == Some("overloaded");
                         // The refusal says why (`KEYS_LOCKED`, say): the
@@ -747,15 +745,8 @@ pub(crate) async fn send_call(
                             &response.body,
                             response.retry_after_ms,
                         );
-                        if !problem.retryable {
-                            return Err(retry_refusal(
-                                FlowerError::Http(Box::new(problem)),
-                                uncertain_attempts,
-                            ));
-                        }
                         (
                             FlowerError::Http(Box::new(problem)),
-                            response.retry_after_ms,
                             !overloaded,
                             overloaded,
                         )
@@ -771,6 +762,11 @@ pub(crate) async fn send_call(
         };
         if overloaded && let Some(overloads) = bounds.overloads {
             overloads.fetch_add(1, Ordering::Relaxed);
+        }
+        // A structured problem may override the status's default retry
+        // advice, even when a proxy omitted the Retry-After header.
+        if !error.is_transient() {
+            return Err(retry_refusal(error, uncertain_attempts));
         }
         uncertain |= error.execution() == flower_protocol::Execution::Unknown;
         // A routed attempt that failed tells about the route, not the
@@ -802,23 +798,35 @@ pub(crate) async fn send_call(
         let delay = if rerouted {
             Duration::ZERO
         } else {
+            let retry_after_ms = error.problem().and_then(|problem| problem.retry_after_ms);
             retry_delay(policy, attempt, retry_after_ms)
         };
-        // Refusals for load wait out their own budget when the policy
-        // sets no `until`.
-        let until = match policy.until.map(tokio::time::Instant::from_std) {
-            None if through => Some(overload_until),
-            until => until,
-        };
-        let resume = tokio::time::Instant::now() + delay;
-        if until.is_some_and(|until| resume >= until)
-            || deadline.is_some_and(|deadline| resume >= deadline)
-        {
-            let reason = if deadline.is_some_and(|deadline| resume >= deadline) {
-                crate::error::RetryStop::Deadline
-            } else {
-                crate::error::RetryStop::OverloadBudget
+        // Compare durations. A peer can ask for more milliseconds than
+        // the platform can add to an Instant.
+        let stop_reason = |wait| {
+            let now = tokio::time::Instant::now();
+            let remaining = |until: tokio::time::Instant| until.saturating_duration_since(now);
+            // Refusals for load have their own budget without an explicit cutoff.
+            let budget = match policy.until {
+                Some(until) => Some(remaining(until.into())),
+                None if through => Some(policy.overload_budget.saturating_sub(now - started)),
+                None => None,
             };
+            if deadline.is_some_and(|end| remaining(end) <= wait) {
+                Some(crate::error::RetryStop::Deadline)
+            } else if budget.is_some_and(|left| left <= wait) {
+                Some(crate::error::RetryStop::OverloadBudget)
+            } else {
+                None
+            }
+        };
+        let mut stop = stop_reason(delay);
+        if stop.is_none() {
+            cancellable(bounds.cancel, tokio::time::sleep(delay)).await?;
+            // A busy runtime can wake us well after the scheduled retry.
+            stop = stop_reason(Duration::ZERO);
+        }
+        if let Some(reason) = stop {
             let execution = if uncertain {
                 flower_protocol::Execution::Unknown
             } else {
@@ -831,7 +839,6 @@ pub(crate) async fn send_call(
                 execution,
             });
         }
-        cancellable(bounds.cancel, tokio::time::sleep(delay)).await?;
         last = Some(retry_refusal(error, uncertain_attempts));
         attempt += 1;
     }
