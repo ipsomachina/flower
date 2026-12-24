@@ -199,14 +199,32 @@ impl Intent {
     }
 }
 
-/// Encode an intent as canonical JSON. Sequences and revisions travel
-/// as JSON numbers, exact to 2^53 and far past any per-device counter.
+// The guest value model stores numbers as f64. Keep the existing encoding
+// for small counters, but never round a write precondition or sequence key.
+fn counter(value: u64) -> Value {
+    if value <= crate::json::MAX_SAFE_INTEGER as u64 {
+        Value::Number(value as f64)
+    } else {
+        Value::String(value.to_string())
+    }
+}
+
+fn decode_counter(value: &Value) -> Result<u64> {
+    match value {
+        // Older intent logs used numbers for all counters.
+        Value::Number(n) if *n >= 0.0 && *n <= u64::MAX as f64 && n.fract() == 0.0 => Ok(*n as u64),
+        Value::String(text) if text.bytes().all(|b| b.is_ascii_digit()) => text
+            .parse()
+            .map_err(|_| Error::corrupt("invalid intent counter")),
+        _ => Err(Error::corrupt("invalid intent counter")),
+    }
+}
+
+/// Encode an intent as canonical JSON. Full-width counters outside the
+/// safe integer range travel as decimal strings.
 pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     let mut map = std::collections::BTreeMap::new();
-    map.insert(
-        "sequence".to_string(),
-        Value::Number(intent.sequence as f64),
-    );
+    map.insert("sequence".to_string(), counter(intent.sequence));
     map.insert(
         "db".to_string(),
         Value::String(crate::hex::encode(&intent.db)),
@@ -223,16 +241,10 @@ pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     );
     map.insert(
         "expected_revision".to_string(),
-        match intent.expected_revision {
-            Some(revision) => Value::Number(revision as f64),
-            None => Value::Null,
-        },
+        intent.expected_revision.map_or(Value::Null, counter),
     );
     map.insert("status".to_string(), encode_status(&intent.status)?);
-    map.insert(
-        "enqueued_ms".to_string(),
-        Value::Number(intent.enqueued_ms as f64),
-    );
+    map.insert("enqueued_ms".to_string(), counter(intent.enqueued_ms));
     crate::json::render(&Value::Object(map))
 }
 
@@ -249,14 +261,7 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
             .cloned()
             .ok_or_else(|| Error::corrupt(format!("intent has no `{name}`")))
     };
-    let sequence = match get("sequence")? {
-        Value::Number(sequence) => sequence as u64,
-        _ => {
-            return Err(Error::corrupt(
-                "intent sequence is not a number".to_string(),
-            ));
-        }
-    };
+    let sequence = decode_counter(&get("sequence")?)?;
     let db = match get("db")? {
         Value::String(db) => hex_decode(&db)?,
         _ => return Err(Error::corrupt("intent db is not text".to_string())),
@@ -281,22 +286,10 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
     };
     let expected_revision = match get("expected_revision")? {
         Value::Null => None,
-        Value::Number(revision) => Some(revision as u64),
-        _ => {
-            return Err(Error::corrupt(
-                "intent expected revision is not a number".to_string(),
-            ));
-        }
+        revision => Some(decode_counter(&revision)?),
     };
     let status = decode_status(get("status")?)?;
-    let enqueued_ms = match get("enqueued_ms")? {
-        Value::Number(ms) => ms as u64,
-        _ => {
-            return Err(Error::corrupt(
-                "intent timestamp is not a number".to_string(),
-            ));
-        }
-    };
+    let enqueued_ms = decode_counter(&get("enqueued_ms")?)?;
     Ok(Intent {
         sequence,
         db,
@@ -319,7 +312,7 @@ fn encode_status(status: &IntentStatus) -> Result<Value> {
     );
     match status {
         IntentStatus::Committed { revision } => {
-            map.insert("revision".to_string(), Value::Number(*revision as f64));
+            map.insert("revision".to_string(), counter(*revision));
         }
         IntentStatus::Failed { failure } | IntentStatus::Unresolved { failure } => {
             map.insert(
@@ -347,10 +340,10 @@ fn decode_status(value: Value) -> Result<IntentStatus> {
         "submitted" => Ok(IntentStatus::Submitted),
         "acknowledged" => Ok(IntentStatus::Acknowledged),
         "committed" => match map.get("revision") {
-            Some(Value::Number(revision)) => Ok(IntentStatus::Committed {
-                revision: *revision as u64,
+            Some(revision) => Ok(IntentStatus::Committed {
+                revision: decode_counter(revision)?,
             }),
-            _ => Err(Error::corrupt(
+            None => Err(Error::corrupt(
                 "committed intent has no revision".to_string(),
             )),
         },
@@ -463,6 +456,40 @@ mod tests {
             decode_intent(&encode_intent(&failed).unwrap()).unwrap(),
             failed
         );
+    }
+
+    #[test]
+    fn intent_counters_preserve_full_width_revisions_and_sequences() {
+        let intent = Intent {
+            sequence: (1 << 53) + 1,
+            expected_revision: Some((1 << 53) + 3),
+            status: IntentStatus::Committed {
+                revision: u64::MAX - 1,
+            },
+            enqueued_ms: u64::MAX,
+            ..sample()
+        };
+        assert_eq!(
+            decode_intent(&encode_intent(&intent).unwrap()).unwrap(),
+            intent
+        );
+    }
+
+    #[test]
+    fn intent_counters_read_legacy_numbers_and_reject_invalid_values() {
+        let legacy = 1u64 << 53;
+        assert_eq!(
+            decode_counter(&Value::Number(legacy as f64)).unwrap(),
+            legacy
+        );
+        for invalid in [
+            Value::Number(-1.0),
+            Value::Number(1.5),
+            Value::String("+42".into()),
+            Value::String("18446744073709551616".into()),
+        ] {
+            assert!(decode_counter(&invalid).is_err());
+        }
     }
 
     #[test]

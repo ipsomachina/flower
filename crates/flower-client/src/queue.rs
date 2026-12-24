@@ -756,13 +756,17 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
             let mut engine = Engine::new(store);
-            let (first, _) = enqueue_pair(&mut engine, None);
+            // Neither the saved precondition nor a late receipt can afford
+            // to round through the guest's floating-point number type.
+            let expected = (1_u64 << 53) + 1;
+            let revision = expected + 2;
+            let (first, _) = enqueue_pair(&mut engine, Some(expected));
             let observe = |engine: &Engine| {
                 let staged = engine.store().begin_staged().unwrap();
                 Engine::settle_intent_in(
                     &staged,
                     first.as_bytes(),
-                    IntentStatus::Committed { revision: 17 },
+                    IntentStatus::Committed { revision },
                 )
                 .unwrap();
                 staged.commit().unwrap();
@@ -788,7 +792,7 @@ mod tests {
                 MockReply::json(
                     200,
                     &serde_json::json!({
-                        "ok": true, "value": null, "revision": 17, "position": 20, "duplicate": true
+                        "ok": true, "value": null, "revision": revision, "position": 20, "duplicate": true
                     }),
                 ),
             ];
@@ -813,6 +817,7 @@ mod tests {
             assert_eq!(result.still_pending, 2);
             let requests = mock.requests();
             assert_eq!(requests.len(), if automatic { 2 } else { 1 });
+            assert_eq!(requests[0].json()["expected_revision"], expected);
             if automatic {
                 assert_eq!(requests[0].json(), requests[1].json());
             }
@@ -822,7 +827,7 @@ mod tests {
             }
             assert_eq!(queue.submit_pending(1).await.unwrap().submitted, 1);
             let intents = engine.lock().await.list_intents(None).unwrap();
-            assert_eq!(intents[0].status, IntentStatus::Committed { revision: 17 });
+            assert_eq!(intents[0].status, IntentStatus::Committed { revision });
             assert_eq!(intents[1].status, IntentStatus::Queued);
         }
     }
