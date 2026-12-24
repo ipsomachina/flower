@@ -58,11 +58,16 @@ fn read_large(
 }
 
 impl SyncClient {
-    pub(super) async fn download(&self, path: &str) -> Result<Download, FlowerError> {
+    pub(super) async fn download(&self, since: u64, limit: u64) -> Result<Download, FlowerError> {
+        let mut path = format!("/v1/sync?since={since}&limit={limit}");
+        if let Some(group) = &self.group {
+            path.push_str("&group=");
+            path.push_str(&crate::admin::encode_query(group));
+        }
         let start = tokio::time::Instant::now();
         let stream = open_stream(
             self.transport.get_stream_with_headers(
-                path,
+                &path,
                 self.credentials.as_ref(),
                 &[timeout_header(self.timeout)],
             ),
@@ -154,6 +159,36 @@ mod tests {
         assert!(futures_util::poll!(&mut download).is_pending());
         tokio::time::advance(timeout).await;
         assert!(download.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_stalled_downloads_without_advancing_the_replica() {
+        use crate::testing::{MockReply, MockTransport};
+        use flower_engine::GroupStore;
+        use std::time::Duration;
+
+        for signal in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+            let (stalled, handle) = MockReply::event_stream("FLSYNC02");
+            let mock = MockTransport::scripted([stalled]);
+            let mut client = SyncClient::test_device(store);
+            client.transport = mock.clone();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let mut run = std::pin::pin!(client.run_forever(Duration::from_secs(60), rx));
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(mock.requests().len(), 1);
+            let start = tokio::time::Instant::now();
+            if signal {
+                tx.send(true).unwrap();
+            } else {
+                drop(tx);
+            }
+            run.await.unwrap();
+            assert!(start.elapsed().is_zero());
+            assert!(!handle.open());
+            assert_eq!(client.position().await.unwrap(), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

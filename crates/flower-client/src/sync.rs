@@ -312,12 +312,11 @@ impl SyncClient {
     /// Pull and apply one batch of up to `limit` entries.
     pub async fn sync_once(&self, limit: u64) -> Result<SyncProgress, FlowerError> {
         let since = self.position_for_pull().await?;
-        let mut path = format!("/v1/sync?since={since}&limit={limit}");
-        if let Some(group) = &self.group {
-            path.push_str("&group=");
-            path.push_str(&crate::admin::encode_query(group));
-        }
-        let body = self.download(&path).await?;
+        let body = self.download(since, limit).await?;
+        self.apply_download(body).await
+    }
+
+    async fn apply_download(&self, body: download::Download) -> Result<SyncProgress, FlowerError> {
         match body {
             download::Download::Memory(bytes) => {
                 let size = bytes.len() as u64;
@@ -483,17 +482,26 @@ impl SyncClient {
     }
 
     /// Run sync until shutdown flips true or its sender drops: catch
-    /// up, sleep, repeat. The first error aborts for the supervisor.
+    /// up, sleep, repeat. Shutdown cancels the download but lets any
+    /// local installation finish. The first error aborts for the supervisor.
     pub async fn run_forever(
         &self,
         interval: Duration,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), FlowerError> {
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
                 return Ok(());
             }
-            self.sync_catch_up(512).await?;
+            let since = self.position_for_pull().await?;
+            let body = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&stop| stop) => return Ok(()),
+                body = self.download(since, 512) => body?,
+            };
+            if self.apply_download(body).await?.current > since {
+                continue;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 changed = shutdown.changed() => {
