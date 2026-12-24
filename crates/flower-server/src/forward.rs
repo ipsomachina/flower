@@ -415,6 +415,41 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_follower_preserves_the_leaders_protocol_and_error_body() {
+        use crate::protocol::{VERSION_HEADER, decorate};
+
+        const REFUSAL: &str = r#"{"ok":false,"code":"declined","message":"future peer"}"#;
+        let leader = RouterForwarder::new(axum::Router::new().fallback(|| async {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                [(VERSION_HEADER, "2")],
+                REFUSAL,
+            )
+        }));
+        let follower = axum::Router::new()
+            .fallback(move || async move {
+                let response = leader
+                    .forward(ForwardedRequest {
+                        method: "POST".into(),
+                        path: "/v1/mutate".into(),
+                        headers: vec![],
+                        body: "{}".into(),
+                    })
+                    .await
+                    .unwrap();
+                relay(response)
+            })
+            .layer(axum::middleware::from_fn(decorate));
+        let request = Request::post("/v1/mutate").body(Body::from("{}")).unwrap();
+        let response = follower.oneshot(request).await.unwrap();
+        assert_eq!(response.headers()[VERSION_HEADER], "2");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes, REFUSAL);
+    }
+
+    #[tokio::test]
     async fn forwarded_sync_stops_at_the_first_chunk_over_budget() {
         for size in [7, 8, 9, 10] {
             let chunks = futures_util::stream::iter((0..size).map(|i| {

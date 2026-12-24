@@ -11,6 +11,11 @@ pub(crate) const VERSION_HEADER: &str = "x-flower-protocol-version";
 pub async fn decorate(request: Request, next: Next) -> Response {
     let operation = request.uri().path().to_owned();
     let mut response = next.run(request).await;
+    // A forwarded reply was already decorated by the serving member.
+    // Preserve its version and avoid reinterpreting its error envelope.
+    if response.headers().contains_key(VERSION_HEADER) {
+        return response;
+    }
     response
         .headers_mut()
         .insert(VERSION_HEADER, axum::http::HeaderValue::from_static("1"));
