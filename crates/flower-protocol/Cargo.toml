@@ -11,8 +11,8 @@ description = "Versioned Flower wire contracts, ordering tokens and value codecs
 [dependencies]
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 serde = { version = "1", features = ["derive"] }
-# Stored numbers and index keys must round-trip in every consumer.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# Older arbitrary_precision decoders lose the sign of -0 in stored index keys.
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 base64 = "0.23.1"
 sha2 = "0.11"
 

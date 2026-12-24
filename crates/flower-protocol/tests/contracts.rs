@@ -39,6 +39,16 @@ fn numbers_and_literal_fields_stay_distinct_even_with_arbitrary_precision() {
 
 #[test]
 fn canonical_numbers_round_trip_through_stored_and_wire_json() {
+    // Index components use the rendered guest value. Numeric equality alone
+    // would miss a decoder turning the stored key -0 into 0.
+    let row = r#"{"n":-0}"#;
+    assert_eq!(
+        json::parse_value(row.as_bytes())
+            .unwrap()
+            .canonical_json()
+            .unwrap(),
+        row
+    );
     // The first two values are adjacent f64s. The SDK renders f64::MAX
     // as a 309-digit integer.
     for number in [1.0000000000000007, 1.0000000000000009, f64::MAX] {
