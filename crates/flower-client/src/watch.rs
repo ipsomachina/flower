@@ -163,7 +163,6 @@ fn watch_body(
 struct SseParser {
     /// Maximum buffered bytes per event.
     limit: usize,
-    history: Option<flower_protocol::WatchHistory>,
     /// The current line, without its terminator.
     line: Vec<u8>,
     /// Whether the current line had any bytes, buffered or not.
@@ -187,6 +186,7 @@ enum Wire {
     Value {
         reset: bool,
         revision: u64,
+        history: Option<flower_protocol::WatchHistory>,
         /// Its identity, for patches; servers without deltas send none.
         id: Option<u64>,
         value: serde_json::Value,
@@ -206,7 +206,6 @@ impl SseParser {
     fn new(limit: usize) -> Self {
         SseParser {
             limit,
-            history: None,
             line: Vec::new(),
             line_seen: false,
             after_cr: false,
@@ -320,28 +319,6 @@ impl SseParser {
             return;
         }
         data.pop();
-        if matches!(kind.as_slice(), b"snapshot" | b"reset") {
-            let history = flower_protocol::json::parse_json(&data)
-                .ok()
-                .and_then(|v| v.get("history").cloned())
-                .filter(|v| !v.is_null());
-            if let Some(history) = history {
-                match serde_json::from_value::<flower_protocol::WatchHistory>(history) {
-                    Ok(history) => {
-                        if let Err(error) = history.validate() {
-                            self.ready.push_back(Err(FlowerError::Decode(error)));
-                            return;
-                        }
-                        self.history = Some(history);
-                    }
-                    Err(error) => {
-                        self.ready
-                            .push_back(Err(FlowerError::Decode(error.to_string())));
-                        return;
-                    }
-                }
-            }
-        }
         let event = match kind.as_slice() {
             b"error" => Err(stream_error(&data)),
             b"snapshot" => decode_value(&data, false),
@@ -398,8 +375,18 @@ fn number(
 /// Decode a `snapshot` or `reset` event's JSON data.
 fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
     let mut fields = payload(data)?;
+    let history = fields
+        .remove("history")
+        .filter(|value| !value.is_null())
+        .map(serde_json::from_value::<flower_protocol::WatchHistory>)
+        .transpose()
+        .map_err(|error| FlowerError::Decode(error.to_string()))?;
+    if let Some(history) = &history {
+        history.validate().map_err(FlowerError::Decode)?;
+    }
     Ok(Wire::Value {
         reset,
+        history,
         revision: number(&fields, "revision")?,
         id: fields.get("id").and_then(serde_json::Value::as_u64),
         value: fields
@@ -530,6 +517,9 @@ pub struct DeltaStream {
     stream: ByteStream,
     parser: SseParser,
     finished: bool,
+    /// History of the last delivered value. A chunk can buffer several
+    /// snapshots and patches, each belonging to its own base.
+    history: Option<flower_protocol::WatchHistory>,
     /// The value the stream holds and the identity the server gave it.
     current: Option<(Option<u64>, serde_json::Value)>,
     /// How to reconnect after a gap; `None` cannot.
@@ -560,6 +550,7 @@ impl DeltaStream {
             stream,
             parser: SseParser::new(MAX_EVENT_BYTES),
             finished: false,
+            history: None,
             current: None,
             reopen,
             deltas,
@@ -647,11 +638,13 @@ impl DeltaStream {
             Ok(Wire::Value {
                 reset,
                 revision,
+                history,
                 id,
                 value,
             }) => {
+                self.history = history;
                 self.current = Some((id, value.clone()));
-                let reset = reset || std::mem::take(&mut self.resynced);
+                let reset = std::mem::take(&mut self.resynced) || reset;
                 Ok(if reset {
                     WatchEvent::Reset { revision, value }
                 } else {
@@ -714,6 +707,7 @@ impl DeltaStream {
             .await?;
         self.stream = stream;
         self.parser = SseParser::new(MAX_EVENT_BYTES);
+        self.history = None;
         self.finished = false;
         self.deltas = deltas;
         self.resynced = true;
@@ -744,7 +738,7 @@ impl<T: DeserializeOwned + 'static> ValueWatch<T> {
                 Some(decode_result(value).map(|value| QueryResult {
                     value,
                     staleness: Some(crate::Staleness::Unknown),
-                    read_token: self.deltas.parser.history.as_ref().and_then(|history| {
+                    read_token: self.deltas.history.as_ref().and_then(|history| {
                         self.deltas
                             .reopen
                             .as_ref()
@@ -892,30 +886,30 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                 }
                 Some(Frame::Event(Ok(event))) => event,
             };
-            // A connection that delivers data is healthy: the
-            // reconnect budget and backoff start over.
-            self.reconnects = 0;
             let (revision, value, reset) = match event {
-                WatchEvent::Snapshot { revision, value } => (revision, value, self.fresh),
+                WatchEvent::Snapshot { revision, value } => (revision, value, false),
                 WatchEvent::Reset { revision, value } => (revision, value, true),
             };
-            let history = self.deltas.as_ref().and_then(|d| d.parser.history.clone());
+            let history = self.deltas.as_ref().and_then(|d| d.history.clone());
             let changed = self.history != history;
             if changed || (self.fresh && history.is_none()) {
                 self.max_revision = None;
             }
             self.history = history.clone();
-            let reset = reset || changed;
-            self.fresh = false;
+            // A lagging member may send older snapshots before catching
+            // up. Only a delivered value consumes the reset and renews
+            // the reconnect budget.
+            self.fresh |= reset || changed;
             if self.options.monotonic && self.max_revision.is_some_and(|max| revision < max) {
                 continue;
             }
             self.max_revision = Some(self.max_revision.map_or(revision, |max| max.max(revision)));
             return Some(decode_result(value).map(|value| {
+                self.reconnects = 0;
                 Update {
                     revision,
                     value,
-                    reset,
+                    reset: std::mem::take(&mut self.fresh),
                     read_token: history
                         .as_ref()
                         .map(|history| watch_token(&self.db, history, revision)),
@@ -1321,7 +1315,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            Ok(Wire::Value { reset: true, revision: 6, id: None, value })
+            Ok(Wire::Value { reset: true, revision: 6, id: None, value, .. })
                 if *value == serde_json::json!([1])
         ));
         // Comment-only blocks and data-less events dispatch nothing.

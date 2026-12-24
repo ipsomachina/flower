@@ -269,6 +269,66 @@ async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
 }
 
 #[tokio::test]
+async fn buffered_watch_frames_keep_the_history_of_their_own_snapshot() {
+    let mock = MockTransport::scripted([MockReply::events(concat!(
+        "event: snapshot\ndata: {\"revision\":100,\"id\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":1}\n\n",
+        "event: patch\ndata: {\"revision\":101,\"id\":2,\"base\":1,\"patch\":[]}\n\n",
+        "event: reset\ndata: {\"revision\":2,\"history\":{\"group\":\"root\",\"incarnation\":\"10\"},\"value\":2}\n\n",
+        "event: snapshot\ndata: {\"revision\":1,\"history\":null,\"value\":3}\n\n",
+    ))]);
+    let options = SubscribeOptions {
+        monotonic: true,
+        max_reconnects: Some(0),
+        ..SubscribeOptions::default()
+    };
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    for (revision, incarnation, reset) in [
+        (100, Some(9), true),
+        (101, Some(9), false),
+        (2, Some(10), true),
+        (1, None, true),
+    ] {
+        let update = subscription.next().await.unwrap().unwrap();
+        assert_eq!((update.revision, update.reset), (revision, reset));
+        assert_eq!(update.history.map(|h| h.incarnation.0), incarnation);
+        assert_eq!(update.read_token.map(|t| t.incarnation.0), incarnation);
+    }
+}
+
+#[tokio::test]
+async fn suppressed_snapshots_do_not_consume_the_reset_or_refresh_the_reconnect_budget() {
+    let frame = |revision: u64| {
+        let body = json!({
+            "revision": revision, "value": revision,
+            "history": {"group": "root", "incarnation": "9"},
+        });
+        format!("event: snapshot\ndata: {body}\n\n")
+    };
+    let mock = MockTransport::scripted([
+        MockReply::events(&frame(10)),
+        MockReply::events(&(frame(9) + &frame(11))),
+        MockReply::events(&frame(9)),
+        MockReply::events(&frame(12)),
+    ]);
+    let options = SubscribeOptions {
+        monotonic: true,
+        max_reconnects: Some(1),
+        ..SubscribeOptions::default()
+    };
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    for revision in [10, 11] {
+        let update = subscription.next().await.unwrap().unwrap();
+        assert_eq!((update.revision, update.reset), (revision, true));
+    }
+    assert!(subscription.next().await.is_none());
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[tokio::test]
 async fn monotonic_watches_reset_when_history_changes_and_surface_terminal_errors() {
     let first = "event: snapshot\ndata: {\"revision\":100,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":\"old\"}\n\n";
     let second = "event: snapshot\ndata: {\"revision\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"10\"},\"value\":\"new\"}\n\nevent: error\ndata: {\"ok\":false,\"code\":\"denied\",\"message\":\"revoked\",\"problem\":{\"status\":403,\"code\":\"denied\",\"message\":\"revoked\",\"origin\":\"authorization\",\"execution\":\"not_started\",\"retryable\":false}}\n\n";
