@@ -338,6 +338,13 @@ impl Node {
         let group = self.group().to_string();
         self.with_reader(move |reader| {
             let read = reader.store().begin_read().map_err(NodeError::engine)?;
+            // A former owner has dropped the database's rows. Let the
+            // dispatcher reroute before comparing the token to local history.
+            if let Some(refusal) =
+                flower_engine::placement::read_refusal(&read, &db).map_err(NodeError::engine)?
+            {
+                return Err(NodeError::failure(refusal));
+            }
             let history =
                 flower_engine::placement::History::read(&read, &db).map_err(NodeError::engine)?;
             if !history.holds(token.incarnation.0) {

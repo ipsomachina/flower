@@ -600,6 +600,22 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
     assert_eq!(destination.group, "root");
     assert_ne!(destination.incarnation, bound.incarnation);
     assert_eq!(destination.position.0, 0);
+    // A dispatcher with an old route has to learn about the move even
+    // when the read token comes from the new group.
+    for token in [&destination, &bound] {
+        let response = http
+            .post(format!("{one}/v1/query?group=east"))
+            .header(flower_protocol::AT_LEAST_HEADER, token.encode().unwrap())
+            .json(&query)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["code"], "partition_moved");
+        assert_eq!(body["problem"]["retryable"], true);
+    }
     // A client still routed to the previous owner needs to retry the
     // watch. The move has already unloaded the old owner's aliases.
     let old = http
