@@ -559,6 +559,20 @@ pub(crate) fn timeout_header(timeout: Duration) -> (&'static str, String) {
     (TIMEOUT_HEADER, milliseconds.to_string())
 }
 
+// A plain forward carries a leader ID. If the peer or a proxy adds
+// retry constraints, keep the full problem so both retry loops see them.
+fn forward_error(leader: Option<u64>, body: &[u8], retry_after_ms: Option<u64>) -> FlowerError {
+    let problem = flower_protocol::Problem::from_body(503, body, retry_after_ms);
+    if !problem.retryable
+        || problem.origin == flower_protocol::Origin::Authorization
+        || problem.retry_after_ms.unwrap_or(0) > 0
+    {
+        FlowerError::Http(Box::new(problem))
+    } else {
+        FlowerError::Forward { leader }
+    }
+}
+
 /// Keep successful responses streaming. Watches and sync share the
 /// same forward, status and retry information on errors.
 pub(crate) async fn stream_body(
@@ -586,9 +600,11 @@ pub(crate) async fn stream_body(
         && let Ok(envelope) = serde_json::from_slice::<Envelope>(&body)
         && envelope.code.as_deref() == Some("forward")
     {
-        return Err(FlowerError::Forward {
-            leader: envelope.leader,
-        });
+        return Err(forward_error(
+            envelope.leader,
+            &body,
+            response.retry_after_ms,
+        ));
     }
     let mut error = status_error(response.status, &body);
     if let FlowerError::Http(problem) = &mut error {
@@ -727,11 +743,10 @@ pub(crate) async fn send_call(
                     let envelope: Envelope =
                         serde_json::from_slice(&response.body).unwrap_or_default();
                     if envelope.code.as_deref() == Some("forward") {
-                        let forward = FlowerError::Forward {
-                            leader: envelope.leader,
-                        };
+                        let forward =
+                            forward_error(envelope.leader, &response.body, response.retry_after_ms);
                         if routed.is_none() {
-                            return Err(forward);
+                            return Err(retry_refusal(forward, uncertain_attempts));
                         }
                         // The routed leader stopped leading: the next
                         // attempt goes through the main URL.
@@ -1445,13 +1460,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_nonretryable_gateway_failure_invalidates_the_route_for_later_writes() {
-        for status in [502, 503, 504] {
+        for (status, code) in [
+            (502, "gateway"),
+            (503, "gateway"),
+            (503, "forward"),
+            (504, "gateway"),
+        ] {
             let leader = MockTransport::scripted([MockReply::json(
                 status,
                 &json!({
-                    "ok": false, "code": "gateway", "message": "failed",
+                    "ok": false, "code": code, "message": "failed",
                     "problem": {
-                        "status": status, "code": "gateway", "message": "failed",
+                        "status": status, "code": code, "message": "failed",
                         "origin": "host", "execution": "unknown", "retryable": false
                     }
                 }),
@@ -1472,6 +1492,31 @@ mod tests {
             assert_eq!(leader.requests().len(), 1);
             assert_eq!(main.requests().len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_from_a_cached_leader_cannot_bypass_retry_after() {
+        let mut reply = MockReply::forward(Some(2));
+        reply.retry_after_ms = Some(5_000);
+        let leader = MockTransport::scripted([reply]);
+        let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+        let client = routed_client(&main, &leader);
+        let start = tokio::time::Instant::now();
+        let options =
+            MutationOptions::retrying().deadline((start + Duration::from_secs(2)).into_std());
+        let error = client
+            .mutate_value("db", "app", "put", &json!({}), &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            FlowerError::RetryFailed {
+                reason: crate::error::RetryStop::Deadline,
+                ..
+            }
+        ));
+        assert!(main.requests().is_empty());
+        assert_eq!(leader.requests().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

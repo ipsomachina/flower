@@ -41,7 +41,9 @@ pub enum FlowerError {
         #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
         details: Option<serde_json::Value>,
     },
-    /// The server is not the leader.
+    /// The server is not the leader. A forward with a retry delay or
+    /// an explicit refusal to retry surfaces as [`Self::Http`] so the
+    /// caller can inspect that advice.
     Forward {
         /// Known leader, if any.
         leader: Option<u64>,
