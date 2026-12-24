@@ -72,6 +72,15 @@ pub struct TransportResponse {
     pub body: Vec<u8>,
 }
 
+/// The part of an HTTP refusal known before reading its body.
+#[derive(Clone, Copy, Debug)]
+pub struct Refusal {
+    /// HTTP status code.
+    pub status: u16,
+    /// Parsed `Retry-After` in milliseconds, if any.
+    pub retry_after_ms: Option<u64>,
+}
+
 /// A stream of body chunks.
 pub type ByteStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, FlowerError>> + Send>>;
@@ -171,6 +180,28 @@ pub trait Transport: Send + Sync {
     ) -> Result<(TransportResponse, Headers), FlowerError> {
         require_headers(headers)?;
         Ok((self.get(path, credentials).await?, Headers::new()))
+    }
+
+    /// One unary attempt, GET for no body and POST otherwise. Transports
+    /// that receive headers separately can report a non-200 status and its
+    /// Retry-After (milliseconds) after checking the protocol version and
+    /// before waiting for the body. The caller only uses this information
+    /// if reading the body is interrupted.
+    async fn unary_with_headers(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+        _refusal: &mut Option<Refusal>,
+    ) -> Result<(TransportResponse, Headers), FlowerError> {
+        match body {
+            Some(body) => {
+                self.post_with_headers(path, body, credentials, headers)
+                    .await
+            }
+            None => self.get_with_headers(path, credentials, headers).await,
+        }
     }
 
     /// GET with request headers, streaming the response to a replica.
@@ -561,23 +592,16 @@ impl HttpTransport {
         &self.options
     }
 
-    /// Send a request and convert the response.
-    async fn convert(
+    async fn send_unary(
         &self,
-        response: Result<reqwest::Response, reqwest::Error>,
-    ) -> Result<TransportResponse, FlowerError> {
-        self.convert_with_headers(response)
-            .await
-            .map(|(response, _)| response)
-    }
-
-    /// [`HttpTransport::convert`], with the response's `x-flower-*`
-    /// headers.
-    async fn convert_with_headers(
-        &self,
-        response: Result<reqwest::Response, reqwest::Error>,
+        mut request: reqwest::RequestBuilder,
+        headers: &[(&'static str, String)],
+        refusal: Option<&mut Option<Refusal>>,
     ) -> Result<(TransportResponse, Headers), FlowerError> {
-        let response = response.map_err(request_error)?;
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = request.send().await.map_err(request_error)?;
         let status = response.status().as_u16();
         let retry_after_ms = retry_after(response.headers());
         let headers = response
@@ -595,6 +619,15 @@ impl HttpTransport {
                 Some((name.as_str().to_string(), value.to_string()))
             })
             .collect();
+        if status != 200
+            && let Some(refusal) = refusal
+        {
+            check_protocol(&headers, flower_protocol::VERSION)?;
+            *refusal = Some(Refusal {
+                status,
+                retry_after_ms,
+            });
+        }
         let body = response
             .bytes()
             .await
@@ -654,8 +687,10 @@ impl Transport for HttpTransport {
         body: &[u8],
         credentials: Option<&Credentials>,
     ) -> Result<TransportResponse, FlowerError> {
-        let request = self.post_request(path, body, credentials);
-        self.convert(request.send().await).await
+        Ok(self
+            .post_with_headers(path, body, credentials, &[])
+            .await?
+            .0)
     }
 
     async fn post_with_headers(
@@ -665,11 +700,8 @@ impl Transport for HttpTransport {
         credentials: Option<&Credentials>,
         headers: &[(&'static str, String)],
     ) -> Result<(TransportResponse, Headers), FlowerError> {
-        let mut request = self.post_request(path, body, credentials);
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        self.convert_with_headers(request.send().await).await
+        let request = self.post_request(path, body, credentials);
+        self.send_unary(request, headers, None).await
     }
 
     async fn get(
@@ -677,8 +709,7 @@ impl Transport for HttpTransport {
         path: &str,
         credentials: Option<&Credentials>,
     ) -> Result<TransportResponse, FlowerError> {
-        let request = self.get_request(self.lanes.unary(), path, credentials);
-        self.convert(request.send().await).await
+        Ok(self.get_with_headers(path, credentials, &[]).await?.0)
     }
 
     async fn get_with_headers(
@@ -687,11 +718,23 @@ impl Transport for HttpTransport {
         credentials: Option<&Credentials>,
         headers: &[(&'static str, String)],
     ) -> Result<(TransportResponse, Headers), FlowerError> {
-        let mut request = self.get_request(self.lanes.unary(), path, credentials);
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        self.convert_with_headers(request.send().await).await
+        let request = self.get_request(self.lanes.unary(), path, credentials);
+        self.send_unary(request, headers, None).await
+    }
+
+    async fn unary_with_headers(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+        refusal: &mut Option<Refusal>,
+    ) -> Result<(TransportResponse, Headers), FlowerError> {
+        let request = match body {
+            Some(body) => self.post_request(path, body, credentials),
+            None => self.get_request(self.lanes.unary(), path, credentials),
+        };
+        self.send_unary(request, headers, Some(refusal)).await
     }
 
     async fn get_stream_with_headers(

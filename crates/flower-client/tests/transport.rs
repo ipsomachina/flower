@@ -96,15 +96,16 @@ async fn handle(
     if path.starts_with("/future/") {
         response = response.header("x-flower-protocol-version", "2");
     }
-    if path == "/refused/v1/sync" {
+    if path.starts_with("/refused/") || path.starts_with("/future/refused/") {
         let body = StreamBody::new(futures_util::stream::pending::<
             Result<Frame<Bytes>, Infallible>,
         >());
-        return Ok(response
-            .status(429)
-            .header("retry-after", "5")
-            .body(BodyExt::boxed(body))
-            .unwrap());
+        let response = match path.as_str() {
+            "/refused/v1/status" => response.status(404),
+            "/refused/v1/mutate" => response.status(413),
+            _ => response.status(429).header("retry-after", "5"),
+        };
+        return Ok(response.body(BodyExt::boxed(body)).unwrap());
     }
     if path == "/v1/watch" || path == "/future/v1/watch" {
         let first =
@@ -358,6 +359,42 @@ async fn both_streaming_and_buffered_sync_reject_a_newer_protocol() {
             Err(FlowerError::Decode(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn stalled_unary_refusals_cannot_bypass_retry_limits() {
+    let server = serve(None).await;
+    let future = client(
+        &format!("{}/future/refused", server.base),
+        TransportOptions::new(),
+    );
+    let client = client(&format!("{}/refused", server.base), TransportOptions::new());
+    let options = RequestOptions::default()
+        .timeout(Duration::from_secs(1))
+        .deadline(Instant::now() + Duration::from_secs(4))
+        .retry(flower_client::RetryPolicy::default().attempts(2));
+    let mutation = flower_client::MutationOptions {
+        base: options.clone(),
+        ..Default::default()
+    };
+    let (query, status, write, incompatible) = tokio::join!(
+        client.query_value("db", "app", "get", &serde_json::Value::Null, &options),
+        client.status(&options),
+        client.mutate_value("db", "app", "set", &serde_json::Value::Null, &mutation),
+        future.status(&options),
+    );
+    let query_error = query.unwrap_err();
+    let status_error = status.unwrap_err();
+    assert_eq!(server.seen().len(), 4);
+    let problem = query_error.problem().unwrap();
+    assert_eq!(problem.status, 429);
+    assert_eq!(problem.retry_after_ms, Some(5000));
+    assert_eq!(status_error.problem().unwrap().status, 404);
+    assert!(!status_error.is_transient());
+    let write_error = write.unwrap_err();
+    assert_eq!(write_error.problem().unwrap().status, 413);
+    assert_eq!(write_error.execution(), flower_client::Execution::Unknown);
+    assert!(matches!(incompatible, Err(FlowerError::Decode(_))));
 }
 
 #[cfg(feature = "replica")]

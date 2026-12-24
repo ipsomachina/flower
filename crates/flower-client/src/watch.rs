@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 use crate::client::{FlowerClient, QueryResult, decode_result, open_stream};
 use crate::error::FlowerError;
 use crate::retry::{Retry, reconnect_delay};
-use crate::transport::{ByteStream, Credentials};
+use crate::transport::{ByteStream, Credentials, Refusal};
 
 /// Bound on one buffered SSE event (field lines plus data) in bytes.
 /// Larger events are discarded and surface as one decode error.
@@ -519,7 +519,7 @@ struct Reopen {
     name: String,
     args: serde_json::Value,
     options: WatchOptions,
-    interrupted: Option<Box<flower_protocol::Problem>>,
+    interrupted: Option<Refusal>,
 }
 
 impl Reopen {

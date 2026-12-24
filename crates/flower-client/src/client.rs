@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::FlowerError;
 use crate::retry::{Retry, RetryPolicy, retry_delay};
 use crate::transport::{
-    Credentials, Headers, HttpTransport, TIMEOUT_HEADER, Transport, TransportOptions,
+    Credentials, Headers, HttpTransport, Refusal, TIMEOUT_HEADER, Transport, TransportOptions,
 };
 
 /// Default per-attempt timeout.
@@ -573,40 +573,49 @@ fn forward_error(leader: Option<u64>, body: &[u8], retry_after_ms: Option<u64>) 
     }
 }
 
+// A broken body cannot make a terminal status retryable or shorten the
+// server's requested wait. Without either constraint keep the original
+// timeout or transport error.
+fn interrupted_refusal(refusal: Refusal) -> Option<Box<flower_protocol::Problem>> {
+    let problem = flower_protocol::Problem::from_body(
+        refusal.status,
+        b"HTTP refusal body interrupted",
+        refusal.retry_after_ms,
+    );
+    (!problem.retryable || refusal.retry_after_ms.is_some()).then(|| Box::new(problem))
+}
+
 /// Open a watch or sync stream under one deadline, including any refusal
 /// body. A dropped watch poll can resume after the headers have arrived.
 pub(crate) async fn open_stream(
     request: impl Future<Output = Result<crate::transport::StreamResponse, FlowerError>>,
     timeout: Duration,
-    interrupted: &mut Option<Box<flower_protocol::Problem>>,
+    interrupted: &mut Option<Refusal>,
 ) -> Result<crate::transport::ByteStream, FlowerError> {
-    if let Some(problem) = interrupted.take() {
+    if let Some(problem) = interrupted.take().and_then(interrupted_refusal) {
         return Err(FlowerError::Http(problem));
     }
     let result = tokio::time::timeout(timeout, async {
         let response = request.await?;
         if response.status != 200 {
-            // A broken body cannot make a terminal status retryable or
-            // shorten the wait requested by the server.
-            let refusal = flower_protocol::Problem::from_body(
-                response.status,
-                b"HTTP refusal body interrupted",
-                response.retry_after_ms,
-            );
-            if !refusal.retryable || refusal.retry_after_ms.is_some() {
-                *interrupted = Some(Box::new(refusal));
-            }
+            *interrupted = Some(Refusal {
+                status: response.status,
+                retry_after_ms: response.retry_after_ms,
+            });
         }
         stream_body(response).await
     })
     .await
     .unwrap_or(Err(FlowerError::Timeout));
-    match (result, interrupted.take()) {
-        (Err(FlowerError::Timeout | FlowerError::Transport(_)), Some(problem)) => {
-            Err(FlowerError::Http(problem))
-        }
-        (result, _) => result,
+    let refusal = interrupted.take();
+    if matches!(
+        result,
+        Err(FlowerError::Timeout | FlowerError::Transport(_))
+    ) && let Some(problem) = refusal.and_then(interrupted_refusal)
+    {
+        return Err(FlowerError::Http(problem));
     }
+    result
 }
 
 async fn stream_body(
@@ -723,22 +732,18 @@ pub(crate) async fn send_call(
         let transport = routed
             .as_ref()
             .map_or(main, |(_, transport)| transport.as_ref());
-        let request = async {
-            match call.method {
-                Method::Post => {
-                    transport
-                        .post_with_headers(call.path, call.body, call.credentials, &headers)
-                        .await
-                }
-                Method::Get => {
-                    transport
-                        .get_with_headers(call.path, call.credentials, &headers)
-                        .await
-                }
-            }
-        };
-        let outcome = cancellable(bounds.cancel, tokio::time::timeout(timeout, request)).await?;
-        if let Ok(Ok((response, headers))) = &outcome
+        let mut refusal = None;
+        let request = transport.unary_with_headers(
+            call.path,
+            (call.method == Method::Post).then_some(call.body),
+            call.credentials,
+            &headers,
+            &mut refusal,
+        );
+        let outcome = cancellable(bounds.cancel, tokio::time::timeout(timeout, request))
+            .await?
+            .unwrap_or(Err(FlowerError::Timeout));
+        if let Ok((response, headers)) = &outcome
             && !(call.path == "/v1/protocol" && response.status == 200)
         {
             crate::transport::check_protocol(headers, flower_protocol::VERSION)?;
@@ -748,10 +753,22 @@ pub(crate) async fn send_call(
         }
         let uncertain_attempts = (uncertain && track_outcome).then_some(attempt + 1);
         let (error, misrouted, overloaded) = match outcome {
-            Err(_) => (FlowerError::Timeout, true, false),
-            Ok(Err(error)) if error.retryable() => (error, true, false),
-            Ok(Err(error)) => return Err(retry_refusal(error, uncertain_attempts)),
-            Ok(Ok((response, headers))) => match response.status {
+            Err(error) if error.retryable() => {
+                if let Some(mut problem) = refusal.and_then(interrupted_refusal) {
+                    // A missing body cannot prove a write's outcome. In
+                    // particular, a 413 might be a replayed decision.
+                    if track_outcome {
+                        problem.execution = flower_protocol::Execution::Unknown;
+                    }
+                    let overloaded = problem.status == 429;
+                    let misrouted = problem.retryable && !overloaded;
+                    (FlowerError::Http(problem), misrouted, overloaded)
+                } else {
+                    (error, true, false)
+                }
+            }
+            Err(error) => return Err(retry_refusal(error, uncertain_attempts)),
+            Ok((response, headers)) => match response.status {
                 // A call's own failure is an answer too: its envelope
                 // says `ok: false`, and decoding it makes it a business
                 // failure, never retried. A 422 that is no envelope
