@@ -105,7 +105,20 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         // Never forwarded again; the answer still names this group's
         // leader for the member that relays it (another group's member
         // has no other way to learn it).
-        let response = next.run(request).await;
+        let mut response = next.run(request).await;
+        // A peer RPC carries a single reply. Collecting a live stream
+        // would wait forever. Keep ordinary failures (including moves)
+        // so the dispatcher can still retry against the current owner.
+        if response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|value| value == "text/event-stream")
+        {
+            response = ApiError::Unavailable(
+                "Open the event stream directly on a member of its group".to_string(),
+            )
+            .into_response();
+        }
         return name_leader(&state.node, response);
     }
     let path = request.uri().path();

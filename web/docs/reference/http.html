@@ -164,6 +164,8 @@
 
 <h3 id="watch"><span class="method">POST</span> /v1/watch</h3>
 
+<p>Open a watch on a member of the group that owns the database. A process outside that group cannot relay a live stream. It returns <code>503 unavailable</code> and, when known, the owning leader's API URL in <code>x-flower-leader-url</code>.</p>
+
 <p>The body is exactly a query's — <code>db</code>, <code>module</code>, <code>name</code>, <code>args</code>, <code>credentials</code>?, <code>principal</code>? (trusted gateway) — plus <code>"deltas": true</code> to accept <code>patch</code> events:</p>
 
 <pre><code class="language-bash">curl -sN http://127.0.0.1:8080/v1/watch -H 'content-type: application/json' \

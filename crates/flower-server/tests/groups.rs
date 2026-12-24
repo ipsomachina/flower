@@ -713,13 +713,33 @@ async fn every_process_routes_a_partition_to_its_group() {
             .unwrap();
         assert_eq!(leader, east_leader);
     }
-    let (_, read) = post_ok(
-        &http,
-        format!("{one}/v1/query"),
-        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}}),
-    )
-    .await;
+    let query =
+        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}});
+    let (_, read) = post_ok(&http, format!("{one}/v1/query"), query.clone()).await;
     assert_eq!(read["value"].as_f64(), Some(3.0));
+    // A single peer reply cannot carry a live stream. The non-member
+    // must answer promptly and tell the client where to open its watch.
+    let remote = tokio::time::timeout(
+        Duration::from_secs(5),
+        post(&http, format!("{one}/v1/watch"), query.clone()),
+    )
+    .await
+    .expect("a forwarded watch waited for the stream to end");
+    assert_eq!(remote.status(), 503);
+    assert_eq!(remote.headers()[GROUP_HEADER], "east");
+    let leader = remote.headers()[LEADER_URL].to_str().unwrap().to_string();
+    assert!(cluster.bases[1..].contains(&leader));
+    let error = remote.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(error["code"], "unavailable");
+    assert_eq!(error["problem"]["retryable"], false);
+    let mut watch = post(&http, format!("{leader}/v1/watch"), query).await;
+    assert_eq!(watch.status(), 200);
+    assert!(
+        fixtures::read_dispatch(&mut watch)
+            .await
+            .contains("event: snapshot")
+    );
+    drop(watch);
     // An unplaced database stays in the root, as before.
     post_ok(
         &http,
