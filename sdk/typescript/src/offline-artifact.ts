@@ -7,7 +7,11 @@ export async function fetchModel(source: URL | string, signal?: AbortSignal): Pr
     redirect: "error",
     ...(signal && { signal }),
   });
-  if (!response.ok) throw new Error(`Offline model request failed (${response.status})`);
+  if (!response.ok) {
+    // A stalled error page must not keep the connection open through retries.
+    void response.body?.cancel().catch(() => {});
+    throw new Error(`Offline model request failed (${response.status})`);
+  }
   return response.arrayBuffer();
 }
 

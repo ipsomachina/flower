@@ -139,15 +139,40 @@ test("a worker interruption retries the original model input even after the call
   assert.equal(model.worker, false);
 });
 
+test("reusing model options cannot deliver a pending local result to the next login", async (t) => {
+  const { module } = echoModel(t);
+  const next = new AbortController();
+  const nextDecode = t.mock.fn();
+  for (const abort of [true, false]) {
+    const login = new AbortController();
+    const options = { signal: login.signal, decode: (result) => result.snapshot };
+    const model = await loadWorkerModel(module, options);
+    const pending = model.evaluate({ snapshot: "first", actions: [], query: null });
+    options.signal = next.signal;
+    options.decode = nextDecode;
+    if (abort) {
+      login.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    } else {
+      assert.equal(await pending, "first");
+    }
+    assert.equal(nextDecode.mock.callCount(), 0);
+  }
+});
+
 test("after worker loss a failed local download can recover on the next evaluation", async (t) => {
   const { request, login } = interruptWorker(t);
-  request.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  const cancel = t.mock.fn();
+  request.mock.mockImplementationOnce(
+    async () => new Response(new ReadableStream({ cancel }), { status: 503 }),
+  );
   const model = await loadWorkerModel(new URL("https://app.example/fallback.wasm"), {
     signal: login.signal,
   });
   assert.equal(model.worker, true);
   const input = { snapshot: null, actions: [], query: "parcel" };
   await assert.rejects(model.evaluate(input), /503/);
+  assert.equal(cancel.mock.callCount(), 1);
   assert.equal(model.worker, false);
   assert.deepEqual(await Promise.all([model.evaluate(input), model.evaluate(input)]), [
     input,

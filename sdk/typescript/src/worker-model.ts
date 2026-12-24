@@ -140,6 +140,7 @@ async function runtime<S, A, Q, R>(source: URL | WebAssembly.Module, options: Wo
   if (!(await remote?.ready)) await fallback();
   signal.throwIfAborted();
   return {
+    signal,
     get worker() {
       return remote?.active === true;
     },
@@ -177,20 +178,22 @@ export async function loadWorkerModel<S = Json, A = Json, Q = Json, R = Json>(
   source: URL | WebAssembly.Module,
   options: WorkerModelOptions & { decode?: (value: unknown) => R },
 ): Promise<WorkerModel<S, A, Q, R>> {
+  // A login change can reuse the options object while a result is in flight.
+  const { decode } = options;
   const model = await runtime<S, A, Q, R>(source, options);
   return {
     get worker() {
       return model.worker;
     },
     async evaluate(input) {
-      options.signal.throwIfAborted();
+      model.signal.throwIfAborted();
       // Capture the same wire data for both paths. A retry may run long after
       // the caller edits the inputs, and structured cloning loses JSON hooks.
       const { snapshot, actions, query } = input;
       const wire = serialize({ snapshot, actions, query });
       const result = await model.run("evaluate", wire, (local) => local.evaluateJson(wire));
-      options.signal.throwIfAborted();
-      return options.decode ? options.decode(result) : result;
+      model.signal.throwIfAborted();
+      return decode ? decode(result) : result;
     },
   };
 }
