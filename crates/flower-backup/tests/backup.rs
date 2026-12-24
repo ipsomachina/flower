@@ -1565,6 +1565,41 @@ async fn archive_resumes_past_entries_another_member_archived() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_archive_gap_leaves_the_restore_target_and_raft_log_intact() {
+    let history = History::record(&[&[("a", "1")], &[("b", "2")], &[("c", "3")]]).await;
+    let logs = history.logs();
+    let store = Arc::new(InMemory::new());
+    history.driver(0, &store, &logs).backup_now().await.unwrap();
+    for phase in 1..=2 {
+        let driver = history.driver(phase, &store, &logs);
+        driver.archive_now().await.unwrap();
+    }
+    let offline = Driver::offline(store.clone(), &history.keystore(), kek(), builder()).unwrap();
+
+    let target = history.target("existing");
+    let raft = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"group").unwrap();
+    std::fs::write(&raft, b"raft").unwrap();
+    // At first the last segment proves the gap. After both disappear
+    // the archive position still records how far the group archived.
+    let uploaded = segments(&store).await;
+    assert_eq!(uploaded.len(), 2);
+    for name in uploaded {
+        store.delete(&ObjPath::from(name)).await.unwrap();
+        for result in [
+            offline.restore_newest(&target).await,
+            offline.pitr(&target, now_ms()).await,
+        ] {
+            assert!(matches!(
+                result, Err(BackupError::Refused(reason)) if reason.contains("archive gap")
+            ));
+        }
+        assert_eq!(std::fs::read(&raft).unwrap(), b"raft");
+        assert_eq!(std::fs::read(&target).unwrap(), b"group");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restore_to_index_reaches_exactly_the_index_asked_for() {
     let history = History::record(&[&[("a", "1")], &[("b", "2"), ("c", "3")], &[("d", "4")]]).await;
     let logs = history.logs();
@@ -2341,17 +2376,29 @@ async fn a_base_is_one_cut_while_writes_land_during_its_upload() {
     tokio::time::timeout(Duration::from_secs(10), store.paused.notified())
         .await
         .unwrap();
+    let before_writes = now_ms();
+    wait_until("a later millisecond", || now_ms() > before_writes).await;
     {
         let mut engine = engine.lock().await;
         put(&mut engine, b"db", "late");
         put(&mut engine, b"db2", "late");
     }
+    // The later cut finishes uploading first.
+    let second = driver.backup_now().await.unwrap();
     store.resume.notify_one();
-    assert_eq!(running.await.unwrap().unwrap().objects, 2);
+    let first = running.await.unwrap().unwrap();
+    assert_eq!(first.objects, 2);
 
-    // Neither view holds the late writes.
+    let latest = restore_target(dir.path(), "latest");
+    let summary = driver.restore_latest(&latest).await.unwrap();
+    assert_eq!(summary.manifest, second.manifest);
+    assert_eq!(revision(&latest), 3);
+
+    // Recovery to a time during the first upload selects the first
+    // cut. Neither view holds the late writes.
     let target = restore_target(dir.path(), "r");
-    driver.restore_latest(&target).await.unwrap();
+    let summary = driver.pitr(&target, before_writes).await.unwrap();
+    assert_eq!(summary.manifest, first.manifest);
     let restored = GroupStore::open(&target).unwrap();
     let read = restored.begin_read().unwrap();
     assert_eq!(read.meta_u64(b"db", meta::REVISION).unwrap(), 2);

@@ -656,9 +656,11 @@ impl Driver {
         let sync_v2 = !logs
             .needs_sync_upgrade()
             .map_err(|error| BackupError::Store(error.to_string()))?;
-        let mut read = {
+        let (mut read, created_ms) = {
             let engine = engine.lock().await;
-            engine.store().begin_read().map_err(BackupError::engine)?
+            let read = engine.store().begin_read().map_err(BackupError::engine)?;
+            // Timestamp the cut. A slow upload can finish after a later backup.
+            (read, now_ms())
         };
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
         let covered = StateMachine::group_applied_in(&read)
@@ -683,7 +685,7 @@ impl Driver {
         let manifest = BackupManifest {
             version: MANIFEST_VERSION,
             backup_id: backup_id.clone(),
-            created_ms: now_ms(),
+            created_ms,
             covered_index: covered,
             expiry_clock,
             incarnation,
@@ -1090,10 +1092,11 @@ impl Driver {
         target_ms: u64,
     ) -> Result<PitrSummary, BackupError> {
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(group_path, views, &base, true)?;
+        // Check the archive before replacing the group and removing its Raft log.
         let segments = self
             .load_segments_after(base.incarnation, base.covered_index)
             .await?;
+        let mut engine = self.install_views(group_path, views, &base, true)?;
         let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
             entry.proposed_ms > target_ms
         })?;
@@ -2269,16 +2272,19 @@ impl Driver {
     /// alone: from the next needed index, take the segment reaching
     /// furthest among those starting at or before it. Overlap left by
     /// interrupted archive runs is harmless (replay skips indexes
-    /// already replayed); an index no segment covers, with archived
-    /// ranges beyond it, refuses as a gap.
+    /// already replayed). A gap before a later segment or through the
+    /// recorded archive position refuses recovery.
     async fn load_segments_after(
         &self,
         incarnation: u64,
         covered: u64,
     ) -> Result<Vec<LogSegment>, BackupError> {
+        // The position follows successful uploads. Read it before listing
+        // so a concurrent archive cannot make the listing look incomplete.
+        let archived = self.archive_position(incarnation).await?;
         let spans = self.segment_spans(incarnation).await?;
         let chain = plan_chain(&spans, covered);
-        if chain.stranded {
+        if chain.stranded || chain.next <= archived {
             return Err(BackupError::Refused(format!(
                 "archive gap: no segment covers entry {}",
                 chain.next
