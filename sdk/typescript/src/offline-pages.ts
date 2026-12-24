@@ -92,7 +92,9 @@ export function watchPages<P, A, T, E>(
     }, Number(step));
   }
 
-  async function assemble(first: WatchSnapshot<P>, signal: AbortSignal) {
+  async function assemble(first: WatchSnapshot<P>) {
+    const traversal = new AbortController();
+    const { signal } = traversal;
     const { history, value } = first;
     const page = value as VersionedPage | null;
     const version = page?.version;
@@ -153,7 +155,15 @@ export function watchPages<P, A, T, E>(
     }
     try {
       if (!version || typeof version !== "string") throw new Error("Missing page version");
+      // Even a lagging member can report a change of driver. Check the
+      // principal before comparing revisions or retaining the old view.
       if (plan.matchesScope?.(value) === false) return restart(pageScopeChanged);
+      // Keep a lagging reconnect's reset for the first usable page.
+      reset ||= first.reset;
+      if (head && superseded(first, head)) return;
+      head = first;
+      collecting?.abort();
+      collecting = traversal;
       // The server fixes the history when it opens the stream. During startup
       // even a single-page route needs a new subscription to learn its incarnation.
       if (!history) return restart(transportError(new Error("Watch history is not ready")));
@@ -174,15 +184,7 @@ export function watchPages<P, A, T, E>(
     if (closed) return;
     stream = subscribe({
       onSnapshot(first) {
-        if (closed) return;
-        // A reconnect can start on a lagging member. Discard its older
-        // rows but keep the reset for the first complete view it delivers.
-        reset ||= first.reset;
-        if (head && superseded(first, head)) return;
-        head = first;
-        collecting?.abort();
-        collecting = new AbortController();
-        void assemble(first, collecting.signal);
+        if (!closed) void assemble(first);
       },
       onError(error, reconnecting) {
         collecting?.abort();

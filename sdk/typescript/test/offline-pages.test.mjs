@@ -136,6 +136,28 @@ test("a newer head inherits the interrupted history reset exactly once", async (
   assert.deepEqual(errors, []);
 });
 
+test("a lagging reconnect for a different driver stops before following its cursor", async (t) => {
+  const { streams, requests, errors, snapshots } = open(t, (value) => value.driver === "Alice");
+  const stream = streams[0];
+  const first = head("saved");
+  first.value.driver = "Alice";
+  stream.onSnapshot(first);
+  await settled();
+  stream.onError({ kind: "transport", retryable: true }, true);
+  const behind = head("behind", "more", { revision: 7n });
+  behind.value.driver = "Karim";
+  stream.onSnapshot(behind);
+  await settled();
+  assert.equal(errors.at(-1).error.code, "client_page_scope_changed");
+  assert.equal(errors.at(-1).reconnecting, false);
+  assert.equal(stream.cancel.mock.callCount(), 1);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(
+    snapshots.map((s) => s.value),
+    [["saved"]],
+  );
+});
+
 test("a lagging reconnect keeps its reset until the first usable page", async (t) => {
   const { streams, requests, snapshots } = open(t);
   const stream = streams[0];
