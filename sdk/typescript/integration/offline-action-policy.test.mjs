@@ -642,6 +642,13 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
   const result = await page.evaluate(async () => {
     const { createActionQueue } = await import("/sdk/actions.js");
     const local = { account: login.account, organization: login.organization };
+    const { actionStore } = await import("/sdk/action-store.js");
+    const update = actionStore.update;
+    actionStore.update = async (...args) => {
+      const row = await update(...args);
+      if (row?.status === "sending" && local.credentials === "claim") delete local.credentials;
+      return row;
+    };
     const requests = [];
     const offline = createActionQueue({
       endpoint: new URL("/mount", location.origin),
@@ -651,6 +658,8 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
       session: () => local,
       fetch: async (url) => {
         requests.push(url.pathname);
+        if (typeof local.credentials === "object")
+          return new Response(null, { status: 401, headers: { "retry-after": "3600" } });
         if (local.credentials === "temporary") delete local.credentials;
         return Response.json(identity);
       },
@@ -658,25 +667,20 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
     offline.pause();
     const states = [];
     // Lose credentials before probing, during the probe and after taking a claim.
-    for (const phase of ["missing", "null", "probe", "claim", "encoded-null"]) {
+    for (const phase of ["missing", "null", "probe", "claim", "encoded-null", "unencodable"]) {
       const saved = await q.enqueue("deliver", { phase }, { orderKey: "parcel" });
       if (phase === "null") local.credentials = null;
       if (phase === "encoded-null") local.credentials = { toJSON: () => null };
+      if (phase === "unencodable") local.credentials = { invalid: 1n };
       if (phase === "probe") local.credentials = "temporary";
-      if (phase === "claim")
-        local.credentials = {
-          toJSON() {
-            delete local.credentials;
-            return "revoked";
-          },
-        };
+      if (phase === "claim") local.credentials = "claim";
       if (phase !== "missing") await offline.credentialsChanged();
       await offline.resume();
       offline.pause();
       const own = await offline.get("deliver", saved.id);
       const shared = await q.get("deliver", saved.id);
-      if (!!shared.requestId !== (phase === "claim" || phase === "encoded-null"))
-        throw new Error("Unexpected claim");
+      if (!!shared.requestId !== (phase === "claim")) throw new Error("Unexpected claim");
+      if (await q.waiting()) throw new Error("A local credential failure delayed the peer");
       await drain();
       const done = await q.get("deliver", saved.id);
       states.push([
@@ -692,9 +696,9 @@ test("a worker without credentials cannot hold due actions for a signed-in peer"
     return { states, requests, sent: calls.map((c) => c.args.phase) };
   });
   assert.deepEqual(result, {
-    states: Array(5).fill(["auth", "queued", "never-sent", 0, "confirmed", 1]),
-    requests: Array(3).fill("/mount/v1/retry"),
-    sent: ["missing", "null", "probe", "claim", "encoded-null"],
+    states: Array(6).fill(["auth", "queued", "never-sent", 0, "confirmed", 1]),
+    requests: Array(2).fill("/mount/v1/retry"),
+    sent: ["missing", "null", "probe", "claim", "encoded-null", "unencodable"],
   });
 });
 

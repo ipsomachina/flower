@@ -21,7 +21,13 @@ import {
 } from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
 import { normalizeEndpoint } from "./endpoint.js";
-import { encodeExpectedRevision, freezeArgs, type Json } from "./json.js";
+import {
+  encodeExpectedRevision,
+  freezeArgs,
+  type Json,
+  serialize,
+  snapshotCredentials,
+} from "./json.js";
 import { refreshProjectedViews } from "./offline-invalidation.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
 import {
@@ -289,7 +295,14 @@ export function createActionQueue<M extends Contract<M>>(
   function credentials() {
     const owner = readSession();
     try {
-      return owner.credentials ?? undefined;
+      // Check the wire value before a probe can impose a wait on every tab.
+      // JSON accessors can also revoke or rotate the login while encoding.
+      const value = snapshotCredentials(owner.credentials);
+      if (value == null) return undefined;
+      const latest = snapshotCredentials(readSession().credentials);
+      if (latest == null || (!Object.is(latest, value) && serialize(latest) !== serialize(value)))
+        return undefined;
+      return value;
     } catch {
       return undefined;
     }
@@ -743,19 +756,17 @@ export function createActionQueue<M extends Contract<M>>(
     try {
       worker.throwIfAborted();
       const creds = credentials();
-      if (creds === undefined) throw new Error("credentials_unavailable");
-      const encode = (value: Json) =>
-        actionBody(db, module, row.alias, row.argsJson, key, row.precondition ?? null, value);
-      const body = encode(creds);
-      worker.throwIfAborted();
-      // Application JSON accessors can synchronously revoke this login while encoding.
-      const latest = credentials();
-      if (
-        latest === undefined ||
-        ((latest !== creds || typeof latest === "object") && encode(latest) !== body) ||
-        generation !== credentialGeneration
-      )
+      if (creds === undefined || generation !== credentialGeneration)
         throw new Error("credentials_unavailable");
+      const body = actionBody(
+        db,
+        module,
+        row.alias,
+        row.argsJson,
+        key,
+        row.precondition ?? null,
+        creds,
+      );
       readSession();
       worker.throwIfAborted();
       const { response, raw } = await exchange(
@@ -841,7 +852,7 @@ export function createActionQueue<M extends Contract<M>>(
     const rows = await actionStore.due(scope, contract, Date.now(), batch);
     if (!active()) return;
     waitForCredentials(credentials() === undefined);
-    if (credentialRetryAt) return;
+    if (credentialRetryAt || !active()) return;
     if (!rows.length && Date.now() - lastProbe < 60_000) return;
     const generation = credentialGeneration;
     let identity: RetryIdentity;
