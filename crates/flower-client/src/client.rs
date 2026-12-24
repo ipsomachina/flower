@@ -574,16 +574,21 @@ fn forward_error(leader: Option<u64>, body: &[u8], retry_after_ms: Option<u64>) 
     }
 }
 
-// A broken body cannot make a terminal status retryable or shorten the
-// server's requested wait. Without either constraint keep the original
-// timeout or transport error.
-fn interrupted_refusal(refusal: Refusal) -> Option<Box<flower_protocol::Problem>> {
-    let problem = flower_protocol::Problem::from_body(
+fn interrupted_problem(refusal: Refusal) -> flower_protocol::Problem {
+    flower_protocol::Problem::from_body(
         refusal.status,
         b"HTTP refusal body interrupted",
         refusal.retry_after_ms,
-    );
-    (!problem.retryable || refusal.retry_after_ms.is_some()).then(|| Box::new(problem))
+    )
+}
+
+// A broken body cannot make a terminal status retryable, shorten the
+// requested wait or charge a 429 to the ordinary retry budget. Otherwise
+// keep the original timeout or transport error.
+fn interrupted_refusal(refusal: Refusal) -> Option<Box<flower_protocol::Problem>> {
+    let problem = interrupted_problem(refusal);
+    (!problem.retryable || refusal.retry_after_ms.is_some() || refusal.status == 429)
+        .then(|| Box::new(problem))
 }
 
 /// Open a watch or sync stream under one deadline, including any refusal
@@ -593,8 +598,10 @@ pub(crate) async fn open_stream(
     timeout: Duration,
     interrupted: &mut Option<Refusal>,
 ) -> Result<crate::transport::ByteStream, FlowerError> {
-    if let Some(problem) = interrupted.take().and_then(interrupted_refusal) {
-        return Err(FlowerError::Http(problem));
+    // A dropped poll left no transport error to drive reconnect policy.
+    // Even a retryable status without a delay must spend a reconnect.
+    if let Some(refusal) = interrupted.take() {
+        return Err(FlowerError::Http(Box::new(interrupted_problem(refusal))));
     }
     let result = tokio::time::timeout(timeout, async {
         let response = request.await?;

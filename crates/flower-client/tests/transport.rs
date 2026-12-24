@@ -107,6 +107,7 @@ async fn handle(
             "/future/stalled/v1/mutate" => response.status(200),
             "/refused/v1/status" => response.status(404),
             "/refused/v1/mutate" => response.status(413),
+            "/refused/no-hint/v1/status" => response.status(429),
             _ => response.status(429).header("retry-after", "5"),
         };
         return Ok(response.body(BodyExt::boxed(body)).unwrap());
@@ -390,6 +391,10 @@ async fn a_stalled_success_cannot_hide_an_incompatible_protocol_or_trigger_redel
 #[tokio::test]
 async fn stalled_unary_refusals_cannot_bypass_retry_limits() {
     let server = serve(None).await;
+    let no_hint = client(
+        &format!("{}/refused/no-hint", server.base),
+        TransportOptions::new(),
+    );
     let future = client(
         &format!("{}/future/refused", server.base),
         TransportOptions::new(),
@@ -403,15 +408,29 @@ async fn stalled_unary_refusals_cannot_bypass_retry_limits() {
         base: options.clone(),
         ..Default::default()
     };
-    let (query, status, write, incompatible) = tokio::join!(
+    let overload = options.clone().retry(
+        flower_client::RetryPolicy::default()
+            .attempts(1)
+            .overload_budget(Duration::ZERO),
+    );
+    let (query, status, write, incompatible, limited) = tokio::join!(
         client.query_value("db", "app", "get", &serde_json::Value::Null, &options),
         client.status(&options),
         client.mutate_value("db", "app", "set", &serde_json::Value::Null, &mutation),
         future.status(&options),
+        no_hint.status(&overload),
     );
     let query_error = query.unwrap_err();
     let status_error = status.unwrap_err();
-    assert_eq!(server.seen().len(), 4);
+    assert_eq!(server.seen().len(), 5);
+    assert_eq!(no_hint.overloads(), 1);
+    assert!(matches!(
+        limited,
+        Err(FlowerError::RetryFailed {
+            reason: flower_client::error::RetryStop::OverloadBudget,
+            ..
+        })
+    ));
     let problem = query_error.problem().unwrap();
     assert_eq!(problem.status, 429);
     assert_eq!(problem.retry_after_ms, Some(5000));

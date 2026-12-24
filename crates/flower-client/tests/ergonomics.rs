@@ -914,6 +914,45 @@ async fn an_incomplete_terminal_refusal_still_ends_the_subscription() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dropping_a_watch_refusal_body_does_not_bypass_the_reconnect_policy() {
+    for (status, retries) in [(429, 0), (503, 1)] {
+        let (mut refusal, held) = MockReply::event_stream("{");
+        refusal.status = status;
+        let mock = MockTransport::scripted([
+            refusal,
+            MockReply::events("event: snapshot\ndata: {\"revision\":1,\"value\":7}\n\n"),
+        ]);
+        let options = SubscribeOptions {
+            max_reconnects: Some(retries),
+            retry: RetryPolicy::default()
+                .delays(Duration::from_secs(2), Duration::from_secs(2))
+                .into(),
+            ..Default::default()
+        };
+        let mut subscription =
+            mock.client()
+                .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+        {
+            // A competing select! branch wins after the HTTP status arrived.
+            let mut next = std::pin::pin!(subscription.next());
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+        assert!(!held.open());
+        let start = tokio::time::Instant::now();
+        let result = subscription.next().await.unwrap();
+        if retries == 0 {
+            assert_eq!(result.unwrap_err().problem().unwrap().status, status);
+            assert!(subscription.next().await.is_none());
+            assert_eq!(mock.requests().len(), 1);
+        } else {
+            assert_eq!(result.unwrap().value, 7);
+            assert!(start.elapsed() >= Duration::from_secs(1));
+            assert_eq!(mock.requests().len(), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn dropped_polls_and_empty_chunks_do_not_restart_the_watch_stall_timeout() {
     let (silent, handle) = MockReply::event_stream("");
     let mock = MockTransport::scripted([silent]);
