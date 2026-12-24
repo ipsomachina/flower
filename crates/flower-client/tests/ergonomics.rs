@@ -335,6 +335,31 @@ async fn failed_watch_resync_discards_the_old_stream_and_its_buffered_frames() {
 }
 
 #[tokio::test]
+async fn incompatible_watch_resync_ends_the_subscription() {
+    let snapshot = "event: snapshot\ndata: {\"revision\":3,\"value\":3}\n\n";
+    let mock = MockTransport::scripted([
+        MockReply::events(
+            "event: patch\ndata: {\"revision\":2,\"id\":2,\"base\":1,\"patch\":[]}\n\n",
+        ),
+        MockReply::events(snapshot).with_header("x-flower-protocol-version", "2"),
+        MockReply::events(snapshot),
+    ]);
+    let mut subscription = mock.client().subscribe::<u64>(
+        "db",
+        "app",
+        "get",
+        &json!({}),
+        &SubscribeOptions::default(),
+    );
+    assert!(matches!(
+        subscription.next().await,
+        Some(Err(FlowerError::Decode(_)))
+    ));
+    assert!(subscription.next().await.is_none());
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn dropping_a_poll_during_resync_cannot_resume_the_gapped_stream() {
     let (reply, handle) = MockReply::event_stream(concat!(
         "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"value\":1}\n\n",

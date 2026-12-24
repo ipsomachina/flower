@@ -192,6 +192,12 @@ constraints. Use `TransportOptions::direct()` for direct Flower connections or
 `TransportOptions::proxy()` for HTTP/1.1 over plain HTTP through a proxy. TLS uses
 ALPN in either preset.
 
+When a peer sends `x-flower-protocol-version`, the client requires a single
+supported version. `inspect_protocol` can read a newer discovery document if
+its version agrees with the header. Custom streaming transports must check
+the version before returning the stream. A successful watch also requires
+`Content-Type: text/event-stream`.
+
 Successful calls must contain a value, including explicit JSON null where
 appropriate. Writes must contain ordering metadata, and transactions must have
 one result and revision per participant. Missing fields are protocol errors.

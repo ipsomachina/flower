@@ -703,8 +703,13 @@ pub(crate) async fn send_call(
             }
         };
         let outcome = cancellable(bounds.cancel, tokio::time::timeout(timeout, request)).await?;
-        if let (Some(routing), Ok(Ok((_, headers)))) = (routing, &outcome) {
-            routing.learn(call.db, headers);
+        if let Ok(Ok((response, headers))) = &outcome
+            && !(call.path == "/v1/protocol" && response.status == 200)
+        {
+            crate::transport::check_protocol(headers, flower_protocol::VERSION)?;
+            if let Some(routing) = routing {
+                routing.learn(call.db, headers);
+            }
         }
         let uncertain_attempts = (uncertain && call.path == "/v1/mutate").then_some(attempt + 1);
         let (error, misrouted, overloaded) = match outcome {

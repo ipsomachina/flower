@@ -993,9 +993,12 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                     self.schedule_backoff(error.problem().and_then(|p| p.retry_after_ms));
                     continue;
                 }
-                // One corrupt frame must not kill the subscription.
+                // A corrupt frame can be skipped on a live connection. A
+                // rejected replacement stream has no next frame to read.
                 Some(Frame::Event(Err(error))) => {
-                    if !matches!(error, FlowerError::Decode(_)) {
+                    if !matches!(error, FlowerError::Decode(_))
+                        || matches!(deltas.connection, Connection::Finished)
+                    {
                         self.done = true;
                     }
                     return Some(Err(error));

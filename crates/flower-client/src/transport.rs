@@ -91,6 +91,40 @@ pub struct StreamResponse {
 /// where the answering member's time went.
 pub type Headers = Vec<(String, String)>;
 
+const VERSION_HEADER: &str = "x-flower-protocol-version";
+
+// Older endpoints can omit this header. An explicit version must be
+// unambiguous. A mutation may already have committed, so a mismatch is a
+// response decode failure (unknown execution), not a preflight refusal.
+fn check_version<'a>(
+    mut versions: impl Iterator<Item = &'a str>,
+    expected: u32,
+) -> Result<(), FlowerError> {
+    if let Some(version) = versions.next() {
+        if versions.next().is_some() {
+            return Err(FlowerError::Decode(format!(
+                "duplicate {VERSION_HEADER} header"
+            )));
+        }
+        if version != expected.to_string() {
+            return Err(FlowerError::Decode(format!(
+                "expected Flower protocol {expected}, received {version:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_protocol(headers: &Headers, expected: u32) -> Result<(), FlowerError> {
+    check_version(
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(VERSION_HEADER))
+            .map(|(_, value)| value.as_str()),
+        expected,
+    )
+}
+
 /// A client transport: POST and GET returning raw responses, plus
 /// streaming POST for watches and streaming GET for sync.
 #[async_trait::async_trait]
@@ -142,13 +176,15 @@ pub trait Transport: Send + Sync {
     /// GET with request headers, streaming the response to a replica.
     /// Existing transports can return a single owned chunk. Preserve
     /// the request headers, including the caller's timeout, either way.
+    /// Validate any advertised protocol version before returning the stream.
     async fn get_stream_with_headers(
         &self,
         path: &str,
         credentials: Option<&Credentials>,
         headers: &[(&'static str, String)],
     ) -> Result<StreamResponse, FlowerError> {
-        let (response, _) = self.get_with_headers(path, credentials, headers).await?;
+        let (response, returned) = self.get_with_headers(path, credentials, headers).await?;
+        check_protocol(&returned, flower_protocol::VERSION)?;
         Ok(StreamResponse {
             status: response.status,
             retry_after_ms: response.retry_after_ms,
@@ -158,7 +194,8 @@ pub trait Transport: Send + Sync {
 
     /// POST JSON bytes to a path and answer the response as a chunk
     /// stream (watches). Transport failures surface here; status mapping
-    /// is the caller's job, since bodies stream.
+    /// is the caller's job, since bodies stream. Check the protocol version
+    /// and successful response media type before handing off the body.
     async fn post_stream(
         &self,
         path: &str,
@@ -550,7 +587,12 @@ impl HttpTransport {
                 name.as_str().starts_with("x-flower-") || name.as_str() == "server-timing"
             })
             .filter_map(|(name, value)| {
-                Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+                let value = match value.to_str() {
+                    Ok(value) => value,
+                    Err(_) if name == VERSION_HEADER => "",
+                    Err(_) => return None,
+                };
+                Some((name.as_str().to_string(), value.to_string()))
             })
             .collect();
         let body = response
@@ -662,10 +704,7 @@ impl Transport for HttpTransport {
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        Ok(stream_response(
-            request.send().await.map_err(request_error)?,
-            None,
-        ))
+        stream_response(request.send().await.map_err(request_error)?, None)
     }
 
     async fn post_stream(
@@ -683,16 +722,37 @@ impl Transport for HttpTransport {
         if let Some(header) = credentials.and_then(|creds| creds.header()) {
             request = request.header("authorization", header);
         }
-        Ok(stream_response(
-            request.send().await.map_err(request_error)?,
-            Some(open),
-        ))
+        stream_response(request.send().await.map_err(request_error)?, Some(open))
     }
 }
 
-fn stream_response(response: reqwest::Response, open: Option<OpenWatch>) -> StreamResponse {
+fn stream_response(
+    response: reqwest::Response,
+    open: Option<OpenWatch>,
+) -> Result<StreamResponse, FlowerError> {
     use futures_util::StreamExt;
-    StreamResponse {
+    let headers = response.headers();
+    check_version(
+        headers
+            .get_all(VERSION_HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default()),
+        flower_protocol::VERSION,
+    )?;
+    // A proxy can answer 200 with a landing page. Treating that as a
+    // clean SSE EOF would immediately reconnect to the same page forever.
+    if open.is_some() && response.status() == 200 {
+        let media_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        if !media_type.is_some_and(|ty| ty.trim().eq_ignore_ascii_case("text/event-stream")) {
+            return Err(FlowerError::Decode(
+                "watch requires a text/event-stream response".into(),
+            ));
+        }
+    }
+    Ok(StreamResponse {
         status: response.status().as_u16(),
         retry_after_ms: retry_after(response.headers()),
         body: response
@@ -703,7 +763,7 @@ fn stream_response(response: reqwest::Response, open: Option<OpenWatch>) -> Stre
                 chunk.map(|bytes| bytes.to_vec()).map_err(request_error)
             })
             .boxed(),
-    }
+    })
 }
 
 /// Map a failed send: timeouts stay timeouts, everything else is a

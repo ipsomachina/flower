@@ -378,6 +378,7 @@ impl Transport for MockTransport {
         credentials: Option<&Credentials>,
     ) -> Result<StreamResponse, FlowerError> {
         let reply = self.take("STREAM", path, body, credentials, &[]);
+        crate::transport::check_protocol(&reply.headers, flower_protocol::VERSION)?;
         let body = match reply.body {
             MockBody::Full(bytes) => futures_util::stream::iter([Ok(bytes)]).boxed(),
             MockBody::Stream(receiver) => {
