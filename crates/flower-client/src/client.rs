@@ -769,8 +769,8 @@ pub(crate) async fn send_call(
             return Err(retry_refusal(error, uncertain_attempts));
         }
         uncertain |= error.execution() == flower_protocol::Execution::Unknown;
-        // A routed attempt that failed tells about the route, not the
-        // cluster: the next attempt goes through the main URL at once.
+        // Fall back to the main URL without ordinary backoff. A leader
+        // can still ask us to wait, e.g. while a partition is moving.
         let rerouted = routed.is_some() && misrouted;
         if let (Some(routing), Some((url, _)), true) = (routing, &routed, misrouted) {
             routing.forget(url);
@@ -795,10 +795,10 @@ pub(crate) async fn send_call(
                 execution,
             });
         }
-        let delay = if rerouted {
+        let retry_after_ms = error.problem().and_then(|problem| problem.retry_after_ms);
+        let delay = if rerouted && retry_after_ms.unwrap_or(0) == 0 {
             Duration::ZERO
         } else {
-            let retry_after_ms = error.problem().and_then(|problem| problem.retry_after_ms);
             retry_delay(policy, attempt, retry_after_ms)
         };
         // Compare durations. A peer can ask for more milliseconds than
@@ -1426,6 +1426,53 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn routed_retries_respect_the_leaders_retry_hint_and_call_deadline() {
+        use crate::testing::{MockReply, MockTransport};
+        use serde_json::json;
+
+        for (retry, header_ms, fallback) in [
+            (Retry::Default, None, true),
+            (Retry::Default, Some(2_000), false),
+            (Retry::Off, None, false),
+        ] {
+            let mut reply = MockReply::json(
+                503,
+                &json!({
+                    "ok": false, "code": "partition_moving", "message": "retry shortly",
+                    "retry_after_ms": 1000
+                }),
+            );
+            reply.retry_after_ms = header_ms;
+            let leader = MockTransport::scripted([reply]);
+            let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+            let routing = Arc::new(LeaderRouting::new(TransportOptions::default()));
+            {
+                let mut leaders = routing.leaders.lock().unwrap();
+                leaders.by_db.insert(Some("db".into()), "leader".into());
+                leaders.transports.insert("leader".into(), leader.clone());
+            }
+            let mut client = main.client();
+            client.routing = Some(routing);
+            let start = tokio::time::Instant::now();
+            let options = MutationOptions::new()
+                .retry(retry)
+                .deadline((start + Duration::from_secs(2)).into_std());
+            let result = client
+                .mutate_value("db", "app", "put", &json!({}), &options)
+                .await;
+            assert_eq!(leader.requests().len(), 1);
+            if fallback {
+                result.unwrap();
+                assert!(start.elapsed() >= Duration::from_secs(1));
+                assert_eq!(main.requests()[0].body, leader.requests()[0].body);
+            } else {
+                assert_eq!(result.unwrap_err().code(), Some("partition_moving"));
+                assert!(main.requests().is_empty());
+            }
+        }
+    }
 
     fn named(url: &str) -> Headers {
         vec![(LEADER_URL_HEADER.to_string(), url.to_string())]
