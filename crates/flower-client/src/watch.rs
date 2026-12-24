@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use crate::client::{FlowerClient, QueryResult, decode_result, open_stream};
 use crate::error::FlowerError;
 use crate::retry::{Retry, reconnect_delay};
-use crate::transport::{ByteStream, Credentials, Refusal, next_chunk};
+use crate::transport::{ByteStream, Credentials, Refusal, StreamResponse, next_chunk};
 
 /// Bound on one buffered SSE event (field lines plus data) in bytes.
 /// Larger events are discarded and surface as one decode error.
@@ -508,9 +508,13 @@ enum Frame {
     Activity,
 }
 
-/// Keep refusal headers on the request while reading its body. A caller
-/// can stop polling next() at any await point, including during resync.
-#[derive(Clone)]
+/// A caller can drop next() while waiting for headers. Keep the HTTP
+/// attempt and its original timeout across polls, including during resync.
+struct Connecting {
+    started: tokio::time::Instant,
+    headers: futures_util::future::BoxFuture<'static, Result<StreamResponse, FlowerError>>,
+}
+
 struct Reopen {
     client: FlowerClient,
     db: String,
@@ -518,6 +522,8 @@ struct Reopen {
     name: String,
     args: serde_json::Value,
     options: WatchOptions,
+    connecting: Option<Connecting>,
+    // A dropped poll releases a refusal body but must keep the status and delay.
     interrupted: Option<Refusal>,
 }
 
@@ -537,26 +543,42 @@ impl Reopen {
             name: name.to_string(),
             args: args.clone(),
             options: options.clone(),
+            connecting: None,
             interrupted: None,
         }
     }
 
     async fn open(&mut self, deltas: bool) -> Result<ByteStream, FlowerError> {
-        let body = watch_body(&self.db, &self.module, &self.name, &self.args, deltas)?;
         let timeout = self.options.timeout.unwrap_or(self.client.timeout);
-        let credentials = self
-            .options
-            .credentials
-            .as_ref()
-            .or(self.client.credentials.as_ref());
-        let request = open_stream(
-            self.client
-                .transport
-                .post_stream("/v1/watch", &body, credentials),
-            timeout,
-            &mut self.interrupted,
-        );
-        if let Some(cancel) = &self.options.cancel {
+        let remaining = self.connecting.as_ref().map_or(timeout, |request| {
+            timeout.saturating_sub(request.started.elapsed())
+        });
+        let headers = async {
+            if self.connecting.is_none() {
+                let body = watch_body(&self.db, &self.module, &self.name, &self.args, deltas)?;
+                let transport = self.client.transport.clone();
+                let credentials = self
+                    .options
+                    .credentials
+                    .as_ref()
+                    .or(self.client.credentials.as_ref())
+                    .cloned();
+                self.connecting = Some(Connecting {
+                    started: tokio::time::Instant::now(),
+                    headers: Box::pin(async move {
+                        transport
+                            .post_stream("/v1/watch", &body, credentials.as_ref())
+                            .await
+                    }),
+                });
+            }
+            let request = self.connecting.as_mut().expect("pending watch request");
+            let result = (&mut request.headers).await;
+            self.connecting = None;
+            result
+        };
+        let request = open_stream(headers, remaining, &mut self.interrupted);
+        let result = if let Some(cancel) = &self.options.cancel {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(FlowerError::Cancelled),
@@ -564,7 +586,9 @@ impl Reopen {
             }
         } else {
             request.await
-        }
+        };
+        self.connecting = None;
+        result
     }
 }
 
@@ -629,6 +653,7 @@ impl DeltaStream {
     }
 
     fn finish(&mut self) {
+        self.reopen = None;
         self.disconnect(Connection::Finished);
     }
 
@@ -869,6 +894,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             {
                 self.done = true;
                 self.deltas = None;
+                self.request.connecting = None;
                 self.backoff = None;
                 return Some(Err(FlowerError::Cancelled));
             }
@@ -1033,7 +1059,16 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
     /// Open one watch connection.
     async fn connect(&mut self) -> Result<DeltaStream, FlowerError> {
         let stream = self.request.open(true).await?;
-        Ok(DeltaStream::new(stream, Some(self.request.clone()), true))
+        let request = &self.request;
+        let reopen = Reopen::new(
+            &request.client,
+            &request.db,
+            &request.module,
+            &request.name,
+            &request.args,
+            &request.options,
+        );
+        Ok(DeltaStream::new(stream, Some(reopen), true))
     }
 
     /// Spend one reconnect, if budgeted.

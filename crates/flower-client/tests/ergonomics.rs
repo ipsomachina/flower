@@ -359,7 +359,7 @@ async fn incompatible_watch_resync_ends_the_subscription() {
     assert_eq!(mock.requests().len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropping_a_poll_during_resync_cannot_resume_the_gapped_stream() {
     let (reply, handle) = MockReply::event_stream(concat!(
         "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"value\":1}\n\n",
@@ -388,6 +388,41 @@ async fn dropping_a_poll_during_resync_cannot_resume_the_gapped_stream() {
     assert!(!handle.open());
     let update = subscription.next().await.unwrap().unwrap();
     assert_eq!((update.value, update.reset), (5, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_watch_polls_share_the_same_connection_attempt_and_timeout() {
+    for gap in [false, true] {
+        let mock = MockTransport::scripted([]);
+        if gap {
+            mock.push(MockReply::events(
+                "event: patch\ndata: {\"revision\":2,\"id\":2,\"base\":1,\"patch\":[]}\n\n",
+            ));
+        }
+        mock.push(MockReply::hang());
+        let options = SubscribeOptions {
+            watch: watch::WatchOptions {
+                timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+            max_reconnects: Some(0),
+            ..Default::default()
+        };
+        let mut subscription =
+            mock.client()
+                .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+        let start = tokio::time::Instant::now();
+        // A periodic task wins select! while the HTTP headers are pending.
+        for _ in 0..4 {
+            let mut next = std::pin::pin!(subscription.next());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert!(subscription.next().await.unwrap().unwrap_err().is_timeout());
+        assert_eq!(mock.requests().len(), if gap { 2 } else { 1 });
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(subscription.next().await.is_none());
+    }
 }
 
 #[tokio::test]
