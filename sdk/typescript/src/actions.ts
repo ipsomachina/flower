@@ -20,6 +20,7 @@ import {
   type StoredAction,
 } from "./action-store.js";
 import type { Alias, Args, Contract } from "./client.js";
+import { dispatchCoordinator, type SharedWorkerOption } from "./coordinator.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import {
   encodeExpectedRevision,
@@ -30,6 +31,8 @@ import {
 } from "./json.js";
 import { refreshProjectedViews } from "./offline-invalidation.js";
 import { type OfflineScope, scopeKey } from "./offline-key.js";
+import { defaultTransitions, type OfflineTransitions } from "./offline-transitions.js";
+import { captureSavedView, type OfflineSubscription } from "./offline-watch.js";
 import {
   type CallMetadata,
   decimalCounter,
@@ -53,6 +56,9 @@ export interface ActionQueueOptions<M extends Contract<M>> {
   /** Abort synchronously on logout, deployment or account switch. */
   signal?: AbortSignal;
   fetch?: typeof globalThis.fetch;
+  /** Coordinate automatic dispatch for this scope and contract across tabs. */
+  sharedWorker?: SharedWorkerOption;
+  transitions?: () => OfflineTransitions | undefined;
   onError?(code: "action_storage_unavailable" | "action_observer_failed"): void;
   decoders?: { [K in keyof M]?: (value: unknown) => M[K]["result"] };
 }
@@ -188,7 +194,11 @@ export interface ActionQueue<M extends Contract<M>> {
   ): Promise<void>;
   retire<K extends Alias<M>>(alias: K, id: string): Promise<void>;
   retry<K extends Alias<M>>(alias: K, id: string): Promise<void>;
-  forget<K extends Alias<M>>(alias: K, id: string): Promise<void>;
+  forget<K extends Alias<M>>(
+    alias: K,
+    id: string,
+    options?: { coveredBy: OfflineSubscription<unknown> },
+  ): Promise<void>;
   purge(): Promise<void>;
   pause(): void;
   resume(): Promise<void>;
@@ -276,6 +286,11 @@ export function createActionQueue<M extends Contract<M>>(
   let channel: BroadcastChannel | undefined;
   const observers = new Set<() => void>();
   const confirmedRevisions = new Map<string, bigint>();
+  let notifyOwner = false;
+  const coordinator =
+    options.sharedWorker && !options.fetch
+      ? dispatchCoordinator(options.sharedWorker, JSON.stringify([scope, contract]), wake)
+      : undefined;
   const retryUrl = new URL("v1/retry", endpoint);
   retryUrl.searchParams.set("db", db);
   const mutateUrl = new URL("v1/mutate", endpoint);
@@ -311,6 +326,7 @@ export function createActionQueue<M extends Contract<M>>(
   // ready to send immediately, so never put this delay in the shared journal.
   function waitForCredentials(wait: boolean) {
     const previous = credentialRetryAt;
+    if (wait) coordinator?.release();
     credentialRetryAt = wait ? Date.now() + 60_000 : 0;
     if (credentialRetryAt !== previous) for (const refresh of observers) refresh();
   }
@@ -361,6 +377,7 @@ export function createActionQueue<M extends Contract<M>>(
   }
   function pause() {
     paused = true;
+    coordinator?.release();
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
     controller.abort();
@@ -371,6 +388,7 @@ export function createActionQueue<M extends Contract<M>>(
     if (locked) return;
     locked = true;
     pause();
+    coordinator?.close();
     observers.clear();
     confirmedRevisions.clear();
     admissions.clear();
@@ -638,6 +656,7 @@ export function createActionQueue<M extends Contract<M>>(
       const row = await actionStore.enqueue({ ...input, digest }, owner, probe);
       readSession();
       changed();
+      notifyOwner = true;
       wake();
       const value = snapshot(row, alias);
       readSession();
@@ -805,13 +824,10 @@ export function createActionQueue<M extends Contract<M>>(
       (decision.state === "verify" && decision.reason === "access_denied");
     const renewed = denied && generation !== credentialGeneration && credentials() !== undefined;
     const auth = denied && !renewed;
-    // A denial for the old token preserves the request ID and any prior uncertainty.
-    if (renewed) decision = { ...decision, state: "retry", reason: "credentials_renewed" };
-    const attempts = renewed ? 0 : claim.attempts;
+    const { state, attempts, certainty, reason, waiting, definitive } = (
+      options.transitions?.() ?? defaultTransitions
+    ).settle(decision, claim.attempts, budget, renewed);
     const nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
-    const state = decision.state === "retry" && attempts >= budget ? "blocked" : decision.state;
-    const waiting = state === "retry" || state === "auth";
-    const definitive = state === "confirmed" || state === "rejected";
     const gate =
       auth || decision.retryAfterMs
         ? scopeWait(
@@ -829,8 +845,8 @@ export function createActionQueue<M extends Contract<M>>(
           ...rest,
           status: state,
           attempts,
-          certainty: definitive ? "decided" : decision.uncertain ? "unknown" : "not-executed",
-          reason: state !== decision.state ? "attempt_budget_exhausted" : decision.reason,
+          certainty,
+          reason,
           ...(waiting && { nextAt: gate?.nextAt ?? nextAt }),
           ...(definitive && { receipt: decision }),
         };
@@ -843,9 +859,18 @@ export function createActionQueue<M extends Contract<M>>(
     return auth || !!decision.retryAfterMs;
   }
 
-  async function drain(worker: AbortSignal) {
+  async function drain(worker: AbortSignal, prefer: boolean) {
     const active = () => !paused && !worker.aborted && current();
     if (!active() || credentialRetryAt > Date.now()) return;
+    if (coordinator) {
+      if (credentials() === undefined) {
+        waitForCredentials(true);
+        return;
+      }
+      const notify = notifyOwner;
+      notifyOwner = false;
+      if (!(await coordinator.turn(notify, prefer)) || !active()) return;
+    }
     const probe = await actionStore.probeScope(scope, active);
     const { gate } = probe;
     if (!active() || (gate && gate.nextAt > Date.now())) return;
@@ -933,7 +958,7 @@ export function createActionQueue<M extends Contract<M>>(
     const worker = controller.signal;
     runningWorker = worker;
     nextWake = pollMs;
-    running = drain(worker)
+    running = drain(worker, freshBatch)
       .catch((error) => {
         if (!worker.aborted) throw error;
       })
@@ -1133,9 +1158,11 @@ export function createActionQueue<M extends Contract<M>>(
       )
         throw new Error("action_changed");
     },
-    async forget(alias, id) {
+    async forget(alias, id, options) {
+      const required = options && captureSavedView(options.coveredBy);
+      if (options && !required) throw new Error("action_cannot_forget");
       const row = await load(alias, id);
-      if (!row || !(await actionStore.forget(scope, row.id, current)))
+      if (!row || !(await actionStore.forget(scope, row.id, current, required)))
         throw new Error("action_cannot_forget");
       changed();
     },

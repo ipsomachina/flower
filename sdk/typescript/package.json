@@ -14,6 +14,7 @@
       "types": "./dist/actions.d.ts",
       "import": "./dist/actions.js"
     },
+    "./shared-worker.js": "./dist/shared-worker.js",
     "./examples/mark-delivered": {
       "types": "./dist/mark-delivered.d.ts",
       "import": "./dist/mark-delivered.js"

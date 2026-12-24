@@ -1,3 +1,4 @@
+import { type SharedWorkerOption, sharedWatch } from "./coordinator.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import {
   encodeExpectedRevision,
@@ -44,6 +45,8 @@ export interface ClientOptions {
   /** Synchronously read the current JSON credentials. */
   credentials?: () => Json | undefined;
   fetch?: typeof globalThis.fetch;
+  /** Share identical watches within this browser origin. Custom fetch stays local. */
+  sharedWorker?: SharedWorkerOption;
 }
 
 export interface RequestOptions {
@@ -434,10 +437,24 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     return { ...outcome, idempotencyKey };
   }
 
+  const coordinator = !options.fetch && options.sharedWorker;
+  function openWatch<T, E>(scope: string, payload: string, signal: AbortSignal) {
+    const local = () => post("watch", payload, signal);
+    return coordinator
+      ? sharedWatch<T, E>(
+          coordinator,
+          { type: "watch", scope, payload, url: new URL("v1/watch", endpoint).href },
+          signal,
+          local,
+        )
+      : local();
+  }
+
   function watchPayload<T, E>(
     request: ReturnType<typeof body>,
     options: WatchOptions<T, E>,
     onAccessRefused?: () => void,
+    scope = "",
   ) {
     // An offline watch can spend time opening local storage before dispatch.
     // Revalidate its captured credentials on that first request as well.
@@ -447,7 +464,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         if (checkCredentials) currentCredentials();
         checkCredentials = true;
         signal.throwIfAborted();
-        return post("watch", request.payload, signal);
+        return openWatch<T, E>(scope, request.payload, signal);
       },
       request.owner,
       options,
@@ -489,7 +506,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         scope,
         key,
         request.owner,
-        (observer, onAccessRefused) => watchPayload(request, observer, onAccessRefused),
+        (observer, onAccessRefused) => watchPayload(request, observer, onAccessRefused, scope),
         options,
         signal,
       );
@@ -503,7 +520,11 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       const { signal } = options;
       const scope = scopeKey(endpoint, db, module, options.scope);
       if (owner.aborted || signal?.aborted)
-        return { latest: undefined, cancel() {}, isSaved: async () => false };
+        return {
+          latest: undefined,
+          cancel() {},
+          isSaved: async () => false,
+        };
       const { owner: session, credential } = currentCredentials();
       const cacheOnly = options.requireCredentials && credential == null;
       const key = viewKey(options.version, name, serialize({ args: options.cacheArgs }));
@@ -521,7 +542,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
                   // when the original request predated the first saved view.
                   const { payload } = body(name, firstPage(), { deltas: false });
                   signal.throwIfAborted();
-                  return post("watch", payload, signal);
+                  return openWatch<Q[K]["result"], Q[K]["errors"]>(scope, payload, signal);
                 },
                 session,
                 page,

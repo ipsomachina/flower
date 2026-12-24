@@ -9,16 +9,16 @@ import { announce, clearLocalScope, listen, revocationStamp } from "./offline-in
 import type { OfflineScope } from "./offline-key.js";
 import { pageScopeChanged } from "./offline-pages.js";
 import {
-  newerInHistory,
   offlineStore,
   readErasureFence,
+  type SavedViewRequirement,
   StaleView,
   type StoredView,
   sameHistory,
-  superseded,
   type ViewLease,
   type ViewOrder,
 } from "./offline-store.js";
+import { defaultTransitions, type OfflineTransitions } from "./offline-transitions.js";
 import type { CallError } from "./protocol.js";
 import {
   credentialsUnavailable,
@@ -34,6 +34,7 @@ export type OfflineView<T> =
   | (({ readonly kind: "cached" } | { readonly kind: "confirmed" }) & StoredView<T>);
 
 export interface OfflineWatchOptions<T, E> {
+  transitions?: () => OfflineTransitions | undefined;
   scope: OfflineScope;
   version: string;
   onState: (state: OfflineView<T>) => void;
@@ -58,9 +59,20 @@ export interface SavedViewSubscription<T> extends OfflineSubscription<T> {
   isSaved(): Promise<boolean>;
 }
 
+type Capture = () => SavedViewRequirement | undefined;
+const captures = new WeakMap<OfflineSubscription<unknown>, Capture>();
+
+// Keep the lease private to the SDK. Neither the application nor a cancelled
+// subscription needs to hold the generation, view address or session hooks.
+export function captureSavedView(view: OfflineSubscription<unknown>) {
+  return captures.get(view)?.();
+}
+
 // A retained, finished subscription should own only its terminal state. In
 // particular it must release the observer, credential provider and wired request.
-function subscriptionHandle<T>(source: SavedViewSubscription<T> | undefined) {
+function subscriptionHandle<T>(
+  source: (SavedViewSubscription<T> & { savedView: Capture }) | undefined,
+) {
   let terminal: OfflineView<T> | undefined;
   const subscription: SavedViewSubscription<T> = {
     get latest() {
@@ -74,6 +86,7 @@ function subscriptionHandle<T>(source: SavedViewSubscription<T> | undefined) {
       return source?.isSaved() ?? Promise.resolve(false);
     },
   };
+  captures.set(subscription, () => source?.savedView());
   return {
     subscription,
     finish(state?: OfflineView<T>) {
@@ -110,7 +123,10 @@ export function startOfflineWatch<T, E>(
   key: string,
   identity: AbortSignal,
   subscribe: (options: WatchOptions<T, E>, onAccessRefused: () => void) => WatchSubscription<T>,
-  options: Pick<OfflineWatchOptions<T, E>, "onState" | "onError" | "onStorageError"> & {
+  options: Pick<
+    OfflineWatchOptions<T, E>,
+    "onState" | "onError" | "onStorageError" | "transitions"
+  > & {
     scopeChangeCode?: string;
     matchesScope?(value: T): boolean;
     refreshOnProjection?: boolean;
@@ -119,6 +135,7 @@ export function startOfflineWatch<T, E>(
   external?: AbortSignal,
   store = offlineStore,
 ): SavedViewSubscription<T> {
+  const rules = () => options.transitions?.() ?? defaultTransitions;
   let active = true;
   let refused = false;
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
@@ -230,7 +247,7 @@ export function startOfflineWatch<T, E>(
       const next = options.coverage
         ? { ...snapshot, coverage: options.coverage(snapshot.value) }
         : snapshot;
-      return newerInHistory(next, projectionOrder());
+      return rules().newerInHistory(next, projectionOrder());
     }, projectionOrder());
   }
 
@@ -318,8 +335,8 @@ export function startOfflineWatch<T, E>(
 
   // Two tabs may open before either has a saved principal. A later revision
   // in the same history can still belong to a different principal.
-  function matchesSavedScope(snapshot: WatchSnapshot<T>) {
-    if (options.matchesScope?.(snapshot.value) !== false) return true;
+  function matchesSavedScope(value: T) {
+    if (options.matchesScope?.(value) !== false) return true;
     streamEnded = true;
     void reportRefusal(pageScopeChanged, true);
     return false;
@@ -374,7 +391,7 @@ export function startOfflineWatch<T, E>(
       if (
         !entry &&
         diskRevision !== undefined &&
-        newerInHistory({ history: diskHistory, revision: diskRevision }, order)
+        rules().newerInHistory({ history: diskHistory, revision: diskRevision }, order)
       ) {
         order.history = diskHistory;
         order.revision = diskRevision;
@@ -391,7 +408,7 @@ export function startOfflineWatch<T, E>(
     }
     const cached = entry;
     await deliver("disk", () => {
-      if (show(cached) && matchesSavedScope(cached.snapshot)) {
+      if (show(cached) && matchesSavedScope(cached.snapshot.value)) {
         missingPeerBaseline = false;
         savedHistory = cached.snapshot.history;
         rememberOrder(cached.snapshot);
@@ -570,7 +587,7 @@ export function startOfflineWatch<T, E>(
       if (!active || refused || streamEnded) return;
       // Preserve the last accepted ordering even if the next put fails or
       // IndexedDB is disabled. A reset may still switch to another history.
-      if ((awaitingReset && !snapshot.reset) || superseded(snapshot, order)) return;
+      if ((awaitingReset && !snapshot.reset) || rules().superseded(snapshot, order)) return;
       awaitingReset = false;
       rememberOrder(snapshot);
       received = true;
@@ -678,6 +695,19 @@ export function startOfflineWatch<T, E>(
       if (external?.aborted || (identity.aborted && latest?.kind !== "empty")) return undefined;
       return latest;
     },
+    savedView() {
+      const displayed = latest;
+      if (!lease || !displayed || displayed.kind === "empty") return;
+      const { history, revision } = displayed.snapshot;
+      if (!history || refused || !active) return;
+      return {
+        lease,
+        history,
+        revision,
+        accepts: (value) =>
+          active && !refused && latest === displayed && matchesSavedScope(value as T),
+      };
+    },
     async isSaved() {
       const displayed = latest;
       if (!lease || !displayed || displayed.kind === "empty") return false;
@@ -693,7 +723,7 @@ export function startOfflineWatch<T, E>(
         stored?.snapshot.history?.group === history.group &&
         stored.snapshot.history.incarnation === history.incarnation &&
         stored.snapshot.revision >= revision &&
-        matchesSavedScope(stored.snapshot)
+        matchesSavedScope(stored.snapshot.value)
       );
     },
     cancel,

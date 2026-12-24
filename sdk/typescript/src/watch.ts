@@ -1,3 +1,4 @@
+import type { RemoteWatch } from "./coordinator.js";
 import {
   type CallError,
   counter,
@@ -204,9 +205,12 @@ const defaultRetry = { retryDelayMs: 250, maxRetryDelayMs: 10_000 };
 
 /** End the attempt at its deadline even when an injected fetch settles late.
  * A late successful response still owns a body that must be closed. */
-function waitForHeaders(pending: Promise<Response>, request: AbortController) {
+function waitForHeaders<T, E>(
+  pending: Promise<Response | RemoteWatch<T, E>>,
+  request: AbortController,
+) {
   const { signal } = request;
-  return new Promise<Response>((resolve, reject) => {
+  return new Promise<Response | RemoteWatch<T, E>>((resolve, reject) => {
     const timer = setTimeout(() => {
       request.abort(new Error("No watch response headers within 20 seconds"));
     }, 20_000);
@@ -221,7 +225,7 @@ function waitForHeaders(pending: Promise<Response>, request: AbortController) {
       try {
         const reply = await pending;
         if (signal.aborted) {
-          void reply?.body?.cancel().catch(() => {});
+          if (reply && "body" in reply) void reply.body?.cancel().catch(() => {});
         } else {
           resolve(reply);
         }
@@ -247,7 +251,7 @@ export function unavailableCredentialsError(): CallError<never> {
 }
 
 export function startWatch<T, E>(
-  open: (signal: AbortSignal) => Promise<Response>,
+  open: (signal: AbortSignal) => Promise<Response | RemoteWatch<T, E>>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
   onAccessRefused?: () => void,
@@ -319,19 +323,25 @@ export function startWatch<T, E>(
       try {
         const response = await waitForHeaders(connect(request.signal), request);
         if (request.signal.aborted) {
-          void response?.body?.cancel().catch(() => {});
+          if (response && "body" in response) void response.body?.cancel().catch(() => {});
           throw request.signal.reason;
         }
-        if (response?.status === 401 || response?.status === 403) {
+        const denied = () => {
           latest = undefined;
           onAccessRefused?.();
-        }
-        error = await consume<T, E>(response, request.signal, (update) => {
+        };
+        const deliver = (update: WatchSnapshot<T>) => {
           if (signal.aborted) return;
           latest = update;
           delay = retryDelayMs;
           notify((listener) => listener.onSnapshot(update));
-        });
+        };
+        if (response && "consume" in response) {
+          error = await response.consume(deliver, denied);
+        } else {
+          if (response?.status === 401 || response?.status === 403) denied();
+          error = await consume<T, E>(response, request.signal, deliver);
+        }
       } catch (cause) {
         error = transportError(cause);
       } finally {
