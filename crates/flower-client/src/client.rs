@@ -374,6 +374,51 @@ pub(crate) struct Reply {
     pub(crate) headers: Headers,
 }
 
+impl Reply {
+    fn single_header(&self, key: &str) -> Result<Option<&str>, FlowerError> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        let first = values.next().map(|(_, value)| value.as_str());
+        if values.next().is_some() {
+            return Err(FlowerError::Decode(format!("duplicate {key} header")));
+        }
+        Ok(first)
+    }
+
+    // Queries normally send the token as a header and mutations in the
+    // envelope. Both must agree before the caller can rely on either.
+    fn read_token(
+        &self,
+        db: &str,
+        body: Option<flower_protocol::ReadToken>,
+        require_header: bool,
+    ) -> Result<Option<flower_protocol::ReadToken>, FlowerError> {
+        let token = if let Some(header) = self.single_header(flower_protocol::TOKEN_HEADER)? {
+            let token = flower_protocol::ReadToken::decode(header).map_err(FlowerError::Decode)?;
+            if body.as_ref().is_some_and(|other| other != &token) {
+                return Err(FlowerError::Decode(
+                    "conflicting read tokens in response".into(),
+                ));
+            }
+            Some(token)
+        } else if require_header {
+            return Err(FlowerError::Unsupported(
+                "peer did not acknowledge a causal read".into(),
+            ));
+        } else {
+            body
+        };
+        if token.as_ref().is_some_and(|token| token.database != db) {
+            return Err(FlowerError::Decode(
+                "peer returned a read token for another database".into(),
+            ));
+        }
+        Ok(token)
+    }
+}
+
 // A retry can fail authorization before the peer even looks up the
 // original mutation. Only a recorded refusal can settle that delivery.
 fn retry_refusal(error: FlowerError, uncertain_attempts: Option<u32>) -> FlowerError {
@@ -893,35 +938,14 @@ impl FlowerClient {
         if staleness.is_none() && !fresh {
             staleness = Some(Staleness::Unknown);
         }
-        let single = |key: &str| {
-            let mut values = reply
-                .headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case(key));
-            let (_, first) = values.next()?;
-            values.next().is_none().then_some(first.as_str())
-        };
-        let read_token = single(flower_protocol::TOKEN_HEADER)
-            .map(flower_protocol::ReadToken::decode)
-            .transpose()
-            .map_err(FlowerError::Decode)?;
-        if read_token
-            .as_ref()
-            .is_some_and(|token| token.database != db)
-        {
-            return Err(FlowerError::Decode(
-                "peer returned a read token for another database".into(),
-            ));
-        }
+        let read_token = reply.read_token(db, response.read_token, bound.is_some())?;
         if let Some((minimum, header)) = bound {
-            if single(flower_protocol::AT_LEAST_HEADER) != Some(header.as_str()) {
+            if reply.single_header(flower_protocol::AT_LEAST_HEADER)? != Some(header.as_str()) {
                 return Err(FlowerError::Unsupported(
                     "peer did not acknowledge the requested causal bound".into(),
                 ));
             }
-            let observed = read_token.as_ref().ok_or_else(|| {
-                FlowerError::Unsupported("peer did not acknowledge a causal read".into())
-            })?;
+            let observed = read_token.as_ref().expect("required for a bounded read");
             if observed.revision < minimum.revision
                 || (observed.group == minimum.group && observed.position < minimum.position)
             {
@@ -1110,20 +1134,22 @@ impl FlowerClient {
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
 fn decode_call(reply: &Reply, mutation_db: Option<&str>) -> Result<CallResponse, FlowerError> {
-    let call: CallResponse = serde_json::from_slice(&reply.body)
+    let mut call: CallResponse = serde_json::from_slice(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
     // Both successes and recorded refusals can settle a durable command.
     // A replay can carry a receipt from the previous group, so Flower
     // may omit its position fence. The revision still names the write.
-    if let (Some(db), Some(token)) = (mutation_db, &call.read_token)
-        && (token.database != db
-            || Some(token.revision.0) != call.revision
-            || (Some(token.position.0) != call.position
-                && !(call.duplicate && token.position.0 == 0)))
-    {
-        return Err(FlowerError::Decode(
-            "read token disagrees with mutation receipt".into(),
-        ));
+    if let Some(db) = mutation_db {
+        call.read_token = reply.read_token(db, call.read_token, false)?;
+        if let Some(token) = &call.read_token
+            && (Some(token.revision.0) != call.revision
+                || (Some(token.position.0) != call.position
+                    && !(call.duplicate && token.position.0 == 0)))
+        {
+            return Err(FlowerError::Decode(
+                "read token disagrees with mutation receipt".into(),
+            ));
+        }
     }
     if call.ok {
         Ok(call)

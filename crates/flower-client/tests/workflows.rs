@@ -438,6 +438,10 @@ async fn contradictory_refusal_tokens_cannot_settle_an_outbox_command() {
         refusal("db", 2, 6, true),
         refusal("db", 3, 0, false),
         refusal("db", 3, 5, true),
+        refusal("db", 3, 0, true).with_header(
+            flower_protocol::TOKEN_HEADER,
+            &token("db", 3).encode().unwrap(),
+        ),
         refusal("db", 3, 0, true),
     ]);
     let scope = mock.client().database("db").module("app");
@@ -445,7 +449,7 @@ async fn contradictory_refusal_tokens_cannot_settle_an_outbox_command() {
         .enqueue(&scope, &PUT, &prepare(&scope))
         .await
         .unwrap();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let error = handle
             .retry_uncertain(&CommandOptions::new())
             .await
@@ -742,17 +746,33 @@ async fn causal_sessions_only_observe_tokens_consistent_with_the_mutation_receip
             }),
         )
     };
+    let header_only = |revision| {
+        MockReply::json(
+            200,
+            &json!({"ok":true,"value":"done","revision":4,"position":8}),
+        )
+        .with_header(
+            flower_protocol::TOKEN_HEADER,
+            &token("db", revision).encode().unwrap(),
+        )
+    };
     let mock = MockTransport::scripted([
         reply("db", 2, 6, false),
         reply("db", 3, 0, false),
         reply("db", 3, 5, true),
         reply("other", 3, 6, false),
+        reply("db", 3, 6, false).with_header(
+            flower_protocol::TOKEN_HEADER,
+            &token("other", 3).encode().unwrap(),
+        ),
+        header_only(2),
         reply("db", 3, 0, true),
+        header_only(4),
     ]);
     let session = mock.client().causal_session();
     let scope = session.database("db").module("app");
     let command = prepare(&scope);
-    for _ in 0..4 {
+    for _ in 0..6 {
         let error = scope
             .execute(&command, &CommandOptions::new())
             .await
@@ -767,6 +787,11 @@ async fn causal_sessions_only_observe_tokens_consistent_with_the_mutation_receip
     assert!(result.duplicate);
     assert_eq!(result.position, LogPosition(6));
     assert_eq!(session.token("db").await.unwrap().position, LogPosition(0));
+    scope
+        .execute(&prepare(&scope), &CommandOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(session.token("db").await, Some(token("db", 4)));
 }
 
 #[tokio::test]

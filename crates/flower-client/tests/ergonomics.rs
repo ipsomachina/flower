@@ -212,16 +212,42 @@ fn token() -> ReadToken {
     }
 }
 #[tokio::test]
-async fn queries_reject_a_token_for_another_database_even_without_a_bound() {
-    let reply = MockReply::ok(json!("value"))
-        .with_header(flower_protocol::TOKEN_HEADER, &token().encode().unwrap());
-    let client = MockTransport::scripted([reply]).client();
-    assert!(matches!(
-        client
-            .query_value("other", "app", "get", &json!({}), &RequestOptions::new())
-            .await,
-        Err(FlowerError::Decode(_))
-    ));
+async fn unbounded_queries_require_consistent_tokens_for_the_requested_database() {
+    let header = flower_protocol::TOKEN_HEADER;
+    let encoded = token().encode().unwrap();
+    let mut other = token();
+    other.database = "other".into();
+    let reply = |token: ReadToken| {
+        MockReply::json(
+            200,
+            &json!({"ok":true, "value":"value", "read_token":token}),
+        )
+    };
+    let client = MockTransport::scripted([
+        MockReply::ok(json!("value")).with_header(header, &other.encode().unwrap()),
+        reply(other),
+        MockReply::ok(json!("value"))
+            .with_header(header, &encoded)
+            .with_header(header, &encoded),
+        reply(token()).with_header(header, &encoded),
+        reply(token()),
+    ])
+    .client();
+    for _ in 0..3 {
+        assert!(matches!(
+            client
+                .query_value("db", "app", "get", &json!({}), &RequestOptions::new())
+                .await,
+            Err(FlowerError::Decode(_))
+        ));
+    }
+    for _ in 0..2 {
+        let result = client
+            .query_value("db", "app", "get", &json!({}), &RequestOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(result.read_token, Some(token()));
+    }
 }
 
 #[tokio::test]
@@ -249,12 +275,20 @@ async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
         reply(&minimum)
             .with_header(flower_protocol::TOKEN_HEADER, &behind.encode().unwrap())
             .with_header(flower_protocol::AT_LEAST_HEADER, &bound),
+        MockReply::json(
+            200,
+            &json!({"ok":true,"value":"value","read_token":minimum}),
+        )
+        .with_header(flower_protocol::AT_LEAST_HEADER, &bound),
+        MockReply::json(200, &json!({"ok":true,"value":"value","read_token":behind}))
+            .with_header(flower_protocol::TOKEN_HEADER, &bound)
+            .with_header(flower_protocol::AT_LEAST_HEADER, &bound),
         reply(&moved).with_header(flower_protocol::AT_LEAST_HEADER, &bound),
         MockReply::ok(json!("value")),
     ]);
     let scope = mock.client().database("db").module("app");
     let args = Args { key: "a".into() };
-    for _ in 0..5 {
+    for _ in 0..7 {
         assert!(
             scope
                 .query(&GET, &args)
