@@ -92,10 +92,14 @@ fn handler(seen: Seen) -> Handler {
                 }
                 (CallKind::Query, "whoami" | "whoami_local") => {
                     let principal = hc(host, HostOp::Principal, vec![])?;
+                    let note = get(host, "notes", &k("n"))?;
+                    if note.as_str() == Some("io_error") {
+                        return Err(fail(flower_engine::error::IO_FAILURE, "note read failed"));
+                    }
                     Ok(obj(vec![
                         ("subject", field(&principal, "subject").clone()),
                         ("role", field(field(&principal, "claims"), "role").clone()),
-                        ("note", get(host, "notes", &k("n"))?),
+                        ("note", note),
                     ]))
                 }
                 (CallKind::Mutation, "note") => {
@@ -133,6 +137,13 @@ fn handler(seen: Seen) -> Handler {
                         HostOp::Delete,
                         vec![s(""), s("sessions"), s(&k(&token))],
                     )?;
+                    if let Some(text) = field(args, "note").as_str() {
+                        hc(
+                            host,
+                            HostOp::Set,
+                            vec![s(""), s("notes"), s(&k("n")), s(text)],
+                        )?;
+                    }
                     Ok(Value::Null)
                 }
                 _ => Err(fail("UNKNOWN_METHOD", "unknown definition")),
@@ -597,6 +608,39 @@ async fn subscribers_share_an_evaluation_but_not_access() {
     // The other subscriber keeps its stream and its updates.
     served.note("hello", "t1").await;
     read_until(&mut first, "hello").await;
+}
+
+#[tokio::test]
+async fn a_failed_shared_evaluation_preserves_an_individual_denial() {
+    let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
+    for token in ["t1", "t2"] {
+        served
+            .grant(token, "ada", "reader", now_ms() + HOUR_MS)
+            .await;
+    }
+    let mut first = served.watch(Some("t1")).await;
+    let mut second = served.watch(Some("t2")).await;
+    assert!(read_dispatch(&mut first).await.contains("snapshot"));
+    assert!(read_dispatch(&mut second).await.contains("snapshot"));
+    assert_eq!(served.hub.keys().await, 1);
+    // Both changes must be visible to the same refresh.
+    let response = served
+        .call(
+            "mutate",
+            "revoke",
+            serde_json::json!({"token":"t2", "note":"io_error"}),
+            None,
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let retry = watch_error(&mut first).await;
+    assert_eq!(retry["problem"]["status"], 503);
+    assert_eq!(retry["problem"]["retryable"], true);
+    let denied = watch_error(&mut second).await;
+    assert_eq!(denied["problem"]["status"], 403);
+    assert_eq!(denied["code"], "unauthorized");
+    assert_eq!(denied["problem"]["retryable"], false);
 }
 
 /// Three members serving the test module, each with its own API.

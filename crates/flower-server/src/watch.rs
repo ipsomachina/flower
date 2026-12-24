@@ -740,26 +740,42 @@ impl Round {
             };
             verdicts.push((*id, verdict));
         }
-        let evaluation = match authorized.filter(|_| self.mode == Mode::Evaluate) {
-            None => None,
-            Some(authorized) => {
-                let options = CallOptions {
-                    timestamp_ms: Some(timestamp),
-                    ..options.clone()
-                };
-                let (value, certificate) = view
-                    .query_certified(db, &authorized, args, &options)
-                    .map_err(NodeError::application)?;
-                let value = render(&value).map_err(engine_error)?;
-                Some(Evaluation {
-                    delta: self
-                        .previous
-                        .as_deref()
-                        .and_then(|previous| delta(previous, &value)),
-                    value,
-                    evaluated_ms: timestamp,
-                    observed: Observed::on(&view, db, certificate, timestamp)?,
-                })
+        let evaluate = |authorized| -> Result<Evaluation, NodeError> {
+            let options = CallOptions {
+                timestamp_ms: Some(timestamp),
+                ..options.clone()
+            };
+            let (value, certificate) = view
+                .query_certified(db, &authorized, args, &options)
+                .map_err(NodeError::application)?;
+            let value = render(&value).map_err(engine_error)?;
+            Ok(Evaluation {
+                delta: self
+                    .previous
+                    .as_deref()
+                    .and_then(|previous| delta(previous, &value)),
+                value,
+                evaluated_ms: timestamp,
+                observed: Observed::on(&view, db, certificate, timestamp)?,
+            })
+        };
+        let evaluation = match authorized
+            .filter(|_| self.mode == Mode::Evaluate)
+            .map(evaluate)
+            .transpose()
+        {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                // Only subscribers still sharing this evaluation get its
+                // failure. Others need their own denial or scope change to
+                // invalidate the view they saved before the refresh.
+                let message = HubMessage::from_error(&error);
+                for (_, verdict) in &mut verdicts {
+                    if matches!(verdict, Verdict::Keep(_)) {
+                        *verdict = Verdict::End(message.clone());
+                    }
+                }
+                None
             }
         };
         Ok(Refreshed {
