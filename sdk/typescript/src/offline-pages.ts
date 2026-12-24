@@ -1,7 +1,7 @@
 import type { Json } from "./json.js";
 import { superseded } from "./offline-store.js";
 import type { CallError, CallResult } from "./protocol.js";
-import { invalidResponse, transportError } from "./protocol.js";
+import { invalidResponse, retryableStatus, transportError } from "./protocol.js";
 import {
   type WatchOptions,
   type WatchSnapshot,
@@ -56,15 +56,23 @@ export function watchPages<P, A, T, E>(
   let latest: WatchSnapshot<T> | undefined;
   let head: WatchSnapshot<P> | undefined;
   let collecting: AbortController | undefined;
+  let pageBackoff: CallError<E> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let reset = false;
   let closed = false;
   let delay = plan.retryDelayMs;
 
+  function interrupt() {
+    const backoff = pageBackoff;
+    pageBackoff = undefined;
+    collecting?.abort();
+    return backoff;
+  }
+
   function cancel() {
     closed = true;
     clearTimeout(retry);
-    collecting?.abort();
+    interrupt();
     stream?.cancel();
     latest = undefined;
     head = undefined;
@@ -72,7 +80,7 @@ export function watchPages<P, A, T, E>(
 
   function restart(error: CallError<E>) {
     stream?.cancel();
-    collecting?.abort();
+    interrupt();
     const { retry: reconnect } = watchFailure(error);
     observer.onError?.(error, reconnect);
     if (!closed && reconnect) {
@@ -116,6 +124,12 @@ export function watchPages<P, A, T, E>(
         let response: Response | undefined;
         const reading = read(args, request.signal, (reply) => {
           response = reply;
+          // A new first page or disconnect can abort the read before its
+          // body or deadline. Neither can shorten an HTTP retry delay.
+          if (!request.signal.aborted && retryableStatus(reply.status)) {
+            const advice = transportError(new Error("Page request interrupted"), "unknown", reply);
+            if (advice.retryAfterMs) pageBackoff = advice;
+          }
         });
         const result = await Promise.race([reading, aborted]).catch((cause) => {
           failure = transportError(
@@ -162,7 +176,8 @@ export function watchPages<P, A, T, E>(
       reset ||= first.reset;
       if (head && superseded(first, head)) return;
       head = first;
-      collecting?.abort();
+      const backoff = interrupt();
+      if (backoff) return restart(backoff);
       collecting = traversal;
       // The server fixes the history when it opens the stream. During startup
       // even a single-page route needs a new subscription to learn its incarnation.
@@ -187,8 +202,15 @@ export function watchPages<P, A, T, E>(
         if (!closed) void assemble(first);
       },
       onError(error, reconnecting) {
-        collecting?.abort();
-        if (!closed) observer.onError?.(error, reconnecting);
+        const backoff = interrupt();
+        if (closed) return;
+        if (
+          reconnecting &&
+          backoff?.retryAfterMs &&
+          backoff.retryAfterMs > (error.retryAfterMs ?? 0n)
+        )
+          return restart(backoff);
+        observer.onError?.(error, reconnecting);
       },
     });
   }

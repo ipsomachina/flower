@@ -82,23 +82,30 @@ async function stalledPage(t, status, headers) {
   const requests = [];
   const errors = [];
   const cancel = t.mock.fn();
+  let update;
+  let disconnect;
+  const event = {
+    revision: 0,
+    history: { group: "routes", incarnation: "12" },
+    value: { version: "v1", cursor: "next" },
+  };
   const app = createPagingClient({
     ...address,
     fetch: async (url) => {
       requests.push(url.pathname);
       if (url.pathname === "/v1/query")
         return new Response(new ReadableStream({ cancel }), { status, headers });
-      const event = {
-        revision: 1,
-        history: { group: "routes", incarnation: "12" },
-        value: { version: "v1", cursor: "next" },
-      };
       return new Response(
         new ReadableStream({
           start(controller) {
-            controller.enqueue(
-              new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify(event)}\n\n`),
-            );
+            update = () => {
+              event.revision++;
+              controller.enqueue(
+                new TextEncoder().encode(`event: snapshot\ndata: ${JSON.stringify(event)}\n\n`),
+              );
+            };
+            disconnect = () => controller.close();
+            update();
           },
         }),
         { headers: { "content-type": "text/event-stream" } },
@@ -118,7 +125,7 @@ async function stalledPage(t, status, headers) {
   t.after(() => sub.cancel());
   await settled();
   assert.deepEqual(requests, ["/v1/watch", "/v1/query"]);
-  return { requests, errors, cancel };
+  return { requests, errors, cancel, update, disconnect };
 }
 
 test("an unsupported page protocol stops without waiting for a stalled body", async (t) => {
@@ -159,6 +166,23 @@ test("a timed-out page body preserves Retry-After before restarting the watch", 
   await settled();
   assert.deepEqual(requests, ["/v1/watch", "/v1/query", "/v1/watch", "/v1/query"]);
 });
+
+for (const interruption of ["update", "disconnect"]) {
+  test(`a watch ${interruption} preserves Retry-After from an unfinished page`, async (t) => {
+    const page = await stalledPage(t, 429, { "Retry-After": "120" });
+    page[interruption]();
+    await settled();
+    t.mock.timers.tick(119_999);
+    await settled();
+    assert.deepEqual(page.requests, ["/v1/watch", "/v1/query"]);
+    assert.equal(page.cancel.mock.callCount(), 1);
+    assert.equal(page.errors.length, 1);
+    assert.equal(page.errors[0].error.retryAfterMs, 120_000n);
+    t.mock.timers.tick(1);
+    await settled();
+    assert.deepEqual(page.requests, ["/v1/watch", "/v1/query", "/v1/watch", "/v1/query"]);
+  });
+}
 
 test("sign-out while obtaining the old scope cannot open it with the next account", async (t) => {
   const claim = t.mock.method(offlineStore, "claim", async () => ({ generation: "old" }));
