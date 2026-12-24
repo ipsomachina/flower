@@ -198,6 +198,8 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   const modelSource = options.model ?? new URL("/sdk/route-model.wasm", location.origin);
   let model: RouteProjector | undefined;
   let modelFailed = false;
+  // An offline fetch can reject after the browser has already reported "online".
+  let reconnects = 0;
   const updated = element("p");
   const actions = element("ul");
   const older = element("button", "Actions suivantes");
@@ -230,7 +232,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   let heads: ReadonlyMap<string, Action | undefined> = new Map();
   // Every watch reset and journal update installs a new heads map. Its
   // identity and the search text together identify one projection request.
-  type ProjectionRequest = { heads: typeof heads; filter: string };
+  type ProjectionRequest = { heads: typeof heads; filter: string; reconnects: number };
   let projecting: ProjectionRequest | undefined;
   let projected: (ProjectionRequest & { matches: string[]; failed: boolean }) | undefined;
   let stopHeads: (() => void) | undefined;
@@ -438,7 +440,12 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   function finish(request: ProjectionRequest, result?: Projection) {
     if (projecting !== request || !active()) return;
     projecting = undefined;
-    if (snapshot && request.heads === heads && request.filter === prefix.value)
+    if (
+      snapshot &&
+      request.heads === heads &&
+      request.filter === prefix.value &&
+      (result || request.reconnects === reconnects)
+    )
       remember(request, snapshot, result);
     // At most one request in flight. If a newer journal, route or prefix
     // superseded this one, evaluate just the most recent combination.
@@ -466,7 +473,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     projected = undefined;
     summary.textContent = `Calcul de l’aperçu…${partial}`;
     if (projecting) return;
-    const request = { heads, filter: prefix.value };
+    const request = { heads, filter: prefix.value, reconnects };
     const outstanding: (Head & { sequence: number })[] = [];
     for (const [parcel, row] of heads) {
       if (!row || !sameHistory(row)) continue;
@@ -769,6 +776,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   };
   async function loadModel() {
     modelFailed = false;
+    const started = reconnects;
     try {
       const loaded = await loadRouteRuntime(modelSource, {
         signal: modelLifetime.signal,
@@ -779,12 +787,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       model = loaded;
     } catch {
       if (!active()) return;
+      if (started !== reconnects) return void loadModel();
       modelFailed = true;
     }
     render();
   }
   function retryPreview() {
     if (!active()) return;
+    reconnects++;
     if (modelFailed) {
       void loadModel();
     } else if (projected?.failed) {

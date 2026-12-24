@@ -14,8 +14,15 @@ async function mount(page, session, maxRouteBytes, sharedWorker = false) {
           window.missingModel &&
           !navigator.onLine &&
           new URL(url, location.href).pathname === "/sdk/route-model.wasm"
-        )
+        ) {
+          if (window.missingModel === "delayed") {
+            window.modelPending = true;
+            await new Promise((resolve) =>
+              window.addEventListener("online", resolve, { once: true }),
+            );
+          }
           throw new TypeError("Model missing from the offline shell");
+        }
         if (window.denyNextPage && new URL(url, location.href).pathname === "/v1/query") {
           const { name, args } = JSON.parse(options.body);
           if (name === "route_page" && args.after) {
@@ -112,11 +119,7 @@ test("a cached route regains filtering when the missing model comes back online"
   await displayed(page, [stops[1]]);
 });
 
-test("reconnecting retries the current search after the worker and local fallback fail", async (t) => {
-  const { browser, session, stops } = await routeFixture(t);
-  await mount(browser.page, session);
-  await displayed(browser.page, stops.slice(0, 2));
-  const page = await browser.open();
+async function interceptModelWorker(page) {
   await page.evaluate(() => {
     window.missingModel = true;
     window.SharedWorker = class extends SharedWorker {
@@ -128,6 +131,40 @@ test("reconnecting retries the current search after the worker and local fallbac
       }
     };
   });
+}
+
+for (const sharedWorker of [false, true]) {
+  const phase = sharedWorker ? "worker fallback" : "initial load";
+  test(`reconnecting before an offline model failure still retries the ${phase}`, async (t) => {
+    const { browser, session, stops } = await routeFixture(t);
+    await mount(browser.page, session);
+    await displayed(browser.page, stops.slice(0, 2));
+    const page = await browser.open(!sharedWorker);
+    if (sharedWorker) await interceptModelWorker(page);
+    await page.evaluate(() => {
+      window.missingModel = "delayed";
+    });
+    await mount(page, { account: session.account }, undefined, sharedWorker);
+    if (sharedWorker) {
+      await displayed(page, stops.slice(0, 2));
+      await page.context().setOffline(true);
+      await page.evaluate(() =>
+        window.modelWorker.dispatchEvent(new ErrorEvent("error", { cancelable: true })),
+      );
+      await page.getByRole("searchbox").fill(stops[1]);
+    }
+    await page.waitForFunction(() => window.modelPending);
+    await page.context().setOffline(false);
+    await displayed(page, sharedWorker ? [stops[1]] : stops.slice(0, 2));
+  });
+}
+
+test("reconnecting retries the current search after the worker and local fallback fail", async (t) => {
+  const { browser, session, stops } = await routeFixture(t);
+  await mount(browser.page, session);
+  await displayed(browser.page, stops.slice(0, 2));
+  const page = await browser.open();
+  await interceptModelWorker(page);
   await mount(page, { account: session.account }, undefined, true);
   await displayed(page, stops.slice(0, 2));
   await page.context().setOffline(true);
