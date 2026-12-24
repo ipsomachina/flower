@@ -763,18 +763,17 @@ pub(crate) async fn send_call(
         if overloaded && let Some(overloads) = bounds.overloads {
             overloads.fetch_add(1, Ordering::Relaxed);
         }
+        // Even when this call must stop, the next write should go
+        // through the main URL instead of the failed leader.
+        if let (Some(routing), Some((url, _)), true) = (routing, &routed, misrouted) {
+            routing.forget(url);
+        }
         // A structured problem may override the status's default retry
         // advice, even when a proxy omitted the Retry-After header.
         if !error.is_transient() {
             return Err(retry_refusal(error, uncertain_attempts));
         }
         uncertain |= error.execution() == flower_protocol::Execution::Unknown;
-        // Fall back to the main URL without ordinary backoff. A leader
-        // can still ask us to wait, e.g. while a partition is moving.
-        let rerouted = routed.is_some() && misrouted;
-        if let (Some(routing), Some((url, _)), true) = (routing, &routed, misrouted) {
-            routing.forget(url);
-        }
         let Some(policy) = policy else {
             return Err(error);
         };
@@ -795,6 +794,9 @@ pub(crate) async fn send_call(
                 execution,
             });
         }
+        // Fall back to the main URL without ordinary backoff. A leader
+        // can still ask us to wait, e.g. while a partition is moving.
+        let rerouted = routed.is_some() && misrouted;
         let retry_after_ms = error.problem().and_then(|problem| problem.retry_after_ms);
         let delay = if rerouted && retry_after_ms.unwrap_or(0) == 0 {
             Duration::ZERO
@@ -1426,12 +1428,54 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{MockReply, MockTransport};
+    use serde_json::json;
+
+    fn routed_client(main: &Arc<MockTransport>, leader: &Arc<MockTransport>) -> FlowerClient {
+        let routing = Arc::new(LeaderRouting::new(TransportOptions::default()));
+        {
+            let mut leaders = routing.leaders.lock().unwrap();
+            leaders.by_db.insert(Some("db".into()), "leader".into());
+            leaders.transports.insert("leader".into(), leader.clone());
+        }
+        let mut client = main.client();
+        client.routing = Some(routing);
+        client
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nonretryable_gateway_failure_invalidates_the_route_for_later_writes() {
+        for status in [502, 503, 504] {
+            let leader = MockTransport::scripted([MockReply::json(
+                status,
+                &json!({
+                    "ok": false, "code": "gateway", "message": "failed",
+                    "problem": {
+                        "status": status, "code": "gateway", "message": "failed",
+                        "origin": "host", "execution": "unknown", "retryable": false
+                    }
+                }),
+            )]);
+            let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+            let client = routed_client(&main, &leader);
+            let options = MutationOptions::new().retry(Retry::Default);
+            let error = client
+                .mutate_value("db", "app", "put", &json!({}), &options)
+                .await
+                .unwrap_err();
+            assert_eq!(error.problem().unwrap().status, status);
+            assert!(main.requests().is_empty());
+            client
+                .mutate_value("db", "app", "put", &json!({}), &MutationOptions::new())
+                .await
+                .unwrap();
+            assert_eq!(leader.requests().len(), 1);
+            assert_eq!(main.requests().len(), 1);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn routed_retries_respect_the_leaders_retry_hint_and_call_deadline() {
-        use crate::testing::{MockReply, MockTransport};
-        use serde_json::json;
-
         for (retry, header_ms, fallback) in [
             (Retry::Default, None, true),
             (Retry::Default, Some(2_000), false),
@@ -1447,14 +1491,7 @@ mod tests {
             reply.retry_after_ms = header_ms;
             let leader = MockTransport::scripted([reply]);
             let main = MockTransport::scripted([MockReply::ok(json!(1))]);
-            let routing = Arc::new(LeaderRouting::new(TransportOptions::default()));
-            {
-                let mut leaders = routing.leaders.lock().unwrap();
-                leaders.by_db.insert(Some("db".into()), "leader".into());
-                leaders.transports.insert("leader".into(), leader.clone());
-            }
-            let mut client = main.client();
-            client.routing = Some(routing);
+            let client = routed_client(&main, &leader);
             let start = tokio::time::Instant::now();
             let options = MutationOptions::new()
                 .retry(retry)
