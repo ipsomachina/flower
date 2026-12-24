@@ -248,6 +248,7 @@ export interface Admission {
   fence: string | undefined;
   order?: string | null;
   observeOrder?: (order: string | null) => void;
+  observeView?: (history: NonNullable<LeaseRecord["history"]>, revision: bigint) => void;
 }
 
 type BeforeErase = (
@@ -447,7 +448,11 @@ export const offlineStore = {
           await replay(tx, pending, current);
           return { pending };
         }
-        if (existing && !existing.retired) return { generation: existing.generation };
+        if (existing && !existing.retired) {
+          if (existing.history && u64(existing.revision))
+            admission.observeView?.(existing.history, existing.revision);
+          return { generation: existing.generation };
+        }
         const id = [scope, key];
         if (
           !existing &&

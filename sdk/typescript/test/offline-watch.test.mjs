@@ -449,6 +449,37 @@ test("eviction clears only a superseded projection and accepts a refill at the s
   assert.deepEqual(view.subscription.latest.snapshot.value, []);
 });
 
+test("an ordinary watch remembers the saved revision when it cannot display the payload", async (t) => {
+  for (const reason of ["evicted", "check failed"]) {
+    const saved = snapshot("saved", 7n);
+    const store = memoryStore({ snapshot: saved, confirmedAt: 12 });
+    if (reason === "evicted") {
+      store.read = async (_lease, _newerThan, observeOrder) => {
+        observeOrder(saved.history, saved.revision);
+      };
+    } else {
+      const check = store.ifCurrent;
+      store.ifCurrent = async () => {
+        store.ifCurrent = check;
+        throw new Error("Cannot check the cached payload");
+      };
+    }
+    store.save = async () => {
+      throw new Error("Cannot write the cache");
+    };
+    const { events, states } = await observe(t, store);
+    events.onSnapshot(snapshot("behind", 6n));
+    await settled();
+    assert.deepEqual(states, [{ kind: "empty" }], reason);
+    events.onSnapshot({ ...snapshot("caught up", 7n), reset: false });
+    await settled();
+    assert.equal(states.at(-1).snapshot.value, "caught up");
+    events.onSnapshot(snapshot("new history", 1n, "2"));
+    await settled();
+    assert.equal(states.at(-1).snapshot.value, "new history");
+  }
+});
+
 test("reopening an evicted route rejects a late reset even if the cache write fails", async (t) => {
   const store = memoryStore();
   store.read = async (_lease, _newerThan, observeOrder) => {

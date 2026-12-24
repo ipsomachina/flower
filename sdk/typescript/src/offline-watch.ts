@@ -365,7 +365,6 @@ export function startOfflineWatch<T, E>(
     }
     if (!active || refused) return;
     if (
-      options.refreshOnProjection &&
       diskHistory &&
       (afterRejectedWrite || (!writing && latest === displayed)) &&
       !pending &&
@@ -374,6 +373,7 @@ export function startOfflineWatch<T, E>(
       // A failed reset can leave the last known history on disk. A different
       // history saved by a peer supersedes even a route we never saved.
       if (
+        options.refreshOnProjection &&
         newerThan?.history &&
         !sameHistory(diskHistory, newerThan.history) &&
         !sameHistory(diskHistory, savedHistory)
@@ -393,18 +393,22 @@ export function startOfflineWatch<T, E>(
       // ordinary frames no longer need permission to change histories.
       savedHistory = diskHistory;
       if (sameHistory(diskHistory, order.history)) resetBaseline = false;
-      // A peer may have forgotten receipts covered by the saved route.
-      // Even on first open, an evicted route's revision is a lower bound.
+      // The lease outlives its payload. Keep its revision as a lower bound
+      // even if the payload is gone or its delivery check fails.
       if (
-        !entry &&
         diskRevision !== undefined &&
-        rules().newerInHistory({ history: diskHistory, revision: diskRevision }, order)
+        ((!received && !latest && !sameHistory(diskHistory, order.history)) ||
+          rules().newerInHistory({ history: diskHistory, revision: diskRevision }, order))
       ) {
         order.history = diskHistory;
         order.revision = diskRevision;
         order.missing = true;
-        if (latest?.kind !== "empty") publish({ kind: "empty" });
-        return;
+        // A peer may have forgotten receipts covered by an evicted route.
+        // Ordinary watches can retain the last value they already displayed.
+        if (!entry && options.refreshOnProjection) {
+          if (latest?.kind !== "empty") publish({ kind: "empty" });
+          return;
+        }
       }
     }
     if (!show(entry)) return;
@@ -676,6 +680,10 @@ export function startOfflineWatch<T, E>(
       try {
         lease = await store.claim(scope, key, {
           fence,
+          // A live reset can arrive before the first payload read completes.
+          observeView(history, revision) {
+            order = { history, revision, missing: true };
+          },
           observeOrder(order: string | null) {
             observedOrder = order;
             lastObservedOrder = order;

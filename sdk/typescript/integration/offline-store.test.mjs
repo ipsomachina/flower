@@ -38,6 +38,42 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
     first.view,
   );
 
+  // The stream can beat the payload read. A failed put must not let an
+  // older reset slip past the revision already observed at claim time.
+  const live = await b.evaluate(async ({ lease, view }) => {
+    const { offlineStore } = await import("/sdk/offline-store.js");
+    const { startOfflineWatch } = await import("/sdk/offline-watch.js");
+    const opened = Promise.withResolvers();
+    const payload = Promise.withResolvers();
+    const displayed = Promise.withResolvers();
+    const watch = startOfflineWatch(
+      lease.scope,
+      lease.key,
+      new AbortController().signal,
+      (stream) => {
+        opened.resolve(stream);
+        return { cancel() {} };
+      },
+      { onState: displayed.resolve },
+      undefined,
+      {
+        ...offlineStore,
+        read: () => payload.promise,
+        async save() {
+          throw new Error("Quota exceeded");
+        },
+      },
+    );
+    const stream = await opened.promise;
+    stream.onSnapshot({ ...view.snapshot, revision: view.snapshot.revision - 1n });
+    stream.onSnapshot({ ...view.snapshot, reset: false });
+    const state = await displayed.promise;
+    payload.resolve(view);
+    watch.cancel();
+    return state.snapshot.revision;
+  }, first);
+  assert.equal(live, first.view.snapshot.revision);
+
   // An idle projection checks the lease on each poll. Only a strictly newer
   // revision of the same history should require copying the entire payload.
   assert.deepEqual(
