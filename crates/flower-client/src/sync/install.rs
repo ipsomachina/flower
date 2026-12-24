@@ -866,6 +866,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_snapshot_cannot_publish_writes_beyond_its_covered_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = source(&dir);
+        let client = device(&dir);
+        let write = source.begin_write().unwrap();
+        write.set_meta_u64(b"two", meta::APPLIED_LOG, 10).unwrap();
+        write.commit().unwrap();
+        // Both views have valid payloads and checksums, but replaying the
+        // next write at 10 would fail to advance the second database.
+        let names: &[&[u8]] = &[b"one", b"two"];
+        let early = batch(9, image(&source, names, 9, false));
+        assert!(matches!(
+            client.apply_batch(&early).await,
+            Err(FlowerError::Decode(_))
+        ));
+        assert_eq!(client.position().await.unwrap(), 0);
+        let read = client.engine.lock().await.store().begin_read().unwrap();
+        assert!(read.meta(b"one", b"data").unwrap().is_none());
+        assert!(read.meta(b"two", b"data").unwrap().is_none());
+        let covered = batch(10, image(&source, names, 10, false));
+        assert!(client.apply_batch(&covered).await.unwrap().snapshot);
+    }
+
+    #[tokio::test]
     async fn a_bad_final_view_or_checksum_aborts_every_view_and_the_journal() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);

@@ -146,6 +146,11 @@ pub fn visit_from<E: From<io::Error>>(
     if actual != index {
         return Err(invalid("device snapshot position mismatch").into());
     }
+    // The next delta starts after this cut. No database may already
+    // contain writes from that delta, even if its own payload is valid.
+    if views.iter().any(|view| view.applied_log > index) {
+        return Err(invalid("database position exceeds device snapshot index").into());
+    }
     for view in &views {
         let mut payload = frames::Payload::new(&mut input);
         consume(view, &mut payload)?;

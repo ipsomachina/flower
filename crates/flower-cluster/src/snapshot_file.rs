@@ -401,6 +401,31 @@ mod tests {
     use flower_engine::snapshot::{Snapshot, encode_snapshot_in};
 
     #[test]
+    fn a_raft_snapshot_must_cover_all_database_positions() {
+        use flower_engine::storage::{GroupStore, meta};
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        write.set_meta_u64(b"db", meta::APPLIED_LOG, 10).unwrap();
+        write.commit().unwrap();
+        let read = store.begin_read().unwrap();
+        let views = [Snapshot::new(&read, b"db").unwrap()];
+        for index in [9, 10] {
+            let applied = LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
+            let mut writer = BinaryWriter::begin(
+                Vec::new(),
+                Some(applied),
+                &StoredMembership::default(),
+                &views,
+            )
+            .unwrap();
+            writer.snapshot(&views[0]).unwrap();
+            let binary = writer.finish().unwrap();
+            assert_eq!(read_header(&*binary).is_ok(), index == 10);
+        }
+    }
+
+    #[test]
     fn binary_images_stream_in_order_and_reject_bad_frames() {
         use flower_engine::storage::GroupStore;
         let dir = tempfile::tempdir().unwrap();

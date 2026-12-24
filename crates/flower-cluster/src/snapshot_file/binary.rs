@@ -93,6 +93,10 @@ fn open<R: BufRead>(reader: R) -> io::Result<(FileHeader, Decoder<R>)> {
     if !rest.is_empty() || header.version != SYNC_SNAPSHOT_VERSION {
         return Err(invalid("invalid binary snapshot header"));
     }
+    let index = header.applied.map_or(0, |id| id.index);
+    if header.dbs.iter().any(|view| view.applied_log > index) {
+        return Err(invalid("database position exceeds Raft snapshot index"));
+    }
     Ok((header, reader))
 }
 
