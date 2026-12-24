@@ -590,9 +590,22 @@ impl SyncClient {
                 db, module, purge, ..
             } => {
                 check_remote_db(db)?;
-                let _ = engine
+                // As on members, an accepted purge can register a database
+                // even if the module was never deployed. A refusal cannot.
+                if engine
+                    .removal_refusal(&staged.read(), db, module, *purge)
+                    .map_err(engine_err)?
+                    .is_none()
+                {
+                    replication::register(write, db).map_err(engine_err)?;
+                }
+                if engine
                     .commit_removal(staged, db, module, *purge)
-                    .map_err(engine_err)?;
+                    .map_err(engine_err)?
+                    .is_ok()
+                {
+                    engine.set_replicated(db);
+                }
                 return Ok(());
             }
             WireWrite::Keys { db, .. } => {

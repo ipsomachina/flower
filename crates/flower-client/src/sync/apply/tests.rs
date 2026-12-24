@@ -122,6 +122,41 @@ async fn groups_bound_durable_writes_and_never_retry_a_failed_commit() {
 }
 
 #[tokio::test]
+async fn only_an_applied_removal_registers_the_database_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device.redb");
+    let client = SyncClient::test_device(GroupStore::create(&path).unwrap());
+    let mut delta = batch(0, 3);
+    delta.entries[0].write = WireWrite::Incarnation {
+        incarnation: 11,
+        proposed_ms: 1,
+    };
+    // Removing a missing module is refused, but a purge can be the
+    // first accepted change in a database.
+    for (entry, db, purge) in [(1, b"absent".as_slice(), false), (2, DB, true)] {
+        delta.entries[entry].write = WireWrite::Remove {
+            db: db.to_vec(),
+            module: "app".into(),
+            purge,
+            proposed_ms: 2,
+        };
+    }
+    let check_registration = |engine: &mut Engine| {
+        let read = engine.store().begin_read().unwrap();
+        assert_eq!(replication::registered(&read).unwrap(), [DB]);
+        assert_eq!(read.meta_u64(DB, meta::HISTORY_INCARNATION).unwrap(), 11);
+        assert_eq!(engine.purge_local(DB, 1).unwrap_err().code, "replicated_db");
+    };
+    client.apply_batch(&delta).await.unwrap();
+    check_registration(&mut *client.engine.lock().await);
+    drop(client);
+
+    let reopened = SyncClient::test_device(GroupStore::open(&path).unwrap());
+    reopened.apply_batch(&batch(3, 0)).await.unwrap();
+    check_registration(&mut *reopened.engine.lock().await);
+}
+
+#[tokio::test]
 async fn malformed_patch_rolls_back_its_own_writes_and_keeps_only_the_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let client =
