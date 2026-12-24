@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { hash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { call, profile, routes } from "./action-harness.mjs";
 import { harness } from "./harness.mjs";
@@ -68,6 +69,25 @@ test("offline Wasm projects the authorized route before and after a delivery", {
       });
   const project = projector("model");
   const small = projector("smallModel");
+  // The native route-model test runs the same journal through the same ABI.
+  const replay = JSON.parse(
+    await readFile(new URL("./route-model/tests/journal.json", import.meta.url), "utf8"),
+  );
+  const evaluate = () => page.evaluate((input) => window.model.evaluate(input), replay);
+  const projectedJournal = await evaluate();
+  assert.deepEqual(projectedJournal, {
+    remaining: ["back", "blocked", "review", "fresh"],
+    pending: ["retry", "queued"],
+    complete: false,
+    receipts: [
+      { parcel: "back", at: "18446744073709551615", assigned_here: true },
+      { parcel: "delivered", at: "18446744073709551614" },
+    ],
+  });
+  replay.query.journal.receipts = projectedJournal.receipts;
+  assert.deepEqual(await evaluate(), projectedJournal);
+  replay.query.journal.revision = "18446744073709551615";
+  assert.deepEqual((await evaluate()).receipts, []);
   assert.deepEqual(await project(snapshot), before);
   assert.deepEqual(await small(snapshot), before);
   assert.deepEqual((await project(otherSnapshot)).remaining, [foreign]);

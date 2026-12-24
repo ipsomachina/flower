@@ -8,6 +8,8 @@ use serde::{
 };
 use std::io::{self, Write};
 
+pub mod transitions;
+
 /// Default limit for each encoded request and response, independently.
 pub const DEFAULT_MAX_BYTES: usize = 1 << 20;
 
@@ -132,6 +134,46 @@ macro_rules! export {
         #[unsafe(no_mangle)]
         pub extern "C" fn flower_version() -> u32 {
             1
+        }
+
+        // Optional, versioned exports work independently of the preview
+        // buffers, including when the login has a very small byte budget.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn flower_view_order_v1(
+            history: u32,
+            previous: u64,
+            incoming: u64,
+            reset: bool,
+            missing: bool,
+            wider: bool,
+        ) -> u32 {
+            use $crate::transitions::{History, view_order};
+            let history = match history {
+                1 => History::First,
+                2 => History::Changed,
+                3 => History::Same { previous, incoming },
+                _ => History::Unknown,
+            };
+            view_order(history, reset, missing, wider) as u32
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn flower_settle_v1(
+            reply: u32,
+            attempts: u32,
+            budget: u32,
+            renewed: bool,
+        ) -> u32 {
+            use $crate::transitions::{Reply, settle};
+            let reply = match reply {
+                1 => Reply::Receipt,
+                2 => Reply::Retry,
+                3 => Reply::Authorization,
+                4 => Reply::Verify,
+                5 => Reply::Blocked,
+                _ => return 0,
+            };
+            settle(reply, attempts, budget, renewed) as u32
         }
 
         #[unsafe(no_mangle)]

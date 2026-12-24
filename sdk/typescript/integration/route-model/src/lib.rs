@@ -147,11 +147,97 @@ mod browser {
     #[serde(deny_unknown_fields)]
     struct Query {
         prefix: String,
+        journal: Option<Object<Journal>>,
     }
 
-    pub(super) fn evaluate(Object(input): Object<Input>) -> Option<View> {
+    /// The caller checks account and history before supplying journal rows.
+    /// Revisions cross the JS boundary as decimal strings, including above 2^53.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Journal {
+        revision: String,
+        receipts: Vec<Object<Receipt>>,
+        heads: Vec<Object<Head>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Head {
+        status: String,
+        gesture: Object<Action>,
+    }
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        parcel: String,
+        at: String,
+        /// Only a matching proof query can show a subsequent reassignment.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        assigned_here: Option<bool>,
+    }
+
+    #[derive(serde::Serialize)]
+    pub(super) struct Projection {
+        #[serde(flatten)]
+        view: View,
+        /// Retain the winning receipts if another tab forgets them while
+        /// this route lags. A fresh route makes older evidence redundant.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        receipts: Option<Vec<Receipt>>,
+    }
+
+    fn project(mut snapshot: Snapshot, journal: Journal, prefix: &str) -> Option<Projection> {
+        let revision = journal.revision.parse::<u64>().ok()?;
+        let mut latest = BTreeMap::<String, (u64, Receipt)>::new();
+        for Object(receipt) in journal.receipts {
+            let at = receipt.at.parse::<u64>().ok()?;
+            if !valid_id(&receipt.parcel) {
+                return None;
+            }
+            if at > revision && latest.get(&receipt.parcel).is_none_or(|(old, _)| at > *old) {
+                latest.insert(receipt.parcel.clone(), (at, receipt));
+            }
+        }
+        snapshot.parcels.retain(|parcel| {
+            latest
+                .get(parcel)
+                .is_none_or(|(_, receipt)| receipt.assigned_here == Some(true))
+        });
+        // A blocked gesture or one under review still holds its place,
+        // but cannot be previewed as another delivery.
+        let actions: Vec<_> = journal
+            .heads
+            .into_iter()
+            .filter(|Object(head)| {
+                matches!(
+                    head.status.as_str(),
+                    "queued" | "sending" | "auth" | "retry"
+                )
+            })
+            .map(|Object(head)| head.gesture.0)
+            .collect();
+        Some(Projection {
+            view: search(&snapshot, &actions, prefix)?,
+            receipts: Some(latest.into_values().map(|(_, receipt)| receipt).collect()),
+        })
+    }
+
+    pub(super) fn evaluate(Object(input): Object<Input>) -> Option<Projection> {
+        let query = input.query.0;
+        if let Some(Object(journal)) = query.journal {
+            // Journal heads and plain search gestures are two different
+            // sources of ordering. Never silently combine them.
+            if !input.actions.is_empty() {
+                return None;
+            }
+            return project(input.snapshot.0, journal, &query.prefix);
+        }
         let actions: Vec<_> = input.actions.into_iter().map(|a| a.0).collect();
-        search(&input.snapshot.0, &actions, &input.query.0.prefix)
+        Some(Projection {
+            view: search(&input.snapshot.0, &actions, &query.prefix)?,
+            receipts: None,
+        })
     }
 
     #[cfg(feature = "browser")]
@@ -256,16 +342,37 @@ mod tests {
     }
 
     #[test]
-    fn wire_contract_rejects_positional_missing_duplicate_and_forged_fields() {
+    fn receipt_and_proof_order_survive_journal_replay_across_the_full_u64_range() {
+        let input = include_str!("../tests/journal.json");
+        let output = project(input);
+        assert_eq!(
+            output,
+            concat!(
+                r#"{"remaining":["back","blocked","review","fresh"],"pending":["retry","queued"],"#,
+                r#""complete":false,"receipts":[{"parcel":"back","at":"18446744073709551615","assigned_here":true},"#,
+                r#"{"parcel":"delivered","at":"18446744073709551614"}]}"#
+            )
+        );
+        let fresh = input.replace("18446744073709551613", "18446744073709551615");
+        assert!(project(&fresh).ends_with(r#""receipts":[]}"#));
+        assert_eq!(
+            project(&input.replace("18446744073709551614", "18446744073709551616")),
+            ""
+        );
+    }
+
+    fn project(input: &str) -> String {
         let mut buffers = Buffers::default();
-        let mut project = |input: &str| {
-            buffers
-                .input(input.len())
-                .unwrap()
-                .copy_from_slice(input.as_bytes());
-            buffers.evaluate(browser::evaluate);
-            String::from_utf8(buffers.output().to_vec()).unwrap()
-        };
+        buffers
+            .input(input.len())
+            .unwrap()
+            .copy_from_slice(input.as_bytes());
+        buffers.evaluate(browser::evaluate);
+        String::from_utf8(buffers.output().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn wire_contract_rejects_positional_missing_duplicate_and_forged_fields() {
         let request = r#"{"snapshot":{"driver":"d","parcels":["a"],"complete":false},"actions":[{"parcel":"a","intent":"i","driver":"d"}],"query":{"prefix":""}}"#;
         assert_eq!(
             project(request),

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultOfflineModelBytes, loadOfflineModel } from "../dist/index.js";
 import { deliveryDefaults, deliverySettings } from "../dist/mark-delivered.js";
+import { subscribeModel } from "../dist/offline-artifact.js";
+import { defaultTransitions } from "../dist/offline-transitions.js";
 
 test("delivery settings are validated before opening a login", () => {
   assert.deepEqual(deliverySettings({}), deliveryDefaults);
@@ -55,12 +57,68 @@ test("the loader configures the default and supports larger inputs and results",
   const { module, configured } = echoModel(t);
   assert.equal(defaultOfflineModelBytes, 1 << 20);
   const standard = await loadOfflineModel(module);
+  assert.equal(standard.transitions, defaultTransitions);
   const input = { snapshot: null, actions: [], query: "é".repeat(1 << 19) };
   assert.throws(() => standard.evaluate(input), /input exceeds 1 MiB/);
   const extended = await loadOfflineModel(module, { maxBytes: 0x7fff_ffff });
   assert.deepEqual(extended.evaluate(input), input);
   await loadOfflineModel(module, { maxBytes: 1 });
   assert.deepEqual(configured, [defaultOfflineModelBytes, 0x7fff_ffff, 1]);
+});
+
+test("logins share compilation only for identical bytes and keep separate lifetimes", async (t) => {
+  const { module, configured } = echoModel(t);
+  const compile = t.mock.method(WebAssembly, "compile", async () => module);
+  const url = new URL("https://app.example/routes.wasm");
+  let version = 1;
+  t.mock.method(globalThis, "fetch", async () => new Response(Uint8Array.of(version)));
+  const login = new AbortController();
+  const [first, second] = await Promise.all([
+    loadOfflineModel(url, { signal: login.signal, maxBytes: 512 }),
+    loadOfflineModel(url, { maxBytes: 256 }),
+  ]);
+  login.abort();
+  const input = { snapshot: null, actions: [], query: null };
+  assert.throws(() => first.evaluate(input), { name: "AbortError" });
+  assert.deepEqual(second.evaluate(input), input);
+  assert.deepEqual(configured.sort(), [256, 512]);
+  assert.equal(compile.mock.callCount(), 1);
+  version++;
+  await loadOfflineModel(url);
+  assert.equal(compile.mock.callCount(), 2);
+});
+
+test("a failed compilation can be retried at the same model URL", async (t) => {
+  const { module } = echoModel(t);
+  const url = new URL("https://app.example/retry.wasm");
+  t.mock.method(globalThis, "fetch", async () => new Response(Uint8Array.of(1)));
+  const compile = t.mock.method(WebAssembly, "compile", async () => module);
+  compile.mock.mockImplementationOnce(async () => {
+    throw new WebAssembly.CompileError("Compilation interrupted");
+  });
+  await assert.rejects(loadOfflineModel(url), /Compilation interrupted/);
+  await loadOfflineModel(url);
+  assert.equal(compile.mock.callCount(), 2);
+});
+
+test("the final subscriber releases the worker download and a later login can retry", async (t) => {
+  const url = "https://app.example/routes.wasm";
+  const signals = [];
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    signals.push(signal);
+    return new Response(Uint8Array.of(signals.length));
+  });
+  const closed = () => assert.fail("A closed login received model bytes");
+  const a = subscribeModel(url, closed);
+  const b = subscribeModel(url, () => closed());
+  a();
+  assert.equal(signals[0].aborted, false);
+  b();
+  assert.equal(signals[0].aborted, true);
+  const next = Promise.withResolvers();
+  subscribeModel(url, next.resolve);
+  assert.deepEqual(new Uint8Array(await next.promise), Uint8Array.of(2));
+  assert.equal(signals.length, 2);
 });
 
 test("request and response limits count encoded bytes independently", async (t) => {

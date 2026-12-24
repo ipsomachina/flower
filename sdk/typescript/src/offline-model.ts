@@ -1,8 +1,12 @@
 import { type Json, serialize } from "./json.js";
+import { fetchModel } from "./offline-artifact.js";
+import { type OfflineTransitions, offlineTransitions } from "./offline-transitions.js";
 
 /** Only application data crosses this boundary. Pass confirmed rows from one
  * scope and history, plus the outstanding actions for those rows in order. */
 export interface OfflineModel<Snapshot, Action, Query, Result> {
+  /** Shared revision and dispatch decisions. Older models use the SDK fallback. */
+  readonly transitions?: OfflineTransitions;
   evaluate(input: { snapshot: Snapshot; actions: readonly Action[]; query: Query }): Result;
 }
 
@@ -10,6 +14,34 @@ export interface OfflineModel<Snapshot, Action, Query, Result> {
 export const defaultOfflineModelBytes = 1 << 20;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
+
+// Cache code only. A deployment replacing an artifact at the same URL can
+// take effect without sharing any instance or cancelling another login.
+const compiled = new Map<string, { bytes: Uint8Array; module: Promise<WebAssembly.Module> }>();
+
+export async function compileModel(key: string, data: ArrayBuffer): Promise<WebAssembly.Module> {
+  const bytes = new Uint8Array(data);
+  if (bytes.length > 2 << 20) return WebAssembly.compile(bytes);
+  const cached = compiled.get(key);
+  if (
+    cached &&
+    cached.bytes.length === bytes.length &&
+    bytes.every((b, i) => cached.bytes[i] === b)
+  )
+    return cached.module;
+  const module = WebAssembly.compile(bytes);
+  if (compiled.size >= 4 && !cached) {
+    const oldest = compiled.keys().next();
+    if (!oldest.done) compiled.delete(oldest.value);
+  }
+  compiled.set(key, { bytes, module });
+  try {
+    return await module;
+  } catch (error) {
+    if (compiled.get(key)?.module === module) compiled.delete(key);
+    throw error;
+  }
+}
 
 /**
  * Load an application-owned model built with flower-offline. Use a fresh
@@ -30,24 +62,16 @@ export async function loadOfflineModel<Snapshot = Json, Action = Json, Query = J
   if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > 0x7fff_ffff)
     throw new RangeError("Offline model maxBytes must be an integer from 1 to 2147483647");
   const limit = maxBytes === defaultOfflineModelBytes ? "1 MiB" : `${maxBytes} bytes`;
-  let module: WebAssembly.Module;
-  if (source instanceof URL) {
-    const response = await fetch(source, {
-      mode: "same-origin",
-      credentials: "omit",
-      redirect: "error",
-      ...(signal && { signal }),
-    });
-    if (!response.ok) throw new Error(`Offline model request failed (${response.status})`);
-    module = await WebAssembly.compile(await response.arrayBuffer());
-  } else {
-    module = source;
-  }
+  const module =
+    source instanceof URL
+      ? await compileModel(source.href, await fetchModel(source, signal))
+      : source;
   signal?.throwIfAborted();
   if (WebAssembly.Module.imports(module).length)
     throw new TypeError("An offline model must have no host imports");
+  const { exports } = await WebAssembly.instantiate(module);
   const { memory, flower_input, flower_output, flower_evaluate, flower_version, flower_configure } =
-    (await WebAssembly.instantiate(module)).exports;
+    exports;
   signal?.throwIfAborted();
   if (
     !(memory instanceof WebAssembly.Memory) ||
@@ -64,6 +88,7 @@ export async function loadOfflineModel<Snapshot = Json, Action = Json, Query = J
     throw new RangeError("Offline model refused the byte limit");
 
   return {
+    transitions: offlineTransitions(exports),
     evaluate({ snapshot, actions, query }) {
       signal?.throwIfAborted();
       const bytes = encoder.encode(serialize({ snapshot, actions, query }));
