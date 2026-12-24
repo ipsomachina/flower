@@ -153,7 +153,7 @@ impl FlowerError {
     /// business failure, an auth refusal or a cancellation.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Http(problem) => problem.retryable,
+            Self::Http(problem) => problem.retryable && !self.is_auth(),
             Self::RetryFailed { last, .. } => last.is_transient(),
             FlowerError::Transport(_) | FlowerError::Timeout | FlowerError::Forward { .. } => true,
             FlowerError::RetryExhausted(_) => true,
@@ -213,9 +213,11 @@ impl FlowerError {
         match self {
             Self::RetryFailed { last, .. } => last.is_auth(),
             Self::Auth(_) => true,
-            _ => self
-                .problem()
-                .is_some_and(|p| p.origin == flower_protocol::Origin::Authorization),
+            Self::Http(problem) => {
+                matches!(problem.status, 401 | 403)
+                    || problem.origin == flower_protocol::Origin::Authorization
+            }
+            _ => false,
         }
     }
 

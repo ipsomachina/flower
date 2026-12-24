@@ -817,9 +817,6 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                 self.deltas = None;
                 return Some(Err(FlowerError::Cancelled));
             }
-            if self.done {
-                return None;
-            }
             if self.deltas.is_none() {
                 match self.connect().await {
                     Ok(deltas) => {
@@ -850,7 +847,15 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             // The stall timer restarts on every frame: any bytes,
             // heartbeat comments included, prove the connection lives.
             let frame = {
-                let next = tokio::time::timeout(self.options.stall_timeout, deltas.next_frame());
+                let next = async {
+                    if matches!(deltas.connection, Connection::Resync) {
+                        // Opening a replacement stream has its own connect
+                        // timeout, just like the initial connection.
+                        Ok(deltas.next_frame().await)
+                    } else {
+                        tokio::time::timeout(self.options.stall_timeout, deltas.next_frame()).await
+                    }
+                };
                 if let Some(cancel) = &self.options.watch.cancel {
                     tokio::select! {biased;()=cancel.cancelled()=>{self.done=true;self.deltas=None;return Some(Err(FlowerError::Cancelled));},frame=next=>frame}
                 } else {
@@ -1033,11 +1038,15 @@ impl FlowerClient {
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         // Opening includes reading a refusal body. A successful response
         // hands off the stream immediately to the watch's stall timer.
+        let mut denial = None;
         let request = tokio::time::timeout(timeout, async {
             let response = self
                 .transport
                 .post_stream("/v1/watch", &body, credentials)
                 .await?;
+            if matches!(response.status, 401 | 403) {
+                denial = Some(response.status);
+            }
             stream_body(response).await
         });
         let response = if let Some(cancel) = &options.cancel {
@@ -1045,7 +1054,14 @@ impl FlowerClient {
         } else {
             request.await
         };
-        response.map_err(|_| FlowerError::Timeout)?
+        // Keep the peer's details when possible. A broken or stalled
+        // refusal body cannot turn an access denial into a reconnect.
+        match (denial, response.unwrap_or(Err(FlowerError::Timeout))) {
+            (Some(status), Err(FlowerError::Timeout | FlowerError::Transport(_))) => {
+                Err(crate::client::status_error(status, b"watch access refused"))
+            }
+            (_, result) => result,
+        }
     }
 
     /// Open one typed watch: yields decoded values until it ends.

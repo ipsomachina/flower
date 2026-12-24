@@ -625,6 +625,70 @@ async fn watch_reconnect_respects_a_longer_delay_in_the_refusal_body() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn watch_denials_end_the_subscription_even_with_conflicting_retry_advice() {
+    for (status, origin) in [(403, "host"), (503, "authorization")] {
+        let mock = MockTransport::scripted([
+            MockReply::json(
+                status,
+                &json!({"ok":false, "code":"denied", "message":"revoked", "problem":{
+                    "status":status, "code":"denied", "message":"revoked", "origin":origin,
+                    "execution":"not_started", "retryable":true
+                }}),
+            ),
+            MockReply::events("event: snapshot\ndata: {\"revision\":1,\"value\":1}\n\n"),
+        ]);
+        let mut subscription =
+            mock.client()
+                .subscribe::<u64>("db", "app", "get", &json!({}), &Default::default());
+        let error = subscription.next().await.unwrap().unwrap_err();
+        assert!(error.is_auth());
+        assert!(!error.is_transient());
+        assert_eq!(error.code(), Some("denied"));
+        assert!(subscription.next().await.is_none());
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_watch_denial_still_ends_the_subscription() {
+    for (status, gap) in [(401, false), (403, true)] {
+        let (mut refusal, handle) = MockReply::event_stream("{");
+        refusal.status = status;
+        let mut replies = Vec::new();
+        if gap {
+            replies.push(MockReply::events(
+                "event: patch\ndata: {\"revision\":2,\"id\":2,\"base\":1,\"patch\":[]}\n\n",
+            ));
+        } else {
+            handle.fail("body interrupted");
+        }
+        replies.push(refusal);
+        replies.push(MockReply::events(
+            "event: snapshot\ndata: {\"revision\":3,\"value\":3}\n\n",
+        ));
+        let mock = MockTransport::scripted(replies);
+        let options = SubscribeOptions {
+            watch: watch::WatchOptions {
+                timeout: Some(Duration::from_secs(2)),
+                ..Default::default()
+            },
+            stall_timeout: Duration::from_secs(1),
+            max_reconnects: Some(1),
+            ..Default::default()
+        };
+        let mut subscription =
+            mock.client()
+                .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+        let error = subscription.next().await.unwrap().unwrap_err();
+        assert!(error.is_auth(), "{error:?}");
+        assert_eq!(error.problem().unwrap().status, status);
+        assert!(subscription.next().await.is_none());
+        assert_eq!(mock.requests().len(), if gap { 2 } else { 1 });
+        assert!(!handle.open());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_connect_limits_include_a_stalled_error_body() {
     for cancel in [false, true] {
         let (mut reply, handle) = MockReply::event_stream("{");
