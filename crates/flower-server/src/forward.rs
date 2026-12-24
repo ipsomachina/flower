@@ -250,7 +250,11 @@ pub(crate) async fn buffer(
     let mut leased = declared.unwrap_or(0);
     let mut buffered = Vec::with_capacity(declared.unwrap_or(0));
     let mut body = body;
-    while let Some(frame) = body.frame().await {
+    let deadline = deadline::current();
+    while let Some(frame) = crate::api::before_deadline(deadline, body.frame())
+        .await
+        .map_err(|error| Box::new(error.into_response()))?
+    {
         let Ok(frame) = frame else {
             return Err(Box::new(
                 (StatusCode::BAD_REQUEST, "request body failed").into_response(),

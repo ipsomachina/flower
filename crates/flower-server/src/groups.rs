@@ -539,9 +539,12 @@ async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) 
 /// Forward a request to a group this process does not host.
 async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::BAD_REQUEST, "request body failed").into_response(),
+    // A request naming a remote group can still have an unread body.
+    let read = axum::body::to_bytes(body, usize::MAX);
+    let bytes = match crate::api::before_deadline(flower_cluster::deadline::current(), read).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return (StatusCode::BAD_REQUEST, "request body failed").into_response(),
+        Err(error) => return error.into_response(),
     };
     let Ok(body) = String::from_utf8(bytes.to_vec()) else {
         return ApiError::BadRequest("request bodies are UTF-8 JSON".to_string()).into_response();

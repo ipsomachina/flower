@@ -118,7 +118,7 @@ fn stream(
     // A producer can block on a source read before its next write. Fail the
     // HTTP body at the same deadline and close the receiver in that case.
     let bounded = futures_util::stream::try_unfold(Box::pin(body), move |mut stream| async move {
-        let next = tokio::time::timeout_at(at, stream.next())
+        let next = crate::api::before_deadline(Some(at), stream.next())
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?;
         next.transpose()
@@ -218,6 +218,18 @@ mod tests {
             .unwrap();
         assert_eq!(reason, io::ErrorKind::TimedOut);
         drop(body);
+    }
+
+    #[tokio::test]
+    async fn a_ready_chunk_cannot_outlive_the_request_deadline() {
+        let body = deadline::scoped(Some(Instant::now()), async {
+            stream(vec![1], |_| Ok(())).unwrap()
+        })
+        .await;
+        // The prefix is ready but the HTTP consumer did not poll in time.
+        let mut chunks = body.into_data_stream();
+        assert!(chunks.next().await.unwrap().is_err());
+        assert!(chunks.next().await.is_none());
     }
 
     #[tokio::test]

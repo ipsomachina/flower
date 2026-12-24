@@ -1515,6 +1515,22 @@ fn hub_event(
     })
 }
 
+/// Bound a body read or sync preparation by the original request budget.
+/// A ready future can win Tokio's timeout even after the deadline, e.g.
+/// when a buffered chunk waits for the HTTP consumer to poll again.
+pub(crate) async fn before_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    wait: impl Future<Output = T>,
+) -> Result<T, ApiError> {
+    let Some(at) = deadline else {
+        return Ok(wait.await);
+    };
+    match tokio::time::timeout_at(at, wait).await {
+        Ok(value) if tokio::time::Instant::now() < at => Ok(value),
+        _ => Err(ApiError::deadline_exceeded()),
+    }
+}
+
 /// Serve a sync batch to a replica (sync or admin credential).
 async fn get_sync(
     State(state): State<AppState>,
@@ -1556,17 +1572,11 @@ async fn get_sync(
         let prefix = transport::batch_prefix(&dto).map_err(render_failure)?;
         Ok::<_, ApiError>((prefix, batch.snapshot))
     });
-    let (prefix, image) = match deadline {
-        Some(at) => tokio::time::timeout_at(at, &mut prepare)
-            .await
-            .map_err(|_| {
-                // Cancel work still queued on the blocking pool.
-                prepare.abort();
-                ApiError::deadline_exceeded()
-            })?,
-        None => prepare.await,
-    }
-    .map_err(render_failure)??;
+    let (prefix, image) = before_deadline(deadline, &mut prepare)
+        .await
+        // Cancel work still queued on the blocking pool.
+        .inspect_err(|_| prepare.abort())?
+        .map_err(render_failure)??;
     let body = match image {
         None => axum::body::Body::from(prefix),
         Some(image) => crate::sync_body::snapshot(prefix, move |out| image.write_to(out))?,
