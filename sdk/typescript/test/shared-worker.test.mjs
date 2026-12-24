@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createClient } from "@flower-local/browser";
+import { sharedWatch } from "../dist/coordinator.js";
+import { startWatch } from "../dist/watch.js";
 
 // Use real message ports so the worker consumes the whole SSE chunk before
 // the client can acknowledge the first update.
 const worker = new EventTarget();
+let activeWorker;
 globalThis.addEventListener = worker.addEventListener.bind(worker);
 globalThis.SharedWorker = class {
   constructor() {
     const { port1, port2 } = new MessageChannel();
+    activeWorker = this;
     this.port = port1;
     worker.dispatchEvent(new MessageEvent("connect", { ports: [port2] }));
   }
@@ -67,4 +71,22 @@ test("a shared watch drops pending snapshots when access is revoked", async (t) 
     retry: false,
     latest: undefined,
   });
+});
+
+test("losing the worker after denial headers cannot restart a refused watch", async (t) => {
+  const body = new ReadableStream();
+  t.mock.method(globalThis, "fetch", async () => new Response(body, { status: 403 }));
+  const request = { type: "watch", scope: "", payload: "{}", url: "https://example.test/" };
+  const done = Promise.withResolvers();
+  const subscription = startWatch(
+    (signal) => sharedWatch(true, request, signal, assert.fail),
+    new AbortController().signal,
+    {
+      onSnapshot: assert.fail,
+      onError: (error, retry) => done.resolve({ status: error.status, retry }),
+    },
+    () => activeWorker.onerror(new Event("error")),
+  );
+  t.after(() => subscription.cancel());
+  assert.deepEqual(await done.promise, { status: 403, retry: false });
 });

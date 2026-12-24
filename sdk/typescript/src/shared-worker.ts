@@ -55,7 +55,7 @@ function subscribe(request: WatchRequest, subscriber: Subscriber) {
           );
         },
       },
-      () => finish({ type: "denied" }, false),
+      (status) => finish({ type: "denied", status }, false),
     );
     const shared: Stream = { subscribers, watch };
     stream = shared;

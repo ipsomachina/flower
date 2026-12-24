@@ -16,7 +16,8 @@ export type CoordinatorMessage =
   | { type: "loaded" | "unavailable" }
   | { type: "result"; id: number; value: unknown }
   | { type: "failed"; id: number; range: boolean; message: string }
-  | { type: "pong" | "denied" | "wake" }
+  | { type: "pong" | "wake" }
+  | { type: "denied"; status: 401 | 403 }
   | { type: "turn"; granted: boolean }
   | { type: "snapshot"; snapshot: WatchSnapshot<unknown> }
   | { type: "error"; error: Omit<CallError<unknown>, "headers">; headers?: [string, string][] };
@@ -78,7 +79,7 @@ export function connect(
 export interface RemoteWatch<T, E> {
   consume(
     deliver: (snapshot: WatchSnapshot<T>) => void,
-    denied?: () => void,
+    denied?: (status: 401 | 403) => void,
   ): Promise<CallError<E>>;
 }
 
@@ -107,7 +108,8 @@ export function sharedWatch<T, E>(
   return new Promise((resolve, reject) => {
     let finish: ((error: CallError<E>) => void) | undefined;
     let snapshot: ((value: WatchSnapshot<T>) => void) | undefined;
-    let refused: (() => void) | undefined;
+    let refused: ((status: 401 | 403) => void) | undefined;
+    let denial: CallError<never> | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let last = Date.now();
     const timeout = setTimeout(fallback, 2000);
@@ -126,7 +128,7 @@ export function sharedWatch<T, E>(
     function fallback() {
       close();
       if (signal.aborted) return cancel();
-      if (finish) return finish(transportError(new Error("Shared watch interrupted")));
+      if (finish) return finish(denial ?? transportError(new Error("Shared watch interrupted")));
       resolve(local());
     }
     function receive(message: CoordinatorMessage) {
@@ -155,7 +157,17 @@ export function sharedWatch<T, E>(
           connection?.send({ type: "ack" });
           break;
         case "denied":
-          if (!signal.aborted) refused?.();
+          // The worker is still reading the detailed error. Losing its port
+          // during that read must not turn a refusal into a reconnect.
+          denial = {
+            kind: "authorization",
+            code: "access_denied",
+            message: "Watch access refused",
+            status: message.status,
+            execution: "not_started",
+            retryable: false,
+          };
+          if (!signal.aborted) refused?.(message.status);
           break;
         case "error":
           close();

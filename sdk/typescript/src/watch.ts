@@ -256,7 +256,7 @@ export function startWatch<T, E>(
   open: (signal: AbortSignal) => Promise<Response | RemoteWatch<T, E>>,
   identity: AbortSignal,
   options: WatchOptions<T, E>,
-  onAccessRefused?: () => void,
+  onAccessRefused?: (status: 401 | 403) => void,
   { retryDelayMs, maxRetryDelayMs } = defaultRetry,
 ): WatchSubscription<T> {
   let latest: WatchSnapshot<T> | undefined;
@@ -328,9 +328,9 @@ export function startWatch<T, E>(
           if (response && "body" in response) void response.body?.cancel().catch(() => {});
           throw request.signal.reason;
         }
-        const denied = () => {
+        const denied = (status: 401 | 403) => {
           latest = undefined;
-          onAccessRefused?.();
+          onAccessRefused?.(status);
         };
         const deliver = (update: WatchSnapshot<T>) => {
           if (signal.aborted) return;
@@ -341,7 +341,7 @@ export function startWatch<T, E>(
         if (response && "consume" in response) {
           error = await response.consume(deliver, denied);
         } else {
-          if (response?.status === 401 || response?.status === 403) denied();
+          if (response?.status === 401 || response?.status === 403) denied(response.status);
           error = await consume<T, E>(response, request.signal, deliver);
         }
       } catch (cause) {
