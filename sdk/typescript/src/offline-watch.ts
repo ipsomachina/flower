@@ -132,6 +132,7 @@ export function startOfflineWatch<T, E>(
     matchesScope?(value: T): boolean;
     refreshOnProjection?: boolean;
     coverage?(value: T): number;
+    sameVersion?(saved: T, next: T): boolean;
   },
   external?: AbortSignal,
   store = offlineStore,
@@ -469,6 +470,7 @@ export function startOfflineWatch<T, E>(
               (by) => {
                 rejectedBy = by;
               },
+              options.sameVersion,
             ))
           ) {
             missingPeerBaseline = true;

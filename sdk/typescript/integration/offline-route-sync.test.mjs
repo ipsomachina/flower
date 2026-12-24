@@ -251,6 +251,35 @@ test("a cache-only tab picks up the first saved route and wider coverage at the 
   await displayed(offline, stops.slice(0, 2));
 });
 
+test("a smaller download keeps later pages across unrelated writes but drops them on a route change", async (t) => {
+  const { browser, session, stops, extend } = await routeFixture(t);
+  await extend();
+  await mount(browser.page, session);
+  await displayed(browser.page, stops);
+  await browser.close();
+
+  const subset = stops.slice(0, 1);
+  const limitedRefresh = async () => {
+    const limited = await browser.open();
+    await mount(limited, session, Buffer.byteLength(JSON.stringify(subset)));
+    await limited.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+    await displayed(limited, subset, true);
+    const offline = await browser.open(true);
+    await mount(offline, { account: session.account });
+    await offline.getByText(/Dernière tournée enregistrée/).waitFor();
+    return offline;
+  };
+  // Only another driver's route advances. The last page should still be searchable.
+  await call(routes(), "mutate", "assign", { parcel: randomUUID(), driver: "archive" });
+  const offline = await limitedRefresh();
+  await offline.getByRole("searchbox").fill(stops[2]);
+  await displayed(offline, [stops[2]]);
+
+  // Same first page, but the unseen tail changed. Do not retain it.
+  await call(routes(), "mutate", "assign", { parcel: stops[2], driver: "archive" });
+  await displayed(await limitedRefresh(), subset, true);
+});
+
 test("a cache-only tab follows a reassignment after the last parcel departs", async (t) => {
   const { browser, session, stops, extend } = await routeFixture(t);
   const page = browser.page;

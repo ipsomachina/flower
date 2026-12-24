@@ -171,6 +171,8 @@ type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
     refreshOnProjection?: boolean;
     /** A larger download budget can expand coverage without changing the revision. */
     coverage?(value: T): number;
+    /** A newer database revision can cover the same version of this paged view. */
+    sameVersion?(saved: T, next: T): boolean;
   };
 
 interface PageCallbacks {

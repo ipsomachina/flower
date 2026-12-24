@@ -373,6 +373,8 @@ const screen = mountDeliveryScreen(document.getElementById("routes")!, {
 
 The browser sends the saved driver when opening or reconnecting a watch and the first page’s driver with each cursor. It checks the database history, driver and version of each response. If the server is still establishing its history, the browser keeps the saved route and retries the watch, even for a single page. If the guest reports `DRIVER_CHANGED`, or a first page or a route saved by another tab names a different driver, the screen clears the old account’s saved views immediately. A newer first page cancels the previous download. Only a finished traversal or an explicitly byte-limited result replaces the saved view. An access refusal clears it.
 
+When a tab downloads fewer stops, Flower keeps the wider saved route if the database history, driver and route version still match. An unrelated write can advance the database revision without changing that route. Each tab still applies its own byte budget when it opens the saved route.
+
 The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass any of these positive integer settings to `mountDeliveryScreen`.
 
 | Option            |   Default | Meaning                                                                                                                              |

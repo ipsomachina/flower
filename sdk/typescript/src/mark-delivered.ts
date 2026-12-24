@@ -22,6 +22,7 @@ import { loadRouteRuntime } from "./worker-model.js";
 type Delivery = { parcel: string; intent: string; driver: string };
 type DeliveryEvidence = Delivery & { assigned_here: boolean };
 type RoutePage = Pick<Route, "driver" | "parcels"> & VersionedPage;
+type SavedRoute = Route & { version?: string };
 type PageArgs = { limit: number; after?: string | null; expected_driver?: string | null };
 type Refusal = {
   code:
@@ -648,7 +649,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!active()) return;
     watch?.cancel();
     let expectedDriver = snapshot?.driver;
-    watch = app.watchOfflinePages<"route_page", Route>(
+    watch = app.watchOfflinePages<"route_page", SavedRoute>(
       "route_page",
       () => ({ limit: pageSize, expected_driver: expectedDriver ?? null }),
       {
@@ -660,6 +661,14 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         refreshOnProjection: true,
         transitions: () => model?.transitions,
         coverage: (value) => value?.parcels?.length,
+        sameVersion: (saved, next) =>
+          saved?.driver === next.driver &&
+          !!next.version &&
+          saved.version === next.version &&
+          !next.complete &&
+          typeof saved.complete === "boolean" &&
+          Array.isArray(saved.parcels) &&
+          next.parcels.every((id, i) => saved.parcels[i] === id),
         cacheArgs: {},
         pageTimeoutMs,
         retryDelayMs,
@@ -669,7 +678,10 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
           expectedDriver ??= value.driver;
           return value.driver === expectedDriver;
         },
-        collect: (first, next) => collectRoute(first, next, pageSize, maxRouteBytes),
+        collect: async (first, next) => ({
+          ...(await collectRoute(first, next, pageSize, maxRouteBytes)),
+          version: first.version,
+        }),
         onSyncing() {
           if (active()) syncing.textContent = "Synchronisation de la tournée en cours…";
         },
@@ -686,7 +698,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
           snapshot = undefined;
           if (view.kind !== "empty") {
             const value = view.snapshot.value;
-            if (view.kind === "confirmed") snapshot = value;
+            // The version belongs to the saved view, outside the Wasm model's schema.
+            if (view.kind === "confirmed")
+              snapshot = { driver: value.driver, parcels: value.parcels, complete: value.complete };
             else if (typeof value?.complete === "boolean") {
               try {
                 const cached = routeBuffer(value.driver, maxRouteBytes);

@@ -533,6 +533,7 @@ export const offlineStore = {
     resetBaseline = false,
     coverage?: number,
     onSuperseded?: (order: ViewOrder) => void,
+    sameVersion?: (saved: T, next: T) => boolean,
   ): Promise<boolean> {
     return transaction([LEASES, VIEWS], "readwrite", async (tx) => {
       const previous = await requireCurrent(tx, lease);
@@ -551,6 +552,28 @@ export const offlineStore = {
         (await result(views.getKey(key))) !== undefined
       )
         return true;
+      // Another driver's write can advance the database revision without
+      // changing this route. Keep the wider payload under the new revision
+      // only when the application can prove both views have the same version.
+      if (
+        sameVersion &&
+        history &&
+        sameHistory(history, previous.history) &&
+        coverage !== undefined &&
+        previous.coverage !== undefined &&
+        previous.coverage > coverage
+      ) {
+        const saved = storedView<T>(await result(views.get(key)));
+        if (
+          saved &&
+          saved.snapshot.revision === previous.revision &&
+          sameHistory(history, saved.snapshot.history) &&
+          sameVersion(saved.snapshot.value, view.snapshot.value)
+        ) {
+          view = { ...view, snapshot: { ...view.snapshot, value: saved.snapshot.value } };
+          coverage = previous.coverage;
+        }
+      }
       if (
         previous.history === undefined ||
         !sameHistory(history, previous.history) ||
