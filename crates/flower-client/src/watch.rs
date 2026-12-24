@@ -166,6 +166,8 @@ struct SseParser {
     limit: usize,
     /// The current line, without its terminator.
     line: Vec<u8>,
+    /// Only the first line can start with the stream's UTF-8 byte order mark.
+    first_line: bool,
     /// Whether the current line had any bytes, buffered or not.
     line_seen: bool,
     /// The previous line ended in CR: a leading LF completes CRLF.
@@ -208,6 +210,7 @@ impl SseParser {
         SseParser {
             limit,
             line: Vec::new(),
+            first_line: true,
             line_seen: false,
             after_cr: false,
             kind: Vec::new(),
@@ -277,6 +280,11 @@ impl SseParser {
     /// Process one complete line.
     fn end_line(&mut self) {
         let line = std::mem::take(&mut self.line);
+        let line = if std::mem::take(&mut self.first_line) {
+            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)
+        } else {
+            &line[..]
+        };
         if !std::mem::take(&mut self.line_seen) {
             self.dispatch();
             return;
@@ -289,7 +297,7 @@ impl SseParser {
                 let value = &line[colon + 1..];
                 (&line[..colon], value.strip_prefix(b" ").unwrap_or(value))
             }
-            None => (line.as_slice(), &[][..]),
+            None => (line, &[][..]),
         };
         match field {
             b"event" => self.kind = value.to_vec(),
@@ -718,7 +726,15 @@ impl DeltaStream {
             }
             Connection::Open(stream) => stream,
         };
-        match stream.next().await {
+        // Empty chunks provide no evidence of activity. Keep waiting under
+        // the same stall deadline, yielding even for an always-ready stream.
+        let next = loop {
+            match stream.next().await {
+                Some(Ok(chunk)) if chunk.is_empty() => tokio::task::yield_now().await,
+                next => break next,
+            }
+        };
+        match next {
             None => {
                 self.finish();
                 None
@@ -1233,6 +1249,21 @@ mod tests {
             None,
             true,
         )
+    }
+
+    #[test]
+    fn only_a_leading_utf8_bom_is_ignored_even_across_chunks() {
+        let events = parse(
+            1024,
+            &[
+                b"\xef",
+                b"\xbb",
+                b"\xbfevent: snapshot\ndata: {\"revision\":1,\"value\":1}\n\n",
+                b"\xef\xbb\xbfevent: snapshot\ndata: {\"revision\":2,\"value\":2}\n\n",
+            ],
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(revision(&events[0]), 1);
     }
 
     #[test]

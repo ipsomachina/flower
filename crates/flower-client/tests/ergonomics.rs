@@ -788,7 +788,7 @@ async fn an_incomplete_watch_denial_still_ends_the_subscription() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dropping_a_poll_does_not_restart_the_watch_stall_timeout() {
+async fn dropped_polls_and_empty_chunks_do_not_restart_the_watch_stall_timeout() {
     let (silent, handle) = MockReply::event_stream("");
     let mock = MockTransport::scripted([silent]);
     let options = SubscribeOptions {
@@ -800,7 +800,10 @@ async fn dropping_a_poll_does_not_restart_the_watch_stall_timeout() {
         .client()
         .subscribe::<u64>("db", "app", "get", &json!({}), &options);
     let start = tokio::time::Instant::now();
-    for _ in 0..4 {
+    for second in 0..4 {
+        if second == 2 {
+            assert!(handle.push(""));
+        }
         let mut next = std::pin::pin!(subscription.next());
         assert!(futures_util::poll!(&mut next).is_pending());
         tokio::time::advance(Duration::from_secs(1)).await;
