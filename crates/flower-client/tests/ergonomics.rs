@@ -802,8 +802,11 @@ async fn watch_denials_end_the_subscription_even_with_conflicting_retry_advice()
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_incomplete_watch_denial_still_ends_the_subscription() {
+async fn an_incomplete_terminal_refusal_still_ends_the_subscription() {
     for (status, gap, drop_poll) in [
+        (400, false, false),
+        (404, true, false),
+        (422, false, true),
         (401, false, false),
         (403, true, false),
         (401, false, true),
@@ -842,7 +845,8 @@ async fn an_incomplete_watch_denial_still_ends_the_subscription() {
             assert!(futures_util::poll!(&mut next).is_pending());
         }
         let error = subscription.next().await.unwrap().unwrap_err();
-        assert!(error.is_auth(), "{error:?}");
+        assert_eq!(error.is_auth(), matches!(status, 401 | 403), "{error:?}");
+        assert!(!error.is_transient());
         assert_eq!(error.problem().unwrap().status, status);
         assert!(subscription.next().await.is_none());
         assert_eq!(mock.requests().len(), if gap { 2 } else { 1 });

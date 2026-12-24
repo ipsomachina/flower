@@ -317,9 +317,7 @@ impl SyncClient {
             path.push_str("&group=");
             path.push_str(&crate::admin::encode_query(group));
         }
-        let body = tokio::time::timeout(self.timeout, self.download(&path))
-            .await
-            .map_err(|_| FlowerError::Timeout)??;
+        let body = self.download(&path).await?;
         match body {
             download::Download::Memory(bytes) => {
                 let size = bytes.len() as u64;

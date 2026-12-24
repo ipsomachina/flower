@@ -96,6 +96,16 @@ async fn handle(
     if path.starts_with("/future/") {
         response = response.header("x-flower-protocol-version", "2");
     }
+    if path == "/refused/v1/sync" {
+        let body = StreamBody::new(futures_util::stream::pending::<
+            Result<Frame<Bytes>, Infallible>,
+        >());
+        return Ok(response
+            .status(429)
+            .header("retry-after", "5")
+            .body(BodyExt::boxed(body))
+            .unwrap());
+    }
     if path == "/v1/watch" || path == "/future/v1/watch" {
         let first =
             format!("event: snapshot\ndata: {{\"revision\":1,\"value\":\"{version:?}\"}}\n\n");
@@ -348,6 +358,30 @@ async fn both_streaming_and_buffered_sync_reject_a_newer_protocol() {
             Err(FlowerError::Decode(_))
         ));
     }
+}
+
+#[cfg(feature = "replica")]
+#[tokio::test]
+async fn stalled_sync_refusals_keep_the_status_and_retry_delay() {
+    let server = serve(None).await;
+    let transport =
+        HttpTransport::new(format!("{}/refused", server.base), Duration::from_secs(2)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = flower_engine::GroupStore::create(dir.path().join("device.redb")).unwrap();
+    let client = flower_client::SyncClient::new(
+        Arc::new(transport),
+        None,
+        Arc::new(tokio::sync::Mutex::new(flower_engine::engine::Engine::new(
+            store,
+        ))),
+        Arc::new(|_, _, _| unreachable!()),
+    )
+    .with_timeout(Duration::from_secs(1));
+    let error = client.sync_once(32).await.unwrap_err();
+    let problem = error.problem().unwrap();
+    assert_eq!(problem.status, 429);
+    assert_eq!(problem.retry_after_ms, Some(5000));
+    assert_eq!(client.position().await.unwrap(), 0);
 }
 
 #[tokio::test]

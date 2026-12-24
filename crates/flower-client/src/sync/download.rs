@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use super::{FlowerError, SyncClient, WireWrite};
-use crate::client::{stream_body, timeout_header};
+use crate::client::{open_stream, timeout_header};
 use crate::transport::ByteStream;
 
 const MEMORY: usize = 512 << 10;
@@ -60,15 +60,22 @@ fn read_large(
 
 impl SyncClient {
     pub(super) async fn download(&self, path: &str) -> Result<Download, FlowerError> {
-        let response = self
-            .transport
-            .get_stream_with_headers(
+        let start = tokio::time::Instant::now();
+        let stream = open_stream(
+            self.transport.get_stream_with_headers(
                 path,
                 self.credentials.as_ref(),
                 &[timeout_header(self.timeout)],
-            )
-            .await?;
-        receive(stream_body(response).await?).await
+            ),
+            self.timeout,
+            &mut None,
+        )
+        .await?;
+        // Opening and downloading share one pull budget.
+        let remaining = self.timeout.saturating_sub(start.elapsed());
+        tokio::time::timeout(remaining, receive(stream))
+            .await
+            .map_err(|_| FlowerError::Timeout)?
     }
 }
 

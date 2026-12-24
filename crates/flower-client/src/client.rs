@@ -573,9 +573,43 @@ fn forward_error(leader: Option<u64>, body: &[u8], retry_after_ms: Option<u64>) 
     }
 }
 
-/// Keep successful responses streaming. Watches and sync share the
-/// same forward, status and retry information on errors.
-pub(crate) async fn stream_body(
+/// Open a watch or sync stream under one deadline, including any refusal
+/// body. A dropped watch poll can resume after the headers have arrived.
+pub(crate) async fn open_stream(
+    request: impl Future<Output = Result<crate::transport::StreamResponse, FlowerError>>,
+    timeout: Duration,
+    interrupted: &mut Option<Box<flower_protocol::Problem>>,
+) -> Result<crate::transport::ByteStream, FlowerError> {
+    if let Some(problem) = interrupted.take() {
+        return Err(FlowerError::Http(problem));
+    }
+    let result = tokio::time::timeout(timeout, async {
+        let response = request.await?;
+        if response.status != 200 {
+            // A broken body cannot make a terminal status retryable or
+            // shorten the wait requested by the server.
+            let refusal = flower_protocol::Problem::from_body(
+                response.status,
+                b"HTTP refusal body interrupted",
+                response.retry_after_ms,
+            );
+            if !refusal.retryable || refusal.retry_after_ms.is_some() {
+                *interrupted = Some(Box::new(refusal));
+            }
+        }
+        stream_body(response).await
+    })
+    .await
+    .unwrap_or(Err(FlowerError::Timeout));
+    match (result, interrupted.take()) {
+        (Err(FlowerError::Timeout | FlowerError::Transport(_)), Some(problem)) => {
+            Err(FlowerError::Http(problem))
+        }
+        (result, _) => result,
+    }
+}
+
+async fn stream_body(
     response: crate::transport::StreamResponse,
 ) -> Result<crate::transport::ByteStream, FlowerError> {
     use futures_util::StreamExt;

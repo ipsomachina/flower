@@ -24,7 +24,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
-use crate::client::{FlowerClient, QueryResult, decode_result, stream_body};
+use crate::client::{FlowerClient, QueryResult, decode_result, open_stream};
 use crate::error::FlowerError;
 use crate::retry::{Retry, reconnect_delay};
 use crate::transport::{ByteStream, Credentials};
@@ -519,7 +519,7 @@ struct Reopen {
     name: String,
     args: serde_json::Value,
     options: WatchOptions,
-    interrupted: Option<(u16, Option<u64>)>,
+    interrupted: Option<Box<flower_protocol::Problem>>,
 }
 
 impl Reopen {
@@ -542,17 +542,7 @@ impl Reopen {
         }
     }
 
-    fn interrupted_refusal(&mut self) -> Option<FlowerError> {
-        let (status, delay) = self.interrupted.take()?;
-        Some(FlowerError::Http(Box::new(
-            flower_protocol::Problem::from_body(status, b"watch refusal body interrupted", delay),
-        )))
-    }
-
     async fn open(&mut self, deltas: bool) -> Result<ByteStream, FlowerError> {
-        if let Some(error) = self.interrupted_refusal() {
-            return Err(error);
-        }
         let body = watch_body(&self.db, &self.module, &self.name, &self.args, deltas)?;
         let timeout = self.options.timeout.unwrap_or(self.client.timeout);
         let credentials = self
@@ -560,40 +550,21 @@ impl Reopen {
             .credentials
             .as_ref()
             .or(self.client.credentials.as_ref());
-        // Opening includes reading a refusal body. A successful response
-        // hands off the stream immediately to the watch's stall timer.
-        let request = tokio::time::timeout(timeout, async {
-            let response = self
-                .client
+        let request = open_stream(
+            self.client
                 .transport
-                .post_stream("/v1/watch", &body, credentials)
-                .await?;
-            // Keep the status and delay across timeout, transport failure
-            // and cancellation of next() by a competing select! branch.
-            if matches!(response.status, 401 | 403)
-                || (response.status != 200 && response.retry_after_ms.is_some())
-            {
-                self.interrupted = Some((response.status, response.retry_after_ms));
-            }
-            stream_body(response).await
-        });
-        let response = if let Some(cancel) = &self.options.cancel {
+                .post_stream("/v1/watch", &body, credentials),
+            timeout,
+            &mut self.interrupted,
+        );
+        if let Some(cancel) = &self.options.cancel {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(FlowerError::Cancelled),
+                () = cancel.cancelled() => Err(FlowerError::Cancelled),
                 response = request => response,
             }
         } else {
             request.await
-        };
-        match response.unwrap_or(Err(FlowerError::Timeout)) {
-            Err(error @ (FlowerError::Timeout | FlowerError::Transport(_))) => {
-                Err(self.interrupted_refusal().unwrap_or(error))
-            }
-            result => {
-                self.interrupted = None;
-                result
-            }
         }
     }
 }
