@@ -298,11 +298,12 @@ fn call_envelope(body: &[u8]) -> bool {
         .is_ok_and(|envelope| !envelope.ok && envelope.code.is_some())
 }
 
-// Before the receipt marker, the mutation endpoint chose HTTP 413 by code,
-// including for a guest refusal recovered by replaying the same request.
-fn legacy_limit_replay(path: &str, body: &[u8]) -> bool {
-    path == "/v1/mutate"
-        && serde_json::from_slice::<CallResponse>(body).is_ok_and(|call| {
+// A 413 can replay a coordinator abort or, before the receipt marker,
+// a guest refusal recovered by replaying the same mutation.
+fn limit_replay(body: &[u8]) -> Option<CallResponse> {
+    serde_json::from_slice::<CallResponse>(body)
+        .ok()
+        .filter(|call| {
             !call.ok && call.duplicate && call.code.as_deref() == Some("transaction_too_large")
         })
 }
@@ -775,7 +776,9 @@ pub(crate) async fn send_call(
                 status
                     if status == 200
                         || (status == 422 && call_envelope(&response.body))
-                        || (status == 413 && legacy_limit_replay(call.path, &response.body)) =>
+                        || (status == 413
+                            && call.path == "/v1/mutate"
+                            && limit_replay(&response.body).is_some()) =>
                 {
                     return Ok(Reply {
                         status,
@@ -823,7 +826,7 @@ pub(crate) async fn send_call(
                         )
                     }
                 }
-                413 if call.path == "/v1/transaction" && replayed_size_abort(&response.body) => {
+                413 if call.path == "/v1/transaction" && replayed_size_abort(&response.body)? => {
                     // The coordinator already decided this transaction. Keep the
                     // HTTP size error, including its details, on a replay.
                     let mut problem = flower_protocol::Problem::from_body(
@@ -1234,13 +1237,11 @@ enum CallKind<'a> {
     Other,
 }
 
-fn replayed_size_abort(body: &[u8]) -> bool {
-    serde_json::from_slice::<CallResponse>(body).is_ok_and(|call| {
-        !call.ok
-            && call.duplicate
-            && call.code.as_deref() == Some("transaction_too_large")
-            && call.validate(true).is_ok()
-    })
+fn replayed_size_abort(body: &[u8]) -> Result<bool, FlowerError> {
+    let Some(call) = limit_replay(body) else {
+        return Ok(false);
+    };
+    recorded_refusal(413, body, &call, CallKind::Transaction)
 }
 
 /// Decode a call envelope: business failures surface as
@@ -1266,16 +1267,7 @@ fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, Flower
     if call.ok {
         Ok(call)
     } else {
-        let mutation = matches!(kind, CallKind::Mutation(_));
-        // A replayed coordinator abort has ordering metadata (both can be
-        // zero) and a duplicate flag. The receipt marker is mutation-only.
-        let replayed_abort = matches!(kind, CallKind::Transaction) && call.duplicate;
-        // A precondition refusal can report just the current revision.
-        // A claimed receipt, including a legacy replay, needs both coordinates.
-        let mutation_receipt = mutation && (call.receipt_recorded || call.duplicate);
-        call.validate(mutation_receipt || replayed_abort)
-            .map_err(FlowerError::Decode)?;
-        let receipt_recorded = recorded_refusal(reply, &call, mutation || replayed_abort)?;
+        let receipt_recorded = recorded_refusal(reply.status, &reply.body, &call, kind)?;
         let error = FlowerError::Business {
             code: call.code.unwrap_or_else(|| "business".to_string()),
             message: call.message.unwrap_or_default(),
@@ -1290,17 +1282,29 @@ fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, Flower
 
 // Before the receipt marker, two guest codes could be reported as
 // not_started even when a duplicate proved the original mutation ran.
-fn recorded_refusal(reply: &Reply, call: &CallResponse, write: bool) -> Result<bool, FlowerError> {
+fn recorded_refusal(
+    status: u16,
+    body: &[u8],
+    call: &CallResponse,
+    kind: CallKind<'_>,
+) -> Result<bool, FlowerError> {
     use flower_protocol::{Execution, Origin};
-    let replay = write && call.duplicate && call.revision.is_some() && call.position.is_some();
+    // A precondition refusal can report just the current revision. A
+    // replayed coordinator abort needs both coordinates (both can be
+    // zero) and a duplicate flag. The receipt marker is mutation-only.
+    let replay = matches!(kind, CallKind::Mutation(_) | CallKind::Transaction) && call.duplicate;
+    call.validate(call.receipt_recorded || replay)
+        .map_err(FlowerError::Decode)?;
     let invalid = || FlowerError::Decode("contradictory recorded refusal".into());
-    if reply.status == 413 && (call.receipt_recorded || !replay) {
+    if (call.receipt_recorded && !matches!(kind, CallKind::Mutation(_)))
+        || (status == 413 && (call.receipt_recorded || !replay))
+    {
         return Err(invalid());
     }
     if !call.receipt_recorded && !replay {
         return Ok(false);
     }
-    let body = flower_protocol::json::parse_json(&reply.body)
+    let body = flower_protocol::json::parse_json(body)
         .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
     if let Some(value) = body.get("problem") {
         let p: flower_protocol::Problem =
@@ -1312,7 +1316,7 @@ fn recorded_refusal(reply: &Reply, call: &CallResponse, write: bool) -> Result<b
                 (422, "overloaded", Origin::Admission)
                     | (413, "transaction_too_large", Origin::Protocol)
             );
-        if p.status != reply.status
+        if p.status != status
             || Some(&p.code) != call.code.as_ref()
             || Some(&p.message) != call.message.as_ref()
             || !(old_mapping

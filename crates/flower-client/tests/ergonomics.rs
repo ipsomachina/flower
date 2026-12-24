@@ -638,6 +638,43 @@ async fn a_replayed_transaction_abort_settles_a_lost_reply() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn contradictory_transaction_replays_do_not_settle_a_lost_reply() {
+    let tx = TypedTransaction::new()
+        .step("db", "app", &PUT, &Args { key: "a".into() })
+        .unwrap();
+    for (status, code) in [(422, "declined"), (413, "transaction_too_large")] {
+        let replay = json!({
+            "ok":false, "code":code, "message":"aborted", "duplicate":true,
+            "revision":0, "position":0
+        });
+        let mut mutation = replay.clone();
+        mutation["receipt_recorded"] = json!(true);
+        let mut refused = replay.clone();
+        refused["problem"] = json!({
+            "status":status, "code":code, "message":"aborted", "origin":"authorization",
+            "execution":"not_started", "retryable":false
+        });
+        let mut partial = replay;
+        partial.as_object_mut().unwrap().remove("position");
+        for body in [mutation, refused, partial] {
+            let mock = MockTransport::scripted([
+                MockReply::error(502, "bad_gateway", "lost reply"),
+                MockReply::json(status, &body),
+            ]);
+            let error = tx
+                .execute(&mock.client(), &CommandOptions::retrying())
+                .await
+                .unwrap_err();
+            assert_eq!(error.execution, Execution::Unknown, "{body}");
+            assert!(
+                matches!(error.source.as_ref(), FlowerError::Decode(_)),
+                "{body}"
+            );
+        }
+    }
+}
+
 /// The old headerless transport must fail before discarding a consistency constraint.
 struct Headerless;
 #[async_trait::async_trait]
