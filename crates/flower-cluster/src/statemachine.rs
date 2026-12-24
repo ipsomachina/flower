@@ -817,9 +817,9 @@ impl StateMachine {
 
     /// Apply a deployment entry: activate the staged bundle unless the
     /// active identity already matches, then record the group
-    /// position. The identity skip makes redelivery safe: activation
-    /// commits atomically, so a matching identity means its effects
-    /// are fully present.
+    /// position. Activation commits atomically, so a matching identity
+    /// proves its durable effects are present even if recovery still
+    /// needs to load the runtime.
     fn apply_deploy(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
@@ -873,6 +873,12 @@ impl StateMachine {
             // member alike: one of this code has nothing left to bring,
             // and one of other code is superseded.
             engine.cancel_open_staging(db, module).map_err(fail_write)?;
+            // A crash after the first activation can leave its code durable
+            // before the registry commit below. Startup then skipped this
+            // database, so recover its runtime without minting another era.
+            if !engine.is_deployed(db, module) {
+                Self::reload_db(engine, runtimes, db)?;
+            }
         } else {
             let (manifest, runtime) = build_runtime(runtimes, db, module, wasm, manifest)?;
             let activation = Activation {
@@ -2092,6 +2098,68 @@ mod tests {
 
     fn engine(dir: &tempfile::TempDir, name: &str) -> Engine {
         Engine::new(GroupStore::create(dir.path().join(name)).unwrap())
+    }
+
+    #[test]
+    fn replay_after_first_activation_recovers_the_unregistered_runtime() {
+        struct Factory;
+        impl RuntimeFactory for Factory {
+            fn build(
+                &self,
+                _: &[u8],
+                _: &str,
+                _: &[u8],
+                _: &Value,
+            ) -> Result<Box<dyn Runtime>, String> {
+                Ok(Box::new(ClosureRuntime::new(
+                    |_: CallKind, _: &str, _: &str, _: &Value, _: &mut dyn HostCall| {
+                        Ok(Value::Number(1.0))
+                    },
+                )))
+            }
+        }
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(Factory);
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = br#"{"collections":[],"definitions":[{"name":"version","kind":"query","args":{"type":"json"}}],"triggers":[]}"#;
+        let (value, runtime) = build_runtime(&runtimes, b"db", "app", b"wasm", manifest).unwrap();
+        // Stop after activation commits, before apply_deploy registers the database.
+        engine(&dir, "group")
+            .deploy(b"db", "app", [7; 32], b"wasm", &value, runtime)
+            .unwrap();
+        let mut reopened = Engine::new(GroupStore::open(dir.path().join("group")).unwrap());
+        StateMachine::recover(&mut reopened, &runtimes).unwrap();
+        assert!(!reopened.is_deployed(b"db", "app"));
+        let id = LogId::new(openraft::CommittedLeaderId::new(1, 1), 1);
+        StateMachine::apply_deploy(
+            &mut reopened,
+            &runtimes,
+            &id,
+            1,
+            Deployment {
+                db: b"db",
+                module: "app",
+                wasm: b"wasm",
+                manifest,
+                identity: &[7; 32],
+                bindings: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .invoke_query(
+                    b"db",
+                    "app",
+                    "version",
+                    &Value::Null,
+                    &CallOptions::default()
+                )
+                .unwrap(),
+            Value::Number(1.0)
+        );
+        let read = reopened.store().begin_read().unwrap();
+        assert_eq!(read.meta_u64(b"db", meta::CODE_ERAS).unwrap(), 1);
+        assert_eq!(registered(&read).unwrap(), [b"db".to_vec()]);
     }
 
     #[test]
