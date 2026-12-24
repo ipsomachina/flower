@@ -346,15 +346,24 @@ export function startOfflineWatch<T, E>(
     return false;
   }
 
+  // A reset can arrive while either the rejected save or its recovery read
+  // is in flight. It must clear the same revision bound as a later reset.
+  function discardSupersededPending(rejectedBy: ViewOrder) {
+    if (pending && rules().superseded(pending.snapshot, rejectedBy, resetBaseline))
+      pending = undefined;
+  }
+
   async function restore(
     show: (entry?: StoredView<T>) => boolean = () => !received,
     newerThan?: ViewOrder,
-    afterRejectedWrite = false,
+    rejectedBy?: ViewOrder,
   ) {
     const displayed = latest;
     let entry: StoredView<T> | undefined;
-    let diskHistory: WatchSnapshot<T>["history"];
-    let diskRevision: bigint | undefined;
+    // The failed save already observed a newer lease. Even opening the
+    // follow-up read can fail after a peer has discarded its receipts.
+    let diskHistory = rejectedBy?.history;
+    let diskRevision = rejectedBy?.revision;
     try {
       if (lease) {
         entry = await store.read<T>(lease, newerThan, (history, revision) => {
@@ -369,9 +378,11 @@ export function startOfflineWatch<T, E>(
       storageError(error);
     }
     if (!active || refused) return;
+    if (rejectedBy && diskHistory && diskRevision !== undefined)
+      discardSupersededPending({ history: diskHistory, revision: diskRevision });
     if (
       diskHistory &&
-      (afterRejectedWrite || (!writing && latest === displayed)) &&
+      (rejectedBy || (!writing && latest === displayed)) &&
       !pending &&
       !awaitingReset
     ) {
@@ -445,17 +456,27 @@ export function startOfflineWatch<T, E>(
         const reset = resetBaseline;
         resetBaseline = false;
         try {
+          let rejectedBy: ViewOrder = {};
           if (
             lease &&
-            !(await store.save(lease, entry, reset, options.coverage?.(entry.snapshot.value)))
+            !(await store.save(
+              lease,
+              entry,
+              reset,
+              options.coverage?.(entry.snapshot.value),
+              (by) => {
+                rejectedBy = by;
+              },
+            ))
           ) {
             missingPeerBaseline = true;
+            discardSupersededPending(rejectedBy);
             // A rejected write can be the first indication of a partition
             // move or eviction. Apply the same lease checks as a journal poll
             // before displaying another route or allowing a late reset.
             if (active && !refused && !pending) {
               const rejected = options.refreshOnProjection ? entry.snapshot : undefined;
-              await restore(() => !pending, rejected, true);
+              await restore(() => !pending, rejected, rejectedBy);
             }
             continue;
           }

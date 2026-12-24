@@ -3,6 +3,74 @@ import test from "node:test";
 import { chromium } from "playwright-core";
 import { harness } from "./harness.mjs";
 
+test("a rejected save fences old delivery previews even when the next transaction fails", {
+  timeout: 15_000,
+}, async (t) => {
+  const proxy = await harness(t);
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(proxy.url);
+  const scenario = async (when) => {
+    const { offlineStore } = await import("/sdk/offline-store.js");
+    const { startOfflineWatch } = await import("/sdk/offline-watch.js");
+    const lease = await offlineStore.claim("alice", when);
+    const frame = (revision) => ({
+      history: { group: "route", incarnation: "1" },
+      revision,
+      reset: true,
+      value: revision < 8n ? ["delivered"] : [],
+    });
+    await offlineStore.save(lease, { snapshot: frame(5n), confirmedAt: 1 });
+    const states = [];
+    const opened = Promise.withResolvers();
+    const failed = Promise.withResolvers();
+    const caughtUp = Promise.withResolvers();
+    const store = { ...offlineStore };
+    const watch = startOfflineWatch(
+      lease.scope,
+      lease.key,
+      new AbortController().signal,
+      (stream) => {
+        opened.resolve(stream);
+        return { cancel() {} };
+      },
+      {
+        refreshOnProjection: true,
+        matchesScope: () => true,
+        onState(view) {
+          states.push(view.snapshot?.revision ?? view.kind);
+          if (view.snapshot?.revision === 8n) caughtUp.resolve();
+        },
+        onStorageError: failed.resolve,
+      },
+      undefined,
+      store,
+    );
+    const stream = await opened.promise;
+    // A peer can now discard the receipt for the delivered stop.
+    await offlineStore.save(lease, { snapshot: frame(8n), confirmedAt: 2 });
+    store.read = async () => {
+      if (when === "during read") stream.onSnapshot(frame(7n));
+      throw new Error("Cannot reopen the cache");
+    };
+    stream.onSnapshot(frame(6n));
+    if (when === "during save") stream.onSnapshot(frame(7n));
+    store.save = async () => {
+      throw new Error("Quota exceeded");
+    };
+    await failed.promise;
+    if (when === "after read") stream.onSnapshot(frame(7n));
+    await offlineStore.current(lease);
+    stream.onSnapshot(frame(8n));
+    await caughtUp.promise;
+    watch.cancel();
+    return states;
+  };
+  for (const when of ["after read", "during save", "during read"])
+    assert.deepEqual(await page.evaluate(scenario, when), [5n, "empty", 8n], when);
+});
+
 test("IndexedDB bounds cached views and fences old writers across connections", {
   timeout: 45_000,
 }, async (t) => {
