@@ -21,13 +21,12 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
 use crate::client::{FlowerClient, QueryResult, decode_result, open_stream};
 use crate::error::FlowerError;
 use crate::retry::{Retry, reconnect_delay};
-use crate::transport::{ByteStream, Credentials, Refusal};
+use crate::transport::{ByteStream, Credentials, Refusal, next_chunk};
 
 /// Bound on one buffered SSE event (field lines plus data) in bytes.
 /// Larger events are discarded and surface as one decode error.
@@ -705,15 +704,7 @@ impl DeltaStream {
             }
             Connection::Open(stream) => stream,
         };
-        // Empty chunks provide no evidence of activity. Keep waiting under
-        // the same stall deadline, yielding even for an always-ready stream.
-        let next = loop {
-            match stream.next().await {
-                Some(Ok(chunk)) if chunk.is_empty() => tokio::task::yield_now().await,
-                next => break next,
-            }
-        };
-        match next {
+        match next_chunk(stream).await {
             None => {
                 self.finish();
                 None

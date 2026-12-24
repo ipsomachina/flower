@@ -85,6 +85,18 @@ pub struct Refusal {
 pub type ByteStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, FlowerError>> + Send>>;
 
+/// Empty chunks are neither progress nor EOF. Yield so the caller's timeout
+/// can fire even when a transport keeps returning them without blocking.
+pub(crate) async fn next_chunk(stream: &mut ByteStream) -> Option<Result<Vec<u8>, FlowerError>> {
+    use futures_util::StreamExt;
+    loop {
+        match stream.next().await {
+            Some(Ok(chunk)) if chunk.is_empty() => tokio::task::yield_now().await,
+            next => return next,
+        }
+    }
+}
+
 /// A streaming response: status and headers now, body chunks later.
 pub struct StreamResponse {
     /// HTTP status code.

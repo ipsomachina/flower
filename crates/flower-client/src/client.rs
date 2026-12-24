@@ -621,7 +621,6 @@ pub(crate) async fn open_stream(
 async fn stream_body(
     response: crate::transport::StreamResponse,
 ) -> Result<crate::transport::ByteStream, FlowerError> {
-    use futures_util::StreamExt;
     let mut stream = response.body;
     if response.status == 200 {
         return Ok(stream);
@@ -630,7 +629,7 @@ async fn stream_body(
     // downloads. Never parse a truncated envelope as a forwarding hint.
     const MAX_ERROR_BODY: usize = 512 << 10;
     let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = crate::transport::next_chunk(&mut stream).await {
         let chunk = chunk?;
         if chunk.len() > MAX_ERROR_BODY - body.len() {
             body.clear();

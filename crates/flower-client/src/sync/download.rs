@@ -7,12 +7,11 @@ use std::io::{self, BufRead, BufReader, Seek, Write};
 
 use flower_engine::snapshot::transport::incremental::{self, Batch};
 
-use futures_util::StreamExt;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use super::{FlowerError, SyncClient, WireWrite};
 use crate::client::{open_stream, timeout_header};
-use crate::transport::ByteStream;
+use crate::transport::{ByteStream, next_chunk};
 
 const MEMORY: usize = 512 << 10;
 const BUFFER: usize = 128 << 10;
@@ -86,12 +85,11 @@ fn file_error(error: std::io::Error) -> FlowerError {
 async fn receive(mut stream: ByteStream) -> Result<Download, FlowerError> {
     // A buffered transport already owns the whole response. Move its
     // single chunk straight into the reader without another allocation.
-    let mut bytes = stream
-        .next()
+    let mut bytes = next_chunk(&mut stream)
         .await
         .transpose()?
         .ok_or_else(|| FlowerError::Decode("empty sync response".into()))?;
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = next_chunk(&mut stream).await {
         let chunk = chunk?;
         if bytes.len().saturating_add(chunk.len()) <= MEMORY {
             bytes.extend_from_slice(&chunk);
@@ -107,7 +105,7 @@ async fn receive(mut stream: ByteStream) -> Result<Download, FlowerError> {
         drop(bytes);
         writer.write_all(&chunk).await.map_err(file_error)?;
         drop(chunk);
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = next_chunk(&mut stream).await {
             let chunk = chunk?;
             size += chunk.len() as u64;
             writer.write_all(&chunk).await.map_err(file_error)?;
@@ -128,7 +126,7 @@ mod tests {
     use super::*;
     use flower_engine::snapshot::transport;
     use flower_protocol::{SyncBatch, SyncSnapshot};
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
     use std::io::Write;
 
     #[tokio::test]
@@ -139,6 +137,23 @@ mod tests {
             receive(empty.boxed()).await,
             Err(FlowerError::Decode(_))
         ));
+        let empty_chunks = stream::iter([Ok(vec![]), Ok(vec![])]);
+        assert!(matches!(
+            receive(empty_chunks.boxed()).await,
+            Err(FlowerError::Decode(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_chunks_cannot_hold_the_download_past_its_deadline() {
+        use std::time::Duration;
+
+        let chunks = stream::iter([Ok(vec![1]), Ok(vec![]), Ok(vec![]), Ok(vec![2])]);
+        let timeout = Duration::from_secs(1);
+        let mut download = std::pin::pin!(tokio::time::timeout(timeout, receive(chunks.boxed())));
+        assert!(futures_util::poll!(&mut download).is_pending());
+        tokio::time::advance(timeout).await;
+        assert!(download.await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
