@@ -559,18 +559,32 @@ impl DeltaStream {
         }
     }
 
+    // A failed reconnect abandons the old connection, including any
+    // events buffered after the gap that prompted it.
+    fn finish(&mut self) {
+        self.finished = true;
+        self.current = None;
+        self.history = None;
+        self.parser = SseParser::new(MAX_EVENT_BYTES);
+        self.stream = Box::pin(futures_util::stream::empty());
+    }
+
     /// Poll the next event: `None` is a clean EOF.
     pub async fn next_event(&mut self) -> Option<Result<WatchEvent, FlowerError>> {
         loop {
-            if self.finished && self.parser.ready.is_empty() {
+            if self.finished {
                 return None;
             }
             let cancel = self.reopen.as_ref().and_then(|r| r.options.cancel.clone());
             let next = if let Some(cancel) = cancel {
-                tokio::select! {biased;()=cancel.cancelled()=>{
-                    self.finished=true;self.current=None;self.parser.ready.clear();self.stream=Box::pin(futures_util::stream::empty());
-                    return Some(Err(FlowerError::Cancelled));
-                },next=self.next_frame()=>next}
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        self.finish();
+                        return Some(Err(FlowerError::Cancelled));
+                    }
+                    next = self.next_frame() => next,
+                }
             } else {
                 self.next_frame().await
             };
@@ -590,17 +604,14 @@ impl DeltaStream {
                 Ok(event) => Some(Frame::Event(Ok(event))),
                 Err(Gap::Event(error)) => {
                     if !matches!(error, FlowerError::Decode(_)) {
-                        self.finished = true;
-                        self.current = None;
-                        self.parser.ready.clear();
-                        self.stream = Box::pin(futures_util::stream::empty());
+                        self.finish();
                     }
                     Some(Frame::Event(Err(error)))
                 }
                 Err(Gap::Resync(reason)) => match self.resync(&reason).await {
                     Ok(()) => Some(Frame::Activity),
                     Err(error) => {
-                        self.finished = true;
+                        self.finish();
                         Some(Frame::Event(Err(error)))
                     }
                 },
@@ -611,11 +622,11 @@ impl DeltaStream {
         }
         match self.stream.next().await {
             None => {
-                self.finished = true;
+                self.finish();
                 None
             }
             Some(Err(error)) => {
-                self.finished = true;
+                self.finish();
                 Some(Frame::Event(Err(error)))
             }
             Some(Ok(chunk)) => {

@@ -282,6 +282,25 @@ async fn causal_queries_require_an_acknowledged_token_and_preserve_it() {
 }
 
 #[tokio::test]
+async fn failed_watch_resync_discards_the_old_stream_and_its_buffered_frames() {
+    let (reply, handle) = MockReply::event_stream(concat!(
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"value\":1}\n\n",
+        "event: patch\ndata: {\"revision\":3,\"id\":3,\"base\":2,\"patch\":[]}\n\n",
+        "event: snapshot\ndata: {\"revision\":4,\"id\":4,\"value\":4}\n\n",
+    ));
+    let mock = MockTransport::scripted([reply, MockReply::error(403, "denied", "revoked")]);
+    let mut watch = mock
+        .client()
+        .watch::<u64>("db", "app", "get", &json!({}), &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap().value, 1);
+    assert!(watch.next().await.unwrap().unwrap_err().is_auth());
+    assert!(watch.next().await.is_none());
+    assert!(!handle.open());
+}
+
+#[tokio::test]
 async fn buffered_watch_frames_keep_the_history_of_their_own_snapshot() {
     let mock = MockTransport::scripted([MockReply::events(concat!(
         "event: snapshot\ndata: {\"revision\":100,\"id\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":1}\n\n",
