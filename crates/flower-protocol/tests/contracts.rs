@@ -33,6 +33,39 @@ fn stored_and_wire_json_accept_the_full_guest_depth() {
 }
 
 #[test]
+fn typed_records_bound_each_argument_independently_of_the_envelope() {
+    use flower_sdk::value::MAX_VALUE_DEPTH;
+    use request::{MutationRequest, TransactionRequest};
+
+    let value = format!(
+        "{}null{}",
+        "[".repeat(MAX_VALUE_DEPTH),
+        "]".repeat(MAX_VALUE_DEPTH)
+    );
+    let call = format!(r#""db":"d","module":"m","name":"n","args":{value}"#);
+    let body = format!("{{{call}}}");
+    let request: MutationRequest = json::decode_record(body.as_bytes()).unwrap();
+    assert_eq!(
+        request.call.args,
+        json::parse_json(value.as_bytes()).unwrap()
+    );
+    for bad in [
+        format!(r#"{{{call},"args":null}}"#),
+        format!("{body} true"),
+        format!(r#"{{{call},"credentials":[{value}]}}"#),
+    ] {
+        assert!(json::decode_record::<MutationRequest>(bad.as_bytes()).is_err());
+    }
+    for (args, valid) in [(value.clone(), true), (format!("[{value}]"), false)] {
+        let txn = format!(r#"{{"steps":[{{"db":"d","module":"m","method":"n","args":{args}}}]}}"#);
+        assert_eq!(
+            json::decode_record::<TransactionRequest>(txn.as_bytes()).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn numbers_and_literal_fields_stay_distinct_even_with_arbitrary_precision() {
     let bytes = br#"[
         2.5, 1e-4, -0, 18446744073709551615,

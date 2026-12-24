@@ -463,6 +463,40 @@ async fn business_failure_shapes() {
 }
 
 #[tokio::test]
+async fn call_wrappers_do_not_reduce_the_depth_of_guest_arguments() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+
+    // Leave one level for the guest ABI's [name, args] pair and one
+    // for the argument object. HTTP framing must not consume any more.
+    let nested = (0..flower_sdk::value::MAX_VALUE_DEPTH - 2)
+        .fold(serde_json::Value::Null, |v, _| {
+            serde_json::Value::Array(vec![v])
+        });
+    let args = serde_json::json!({"key": k("a"), "title": "first", "extra": nested});
+    for (path, name) in [
+        ("mutate", "put"),
+        ("query", "get"),
+        ("watch", "get"),
+        ("transaction", "put"),
+    ] {
+        let body = if path == "transaction" {
+            serde_json::json!({"steps": [{"db": "db", "module": "app", "method": name, "args": args}]})
+        } else {
+            serde_json::json!({"db": "db", "module": "app", "name": name, "args": args})
+        };
+        let response = http
+            .post(format!("{}/v1/{path}", served.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn malformed_requests_answer_400_with_an_envelope() {
     let (_dir, served) = serve_node().await;
     let base = &served.base;
@@ -483,6 +517,26 @@ async fn malformed_requests_answer_400_with_an_envelope() {
         let envelope: serde_json::Value = response.json().await.unwrap();
         assert_eq!(envelope["ok"], false);
         assert_eq!(envelope["code"], "bad_request", "{envelope}");
+    }
+}
+
+#[tokio::test]
+async fn call_extraction_accepts_json_media_types_and_requires_a_content_type() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+    for (media_type, status) in [
+        (None, 415),
+        (Some("text/json"), 415),
+        (Some("application/vnd.flower+json; charset=UTF-8"), 200),
+    ] {
+        let mut request = http.post(format!("{}/v1/query", served.base));
+        if let Some(media_type) = media_type {
+            request = request.header("content-type", media_type);
+        }
+        let body = serde_json::json!({"db":"db","module":"app","name":"get","args":{"key":k("a")}});
+        let response = request.body(body.to_string()).send().await.unwrap();
+        assert_eq!(response.status(), status, "{media_type:?}");
     }
 }
 

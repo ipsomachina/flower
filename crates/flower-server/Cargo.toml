@@ -16,6 +16,7 @@ flower-crypto = { version = "0.0.20261105", path = "../flower-crypto" }
 flower-engine = { version = "0.0.20261105", path = "../flower-engine" }
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 axum = "0.8"
+mime = "0.3"
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }

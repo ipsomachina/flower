@@ -147,59 +147,12 @@ pub struct FileCommandStore {
     path: Arc<PathBuf>,
 }
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-// Allow for the entry, record, failure, RetryFailed and nested cause
-// containers surrounding a guest value. Still bound recursive errors.
-const MAX_ENTRY_DEPTH: usize = flower_sdk::value::MAX_VALUE_DEPTH + 8;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     checksum: String,
     record: CommandRecord,
-}
-
-impl Entry {
-    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
-        let error = match serde_json::from_slice(bytes) {
-            Ok(entry) => return Ok(entry),
-            Err(error) if error.is_syntax() => error,
-            Err(error) => return Err(error.into()),
-        };
-        // A command or result that fit its own envelope can hit Serde's
-        // recursion limit inside the journal. Bound the whole entry before
-        // retrying, including recursive RetryFailed errors. The literal
-        // decoders still enforce the guest limit on the payloads themselves.
-        let mut depth = 0usize;
-        let mut input = bytes.iter();
-        while let Some(byte) = input.next() {
-            match byte {
-                b'"' => {
-                    while let Some(byte) = input.next() {
-                        match byte {
-                            b'"' => break,
-                            b'\\' => {
-                                input.next();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                b'[' | b'{' => {
-                    depth += 1;
-                    if depth > MAX_ENTRY_DEPTH {
-                        return Err(error.into());
-                    }
-                }
-                b']' | b'}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        let mut decoder = serde_json::Deserializer::from_slice(bytes);
-        decoder.disable_recursion_limit();
-        let entry = serde::Deserialize::deserialize(&mut decoder)?;
-        decoder.end()?;
-        Ok(entry)
-    }
 }
 
 fn checksum(record: &CommandRecord) -> Result<String, StoreError> {
@@ -253,7 +206,7 @@ impl FileCommandStore {
                     partial = true;
                     break;
                 }
-                let entry = Entry::decode(&bytes)?;
+                let entry: Entry = flower_protocol::json::decode_record(&bytes)?;
                 if checksum(&entry.record)? != entry.checksum {
                     return Err(StoreError::message(
                         "journal checksum mismatch; refusing to discard a complete entry",
@@ -305,7 +258,7 @@ fn append(file: &mut File, record: CommandRecord) -> Result<(), StoreError> {
     }
     // Explicit reconciliation can supply application JSON directly. Refuse
     // an unreadable transition before it can strand every record in the file.
-    Entry::decode(&bytes)?;
+    flower_protocol::json::decode_record::<Entry>(&bytes)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())

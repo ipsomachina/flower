@@ -227,8 +227,8 @@ impl ModuleClient {
         original: &MutationOp<A, T, E>,
         bytes: &[u8],
     ) -> Result<PreparedCommand<T, E>, FlowerError> {
-        let legacy: LegacyCommand =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let legacy: LegacyCommand = flower_protocol::json::decode_record(bytes)
+            .map_err(|e| FlowerError::Decode(e.to_string()))?;
         if legacy.version != 1 {
             return Err(FlowerError::Unsupported(
                 "only format-one snapshots can be explicitly migrated".into(),
@@ -257,8 +257,8 @@ impl ModuleClient {
         op: &MutationOp<A, T, E>,
         bytes: &[u8],
     ) -> Result<PreparedCommand<T, E>, FlowerError> {
-        let command: PreparedCommand<T, E> =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let command: PreparedCommand<T, E> = flower_protocol::json::decode_record(bytes)
+            .map_err(|e| FlowerError::Decode(e.to_string()))?;
         command.validate()?;
         if command.database != self.database
             || command.module != self.module

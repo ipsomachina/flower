@@ -25,6 +25,11 @@ pub fn parse_value_object(
     }
 }
 
+/// Deserialize a record whose fields are individually bounded values.
+pub fn literal_object<'de, D: Deserializer<'de>>(input: D) -> Result<Json, D::Error> {
+    input.deserialize_map(Read(MAX_VALUE_DEPTH + 1, PhantomData))
+}
+
 /// Decode a single JSON value, preserving full-width integer counters.
 pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Json> {
     parse(bytes, MAX_VALUE_DEPTH)

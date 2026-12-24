@@ -243,8 +243,8 @@ impl<E: std::fmt::Debug + 'static> std::error::Error for TransactionError<E> {
 impl<R: TransactionValues, Errors: TransactionErrors> TypedTransaction<R, Errors> {
     /// Restore against a current transaction template, preserving the stored identity and arguments.
     pub fn restore(&self, bytes: &[u8]) -> Result<Self, FlowerError> {
-        let mut stored: Self =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let mut stored: Self = flower_protocol::json::decode_record(bytes)
+            .map_err(|e| FlowerError::Decode(e.to_string()))?;
         if stored.version != 2
             || stored.request_id.is_empty()
             || stored.contracts != self.contracts

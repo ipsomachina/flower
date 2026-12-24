@@ -35,7 +35,7 @@ pub struct CommandRecord {
     pub version: u32,
     pub generation: u64,
     pub attempts: u64,
-    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
+    #[serde(deserialize_with = "flower_protocol::json::literal_object")]
     pub command: serde_json::Value,
     pub status: CommandStatus,
     #[serde(default, deserialize_with = "stored_outcome")]
@@ -164,7 +164,7 @@ impl CommandOutbox {
             version: 1,
             generation: 0,
             attempts: 0,
-            command: flower_protocol::json::parse_json(&bytes).map_err(StoreError::from)?,
+            command: serde_json::to_value(&command).map_err(StoreError::from)?,
             status: CommandStatus::Pending,
             outcome: None,
             failure: None,

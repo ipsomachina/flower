@@ -119,12 +119,11 @@ async fn durable_unknown_delivery_recovers_the_exact_command_and_caches_the_rece
 async fn journal_wrappers_do_not_reduce_the_depth_of_a_durable_command() {
     use flower_sdk::Value;
     const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
-    // Both the prepared command and the call envelope fit serde_json's
-    // default limit. Nesting either in the file journal adds two containers.
+    // The prepared command, journal and call envelope all wrap the value.
     let leaf = Value::String(r#"quoted \" [[[[[[[[[[[ {"#.into());
-    let args = (0..126).fold(leaf, |v, _| Value::Array(vec![v]));
+    let args = (0..flower_sdk::value::MAX_VALUE_DEPTH).fold(leaf, |v, _| Value::Array(vec![v]));
     let json = flower_protocol::json::to_json(&args).unwrap();
-    let mock = MockTransport::scripted([MockReply::ok(json)]);
+    let mock = MockTransport::scripted([MockReply::ok(json.clone())]);
     let scope = mock.client().database("db").module("app");
     let command = scope
         .prepare_with_identity(
@@ -152,6 +151,41 @@ async fn journal_wrappers_do_not_reduce_the_depth_of_a_durable_command() {
         assert_eq!(outcome.value, args);
     }
     assert_eq!(mock.requests().len(), 1);
+    assert_eq!(mock.requests()[0].json()["args"], json);
+}
+
+#[test]
+fn legacy_commands_and_transaction_steps_restore_deep_arguments() {
+    use flower_sdk::Value;
+    const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
+    let args =
+        (0..flower_sdk::value::MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    let scope = MockTransport::scripted([])
+        .client()
+        .database("db")
+        .module("app");
+    let legacy = json!({
+        "version": 1, "database": "db", "module": "app", "method": "echo",
+        "args": flower_protocol::json::to_json(&args).unwrap(),
+        "request_id": prepare(&scope).request_id(),
+    });
+    let command = scope
+        .migrate_legacy(&ECHO, &serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(command).unwrap()["args"],
+        legacy["args"]
+    );
+
+    let original = TypedTransaction::new()
+        .step("db", "app", &ECHO, &args)
+        .unwrap();
+    let template = TypedTransaction::new()
+        .step("db", "app", &ECHO, &Value::Null)
+        .unwrap();
+    let bytes = serde_json::to_vec(&original).unwrap();
+    let restored = template.restore(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
 }
 
 #[tokio::test]
