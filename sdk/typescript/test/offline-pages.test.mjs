@@ -21,7 +21,7 @@ const page = (row, cursor = null) => ({
 const pageTimeoutMs = 50;
 const retryDelayMs = 400;
 
-function open(t) {
+function open(t, matchesScope) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const streams = [];
   const requests = [];
@@ -44,6 +44,7 @@ function open(t) {
       retryDelayMs,
       maxRetryDelayMs: retryDelayMs * 4,
       onSyncing: syncing,
+      matchesScope,
       async collect(first, next) {
         const rows = [...first.rows];
         let current = first;
@@ -159,6 +160,23 @@ for (const [reason, change] of [
     assert.equal(streams.length, 1);
   });
 }
+
+test("a different driver on a continuation revokes the scope even if its version changed", async (t) => {
+  const { streams, requests, errors, snapshots } = open(t, (value) => value.driver === "Alice");
+  const first = head("a", "next");
+  first.value.driver = "Alice";
+  streams[0].onSnapshot(first);
+  const other = page("b");
+  other.value.driver = "Karim";
+  other.value.version = "v2";
+  requests[0].resolve(other);
+  await settled();
+  assert.equal(errors[0].error.code, "client_page_scope_changed");
+  assert.equal(errors[0].reconnecting, false);
+  assert.deepEqual(snapshots, []);
+  t.mock.timers.tick(retryDelayMs);
+  assert.equal(streams.length, 1);
+});
 
 test("a startup watch keeps the saved view until the server has a history", async (t) => {
   const { streams, requests, snapshots, errors, subscription } = open(t);

@@ -18,7 +18,7 @@ export interface VersionedPage {
 export interface PagePlan<P, A, T> {
   /** Logical view parameters. Transport page size and cursors do not identify data. */
   cacheArgs: Json;
-  /** Check live first pages and saved views against the same principal. */
+  /** Check every page and saved view against the same principal. */
   matchesScope?(value: P | T): boolean;
   /** The continuation must have the same version as the first page. */
   collect(first: P, next: (args: A) => Promise<P>): Promise<T>;
@@ -126,6 +126,12 @@ export function watchPages<P, A, T, E>(
         signal.throwIfAborted();
         if (!result.ok) {
           failure = result.error;
+          throw failure;
+        }
+        // Versions are per principal. A different driver is a scope change
+        // even if the new driver's version would otherwise trigger a retry.
+        if (plan.matchesScope?.(result.value) === false) {
+          failure = pageScopeChanged;
           throw failure;
         }
         const token = result.readToken;
