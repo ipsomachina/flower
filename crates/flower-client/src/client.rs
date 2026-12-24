@@ -744,7 +744,7 @@ pub(crate) async fn send_call(
             .await?
             .unwrap_or(Err(FlowerError::Timeout));
         if let Ok((response, headers)) = &outcome
-            && !(call.path == "/v1/protocol" && response.status == 200)
+            && !crate::transport::is_discovery_reply(call.path, response.status)
         {
             crate::transport::check_protocol(headers, flower_protocol::VERSION)?;
             if let Some(routing) = routing {

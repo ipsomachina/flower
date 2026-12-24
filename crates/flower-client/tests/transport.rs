@@ -96,11 +96,15 @@ async fn handle(
     if path.starts_with("/future/") {
         response = response.header("x-flower-protocol-version", "2");
     }
-    if path.starts_with("/refused/") || path.starts_with("/future/refused/") {
+    if path.starts_with("/refused/")
+        || path.starts_with("/future/refused/")
+        || path.starts_with("/future/stalled/")
+    {
         let body = StreamBody::new(futures_util::stream::pending::<
             Result<Frame<Bytes>, Infallible>,
         >());
         let response = match path.as_str() {
+            "/future/stalled/v1/mutate" => response.status(200),
             "/refused/v1/status" => response.status(404),
             "/refused/v1/mutate" => response.status(413),
             _ => response.status(429).header("retry-after", "5"),
@@ -359,6 +363,28 @@ async fn both_streaming_and_buffered_sync_reject_a_newer_protocol() {
             Err(FlowerError::Decode(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn a_stalled_success_cannot_hide_an_incompatible_protocol_or_trigger_redelivery() {
+    let server = serve(None).await;
+    let client = client(
+        &format!("{}/future/stalled", server.base),
+        TransportOptions::new(),
+    );
+    let options = flower_client::MutationOptions {
+        base: RequestOptions::new()
+            .timeout(Duration::from_secs(1))
+            .retry(flower_client::RetryPolicy::default().attempts(2)),
+        ..Default::default()
+    };
+    let error = client
+        .mutate_value("db", "app", "set", &serde_json::Value::Null, &options)
+        .await
+        .unwrap_err();
+    assert_eq!(server.seen().len(), 1);
+    assert!(matches!(error, FlowerError::Decode(_)));
+    assert_eq!(error.execution(), flower_client::Execution::Unknown);
 }
 
 #[tokio::test]

@@ -134,6 +134,12 @@ pub(crate) fn check_protocol(headers: &Headers, expected: u32) -> Result<(), Flo
     )
 }
 
+// Discovery checks the header against the peer's advertised version in
+// the body. Every other call requires the protocol this client implements.
+pub(crate) fn is_discovery_reply(path: &str, status: u16) -> bool {
+    path == "/v1/protocol" && status == 200
+}
+
 /// A client transport: POST and GET returning raw responses, plus
 /// streaming POST for watches and streaming GET for sync.
 #[async_trait::async_trait]
@@ -596,7 +602,7 @@ impl HttpTransport {
         &self,
         mut request: reqwest::RequestBuilder,
         headers: &[(&'static str, String)],
-        refusal: Option<&mut Option<Refusal>>,
+        attempt: Option<(&str, &mut Option<Refusal>)>,
     ) -> Result<(TransportResponse, Headers), FlowerError> {
         for (name, value) in headers {
             request = request.header(*name, value);
@@ -619,14 +625,18 @@ impl HttpTransport {
                 Some((name.as_str().to_string(), value.to_string()))
             })
             .collect();
-        if status != 200
-            && let Some(refusal) = refusal
+        if let Some((path, refusal)) = attempt
+            && !is_discovery_reply(path, status)
         {
+            // A stalled body must not turn a known protocol mismatch into
+            // a retryable timeout, even when the status was 200.
             check_protocol(&headers, flower_protocol::VERSION)?;
-            *refusal = Some(Refusal {
-                status,
-                retry_after_ms,
-            });
+            if status != 200 {
+                *refusal = Some(Refusal {
+                    status,
+                    retry_after_ms,
+                });
+            }
         }
         let body = response
             .bytes()
@@ -734,7 +744,8 @@ impl Transport for HttpTransport {
             Some(body) => self.post_request(path, body, credentials),
             None => self.get_request(self.lanes.unary(), path, credentials),
         };
-        self.send_unary(request, headers, Some(refusal)).await
+        self.send_unary(request, headers, Some((path, refusal)))
+            .await
     }
 
     async fn get_stream_with_headers(
