@@ -597,15 +597,17 @@ export const offlineStore = {
     });
   },
 
-  // A different saved history (null) invalidates an older projection even
-  // if its replacement payload has been evicted. An unchanged view, or
-  // missing payload in the same history, returns undefined.
-  read<T>(lease: ViewLease, newerThan?: ViewOrder): Promise<StoredView<T> | null | undefined> {
+  // The lease records the saved history even when the payload was evicted
+  // or the projecting tab already has this revision in memory.
+  read<T>(
+    lease: ViewLease,
+    newerThan?: ViewOrder,
+    observeHistory?: (history: ViewOrder["history"]) => void,
+  ): Promise<StoredView<T> | undefined> {
     return transaction([LEASES, VIEWS], "readonly", async (tx) => {
       const owner = await requireCurrent(tx, lease);
       // Projection polls normally need only the compact lease, even for large views.
-      if (newerThan?.history && owner.history && !sameHistory(newerThan.history, owner.history))
-        return null;
+      observeHistory?.(owner.history);
       if (newerThan && !newerInHistory(owner, newerThan)) return undefined;
       const record: StoredView<T> | undefined = await result(
         tx.objectStore(VIEWS).get(address(lease)),

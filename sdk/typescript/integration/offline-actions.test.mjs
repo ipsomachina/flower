@@ -505,17 +505,20 @@ test("the installed Marquer livré screen keeps a pending gesture next to the ca
   assert.equal(await count(parcel), 0);
 });
 
-async function disconnectedRouteTab(page, proxy) {
+async function disconnectedRouteTab(page, proxy, allowFirstWatch = false) {
   const idle = await page.context().newPage();
   await idle.goto(proxy.url);
-  await idle.evaluate(() => {
+  await idle.evaluate((firstWatch) => {
     window.BroadcastChannel = undefined;
     const request = window.fetch.bind(window);
-    window.fetch = (url, options) =>
-      new URL(url, location.href).pathname.endsWith("/v1/watch")
-        ? Promise.reject(new TypeError("disconnected"))
-        : request(url, options);
-  });
+    window.fetch = async (url, options) => {
+      if (new URL(url, location.href).pathname.endsWith("/v1/watch")) {
+        if (!firstWatch) throw new TypeError("disconnected");
+        firstWatch = false;
+      }
+      return request(url, options);
+    };
+  }, allowFirstWatch);
   return idle;
 }
 
@@ -675,15 +678,30 @@ test("a moved partition's receipt hides a delivery on the disconnected source ro
   assert.equal(await count(parcel), 1);
 });
 
-test("a source tab that misses a move and receipt removal cannot offer the delivery again", async (t) => {
+async function checkMovedReceiptRemoval(t, failFirstSave) {
   const { browser, proxy, parcel } = await fixture(t);
   const page = browser.page;
+  const idle = await disconnectedRouteTab(page, proxy, failFirstSave);
+  if (failFirstSave) {
+    // Keep this login's watch alive but let only the destination simulator send.
+    await idle.evaluate(async () => {
+      const { actionStore } = await import("/sdk/action-store.js");
+      actionStore.due = async () => [];
+    });
+    // Start with an empty store. Only the peer will save this source revision.
+    await failNextRouteSave(idle);
+    await mountExample(idle);
+    await idle.waitForFunction(() => window.failedSave);
+    await idle.getByText("Tournée confirmée par Flower").waitFor();
+    proxy.disconnect();
+    await idle.getByText(/Dernière tournée enregistrée/).waitFor();
+    proxy.reconnect();
+  }
   await acceptAtDestination(page, true);
   await mountExample(page);
   await page.getByText("Tournée confirmée par Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
-  const idle = await disconnectedRouteTab(page, proxy);
-  await mountExample(idle, { ...sessionAlice, credentials: undefined });
+  if (!failFirstSave) await mountExample(idle, { ...sessionAlice, credentials: undefined });
   await idle.getByRole("searchbox").fill(parcel);
   const deliver = idle.getByRole("button", { name: "Marquer livré" });
   await deliver.waitFor();
@@ -712,14 +730,15 @@ test("a source tab that misses a move and receipt removal cannot offer the deliv
   await idle.getByText("Aucune tournée enregistrée.").waitFor();
   assert.equal(await deliver.count(), 0);
   assert.equal(await count(parcel), 1);
-});
+}
 
-test("a failed route save protects receipts only until a later snapshot is saved", async (t) => {
-  const { browser, parcel } = await fixture(t);
-  const page = browser.page;
-  await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
-  await page.getByRole("searchbox").fill(parcel);
+test("a source tab that misses a move and receipt removal cannot offer the delivery again", (t) =>
+  checkMovedReceiptRemoval(t, false));
+
+test("a source tab whose first save failed still retires its route after a move and receipt removal", (t) =>
+  checkMovedReceiptRemoval(t, true));
+
+async function failNextRouteSave(page) {
   await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
@@ -732,6 +751,15 @@ test("a failed route save protects receipts only until a later snapshot is saved
       return request;
     };
   });
+}
+
+test("a failed route save protects receipts only until a later snapshot is saved", async (t) => {
+  const { browser, parcel } = await fixture(t);
+  const page = browser.page;
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  await failNextRouteSave(page);
   await page.getByRole("button", { name: "Marquer livré" }).click();
   await page.waitForFunction(() => window.failedSave);
   await page.getByText(/Livraison confirmée/).waitFor();

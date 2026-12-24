@@ -328,32 +328,43 @@ export function startOfflineWatch<T, E>(
     newerThan?: typeof order,
   ) {
     const displayed = latest;
-    let entry: StoredView<T> | null | undefined;
+    let entry: StoredView<T> | undefined;
+    let diskHistory: WatchSnapshot<T>["history"];
     try {
-      if (lease) entry = await store.read<T>(lease, newerThan);
+      if (lease) {
+        entry = await store.read<T>(lease, newerThan, (history) => {
+          diskHistory = history;
+        });
+      }
     } catch (error) {
       if (error instanceof StaleView) return clearStaleLease();
+      diskHistory = undefined;
       storageError(error);
     }
     if (!active || refused) return;
-    if (entry === null) {
-      // A peer may have saved the destination route and discarded the
-      // receipt covering the source route between two journal polls. Do
-      // not adopt an unrelated history or let the old stream revive it.
-      // A failed save of our own reset can leave the previous history
-      // on disk, which is not evidence that a peer replaced the new one.
+    if (
+      options.refreshOnProjection &&
+      diskHistory &&
+      latest === displayed &&
+      !pending &&
+      !writing &&
+      !awaitingReset
+    ) {
+      // A failed reset can leave the last known history on disk. A different
+      // history saved by a peer supersedes even a route we never saved.
       if (
-        options.refreshOnProjection &&
-        latest === displayed &&
-        !pending &&
-        !writing &&
-        !awaitingReset &&
-        sameHistory(order.history, savedHistory)
+        newerThan?.history &&
+        !sameHistory(diskHistory, newerThan.history) &&
+        !sameHistory(diskHistory, savedHistory)
       ) {
         awaitingReset = true;
         publish({ kind: "empty" });
+        return;
       }
-      return;
+      // A peer may have persisted our reset at the same revision. Further
+      // ordinary frames no longer need permission to change histories.
+      savedHistory = diskHistory;
+      if (sameHistory(diskHistory, order.history)) resetBaseline = false;
     }
     if (!show(entry)) return;
     if (!entry) {

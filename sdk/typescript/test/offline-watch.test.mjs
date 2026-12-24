@@ -4,7 +4,7 @@ import { setImmediate as settled } from "node:timers/promises";
 import { createClient } from "@flower-local/browser";
 import { prepareErasure, withScopeLock } from "../dist/offline-admission.js";
 import { markRevocation, refreshProjectedViews } from "../dist/offline-invalidation.js";
-import { offlineStore, StaleView } from "../dist/offline-store.js";
+import { newerInHistory, offlineStore, StaleView } from "../dist/offline-store.js";
 import { invalidateOfflineScope, startOfflineWatch } from "../dist/offline-watch.js";
 import { credentialsUnavailable } from "../dist/watch.js";
 
@@ -50,7 +50,9 @@ function memoryStore(initial) {
       effect();
       return true;
     },
-    async read() {
+    async read(_lease, newerThan, observeHistory) {
+      observeHistory?.(this.entry?.snapshot.history);
+      if (newerThan && this.entry && !newerInHistory(this.entry.snapshot, newerThan)) return;
       return this.entry;
     },
     async save(lease, entry) {
@@ -421,13 +423,14 @@ test("a replacement history retires the source projection until a live reset", a
   const view = openWatch(t, store, undefined, "routes", undefined, { refreshOnProjection: true });
   await view.firstState;
   assert.equal(view.subscription.latest.kind, "cached");
-  store.read = async () => null; // Another tab saved a different history.
+  const replacement = { snapshot: snapshot([], 1n, "2"), confirmedAt: 13 };
+  store.entry = replacement;
   await refreshProjectedViews("local-alice");
   assert.equal(view.subscription.latest.kind, "empty");
   view.events.onSnapshot({ ...snapshot(["late"], 6n), reset: false });
   await settled();
   assert.equal(view.subscription.latest.kind, "empty");
-  assert.deepEqual(store.entry.snapshot.value, ["source"]);
+  assert.equal(store.entry, replacement);
 
   view.events.onSnapshot(snapshot(["destination"], 1n, "2"));
   await settled();
@@ -444,10 +447,41 @@ test("a failed reset save cannot let a poll retire the live replacement", async 
   };
   view.events.onSnapshot(snapshot(["destination"], 1n, "2"));
   await settled();
-  store.read = async () => null; // The source is still on disk.
+  // The source is still on disk.
   await refreshProjectedViews("local-alice");
   assert.equal(view.subscription.latest.kind, "confirmed");
   assert.deepEqual(view.subscription.latest.snapshot.value, ["destination"]);
+
+  // A peer saves the same live revision. A later move back to the original
+  // history must now invalidate this view, even without a payload refresh.
+  const original = store.entry;
+  store.entry = { snapshot: snapshot(["destination"], 1n, "2"), confirmedAt: 13 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  store.entry = original;
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "empty");
+});
+
+test("a replacement retires an unsaved first route even if no source revision reached disk", async (t) => {
+  const store = memoryStore();
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+  });
+  store.save = async () => {
+    throw new Error("Quota exceeded");
+  };
+  view.events.onSnapshot(snapshot(["source"], 5n));
+  await settled();
+  view.events.onError({ kind: "transport" }, true);
+  await settled();
+  assert.equal(view.subscription.latest.kind, "cached");
+  store.entry = { snapshot: snapshot([], 1n, "2"), confirmedAt: 13 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "empty");
+  view.events.onSnapshot({ ...snapshot(["late"], 6n), reset: false });
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
 });
 
 test("a saved route for a different driver revokes the scope before publication or receipt removal", async (t) => {

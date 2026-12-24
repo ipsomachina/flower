@@ -51,18 +51,27 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
         return get.call(this, key);
       };
       try {
-        const same = await offlineStore.read(lease, { history, revision });
-        const other = await offlineStore.read(lease, {
-          history: { ...history, incarnation: "2" },
-          revision: 1n,
-        });
+        const observed = [];
+        const observe = (saved) => observed.push(saved);
+        const same = await offlineStore.read(lease, { history, revision }, observe);
+        const other = await offlineStore.read(
+          lease,
+          { history: { ...history, incarnation: "2" }, revision: 1n },
+          observe,
+        );
         const newer = await offlineStore.read(lease, { history, revision: revision - 1n });
-        return { same, other, newer, payloadReads };
+        return { same, other, newer, payloadReads, observed };
       } finally {
         IDBObjectStore.prototype.get = get;
       }
     }, first),
-    { same: undefined, other: null, newer: first.view, payloadReads: 1 },
+    {
+      same: undefined,
+      other: undefined,
+      newer: first.view,
+      payloadReads: 1,
+      observed: [first.view.snapshot.history, first.view.snapshot.history],
+    },
   );
 
   // The stale tab keeps its lease. Re-admitting the same user and view must
