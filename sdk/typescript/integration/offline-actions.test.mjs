@@ -137,7 +137,7 @@ async function mountExample(page, session = sessionAlice, nextMount = "/a", sett
   );
 }
 
-async function loseCommitted(t) {
+async function loseCommitted(t, { reassign = true } = {}) {
   const f = await fixture(t);
   const { proxy, browser, parcel, intent } = f;
   await startQueue(browser.page);
@@ -150,8 +150,8 @@ async function loseCommitted(t) {
   assert.ok(matched);
   await browser.close();
   assert.equal(await count(parcel), 1);
-  // A fresh execution would now succeed and increment the oracle a second time.
-  await assign(parcel);
+  // By default a fresh execution would succeed and increment the oracle a second time.
+  if (reassign) await assign(parcel);
   return { ...f, action, key };
 }
 
@@ -247,6 +247,29 @@ for (const incident of ["expired", "revoked"]) {
     assert.equal(await count(parcel), 1);
   });
 }
+
+test("a verified delivery can be cleared after its parcel leaves the route", async (t) => {
+  const { browser, proxy, parcel } = await loseCommitted(t, { reassign: false });
+  await expireReceipts();
+  proxy.offline(false);
+  const page = await browser.open();
+  await mountExample(page);
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText(/epoch_retired/).waitFor();
+  await page.getByRole("searchbox").fill(parcel);
+  await page.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+
+  // The lookup now sees a newer revision, but Alice's route stays unchanged.
+  await assign(randomUUID(), "archive");
+  const watches = proxy.attempts;
+  await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
+  await page.getByText(/Livraison vérifiée/).waitFor();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Effacer du journal" }).click();
+  await page.getByText(/Action effacée du journal local/).waitFor();
+  assert.equal(proxy.attempts, watches + 1);
+  assert.equal(await count(parcel), 1);
+});
 
 for (const boundary of ["before-fetch", "after-reply", "receipt-storage"]) {
   test(`a browser exit at ${boundary} recovers from the durable claim`, {

@@ -341,13 +341,23 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       notice.textContent = "Aucune preuve de livraison disponible pour ce geste.";
       return;
     }
-    return queue.reconcile("mark_delivered", row.id, {
+    await queue.reconcile("mark_delivered", row.id, {
       actionId: row.id,
       state: "confirmed",
       value: proof,
       readToken: result.readToken,
       source: `routes.delivery_evidence/${proof.intent}`,
     });
+    // An unrelated write can advance the proof's revision without waking
+    // the watch. Refresh even if the delivered stop has left the projection.
+    if (
+      active() &&
+      snapshot?.driver === gesture.driver &&
+      result.readToken.incarnation === incarnation &&
+      result.readToken.group === group &&
+      BigInt(result.readToken.revision) > revision
+    )
+      openRoute();
   }
   function observeRoute() {
     stopHeads?.();
@@ -360,7 +370,6 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       (current, confirmed) => {
         if (!active() || !snapshot) return;
         heads = current;
-        let refresh = false;
         for (const row of confirmed) {
           const gesture = gestureOf(row);
           if (!gesture || gesture.driver !== snapshot.driver) continue;
@@ -379,12 +388,8 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             "assigned_here" in value &&
             value.assigned_here === true;
           assignments.set(gesture.parcel, { at, assigned });
-          // Unrelated writes don't wake the route watch. A fresh baseline
-          // also lets the driver retire the proof once that view is saved.
-          if (row.proofToken) refresh = true;
         }
         render();
-        if (refresh) openRoute();
       },
       pageSize,
     );
