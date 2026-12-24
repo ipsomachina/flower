@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::error::FlowerError;
 
@@ -883,11 +883,50 @@ fn roots(options: &TransportOptions) -> Result<Vec<reqwest::Certificate>, Flower
     Ok(roots)
 }
 
-/// Parse `Retry-After` seconds into milliseconds, if present.
+/// A gateway can express Retry-After as either delay seconds or an HTTP date.
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .map(|seconds| seconds.saturating_mul(1000))
+    let text = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    retry_after_ms(text, SystemTime::now())
+}
+
+fn retry_after_ms(text: &str, now: SystemTime) -> Option<u64> {
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(text.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000));
+    }
+    let deadline = httpdate::parse_http_date(text).ok()?;
+    let wait = deadline.duration_since(now).unwrap_or_default();
+    Some(
+        wait.as_nanos()
+            .div_ceil(1_000_000)
+            .try_into()
+            .unwrap_or(u64::MAX),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_preserves_the_full_wait_for_dates_and_seconds() {
+        let now = httpdate::parse_http_date("Tue, 01 Dec 2026 00:00:00 GMT").unwrap()
+            + Duration::from_nanos(1);
+        for date in [
+            "Tue, 01 Dec 2026 00:00:02 GMT",
+            "Tuesday, 01-Dec-26 00:00:02 GMT",
+            "Tue Dec  1 00:00:02 2026",
+        ] {
+            assert_eq!(retry_after_ms(date, now), Some(2000));
+            assert_eq!(retry_after_ms(date, now + Duration::from_secs(3)), Some(0));
+        }
+        assert_eq!(retry_after_ms("2", now), Some(2000));
+        assert_eq!(retry_after_ms("18446744073709551616", now), Some(u64::MAX));
+        for invalid in ["", "+1", "1.5", "tomorrow"] {
+            assert_eq!(retry_after_ms(invalid, now), None);
+        }
+    }
 }

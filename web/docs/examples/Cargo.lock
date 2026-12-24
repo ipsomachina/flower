@@ -648,6 +648,7 @@ dependencies = [
  "flower-protocol",
  "flower-sdk",
  "futures-util",
+ "httpdate",
  "rcgen",
  "reqwest",
  "serde",

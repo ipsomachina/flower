@@ -891,15 +891,16 @@ pub(crate) async fn send_call(
         let stop_reason = |wait| {
             let now = tokio::time::Instant::now();
             let remaining = |until: tokio::time::Instant| until.saturating_duration_since(now);
-            // Refusals for load have their own budget without an explicit cutoff.
-            let budget = match policy.until {
-                Some(until) => Some(remaining(until.into())),
-                None if through => Some(policy.overload_budget.saturating_sub(now - started)),
-                None => None,
-            };
-            if deadline.is_some_and(|end| remaining(end) <= wait) {
+            if deadline.is_some_and(|end| remaining(end) <= wait)
+                || policy
+                    .until
+                    .is_some_and(|end| remaining(end.into()) <= wait)
+            {
                 Some(crate::error::RetryStop::Deadline)
-            } else if budget.is_some_and(|left| left <= wait) {
+            } else if through
+                && policy.until.is_none()
+                && policy.overload_budget.saturating_sub(now - started) <= wait
+            {
                 Some(crate::error::RetryStop::OverloadBudget)
             } else {
                 None

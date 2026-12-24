@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use flower_client::CancellationToken;
 use flower_client::client::{FlowerClient, RequestOptions};
-use flower_client::error::FlowerError;
+use flower_client::error::{FlowerError, RetryStop};
 use flower_client::retry::{Retry, RetryPolicy};
 use flower_client::transport::{Credentials, StreamResponse, Transport, TransportResponse};
 
@@ -317,11 +317,37 @@ async fn full_width_retry_advice_exhausts_the_budget_without_overflow() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_retry_cutoff_is_a_deadline_even_without_overload() {
+    let transport = Scripted::new(vec![unavailable(), ok()]);
+    let client = client(transport.clone());
+    let policy = fast(2).until(tokio::time::Instant::now().into_std());
+    let error = query(&client, &RequestOptions::default().retry(policy))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FlowerError::RetryFailed {
+                reason: RetryStop::Deadline,
+                attempts: 1,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.sent().len(), 1);
+    assert_eq!(client.overloads(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_wakeup_cannot_send_a_retry_past_its_cutoff() {
     let cutoff = Duration::from_secs(1);
-    for policy in [
-        fast(2).until((tokio::time::Instant::now() + cutoff).into_std()),
-        fast(2).overload_budget(cutoff),
+    for (policy, expected) in [
+        (
+            fast(2).until((tokio::time::Instant::now() + cutoff).into_std()),
+            RetryStop::Deadline,
+        ),
+        (fast(2).overload_budget(cutoff), RetryStop::OverloadBudget),
     ] {
         let transport = Scripted::new(vec![overloaded(Some(50)), ok()]);
         let client = client(transport.clone());
@@ -334,7 +360,7 @@ async fn a_late_wakeup_cannot_send_a_retry_past_its_cutoff() {
         assert_eq!(error.code(), Some("overloaded"));
         assert!(matches!(
             error,
-            FlowerError::RetryFailed { attempts: 1, .. }
+            FlowerError::RetryFailed { attempts: 1, reason, .. } if reason == expected
         ));
         assert_eq!(transport.sent().len(), 1);
     }
