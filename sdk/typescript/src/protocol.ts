@@ -363,10 +363,14 @@ const unresolvedReceipt = new Set([
   "outcome_unavailable",
 ]);
 
+export function retryableStatus(status: number): boolean {
+  return [429, 502, 503, 504].includes(status);
+}
+
 function legacyProblem(code: string, message: string, status: number, recorded: boolean) {
   let origin: Origin = "host";
   let execution: Execution = "unknown";
-  let retryable = [429, 502, 503, 504].includes(status) && code !== "unavailable";
+  let retryable = retryableStatus(status) && code !== "unavailable";
   if (status === 401 || status === 403) {
     origin = "authorization";
     execution = "not_started";
@@ -509,7 +513,9 @@ export function transportError(
     cause,
     message,
     execution,
-    retryable: true,
+    // An interrupted body can lose the problem details, but the HTTP
+    // refusal still determines whether repeating this request makes sense.
+    retryable: !response?.status || response.status === 200 || retryableStatus(response.status),
     ...httpInfo(response),
   };
 }

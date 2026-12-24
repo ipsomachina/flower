@@ -133,6 +133,18 @@ test("an unsupported page protocol stops without waiting for a stalled body", as
   assert.equal(requests.length, 2);
 });
 
+test("timing out while reading a refused page does not retry the whole route", async (t) => {
+  const { requests, errors } = await stalledPage(t, 400);
+  t.mock.timers.tick(30);
+  await settled();
+  assert.equal(errors[0].error.status, 400);
+  assert.equal(errors[0].error.retryable, false);
+  assert.equal(errors[0].reconnecting, false);
+  t.mock.timers.tick(1000);
+  await settled();
+  assert.equal(requests.length, 2);
+});
+
 test("a timed-out page body preserves Retry-After before restarting the watch", async (t) => {
   const { requests, errors } = await stalledPage(t, 429, { "Retry-After": "120" });
   t.mock.timers.tick(30);

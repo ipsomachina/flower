@@ -437,6 +437,23 @@ test("retries a gateway outage and a broken stream, but honors a proxy denial", 
   assert.equal(errors[2]?.reconnecting, false);
 });
 
+test("a broken refusal body cannot turn an HTTP 404 into a reconnect loop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const refusal = stream();
+  const open = t.mock.fn(async () => new Response(refusal.response.body, { status: 404 }));
+  const { sub, errors } = observe(open);
+  t.after(() => sub.cancel());
+  await settled();
+  refusal.fail();
+  await settled();
+  assert.equal(errors[0].error.status, 404);
+  assert.equal(errors[0].error.retryable, false);
+  assert.equal(errors[0].reconnecting, false);
+  t.mock.timers.tick(1000);
+  await settled();
+  assert.equal(open.mock.callCount(), 1);
+});
+
 test("rejects an incompatible protocol or media type before reading", async () => {
   for (const invalid of [
     { ...headers, "x-flower-protocol-version": "2" },

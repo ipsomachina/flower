@@ -7,6 +7,7 @@ import {
   decodeFailure,
   invalidResponse,
   parseWireObject,
+  retryableStatus,
   transportError,
   unsupportedProtocol,
 } from "./protocol.js";
@@ -52,7 +53,7 @@ export function watchFailure<E>(error: CallError<E>) {
   const gatewayFailure =
     error.kind === "invalid-response" &&
     !error.headers?.has("x-flower-protocol-version") &&
-    [429, 502, 503, 504].includes(error.status ?? 0);
+    retryableStatus(error.status ?? 0);
   return { revoked, retry: !revoked && (error.retryable || gatewayFailure) };
 }
 
