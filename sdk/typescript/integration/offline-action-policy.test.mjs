@@ -1089,6 +1089,48 @@ test("an authorization refusal from the old token cannot put a renewed login bac
   assert.deepEqual(result, ["confirmed", "decided", ["secret-test-token", "renewed"], undefined]);
 });
 
+test("renewal that overtakes a pending denial write still retries the original key", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const { actionStore } = await import("/sdk/action-store.js");
+    const writing = Promise.withResolvers();
+    const inspected = Promise.withResolvers();
+    const update = actionStore.update;
+    const authPage = actionStore.authPage;
+    actionStore.update = async (...args) => {
+      if (args[0].status === "sending") {
+        actionStore.update = update;
+        writing.resolve();
+        await inspected.promise;
+      }
+      return update(...args);
+    };
+    actionStore.authPage = async (...args) => {
+      const result = await authPage(...args);
+      inspected.resolve();
+      return result;
+    };
+    window.mode = "late-denial";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    answer.resolve();
+    const saved = await q.enqueue("deliver", {});
+    const first = q.resume();
+    await writing.promise;
+    login.credentials = "renewed";
+    await Promise.all([q.credentialsChanged(), first]);
+    q.pause();
+    const row = await q.get("deliver", saved.id);
+    return [
+      row.status,
+      await q.waiting(),
+      calls.map((c) => c.credential),
+      new Set(calls.map((c) => c.key)).size,
+    ];
+  });
+  assert.deepEqual(result, ["confirmed", undefined, ["secret-test-token", "renewed"], 1]);
+});
+
 test("after a lost response, a denial from the retired token preserves the key and renewed delivery", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {

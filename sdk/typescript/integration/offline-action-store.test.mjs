@@ -775,18 +775,16 @@ test("an aborted settlement releases neither its dispatch nor its Retry-After tr
     const held = await claim(one, Date.now() + 8000);
     const hold = { reason: "retry_after", nextAt: Date.now() + 60000, failures: 1 };
     const settle = () =>
-      store.update(
-        held,
-        (row) => ({
+      store.update(held, (row, wait) => {
+        wait(hold);
+        return {
           ...row,
           status: "retry",
           certainty: "unknown",
           reason: "network_failure",
           nextAt: hold.nextAt,
-        }),
-        undefined,
-        hold,
-      );
+        };
+      });
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
       const req = put.apply(this, args);

@@ -815,11 +815,9 @@ export const actionStore = {
   /** A stale generation cannot commit, including after explicit erase/recreation. */
   update(
     snapshot: StoredAction,
-    edit: (r: StoredAction) => StoredAction | undefined,
+    edit: (r: StoredAction, hold: (gate: ActionGate) => void) => StoredAction | undefined,
     current: Guard = allowed,
-    gate?: ActionGate,
   ): Promise<StoredAction | undefined> {
-    if (gate !== undefined && !validGate(gate)) throw new Error("Invalid action queue gate");
     return transaction("readwrite", async (tx) => {
       const records = tx.objectStore(RECORDS);
       const e: Envelope | undefined = await read(records.get([snapshot.scope, snapshot.id]));
@@ -832,7 +830,11 @@ export const actionStore = {
         terminal(r)
       )
         return undefined;
-      const proposed = edit(structuredClone(r));
+      let gate: ActionGate | undefined;
+      const proposed = edit(structuredClone(r), (wait) => {
+        if (!validGate(wait)) throw new Error("Invalid action queue gate");
+        gate = wait;
+      });
       if (!proposed) return undefined;
       const next = { ...proposed, generation: r.generation + 1 };
       if (next.status === "retired" && (r.status !== "blocked" || r.certainty !== "not-executed"))

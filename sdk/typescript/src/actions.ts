@@ -822,24 +822,29 @@ export function createActionQueue<M extends Contract<M>>(
     const denied =
       decision.state === "auth" ||
       (decision.state === "verify" && decision.reason === "access_denied");
-    const renewed = denied && generation !== credentialGeneration && credentials() !== undefined;
-    const auth = denied && !renewed;
-    const { state, attempts, certainty, reason, waiting, definitive } = (
-      options.transitions?.() ?? defaultTransitions
-    ).settle(decision, claim.attempts, budget, renewed);
-    const nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), decision.retryAfterMs ?? 0n);
-    const gate =
-      auth || decision.retryAfterMs
-        ? scopeWait(
-            auth ? "authorization_wait" : "retry_after",
-            1,
-            nextAt,
-            decision.retryAfterMs ?? 0n,
-          )
-        : undefined;
+    const transitions = options.transitions?.() ?? defaultTransitions;
+    let auth = false;
     const settled = await actionStore.update(
       claim,
-      (r) => {
+      (r, hold) => {
+        // Check for renewal under the same write lock that installs the wait.
+        // A later renewal will see both the row and its gate in IndexedDB.
+        const renewed =
+          denied && generation !== credentialGeneration && credentials() !== undefined;
+        auth = denied && !renewed;
+        const { state, attempts, certainty, reason, waiting, definitive } = transitions.settle(
+          decision,
+          claim.attempts,
+          budget,
+          renewed,
+        );
+        const floor = decision.retryAfterMs ?? 0n;
+        let nextAt = renewed ? Date.now() : delay(Math.max(1, attempts), floor);
+        if (auth || floor) {
+          const gate = scopeWait(auth ? "authorization_wait" : "retry_after", 1, nextAt, floor);
+          hold(gate);
+          nextAt = gate.nextAt;
+        }
         const { nextAt: _lease, ...rest } = r;
         return {
           ...rest,
@@ -847,12 +852,11 @@ export function createActionQueue<M extends Contract<M>>(
           attempts,
           certainty,
           reason,
-          ...(waiting && { nextAt: gate?.nextAt ?? nextAt }),
+          ...(waiting && { nextAt }),
           ...(definitive && { receipt: decision }),
         };
       },
       current,
-      gate,
     );
     if (!settled || !current()) return;
     changed();
