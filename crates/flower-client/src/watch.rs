@@ -581,6 +581,10 @@ impl Reopen {
                             .await
                     }),
                 });
+            } else if remaining.is_zero() {
+                // Tokio polls the inner future first, even for a zero timeout.
+                // A resumed attempt may already have late headers ready.
+                return Err(FlowerError::Timeout);
             }
             let request = self.connecting.as_mut().expect("pending watch request");
             let result = (&mut request.headers).await;

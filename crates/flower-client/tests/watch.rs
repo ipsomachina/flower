@@ -263,7 +263,7 @@ async fn a_watch_ending_on_a_failure_returns_its_details() {
 /// they were opened with.
 struct Scripted {
     paths: Mutex<Vec<String>>,
-    stream: Box<dyn Fn(usize) -> String + Send + Sync>,
+    stream: Box<dyn Fn(usize) -> (Duration, String) + Send + Sync>,
 }
 
 #[async_trait::async_trait]
@@ -296,7 +296,10 @@ impl Transport for Scripted {
             paths.push(format!("{path} {}", String::from_utf8_lossy(body)));
             paths.len() - 1
         };
-        let text = (self.stream)(connect);
+        let (header_delay, text) = (self.stream)(connect);
+        if !header_delay.is_zero() {
+            tokio::time::sleep(header_delay).await;
+        }
         Ok(StreamResponse {
             status: 200,
             retry_after_ms: None,
@@ -310,6 +313,12 @@ impl Transport for Scripted {
 
 fn scripted(
     stream: impl Fn(usize) -> String + Send + Sync + 'static,
+) -> (Arc<Scripted>, FlowerClient) {
+    scripted_headers(move |connect| (Duration::ZERO, stream(connect)))
+}
+
+fn scripted_headers(
+    stream: impl Fn(usize) -> (Duration, String) + Send + Sync + 'static,
 ) -> (Arc<Scripted>, FlowerClient) {
     let transport = Arc::new(Scripted {
         paths: Mutex::new(Vec::new()),
@@ -338,6 +347,41 @@ async fn next(watch: &mut flower_client::watch::DeltaStream) -> WatchEvent {
         .expect("no event")
         .expect("watch ended")
         .expect("watch failed")
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_watch_polls_cannot_accept_late_headers() {
+    for resync in [false, true] {
+        let (transport, client) = scripted_headers(move |connect| {
+            if resync && connect == 0 {
+                (Duration::ZERO, patch(2, 2, 1, "[]"))
+            } else {
+                (Duration::from_secs(6), snapshot(2, 2, "2"))
+            }
+        });
+        let options = SubscribeOptions {
+            watch: WatchOptions {
+                timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+            max_reconnects: Some(0),
+            ..Default::default()
+        };
+        let mut subscription =
+            client.subscribe::<u64>("db", "app", "get", &serde_json::Value::Null, &options);
+        {
+            let mut next = std::pin::pin!(subscription.next());
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+        // Both the connect timeout and the late headers are ready on resume.
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert!(subscription.next().await.unwrap().unwrap_err().is_timeout());
+        assert_eq!(
+            transport.paths.lock().unwrap().len(),
+            if resync { 2 } else { 1 }
+        );
+        assert!(subscription.next().await.is_none());
+    }
 }
 
 #[tokio::test]
