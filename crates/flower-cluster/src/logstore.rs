@@ -2616,16 +2616,21 @@ mod tests {
         let open = || pending.clone().open().unwrap().unwrap();
         let mut device = Vec::new();
         open().write_to(&mut device).unwrap();
-        let views = flower_engine::snapshot::transport::visit::<std::io::Error>(
-            &device,
-            4,
-            |_, _| unreachable!(),
-        )
-        .unwrap();
-        assert!(views.is_empty());
+        let visit = |bytes: &[u8]| {
+            flower_engine::snapshot::transport::visit::<std::io::Error>(
+                bytes,
+                4,
+                |_, _| unreachable!(),
+            )
+        };
+        assert!(visit(&device).unwrap().is_empty());
         let mut mismatched = open();
         mismatched.meta.snapshot_id.push_str("-0000000000000000");
-        assert!(mismatched.write_to(std::io::sink()).is_err());
+        device.clear();
+        assert!(mismatched.write_to(&mut device).is_err());
+        // A streaming consumer may already have the bytes when the
+        // producer notices a mismatch. It must not accept the image.
+        assert!(visit(&device).is_err());
     }
 
     /// Every index on disk, held entries below the purge point included.

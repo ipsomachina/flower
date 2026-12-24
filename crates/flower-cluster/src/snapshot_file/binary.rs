@@ -63,7 +63,9 @@ impl<W: Write> BinaryWriter<W> {
     }
 }
 
-pub(super) fn after_magic(reader: impl BufRead) -> io::Result<impl Read> {
+type Decoder<R> = BufReader<zstd::Decoder<'static, R>>;
+
+pub(super) fn after_magic<R: BufRead>(reader: R) -> io::Result<Decoder<R>> {
     let mut decoder = zstd::Decoder::with_buffer(reader)?;
     decoder.window_log_max(MAX_WINDOW_LOG)?;
     let mut reader = BufReader::with_capacity(BUFFER, decoder);
@@ -77,7 +79,7 @@ pub(super) fn after_magic(reader: impl BufRead) -> io::Result<impl Read> {
     Ok(reader)
 }
 
-fn open(reader: impl BufRead) -> io::Result<(FileHeader, impl Read)> {
+fn open<R: BufRead>(reader: R) -> io::Result<(FileHeader, Decoder<R>)> {
     let mut reader = after_magic(reader)?;
     let mut size = [0; 4];
     reader.read_exact(&mut size)?;
@@ -141,18 +143,20 @@ pub(crate) fn device_image(
     meta: &crate::logstore::RaftSnapshotMeta,
     sink: impl Write,
 ) -> io::Result<()> {
-    let mut source = Checksummed::new(file);
-    let (header, mut body) = open(BufReader::new(&mut source))?;
+    let (header, mut body) = open(BufReader::new(Checksummed::new(file)))?;
     if header.applied != meta.last_log_id || header.membership != meta.last_membership {
         return Err(invalid("snapshot metadata disagrees with log"));
     }
     let index = header.applied.map_or(0, |id| id.index);
     transport::image_to(sink, index, &header.dbs, |out| {
-        io::copy(&mut body, out).map(|_| ())
+        io::copy(&mut body, out)?;
+        let source = body.into_inner().finish().into_inner();
+        // Verify the source before finalizing a device frame a streaming
+        // receiver could otherwise accept despite our late error.
+        if Checksum::named_in(&meta.snapshot_id) != Some(source.checksum()) {
+            return Err(invalid("invalid device snapshot checksum"));
+        }
+        Ok(())
     })?;
-    drop(body);
-    if Checksum::named_in(&meta.snapshot_id) != Some(source.checksum()) {
-        return Err(invalid("invalid device snapshot checksum"));
-    }
     Ok(())
 }
