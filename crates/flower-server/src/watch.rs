@@ -187,12 +187,14 @@ pub enum HubMessage {
         message: String,
         /// A call's own failure's details, rendered as JSON.
         details: Option<String>,
+        /// Minimum delay before reconnecting after an admission refusal.
+        retry_after_ms: Option<u64>,
     },
 }
 
 impl HubMessage {
     /// The terminal message for a failed refresh.
-    fn from_error(error: &NodeError) -> Self {
+    pub(crate) fn from_error(error: &NodeError) -> Self {
         let (code, message) = match error {
             NodeError::Forward { leader } => (
                 "forward".to_string(),
@@ -202,7 +204,20 @@ impl HubMessage {
                 (code.clone(), message.clone())
             }
             NodeError::Fatal(message) => ("fatal".to_string(), message.clone()),
-            NodeError::Overloaded { message, .. } => ("overloaded".to_string(), message.clone()),
+            NodeError::Overloaded {
+                message,
+                retry_after_ms,
+            } => {
+                // Refresh admission can fail after HTTP 200 has already
+                // opened the stream. Carry the same advice in the SSE event.
+                return HubMessage::Error {
+                    status: 503,
+                    code: "overloaded".into(),
+                    message: message.clone(),
+                    details: None,
+                    retry_after_ms: Some(*retry_after_ms),
+                };
+            }
         };
         let details = error
             .call_failure()
@@ -225,6 +240,7 @@ impl HubMessage {
             code,
             message,
             details,
+            retry_after_ms: None,
         }
     }
 
@@ -235,6 +251,7 @@ impl HubMessage {
             code: SCOPE_CHANGED.to_string(),
             message: "the watch's principal changed; reconnect for a fresh snapshot".to_string(),
             details: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -1357,6 +1374,7 @@ impl Hub {
             code: "shutdown".to_string(),
             message: "server shutting down".to_string(),
             details: None,
+            retry_after_ms: None,
         };
         for (_, entry) in self.entries.lock().await.drain() {
             entry.fail(&stopped);

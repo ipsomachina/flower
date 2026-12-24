@@ -1497,6 +1497,7 @@ fn hub_event(
             code,
             message,
             details,
+            retry_after_ms,
         } => {
             let mut body = serde_json::json!({"ok": false, "code": code, "message": message});
             if let Some(details) =
@@ -1507,7 +1508,7 @@ fn hub_event(
             let problem = flower_protocol::Problem::from_body(
                 status,
                 &serde_json::to_vec(&body).expect("error serializes"),
-                None,
+                retry_after_ms,
             );
             body["problem"] = serde_json::to_value(problem).expect("problem serializes");
             Event::default().event("error").data(body.to_string())
@@ -2424,17 +2425,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn watch_application_failures_preserve_their_origin_and_details() {
-        let event = hub_event(
-            HubMessage::Error {
-                status: 422,
-                code: "task_locked".into(),
-                message: "task is locked".into(),
-                details: Some(r#"{"owner":"ada"}"#.into()),
-            },
-            None,
-        );
+    async fn watch_problem(error: NodeError) -> flower_protocol::Problem {
+        let event = hub_event(HubMessage::from_error(&error), None);
         let response = Sse::new(tokio_stream::once(event)).into_response();
         let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
             .await
@@ -2444,7 +2436,48 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("data:"))
             .unwrap();
-        let problem = flower_protocol::Problem::from_body(422, data.as_bytes(), None);
+        #[derive(serde::Deserialize)]
+        struct ErrorEvent {
+            problem: flower_protocol::Problem,
+        }
+        serde_json::from_str::<ErrorEvent>(data).unwrap().problem
+    }
+
+    #[tokio::test]
+    async fn watch_refresh_overload_preserves_admission_backoff() {
+        let problem = watch_problem(NodeError::Overloaded {
+            message: "busy".into(),
+            retry_after_ms: 1500,
+        })
+        .await;
+        assert_eq!(problem.status, 503);
+        assert_eq!(problem.code, "overloaded");
+        assert_eq!(problem.origin, flower_protocol::Origin::Admission);
+        assert_eq!(problem.execution, flower_protocol::Execution::NotStarted);
+        assert!(problem.retryable);
+        assert_eq!(problem.retry_after_ms, Some(1500));
+
+        let guest = watch_problem(NodeError::application(flower_sdk::fail(
+            "overloaded",
+            "guest refused",
+        )))
+        .await;
+        assert_eq!(guest.status, 422);
+        assert_eq!(guest.origin, flower_protocol::Origin::Application);
+        assert_eq!(guest.execution, flower_protocol::Execution::Decided);
+        assert!(!guest.retryable);
+        assert_eq!(guest.retry_after_ms, None);
+    }
+
+    #[tokio::test]
+    async fn watch_application_failures_preserve_their_origin_and_details() {
+        let problem = watch_problem(NodeError::application(flower_sdk::Failure::with_details(
+            "task_locked",
+            "task is locked",
+            parse_value(br#"{"owner":"ada"}"#).unwrap(),
+        )))
+        .await;
+        assert_eq!(problem.status, 422);
         assert_eq!(problem.origin, flower_protocol::Origin::Application);
         assert_eq!(problem.execution, flower_protocol::Execution::Decided);
         assert_eq!(problem.details.unwrap()["owner"], "ada");

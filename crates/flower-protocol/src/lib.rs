@@ -297,13 +297,9 @@ impl Problem {
             .retry_after_ms
             .max(json["retry_after_ms"].as_u64())
             .max(retry_after_ms);
-        let recorded_refusal = decided
-            && json["receipt_recorded"] == true
-            && json["revision"].as_u64().is_some()
-            && json["position"]
-                .as_u64()
-                .is_some_and(|p| p > 0 || json["duplicate"] == true);
-        if problem.code == "overloaded" && !recorded_refusal {
+        // A query or watch can fail with a guest code of "overloaded".
+        // Those 422s have no mutation receipt to distinguish their origin.
+        if matches!(status, 429 | 503) && problem.code == "overloaded" {
             problem.origin = Origin::Admission;
             problem.execution = Execution::NotStarted;
         }
