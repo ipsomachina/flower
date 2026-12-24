@@ -119,10 +119,18 @@ async function runtime<S, A, Q, R>(source: URL | WebAssembly.Module, options: Wo
   let loading: Promise<OfflineModel<S, A, Q, R>> | undefined;
   function fallback() {
     signal.throwIfAborted();
-    loading ??= loadOfflineModel<S, A, Q, R>(artifact, { signal, maxBytes }).then((model) => {
-      local = model;
-      return model;
-    });
+    loading ??= loadOfflineModel<S, A, Q, R>(artifact, { signal, maxBytes }).then(
+      (model) => {
+        local = model;
+        return model;
+      },
+      (error) => {
+        // A worker can disappear while offline. Share this failed attempt
+        // with its callers, then let a later evaluation try again.
+        loading = undefined;
+        throw error;
+      },
+    );
     return loading;
   }
   if (!(await remote?.ready)) await fallback();

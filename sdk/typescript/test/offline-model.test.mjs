@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { defaultOfflineModelBytes, loadOfflineModel } from "../dist/index.js";
+import { defaultOfflineModelBytes, loadOfflineModel, loadWorkerModel } from "../dist/index.js";
 import { deliveryDefaults, deliverySettings } from "../dist/mark-delivered.js";
 import { subscribeModel } from "../dist/offline-artifact.js";
 import { defaultTransitions } from "../dist/offline-transitions.js";
@@ -99,6 +99,42 @@ test("a failed compilation can be retried at the same model URL", async (t) => {
   await assert.rejects(loadOfflineModel(url), /Compilation interrupted/);
   await loadOfflineModel(url);
   assert.equal(compile.mock.callCount(), 2);
+});
+
+test("after worker loss a failed local download can recover on the next evaluation", async (t) => {
+  const { module } = echoModel(t);
+  t.mock.method(WebAssembly, "compile", async () => module);
+  const request = t.mock.method(globalThis, "fetch", async () => new Response(Uint8Array.of(1)));
+  request.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  const login = new AbortController();
+  const { port1, port2 } = new MessageChannel();
+  globalThis.SharedWorker = class {
+    port = port1;
+    constructor() {
+      port2.onmessage = ({ data }) => {
+        if (data.type === "model") port2.postMessage({ type: "loaded" });
+        if (data.type === "evaluate") this.onerror(new Event("error"));
+      };
+      port2.postMessage({ type: "ready", models: true });
+    }
+  };
+  t.after(() => {
+    login.abort();
+    port2.close();
+    delete globalThis.SharedWorker;
+  });
+  const model = await loadWorkerModel(new URL("https://app.example/fallback.wasm"), {
+    signal: login.signal,
+  });
+  assert.equal(model.worker, true);
+  const input = { snapshot: null, actions: [], query: "parcel" };
+  await assert.rejects(model.evaluate(input), /503/);
+  assert.equal(model.worker, false);
+  assert.deepEqual(await Promise.all([model.evaluate(input), model.evaluate(input)]), [
+    input,
+    input,
+  ]);
+  assert.equal(request.mock.callCount(), 2);
 });
 
 test("the final subscriber releases the worker download and a later login can retry", async (t) => {
