@@ -172,7 +172,16 @@ fn retry_wait_respects_both_http_and_flower_deadlines() {
     let mixed = br#"{"ok":false,"code":"overloaded","message":"full","retry_after_ms":2500,
         "problem":{"status":503,"code":"overloaded","message":"full","origin":"admission",
         "execution":"not_started","retryable":true}}"#;
-    for body in [legacy.as_slice(), extended.as_slice(), mixed.as_slice()] {
+    let shorter_problem =
+        br#"{"ok":false,"code":"overloaded","message":"full","retry_after_ms":2500,
+        "problem":{"status":503,"code":"overloaded","message":"full","origin":"admission",
+        "execution":"not_started","retryable":true,"retry_after_ms":100}}"#;
+    for body in [
+        legacy.as_slice(),
+        extended.as_slice(),
+        mixed.as_slice(),
+        shorter_problem.as_slice(),
+    ] {
         for (header, expected) in [(None, 2500), (Some(1000), 2500), (Some(4000), 4000)] {
             let problem = Problem::from_body(503, body, header);
             assert_eq!(problem.retry_after_ms, Some(expected));

@@ -320,6 +320,29 @@ for (const code of ["identity_conflict", "retry_session_forbidden"]) {
   });
 }
 
+test("a shorter problem hint cannot erase a longer wait on the envelope", () => {
+  const code = "overloaded";
+  const message = "full";
+  const envelope = { ok: false, code, message, retry_after_ms: 2500 };
+  for (const wait of [null, 100, 4000]) {
+    const problem = {
+      status: 503,
+      code,
+      message,
+      origin: "admission",
+      execution: "not_started",
+      retryable: true,
+      retry_after_ms: wait,
+    };
+    const { error } = decodeCall(
+      JSON.stringify({ ...envelope, problem }),
+      http(503, { "retry-after": "1" }),
+      true,
+    );
+    assert.equal(error.retryAfterMs, wait === 4000 ? 4000n : 2500n);
+  }
+});
+
 test("effective backoff honors Retry-After on both Flower and gateway responses", (t) => {
   const now = Date.UTC(2026, 11, 1, 0, 0, 0);
   t.mock.method(Date, "now", () => now);

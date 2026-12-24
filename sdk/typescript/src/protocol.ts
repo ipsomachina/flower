@@ -466,9 +466,13 @@ export function decodeFailure<E>(
     info.leader = body.leader === null ? null : counter(body, "leader");
   if (problem && "details" in problem) info.details = problem.details;
   else if ("details" in body) info.details = body.details;
-  const advice = problem && "retry_after_ms" in problem ? problem : body;
-  if ("retry_after_ms" in advice) {
-    const reported = advice.retry_after_ms === null ? null : counter(advice, "retry_after_ms");
+  let reported: bigint | null | undefined;
+  for (const advice of [body, problem]) {
+    if (!advice || !("retry_after_ms" in advice)) continue;
+    const wait = advice.retry_after_ms === null ? null : counter(advice, "retry_after_ms");
+    if (reported == null || (wait !== null && wait > reported)) reported = wait;
+  }
+  if (reported !== undefined) {
     if (info.retryAfterMs != null && (reported === null || info.retryAfterMs > reported)) {
       info.reportedRetryAfterMs = reported;
     } else {

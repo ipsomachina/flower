@@ -291,12 +291,12 @@ impl Problem {
         {
             problem = explicit;
         }
-        // A proxy can supply a shorter Retry-After than Flower asked for.
-        // Both delays are lower bounds, for legacy and extended replies.
-        let advice = problem
+        // Mixed-version replies can contain both legacy and structured advice.
+        // Each delay, including the HTTP header, is a lower bound.
+        problem.retry_after_ms = problem
             .retry_after_ms
-            .or_else(|| json["retry_after_ms"].as_u64());
-        problem.retry_after_ms = retry_after_ms.max(advice);
+            .max(json["retry_after_ms"].as_u64())
+            .max(retry_after_ms);
         let recorded_refusal = decided
             && json["receipt_recorded"] == true
             && json["revision"].as_u64().is_some()
