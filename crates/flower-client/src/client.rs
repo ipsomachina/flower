@@ -880,7 +880,7 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
             .await?;
-        let response = decode_call(&reply, false)?;
+        let response = decode_call(&reply, None)?;
         response.validate(false).map_err(FlowerError::Decode)?;
         let mut staleness = reply
             .headers
@@ -950,20 +950,11 @@ impl FlowerClient {
             expected_revision: options.expected_revision,
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response = self.execute("/v1/mutate", &body, &options.base).await?;
+        let reply = self
+            .send_with(Method::Post, "/v1/mutate", Some(&body), &[], &options.base)
+            .await?;
+        let response = decode_call(&reply, Some(db))?;
         response.validate(true).map_err(FlowerError::Decode)?;
-        // A replay can carry a receipt from the previous group, so Flower
-        // may omit its position fence. The revision still names the write.
-        if let Some(token) = &response.read_token
-            && (token.database != db
-                || Some(token.revision.0) != response.revision
-                || (Some(token.position.0) != response.position
-                    && !(response.duplicate && token.position.0 == 0)))
-        {
-            return Err(FlowerError::Decode(
-                "read token disagrees with mutation receipt".into(),
-            ));
-        }
         Ok(MutationResult {
             value: response.value.expect("validated value"),
             revision: response.revision.unwrap_or(0),
@@ -1105,18 +1096,32 @@ impl FlowerClient {
         let reply = self
             .send_with(Method::Post, path, Some(body), &[], options)
             .await?;
-        decode_call(&reply, path == "/v1/mutate")
+        decode_call(&reply, None)
     }
 }
 
 /// Decode a call envelope: business failures surface as
 /// [`FlowerError::Business`].
-fn decode_call(reply: &Reply, mutation: bool) -> Result<CallResponse, FlowerError> {
+fn decode_call(reply: &Reply, mutation_db: Option<&str>) -> Result<CallResponse, FlowerError> {
     let call: CallResponse = serde_json::from_slice(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
+    // Both successes and recorded refusals can settle a durable command.
+    // A replay can carry a receipt from the previous group, so Flower
+    // may omit its position fence. The revision still names the write.
+    if let (Some(db), Some(token)) = (mutation_db, &call.read_token)
+        && (token.database != db
+            || Some(token.revision.0) != call.revision
+            || (Some(token.position.0) != call.position
+                && !(call.duplicate && token.position.0 == 0)))
+    {
+        return Err(FlowerError::Decode(
+            "read token disagrees with mutation receipt".into(),
+        ));
+    }
     if call.ok {
         Ok(call)
     } else {
+        let mutation = mutation_db.is_some();
         // Only recorded refusals require write coordinates. Earlier failures can omit them.
         call.validate(mutation && call.receipt_recorded)
             .map_err(FlowerError::Decode)?;

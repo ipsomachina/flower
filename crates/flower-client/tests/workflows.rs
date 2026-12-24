@@ -420,6 +420,55 @@ async fn contradictory_proof_cannot_decide_a_native_mutation() {
 }
 
 #[tokio::test]
+async fn contradictory_refusal_tokens_cannot_settle_an_outbox_command() {
+    let refusal = |db: &str, revision: u64, position: u64, duplicate: bool| {
+        let mut observed = token(db, revision);
+        observed.position = LogPosition(position);
+        MockReply::json(
+            422,
+            &json!({
+                "ok": false, "code": "declined", "message": "refused",
+                "receipt_recorded": true, "revision": 3, "position": 6,
+                "duplicate": duplicate, "read_token": observed,
+            }),
+        )
+    };
+    let mock = MockTransport::scripted([
+        refusal("other", 3, 6, false),
+        refusal("db", 2, 6, true),
+        refusal("db", 3, 0, false),
+        refusal("db", 3, 5, true),
+        refusal("db", 3, 0, true),
+    ]);
+    let scope = mock.client().database("db").module("app");
+    let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let error = handle
+            .retry_uncertain(&CommandOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OutboxError::Command(error)
+            if error.execution == Execution::Unknown && matches!(error.source.source(), FlowerError::Decode(_))));
+        assert_eq!(
+            handle.status().await.unwrap().status,
+            CommandStatus::Unknown
+        );
+    }
+    // A replayed refusal can omit the position fence after a move.
+    handle
+        .retry_uncertain(&CommandOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Rejected
+    );
+}
+
+#[tokio::test]
 async fn native_queries_reject_mutation_receipt_markers() {
     for (status, body) in [
         (
