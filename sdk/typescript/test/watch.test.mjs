@@ -631,6 +631,30 @@ test("new watch histories establish fresh baselines even within one stream", asy
   }
 });
 
+test("a gap in watch history resets the baseline on both sides", async () => {
+  const source = stream();
+  const { sub, values } = observe(async () => source.response);
+  const history = { group: "east", incarnation: "1" };
+  try {
+    for (const [revision, id] of [
+      [27, history],
+      [0, null],
+      [1, undefined],
+      [28, history],
+    ]) {
+      const body = JSON.stringify({ revision, history: id, value: true });
+      source.send(`event: snapshot\ndata: ${body}\n\n`);
+    }
+    await settled();
+    assert.deepEqual(
+      values.map(({ reset }) => reset),
+      [true, true, false, true],
+    );
+  } finally {
+    sub.cancel();
+  }
+});
+
 test("multiline data survives empty fields, trailing comments and a late event name", async () => {
   const source = stream();
   const { sub, values, errors } = observe(async () => source.response);

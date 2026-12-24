@@ -609,9 +609,11 @@ export function startOfflineWatch<T, E>(
       if (rules().superseded(snapshot, order)) return;
       rememberOrder(snapshot);
       received = true;
+      // The reconnect's reset may have lagged the saved revision. Its
+      // first usable frame must still retire writes from the old stream.
+      if (snapshot.reset || !connected) baseline++;
       connected = true;
       // A coalesced reset still authorizes a history change for the next full value.
-      if (snapshot.reset) baseline++;
       resetBaseline ||= snapshot.reset;
       pending = { snapshot, confirmedAt: Date.now() };
       if (!writing) void flush();

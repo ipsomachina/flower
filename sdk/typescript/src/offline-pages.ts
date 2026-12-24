@@ -174,9 +174,12 @@ export function watchPages<P, A, T, E>(
     if (closed) return;
     stream = subscribe({
       onSnapshot(first) {
-        if (closed || (head && superseded(first, head))) return;
-        head = first;
+        if (closed) return;
+        // A reconnect can start on a lagging member. Discard its older
+        // rows but keep the reset for the first complete view it delivers.
         reset ||= first.reset;
+        if (head && superseded(first, head)) return;
+        head = first;
         collecting?.abort();
         collecting = new AbortController();
         void assemble(first, collecting.signal);

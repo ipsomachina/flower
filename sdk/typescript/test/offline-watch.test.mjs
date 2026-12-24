@@ -728,6 +728,27 @@ test("a reconnect reset never reconfirms an in-flight value from the lost connec
   assert.deepEqual(store.entry.snapshot.value, []);
 });
 
+test("catching up after a stale reset cannot reconfirm a delayed pre-disconnect write", async (t) => {
+  const store = memoryStore();
+  const gate = Promise.withResolvers();
+  const save = store.save.bind(store);
+  store.save = async (...args) => {
+    await gate.promise;
+    return save(...args);
+  };
+  const { states, events } = await observe(t, store);
+  events.onSnapshot(snapshot("previous", 9n));
+  events.onError({ kind: "transport", retryable: true }, true);
+  events.onSnapshot(snapshot("behind", 8n));
+  events.onSnapshot({ ...snapshot("current", 10n), reset: false });
+  gate.resolve();
+  await settled();
+  assert.deepEqual(
+    states.filter((s) => s.kind === "confirmed").map((s) => s.snapshot.value),
+    ["current"],
+  );
+});
+
 test("a fenced subscription drops server diagnostics even before its invalidation notice arrives", async (t) => {
   for (const error of [
     { kind: "business", status: 422, details: { stop: "private address" } },

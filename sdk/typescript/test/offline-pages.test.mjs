@@ -136,6 +136,29 @@ test("a newer head inherits the interrupted history reset exactly once", async (
   assert.deepEqual(errors, []);
 });
 
+test("a lagging reconnect keeps its reset until the first usable page", async (t) => {
+  const { streams, requests, snapshots } = open(t);
+  const stream = streams[0];
+  stream.onSnapshot(head("saved"));
+  await settled();
+  stream.onError({ kind: "transport", retryable: true }, true);
+  stream.onSnapshot(head("behind", "more", { revision: 7n }));
+  await settled();
+  assert.deepEqual(requests, []);
+  stream.onSnapshot(head("caught up", null, { reset: false }));
+  await settled();
+  stream.onSnapshot(head("live", null, { revision: 9n, reset: false }));
+  await settled();
+  assert.deepEqual(
+    snapshots.map(({ value, reset }) => [value, reset]),
+    [
+      [["saved"], true],
+      [["caught up"], true],
+      [["live"], false],
+    ],
+  );
+});
+
 const tail = page("b");
 for (const [reason, change] of [
   ["a different version", { value: { ...tail.value, version: "v2" } }],

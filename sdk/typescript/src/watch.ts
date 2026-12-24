@@ -168,12 +168,14 @@ async function consume<T, E>(
           response,
         );
       }
-      if (update.history) {
-        const { group, incarnation } = update.history;
-        if (group !== history?.group || incarnation !== history.incarnation) {
-          update = { ...update, reset: true };
-          history = { group, incarnation };
-        }
+      // Missing and null both mean unidentified. Revisions on either side
+      // of a gap cannot be compared to the values inside it.
+      if (
+        update.history?.group !== history?.group ||
+        update.history?.incarnation !== history?.incarnation
+      ) {
+        update = { ...update, reset: true };
+        history = update.history && { ...update.history };
       }
       first = false;
       deliver(update);
