@@ -141,7 +141,7 @@ export function startOfflineWatch<T, E>(
   let erasing: Promise<ErasureReceipt | undefined> | undefined;
   let streamEnded = false;
   let received = false;
-  const order: ViewOrder = {};
+  let order: ViewOrder = {};
   let connected = false;
   let baseline = 0;
   let reportingError = false;
@@ -150,7 +150,7 @@ export function startOfflineWatch<T, E>(
   let resetBaseline = false;
   let missingPeerBaseline = false;
   let savedHistory: WatchSnapshot<T>["history"];
-  let awaitingReset = false;
+  let awaitingReset: ViewOrder | undefined;
   let pending: StoredView<T> | undefined;
   let latest: OfflineView<T> | undefined;
   let watch: WatchSubscription<T> | undefined;
@@ -378,7 +378,14 @@ export function startOfflineWatch<T, E>(
         !sameHistory(diskHistory, newerThan.history) &&
         !sameHistory(diskHistory, savedHistory)
       ) {
-        awaitingReset = true;
+        // Keep the source bound until a reset arrives. The peer may have
+        // retired receipts against the destination revision already.
+        awaitingReset = order;
+        savedHistory = diskHistory;
+        order = { history: diskHistory, missing: true };
+        if (diskRevision !== undefined) order.revision = diskRevision;
+        missingPeerBaseline = false;
+        resetBaseline = false;
         publish({ kind: "empty" });
         return;
       }
@@ -593,8 +600,13 @@ export function startOfflineWatch<T, E>(
       if (!active || refused || streamEnded) return;
       // Preserve the last accepted ordering even if the next put fails or
       // IndexedDB is disabled. A reset may still switch to another history.
-      if ((awaitingReset && !snapshot.reset) || rules().superseded(snapshot, order)) return;
-      awaitingReset = false;
+      if (awaitingReset) {
+        if (!snapshot.reset || rules().superseded(snapshot, awaitingReset)) return;
+        // A reset identifies the new stream even when the frame itself
+        // lags the peer. Allow subsequent frames to catch up.
+        awaitingReset = undefined;
+      }
+      if (rules().superseded(snapshot, order)) return;
       rememberOrder(snapshot);
       received = true;
       connected = true;

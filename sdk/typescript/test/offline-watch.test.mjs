@@ -490,6 +490,31 @@ test("a replacement history retires the source projection until a live reset", a
   assert.deepEqual(view.subscription.latest.snapshot.value, ["destination"]);
 });
 
+test("a replacement route's known revision survives an older reset and a failed put", async (t) => {
+  const store = memoryStore({ snapshot: snapshot(["source"], 5n), confirmedAt: 12 });
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+  });
+  store.entry = { snapshot: snapshot([], 9n, "2"), confirmedAt: 13 };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "empty");
+
+  // A peer may already have removed a confirmation covered by revision 9.
+  store.save = async () => {
+    throw new Error("Cannot write the cache");
+  };
+  view.events.onSnapshot(snapshot(["delivered"], 7n, "2"));
+  await settled();
+  view.events.onSnapshot({ ...snapshot(["delivered"], 8n, "2"), reset: false });
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+
+  view.events.onSnapshot({ ...snapshot([], 9n, "2"), reset: false });
+  await settled();
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  assert.deepEqual(view.subscription.latest.snapshot.value, []);
+});
+
 test("a rejected route write observes a peer's history change before the next poll", async (t) => {
   const store = memoryStore();
   const view = await observe(t, store, undefined, "routes", undefined, {
