@@ -31,7 +31,8 @@ pub struct SubmitSummary {
     pub submitted: usize,
     /// Intents decided as business failures.
     pub failed_business: usize,
-    /// Intents still pending after the run.
+    /// Queued, submitted and unresolved intents at the end of the run,
+    /// including changes made by other callers while requests were in flight.
     pub still_pending: usize,
 }
 
@@ -84,6 +85,24 @@ fn current(engine: &Engine, id: &[u8], sequence: u64) -> Result<Option<Intent>, 
         .get_intent(id)
         .map_err(engine_err)?
         .filter(|intent| intent.sequence == sequence))
+}
+
+// Selection and the final count must agree about which rows are pending.
+fn visit_pending(engine: &Engine, mut visit: impl FnMut(Intent)) -> Result<usize, FlowerError> {
+    let mut count = 0;
+    engine
+        .visit_intents(|intent| {
+            if matches!(
+                intent.status,
+                IntentStatus::Queued | IntentStatus::Submitted | IntentStatus::Unresolved { .. }
+            ) {
+                count += 1;
+                visit(intent);
+            }
+            Ok(())
+        })
+        .map_err(engine_err)?;
+    Ok(count)
 }
 
 impl IntentQueue {
@@ -247,34 +266,24 @@ impl IntentQueue {
     /// the pending count without sending any requests.
     pub async fn submit_pending(&self, limit: usize) -> Result<SubmitSummary, FlowerError> {
         let mut intents = Vec::new();
-        let mut pending_at_start = 0;
         let mut engine = self.engine.lock().await;
         // A second queue may have different credentials. Its retry must
         // never turn a success from this run into an identity conflict.
         let submission = engine.try_begin_intent_submission();
-        engine
-            .visit_intents(|intent| {
-                if matches!(
-                    intent.status,
-                    IntentStatus::Queued
-                        | IntentStatus::Submitted
-                        | IntentStatus::Unresolved { .. }
-                ) {
-                    pending_at_start += 1;
-                    if submission.is_some() && intents.len() < limit {
-                        intents.push(intent);
-                    }
-                }
-                Ok(())
-            })
-            .map_err(engine_err)?;
+        let mut remaining = if submission.is_some() { limit } else { 0 };
+        let mut still_pending = visit_pending(&engine, |intent| {
+            if matches!(intent.status, IntentStatus::Unresolved { .. }) {
+                // Keep counting past the first unresolved intent, but do not submit past it.
+                remaining = 0;
+            } else if remaining > 0 {
+                intents.push(intent);
+                remaining -= 1;
+            }
+        })?;
         drop(engine);
         let mut submitted = 0usize;
         let mut failed_business = 0usize;
         for intent in &intents {
-            if matches!(intent.status, IntentStatus::Unresolved { .. }) {
-                break;
-            }
             let id = request_id(&intent.identity);
             if !id.starts_with("f1:") && !id.starts_with("f2:") {
                 self.mark(
@@ -440,10 +449,16 @@ impl IntentQueue {
                 error => return Err(error),
             }
         }
+        // While the engine was unlocked, sync and pruning may have removed
+        // work, or a peer may have enqueued more, even outside this batch.
+        if !intents.is_empty() {
+            let engine = self.engine.lock().await;
+            still_pending = visit_pending(&engine, |_| {})?;
+        }
         Ok(SubmitSummary {
             submitted,
             failed_business,
-            still_pending: pending_at_start - submitted - failed_business,
+            still_pending,
         })
     }
 
@@ -906,6 +921,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_count_observes_resolution_outside_the_submission_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        let mut engine = Engine::new(store);
+        let (_, later) = enqueue_pair(&mut engine, None);
+        engine
+            .mark_intent(
+                later.as_bytes(),
+                IntentStatus::Unresolved {
+                    failure: fail("outcome_unavailable", "no receipt"),
+                },
+            )
+            .unwrap();
+        let (response, held) =
+            MockReply::event_stream(r#"{"ok":true,"value":true,"revision":17,"position":20}"#);
+        let mock = MockTransport::scripted([response]);
+        let queue = IntentQueue::new(mock.client(), Arc::new(tokio::sync::Mutex::new(engine)));
+        let mut run = std::pin::pin!(queue.submit_pending(1));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        queue
+            .resolve(later.as_bytes(), Ok(flower_protocol::Revision(10)))
+            .await
+            .unwrap();
+        drop(held);
+        let summary = run.await.unwrap();
+        assert_eq!(summary.submitted, 1);
+        assert_eq!(summary.still_pending, 0);
+    }
+
+    #[tokio::test]
     async fn a_pruned_submission_cannot_acknowledge_a_new_enqueue() {
         for requeue in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -963,7 +1008,9 @@ mod tests {
             drop(device);
             assert_eq!(prune.await.unwrap(), 0);
             drop(held);
-            assert_eq!(post.await.unwrap().submitted, 1);
+            let summary = post.await.unwrap();
+            assert_eq!(summary.submitted, 1);
+            assert_eq!(summary.still_pending, usize::from(requeue));
             assert!(queue.intent(&old).await.unwrap().is_none());
             let current = engine.lock().await.get_intent(old.identity()).unwrap();
             assert_eq!(

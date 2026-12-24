@@ -668,11 +668,12 @@ mod tests {
         };
         use flower_sdk::{Value, fail};
 
-        for (status, code, failed) in [
-            (422, "retry_session_forbidden", false),
-            (422, "deadline_exceeded", true),
-            (500, "outcome_unavailable", true),
-            (503, "overloaded", false),
+        for (status, code, failed, prune) in [
+            (422, "retry_session_forbidden", false, false),
+            (422, "retry_session_forbidden", false, true),
+            (422, "deadline_exceeded", true, false),
+            (500, "outcome_unavailable", true, false),
+            (503, "overloaded", false, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let source = source(&dir);
@@ -732,19 +733,26 @@ mod tests {
                 .apply_batch(&batch(11, image(&source, &[b"one"], 11, false)))
                 .await
                 .unwrap();
+            if prune {
+                assert_eq!(queue.prune_finished(0).await.unwrap(), 1);
+            }
             drop(held);
             assert_eq!(
                 run.await.unwrap(),
                 SubmitSummary {
-                    submitted: usize::from(!failed),
-                    failed_business: usize::from(failed),
+                    submitted: usize::from(!prune && !failed),
+                    failed_business: usize::from(!prune && failed),
                     still_pending: 0,
                 },
-                "{code}"
+                "{code}, prune={prune}"
             );
-            let row = client.engine.lock().await.get_intent(id).unwrap().unwrap();
+            let row = client.engine.lock().await.get_intent(id).unwrap();
+            if prune {
+                assert!(row.is_none());
+                continue;
+            }
             assert_eq!(
-                row.status,
+                row.unwrap().status,
                 if failed {
                     IntentStatus::Failed {
                         failure: fail("declined", "rejected"),

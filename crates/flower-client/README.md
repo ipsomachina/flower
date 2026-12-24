@@ -269,6 +269,8 @@ for different work is refused. `intent(handle)` reports its lifecycle.
 
 Only one `submit_pending` run at a time sends requests from a device engine.
 An overlapping call returns the pending count without sending another request.
+The summary's `still_pending` counts all queued, submitted and unresolved
+intents at the end of the run, including changes outside the selected batch.
 Dropping the active run releases the device for a retry.
 
 Retired epochs, lost history and legacy unscoped intents become `Unresolved`.
@@ -276,6 +278,8 @@ The same applies when Flower returns `identity_conflict`, `retry_session_forbidd
 or `outcome_unavailable` without recording the outcome, unless sync already
 settled the intent. If a matching session receipt arrives while a retry is
 in flight, the queue counts the synced outcome even if the retry is refused.
+If another caller already pruned the outcome, the refusal leaves both
+`submitted` and `failed_business` unchanged.
 A retry under a different principal cannot establish what happened to the
 original delivery. After a lost reply, an unrecorded `stale_revision` also
 requires explicit resolution when the server has advanced past the command's
