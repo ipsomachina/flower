@@ -162,6 +162,8 @@ type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
   PagePlan<P, A, T> & {
     /** Open the saved view without sending anonymous requests. */
     requireCredentials?: boolean;
+    /** Ask the server for a fresh revision even if a matching stream is open. */
+    fresh?: boolean;
     /** Application refusal when a page belongs to another principal. */
     scopeChangeCode?: string;
     /** Check for a newer saved view when polling the action journal. */
@@ -542,6 +544,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
                   // when the original request predated the first saved view.
                   const { payload } = body(name, firstPage(), { deltas: false });
                   signal.throwIfAborted();
+                  if (options.fresh) return post("watch", payload, signal);
                   return openWatch<Q[K]["result"], Q[K]["errors"]>(scope, payload, signal);
                 },
                 session,

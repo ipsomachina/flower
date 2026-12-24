@@ -248,14 +248,21 @@ for (const incident of ["expired", "revoked"]) {
   });
 }
 
-test("a verified delivery can be cleared after its parcel leaves the route", async (t) => {
+test("a verified delivery can be cleared while another tab watches the unchanged route", async (t) => {
   const { browser, proxy, parcel } = await loseCommitted(t, { reassign: false });
   await expireReceipts();
   proxy.offline(false);
   const page = await browser.open();
-  await mountExample(page);
+  const mount = (tab) => mountExample(tab, sessionAlice, "/a", { sharedWorker: true });
+  await mount(page);
   await page.getByText("Tournée confirmée par Flower").waitFor();
   await page.getByText(/epoch_retired/).waitFor();
+  // Both tabs now know the driver. Keep the matching guarded stream open
+  // while the first tab refreshes after checking the proof.
+  const peer = await page.context().newPage();
+  await peer.goto(proxy.url);
+  await mount(peer);
+  await peer.getByText("Tournée confirmée par Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   await page.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
 
@@ -815,6 +822,33 @@ test("a failed route save protects receipts only until a later snapshot is saved
   await forget.click();
   await page.getByText(/Action effacée du journal local/).waitFor();
   assert.equal(await forget.count(), 0);
+});
+
+test("a route refresh frees the Wasm budget used by earlier confirmations", async (t) => {
+  const { browser, proxy, parcel } = await fixture(t);
+  const page = browser.page;
+  const prefix = `${parcel}-`;
+  const parcels = Array.from({ length: 20 }, (_, i) => prefix + i);
+  const batch = (driver) => call(dispatch, "mutate", "assign_batch", { driver, parcels });
+  t.after(() => batch("archive"));
+  await batch(driver);
+  await mountExample(page, sessionAlice, "/a", { maxModelBytes: 1024, sharedWorker: true });
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByRole("searchbox").fill(prefix);
+  const preview = (n) =>
+    page.getByText(`À livrer : ${n} · En attente : 0`, { exact: true }).waitFor();
+  await preview(parcels.length);
+  proxy.disconnect();
+  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await startQueue(page);
+  for (const id of parcels) await enqueue(page, id, randomUUID());
+  await preview(0);
+  // Only the unmatched fixture parcel remains. The old receipts together
+  // exceed 1 KiB, but none are needed to search the refreshed route.
+  proxy.reconnect();
+  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await preview(0);
+  assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
 });
 
 test("receipts ahead of the watch survive journal paging and offline restart until reassignment", async (t) => {

@@ -327,7 +327,8 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       source: `routes.delivery_evidence/${proof.intent}`,
     });
     // An unrelated write can advance the proof's revision without waking
-    // the watch. Refresh even if the delivered stop has left the projection.
+    // the watch. Replaying a peer's latest snapshot would leave the proof
+    // ahead of the saved route even after reopening the watch.
     if (
       active() &&
       snapshot?.driver === gesture.driver &&
@@ -335,7 +336,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       result.readToken.group === group &&
       BigInt(result.readToken.revision) > revision
     )
-      openRoute();
+      openRoute({ fresh: true });
   }
   function observeRoute() {
     stopHeads?.();
@@ -371,7 +372,9 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
             ...(assigned && { assigned_here: true }),
           });
         }
-        receipts = receipts.concat(updates);
+        // Each observation includes every newer confirmation. Avoid charging
+        // the Wasm budget for duplicate receipts or ones the route has passed.
+        receipts = [...latestReceipts(receipts.concat(updates)).values()];
         render();
       },
       pageSize,
@@ -400,16 +403,19 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     if (!row.requestId) return row.expectedIncarnation === incarnation;
     return row.requestId.startsWith(`f1:${BigInt(incarnation).toString(16).padStart(16, "0")}:`);
   }
-  // Keep the unfiltered route usable during Wasm startup or a model outage.
-  // Never offer a previously delivered stop just because its preview failed.
-  function unfiltered(route: Route) {
+  function latestReceipts(rows: Receipt[]) {
     const latest = new Map<string, Receipt>();
-    for (const receipt of receipts) {
+    for (const receipt of rows) {
       const previous = latest.get(receipt.parcel);
       if (BigInt(receipt.at) > (previous ? BigInt(previous.at) : revision))
         latest.set(receipt.parcel, receipt);
     }
-    receipts = [...latest.values()];
+    return latest;
+  }
+  // Keep the unfiltered route usable during Wasm startup or a model outage.
+  // Never offer a previously delivered stop just because its preview failed.
+  function unfiltered(route: Route) {
+    const latest = latestReceipts(receipts);
     return route.parcels.filter((id) => !latest.has(id) || latest.get(id)?.assigned_here);
   }
 
@@ -628,7 +634,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
       },
     );
   }
-  function openRoute() {
+  function openRoute({ fresh = false } = {}) {
     if (!active()) return;
     watch?.cancel();
     let expectedDriver = snapshot?.driver;
@@ -639,6 +645,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
         scope,
         version: "route-model-v2",
         requireCredentials: true,
+        fresh,
         scopeChangeCode: "DRIVER_CHANGED",
         refreshOnProjection: true,
         transitions: () => model?.transitions,
