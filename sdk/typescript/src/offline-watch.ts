@@ -345,6 +345,7 @@ export function startOfflineWatch<T, E>(
   async function restore(
     show: (entry?: StoredView<T>) => boolean = () => !received,
     newerThan?: ViewOrder,
+    afterRejectedWrite = false,
   ) {
     const displayed = latest;
     let entry: StoredView<T> | undefined;
@@ -366,9 +367,8 @@ export function startOfflineWatch<T, E>(
     if (
       options.refreshOnProjection &&
       diskHistory &&
-      latest === displayed &&
+      (afterRejectedWrite || (!writing && latest === displayed)) &&
       !pending &&
-      !writing &&
       !awaitingReset
     ) {
       // A failed reset can leave the last known history on disk. A different
@@ -434,7 +434,13 @@ export function startOfflineWatch<T, E>(
             !(await store.save(lease, entry, reset, options.coverage?.(entry.snapshot.value)))
           ) {
             missingPeerBaseline = true;
-            if (active && !refused) await restore(() => !pending);
+            // A rejected write can be the first indication of a partition
+            // move or eviction. Apply the same lease checks as a journal poll
+            // before displaying another route or allowing a late reset.
+            if (active && !refused && !pending) {
+              const rejected = options.refreshOnProjection ? entry.snapshot : undefined;
+              await restore(() => !pending, rejected, true);
+            }
             continue;
           }
           if (lease) savedHistory = entry.snapshot.history;

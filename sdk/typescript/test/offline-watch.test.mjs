@@ -490,6 +490,58 @@ test("a replacement history retires the source projection until a live reset", a
   assert.deepEqual(view.subscription.latest.snapshot.value, ["destination"]);
 });
 
+test("a rejected route write observes a peer's history change before the next poll", async (t) => {
+  const store = memoryStore();
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+  });
+  view.events.onSnapshot(snapshot(["source"], 5n));
+  await settled();
+  const replacement = { snapshot: snapshot(["destination"], 1n, "2"), confirmedAt: 13 };
+  store.entry = replacement;
+  const save = store.save;
+  store.save = async () => false;
+  view.events.onSnapshot({ ...snapshot(["late"], 6n), reset: false });
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest.kind, "empty");
+
+  store.save = save;
+  view.events.onSnapshot(snapshot(["destination"], 1n, "2"));
+  await settled();
+  assert.equal(view.subscription.latest.kind, "confirmed");
+  assert.deepEqual(view.subscription.latest.snapshot.value, ["destination"]);
+});
+
+test("a rejected route write honors a newer evicted revision before the next poll", async (t) => {
+  const store = memoryStore();
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+  });
+  view.events.onSnapshot(snapshot(["parcel"], 5n));
+  await settled();
+  const read = store.read;
+  store.read = async (_lease, _newerThan, observeOrder) => {
+    observeOrder(snapshot([], 8n).history, 8n);
+  };
+  store.save = async () => false;
+  view.events.onSnapshot({ ...snapshot(["late"], 6n), reset: false });
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+
+  store.save = async () => {
+    throw new Error("Quota exceeded");
+  };
+  view.events.onSnapshot(snapshot(["still late"], 7n));
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+  store.read = read;
+  store.entry = { snapshot: snapshot([], 8n), confirmedAt: 13 };
+  await refreshProjectedViews("local-alice");
+  assert.deepEqual(view.subscription.latest.snapshot.value, []);
+});
+
 test("a failed reset save cannot let a poll retire the live replacement", async (t) => {
   const store = memoryStore({ snapshot: snapshot(["source"], 5n), confirmedAt: 12 });
   const view = openWatch(t, store, undefined, "routes", undefined, { refreshOnProjection: true });
