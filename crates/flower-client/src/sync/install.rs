@@ -103,8 +103,10 @@ fn check_legacy_indexes(read: &ReadTxn, dbs: &[Vec<u8>]) -> Result<(), FlowerErr
 }
 
 impl SyncClient {
-    pub(super) async fn position_for_pull(&self) -> Result<u64, FlowerError> {
-        let mut engine = self.engine.clone().lock_owned().await;
+    pub(super) async fn position_for_pull(
+        &self,
+        mut engine: tokio::sync::OwnedMutexGuard<Engine>,
+    ) -> Result<u64, FlowerError> {
         let read = engine.store().begin_read().map_err(engine_err)?;
         if read
             .with_meta(SYNC_DB, SYNC_INSTALL, |_| ())

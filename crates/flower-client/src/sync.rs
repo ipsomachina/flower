@@ -69,6 +69,7 @@ use flower_engine::snapshot::transport::incremental;
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
 use flower_engine::storage::{ReadTxn, WriteTxn};
 use flower_sdk::Value;
+use tokio::sync::{OwnedMutexGuard, watch};
 
 use crate::error::{FlowerError, engine_err};
 use crate::transport::{Credentials, Transport};
@@ -311,18 +312,45 @@ impl SyncClient {
 
     /// Pull and apply one batch of up to `limit` entries.
     pub async fn sync_once(&self, limit: u64) -> Result<SyncProgress, FlowerError> {
-        let since = self.position_for_pull().await?;
+        let since = self
+            .position_for_pull(self.engine.clone().lock_owned().await)
+            .await?;
         let body = self.download(since, limit).await?;
-        self.apply_download(body).await
+        self.apply_download(body, None)
+            .await?
+            .ok_or(FlowerError::Cancelled)
     }
 
-    async fn apply_download(&self, body: download::Download) -> Result<SyncProgress, FlowerError> {
+    // Shutdown may interrupt a wait for the device. Once a local install
+    // owns it, keep awaiting that install so no detached writer survives.
+    async fn lock_for_pull(
+        &self,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Option<OwnedMutexGuard<Engine>> {
+        let lock = self.engine.clone().lock_owned();
+        let Some(shutdown) = shutdown else {
+            return Some(lock.await);
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&stop| stop) => None,
+            engine = lock => Some(engine),
+        }
+    }
+
+    async fn apply_download(
+        &self,
+        body: download::Download,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SyncProgress>, FlowerError> {
         match body {
             download::Download::Memory(bytes) => {
                 let size = bytes.len() as u64;
-                self.receive_batch(Cursor::new(bytes), size).await
+                self.receive_batch(Cursor::new(bytes), size, shutdown).await
             }
-            download::Download::File(reader, size) => self.receive_batch(reader, size).await,
+            download::Download::File(reader, size) => {
+                self.receive_batch(reader, size, shutdown).await
+            }
         }
     }
 
@@ -330,7 +358,8 @@ impl SyncClient {
         &self,
         mut reader: impl BufRead + Seek + Send + 'static,
         size: u64,
-    ) -> Result<SyncProgress, FlowerError> {
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SyncProgress>, FlowerError> {
         // Even a small body can expand into a large batch. Validate its
         // schema and checksum before taking the device lock. Coverage and
         // lineage must still be checked against the locked position.
@@ -340,11 +369,14 @@ impl SyncClient {
         .await
         .map_err(|e| FlowerError::Engine(e.to_string()))?
         .map_err(batch_decode)?;
-        let mut engine = self.engine.clone().lock_owned().await;
+        let Some(mut engine) = self.lock_for_pull(shutdown).await else {
+            return Ok(None);
+        };
         let client = self.clone();
         tokio::task::spawn_blocking(move || client.apply_decoded(&mut engine, batch, reader, cache))
             .await
             .map_err(|e| FlowerError::Engine(e.to_string()))?
+            .map(Some)
     }
 
     fn apply_decoded(
@@ -482,24 +514,28 @@ impl SyncClient {
     }
 
     /// Run sync until shutdown flips true or its sender drops: catch
-    /// up, sleep, repeat. Shutdown cancels the download but lets any
-    /// local installation finish. The first error aborts for the supervisor.
+    /// up, sleep, repeat. Shutdown interrupts a download or a wait for the
+    /// device lock. Any installation already in progress finishes before
+    /// returning. The first error aborts for the supervisor.
     pub async fn run_forever(
         &self,
         interval: Duration,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), FlowerError> {
         loop {
-            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            let Some(engine) = self.lock_for_pull(Some(&mut shutdown)).await else {
                 return Ok(());
-            }
-            let since = self.position_for_pull().await?;
+            };
+            let since = self.position_for_pull(engine).await?;
             let body = tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|&stop| stop) => return Ok(()),
                 body = self.download(since, 512) => body?,
             };
-            if self.apply_download(body).await?.current > since {
+            let Some(progress) = self.apply_download(body, Some(&mut shutdown)).await? else {
+                return Ok(());
+            };
+            if progress.current > since {
                 continue;
             }
             tokio::select! {

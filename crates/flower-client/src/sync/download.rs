@@ -364,6 +364,47 @@ mod incremental_tests {
         client
     }
 
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_busy_device_before_or_after_download() {
+        use std::time::Duration;
+
+        for before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = transport::batch_prefix(&SyncBatch::<()> {
+                version: flower_protocol::SYNC_VERSION,
+                since: 0,
+                current: 1,
+                incarnation: 7,
+                entries: vec![],
+                snapshot: None,
+            })
+            .unwrap();
+            let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+            let mut client = device(&dir, []);
+            client.transport = MockTransport::scripted([MockReply {
+                body: MockBody::Stream(receive),
+                ..MockReply::ok(serde_json::Value::Null)
+            }]);
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let mut run = std::pin::pin!(client.run_forever(Duration::from_secs(60), rx));
+            if !before {
+                // Start the pull but hold the body until the device is busy.
+                assert!(futures_util::poll!(&mut run).is_pending());
+            }
+            let guard = client.engine.lock().await;
+            send.send(Ok(bytes)).unwrap();
+            drop(send);
+            assert!(futures_util::poll!(&mut run).is_pending());
+            tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .expect("shutdown waited on the device lock")
+                .unwrap();
+            drop(guard);
+            assert_eq!(client.position().await.unwrap(), 0);
+        }
+    }
+
     #[test]
     fn replay_cache_is_optional_and_never_relaxes_validation() {
         use super::{Batch, incremental, read_large};
