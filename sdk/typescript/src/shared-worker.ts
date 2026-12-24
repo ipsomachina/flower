@@ -2,7 +2,7 @@ import type { ClientMessage, CoordinatorMessage, WatchRequest } from "./coordina
 import { subscribeModel } from "./offline-artifact.js";
 import { compileModel, loadOfflineModel, type OfflineModel } from "./offline-model.js";
 import { type Journal, projectRoute, type Route, type RouteModel } from "./route-projection.js";
-import { startWatch, type WatchSnapshot, type WatchSubscription } from "./watch.js";
+import { startWatch, type WatchSnapshot, type WatchSubscription, watchFailure } from "./watch.js";
 
 type Snapshot = WatchSnapshot<unknown>;
 interface Stream {
@@ -13,6 +13,7 @@ interface Stream {
 interface Subscriber {
   send(message: CoordinatorMessage): void;
   offer(snapshot: Snapshot): void;
+  finish(message: CoordinatorMessage, deliverPending: boolean): void;
 }
 const streams = new Map<string, Stream>();
 const owners = new Map<string, { subscriber: Subscriber; seen: number }>();
@@ -25,11 +26,9 @@ function subscribe(request: WatchRequest, subscriber: Subscriber) {
   let stream = streams.get(key);
   if (!stream) {
     const subscribers = new Set<Subscriber>();
-    function broadcast(message: CoordinatorMessage) {
-      for (const peer of subscribers) peer.send(message);
-    }
-    function retire() {
+    function finish(message: CoordinatorMessage, deliverPending: boolean) {
       if (streams.get(key) === shared) streams.delete(key);
+      for (const peer of subscribers) peer.finish(message, deliverPending);
     }
     const watch = startWatch<unknown, unknown>(
       (signal) =>
@@ -48,16 +47,15 @@ function subscribe(request: WatchRequest, subscriber: Subscriber) {
         },
         onError(error) {
           watch.cancel();
-          retire();
           const { headers, ...fields } = error;
           if ("declared" in fields) Reflect.deleteProperty(fields, "declared");
-          broadcast({ type: "error", error: fields, ...(headers && { headers: [...headers] }) });
+          finish(
+            { type: "error", error: fields, ...(headers && { headers: [...headers] }) },
+            !watchFailure(error).revoked,
+          );
         },
       },
-      () => {
-        retire();
-        broadcast({ type: "denied" });
-      },
+      () => finish({ type: "denied" }, false),
     );
     const shared: Stream = { subscribers, watch };
     stream = shared;
@@ -96,6 +94,13 @@ function attach(port: MessagePort) {
       }
       outstanding = true;
       subscriber.send({ type: "snapshot", snapshot });
+    },
+    finish(message, deliverPending) {
+      // The tab closes its port on error, so a final snapshot cannot wait
+      // for an acknowledgement. A refusal discards it immediately.
+      if (deliverPending && pending) subscriber.send({ type: "snapshot", snapshot: pending });
+      pending = undefined;
+      subscriber.send(message);
     },
   };
   function release() {

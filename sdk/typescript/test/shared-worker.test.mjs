@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createClient } from "@flower-local/browser";
+
+// Use real message ports so the worker consumes the whole SSE chunk before
+// the client can acknowledge the first update.
+const worker = new EventTarget();
+globalThis.addEventListener = worker.addEventListener.bind(worker);
+globalThis.SharedWorker = class {
+  constructor() {
+    const { port1, port2 } = new MessageChannel();
+    this.port = port1;
+    worker.dispatchEvent(new MessageEvent("connect", { ports: [port2] }));
+  }
+};
+await import("../dist/shared-worker.js");
+
+async function watchBurst(t, ending = "") {
+  const chunk =
+    'event: snapshot\ndata: {"revision":1,"value":"first"}\n\n' +
+    'event: reset\ndata: {"revision":2,"value":"reset"}\n\n' +
+    'event: snapshot\ndata: {"revision":3,"value":"last"}\n\n' +
+    ending;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response(chunk, { headers: { "content-type": "text/event-stream" } }),
+  );
+  const app = createClient({
+    endpoint: "https://example.test/",
+    db: "db",
+    module: "test",
+    sharedWorker: true,
+  });
+  const updates = [];
+  const done = Promise.withResolvers();
+  const subscription = app.watch(
+    "view",
+    {},
+    {
+      onSnapshot: ({ value, reset }) => updates.push([value, reset]),
+      onError: ({ kind }, retry) =>
+        done.resolve({ updates, kind, retry, latest: subscription.latest?.value }),
+    },
+  );
+  t.after(() => subscription.cancel());
+  return done.promise;
+}
+
+test("the shared watch delivers the last coalesced snapshot before disconnecting", async (t) => {
+  assert.deepEqual(await watchBurst(t), {
+    updates: [
+      ["first", true],
+      ["last", true],
+    ],
+    kind: "transport",
+    retry: true,
+    latest: "last",
+  });
+});
+
+test("a shared watch drops pending snapshots when access is revoked", async (t) => {
+  const denial = 'event: error\ndata: {"code":"forbidden","message":"denied"}\n\n';
+  assert.deepEqual(await watchBurst(t, denial), {
+    updates: [["first", true]],
+    kind: "authorization",
+    retry: false,
+    latest: undefined,
+  });
+});
