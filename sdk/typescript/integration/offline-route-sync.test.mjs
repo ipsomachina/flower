@@ -268,7 +268,13 @@ test("a cache-only tab follows a reassignment after the last parcel departs", as
   await displayed(peer, stops.slice(2));
 });
 
-test("a cache-only tab rejects a peer's newer route for a different driver", async (t) => {
+test("a cache-only tab rejects a peer's newer route for a different driver", (t) =>
+  changeDriverDuringWatch(t, false));
+
+test("a delayed watch rejects a different driver after its journal poll learns the saved driver", (t) =>
+  changeDriverDuringWatch(t, true));
+
+async function changeDriverDuringWatch(t, peerPolls) {
   const { browser, session, stops, grant } = await routeFixture(t);
   const page = browser.page;
   const peer = await page.context().newPage();
@@ -290,6 +296,17 @@ test("a cache-only tab rejects a peer's newer route for a different driver", asy
   await mount(peer, session);
   await peer.waitForFunction(() => !!window.sendWatch);
   assert.equal(await peer.evaluate(() => window.expectedDriver), null);
+  if (!peerPolls) {
+    // Keep the delayed watch unaware of the first driver's route. Otherwise
+    // a journal poll can read it before the response and reverse which tab
+    // detects the reassignment. The cache-only tab still polls normally.
+    await peer.evaluate(async () => {
+      const { offlineStore } = await import("/sdk/offline-store.js");
+      const read = offlineStore.read.bind(offlineStore);
+      offlineStore.read = async (lease, newerThan, observe) =>
+        newerThan ? undefined : read(lease, newerThan, observe);
+    });
+  }
   await mount(page, session);
   await displayed(page, stops.slice(0, 2));
   // Reopen without credentials so the only driver check is against the cache.
@@ -299,12 +316,18 @@ test("a cache-only tab rejects a peer's newer route for a different driver", asy
   const replacement = randomUUID();
   await call(routes(), "mutate", "assign", { parcel: stops[2], driver: replacement });
   await grant(replacement);
+  if (peerPolls) await displayed(peer, stops.slice(0, 2));
   await peer.evaluate(() => window.sendWatch());
-  await page.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
-  assert.deepEqual(await page.evaluate(() => window.stops()), []);
+  const rejecting = peerPolls ? peer : page;
+  await rejecting.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+  for (const tab of [page, peer]) {
+    await tab.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+    assert.deepEqual(await tab.evaluate(() => window.stops()), []);
+  }
   assert.equal(await page.evaluate((id) => window.renders.flat().includes(id), stops[2]), false);
-  await peer.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
-});
+  if (peerPolls)
+    assert.equal(await peer.evaluate((id) => window.renders.flat().includes(id), stops[2]), false);
+}
 
 for (const mode of ["reconnect", "restart"]) {
   test(`a changed driver on ${mode} clears the old route before a failing second page`, async (t) => {

@@ -31,6 +31,7 @@ test("a rejected save fences old delivery previews even when the next transactio
       lease.scope,
       lease.key,
       new AbortController().signal,
+      () => true,
       (stream) => {
         opened.resolve(stream);
         return { cancel() {} };
@@ -118,6 +119,7 @@ test("IndexedDB bounds cached views and fences old writers across connections", 
       lease.scope,
       lease.key,
       new AbortController().signal,
+      () => true,
       (stream) => {
         opened.resolve(stream);
         return { cancel() {} };
@@ -1076,6 +1078,7 @@ test("an unknown erasure blocks cached data and still permits online views", {
       "Alice",
       "routes",
       new AbortController().signal,
+      () => true,
       (callbacks) => {
         stream = callbacks;
         return { cancel() {} };
