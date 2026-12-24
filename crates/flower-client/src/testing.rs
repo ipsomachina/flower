@@ -194,7 +194,7 @@ pub struct Recorded {
 impl Recorded {
     /// The body as JSON.
     pub fn json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
+        flower_protocol::json::parse_json(&self.body).unwrap_or(serde_json::Value::Null)
     }
 
     /// A request header by name.

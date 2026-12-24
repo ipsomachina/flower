@@ -95,15 +95,18 @@ async fn calls_and_public_watches_keep_literal_json_keys() {
     ]);
     let client = mock.client();
     let query = client
-        .query::<_, Json>("db", "app", "get", &(), &Default::default())
+        .query::<_, Json>("db", "app", "get", &json, &Default::default())
         .await
         .unwrap();
     let mutation = client
-        .mutate::<_, Json>("db", "app", "put", &(), &Default::default())
+        .mutate::<_, Json>("db", "app", "put", &json, &Default::default())
         .await
         .unwrap();
     assert_eq!(query.value, json);
     assert_eq!(mutation.value, json);
+    for request in mock.requests() {
+        assert_eq!(request.json()["args"], json);
+    }
     let mut watch = client
         .watch::<Json>("db", "app", "get", &Json::Null, &Default::default())
         .await
