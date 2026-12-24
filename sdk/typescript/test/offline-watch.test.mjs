@@ -483,6 +483,69 @@ test("a peer's newer revision hides a stale route even if restoring its payload 
   }
 });
 
+test("a disconnect during a journal poll still retires an evicted route's old history", async (t) => {
+  const store = memoryStore();
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+  });
+  view.events.onSnapshot(snapshot(["delivered"], 5n));
+  await settled();
+  const gate = Promise.withResolvers();
+  store.read = async (_lease, _newerThan, observeOrder) => {
+    observeOrder(snapshot([], 8n, "2").history, 8n);
+    await gate.promise;
+  };
+  const poll = refreshProjectedViews("local-alice");
+  view.events.onError({ kind: "transport" }, true);
+  await settled();
+  assert.equal(view.subscription.latest.kind, "cached");
+  gate.resolve();
+  await poll;
+  assert.equal(view.subscription.latest.kind, "empty");
+  store.save = async () => {
+    throw new Error("Quota exceeded");
+  };
+  view.events.onSnapshot(snapshot(["late"], 7n, "2"));
+  await settled();
+  assert.equal(view.subscription.latest.kind, "empty");
+});
+
+for (const failure of ["read", "ifCurrent"]) {
+  test(`overlapping journal polls retain the newest revision when its ${failure} fails`, async (t) => {
+    const store = memoryStore();
+    const view = await observe(t, store, undefined, "routes", undefined, {
+      refreshOnProjection: true,
+    });
+    view.events.onSnapshot(snapshot(["parcel"], 5n));
+    await settled();
+
+    // Hold the first delivery while a second poll observes the newer lease.
+    const check = store.ifCurrent.bind(store);
+    const first = Promise.withResolvers();
+    store.ifCurrent = async (...args) => {
+      await first.promise;
+      return check(...args);
+    };
+    store.entry = { snapshot: snapshot(["parcel"], 7n), confirmedAt: 12 };
+    const older = refreshProjectedViews("local-alice");
+    await settled();
+    const second = Promise.withResolvers();
+    store[failure] = async (_lease, _newerThan, observeOrder) => {
+      observeOrder?.(store.entry.snapshot.history, store.entry.snapshot.revision);
+      await second.promise;
+      throw new Error("Cannot restore the newer payload");
+    };
+    store.entry = { snapshot: snapshot([], 8n), confirmedAt: 13 };
+    const newer = refreshProjectedViews("local-alice");
+    await settled();
+    first.resolve();
+    await older;
+    second.resolve();
+    await newer;
+    assert.equal(view.subscription.latest.kind, "empty");
+  });
+}
+
 test("a failed delivery check for wider coverage keeps the saved route at the same revision", async (t) => {
   const store = memoryStore({ snapshot: snapshot(["a"], 5n), confirmedAt: 12 });
   const view = await observe(t, store, undefined, "routes", undefined, {

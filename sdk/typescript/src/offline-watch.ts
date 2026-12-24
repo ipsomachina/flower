@@ -240,7 +240,10 @@ export function startOfflineWatch<T, E>(
     if (!active || refused || !lease || writing || pending || awaitingReset) return;
     // A live view already fills this tab's download budget. Only a cached
     // view can benefit from wider coverage at the same revision.
-    const projectionOrder = () => (latest?.kind === "confirmed" ? latest.snapshot : order);
+    // Another poll may already know a newer revision while its payload
+    // awaits delivery. Keep that lower bound even over a confirmed view.
+    const projectionOrder = () =>
+      latest?.kind === "confirmed" && !order.missing ? latest.snapshot : order;
     // A peer can save a newer view while the read is in flight. Check again
     // against our latest in-memory order before publishing the disk copy.
     await restore((entry) => {
@@ -382,12 +385,15 @@ export function startOfflineWatch<T, E>(
     if (!active || refused) return;
     if (rejectedBy && diskHistory && diskRevision !== undefined)
       discardSupersededPending({ history: diskHistory, revision: diskRevision });
-    if (
-      diskHistory &&
-      (rejectedBy || (!writing && latest === displayed)) &&
-      !pending &&
-      !awaitingReset
-    ) {
+    // A disconnect only relabels the displayed snapshot. Overlapping polls
+    // can also change the display, but revisions in one history still compare.
+    const applicable =
+      latest === displayed ||
+      (displayed?.kind === "confirmed" &&
+        latest?.kind === "cached" &&
+        latest.snapshot === displayed.snapshot) ||
+      (sameHistory(diskHistory, newerThan?.history) && sameHistory(diskHistory, order.history));
+    if (diskHistory && (rejectedBy || (!writing && applicable)) && !pending && !awaitingReset) {
       // A failed reset can leave the last known history on disk. A different
       // history saved by a peer supersedes even a route we never saved.
       if (
