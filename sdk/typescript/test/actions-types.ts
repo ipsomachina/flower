@@ -1,3 +1,4 @@
+import type { OfflineSubscription } from "@flower-local/browser";
 import { createActionQueue, type ListedAction } from "@flower-local/browser/actions";
 import type {
   DeliveryMutations,
@@ -20,12 +21,13 @@ export type ExampleContract = Matches<
     : false
 >;
 
-export async function recover(endpoint: string) {
+export async function recover(endpoint: string, view: OfflineSubscription<string[]>) {
   const queue = createActionQueue<Mutations>({
     endpoint,
     db: "sdk",
     module: "routes",
     contract: "routes-delivery-v2",
+    sharedWorker: true,
     session: () => ({ account: "A", organization: "org", credentials: "example" }),
   });
   // @ts-expect-error This query alias does not identify a mutation.
@@ -59,6 +61,9 @@ export async function recover(endpoint: string) {
   // @ts-expect-error The assignment refusal is not a declared delivery refusal.
   await queue.reconcile(alias, id, { ...rejected, refusal: other });
   const receipt = (await queue.get("mark_delivered", id))?.receipt;
+  await queue.forget("mark_delivered", id, { coveredBy: view });
+  // @ts-expect-error Snapshot data alone cannot check a saved view in the transaction.
+  await queue.forget("mark_delivered", id, { coveredBy: view.latest });
   if (receipt?.state === "confirmed") {
     const parcel: string = receipt.value.parcel;
     // @ts-expect-error Recovered delivery has no amount field.
