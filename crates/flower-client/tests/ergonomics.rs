@@ -335,6 +335,37 @@ async fn failed_watch_resync_discards_the_old_stream_and_its_buffered_frames() {
 }
 
 #[tokio::test]
+async fn dropping_a_poll_during_resync_cannot_resume_the_gapped_stream() {
+    let (reply, handle) = MockReply::event_stream(concat!(
+        "event: snapshot\ndata: {\"revision\":1,\"id\":1,\"value\":1}\n\n",
+        "event: patch\ndata: {\"revision\":3,\"id\":3,\"base\":2,\"patch\":[]}\n\n",
+        "event: snapshot\ndata: {\"revision\":4,\"id\":4,\"value\":4}\n\n",
+    ));
+    let mock = MockTransport::scripted([
+        reply,
+        MockReply::hang(),
+        MockReply::events("event: snapshot\ndata: {\"revision\":5,\"value\":5}\n\n"),
+    ]);
+    let mut subscription = mock.client().subscribe::<u64>(
+        "db",
+        "app",
+        "get",
+        &json!({}),
+        &SubscribeOptions::default(),
+    );
+    assert_eq!(subscription.next().await.unwrap().unwrap().value, 1);
+    // A competing select! branch wins while the replacement is opening.
+    {
+        let mut next = std::pin::pin!(subscription.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(mock.requests().len(), 2);
+    }
+    assert!(!handle.open());
+    let update = subscription.next().await.unwrap().unwrap();
+    assert_eq!((update.value, update.reset), (5, true));
+}
+
+#[tokio::test]
 async fn buffered_watch_frames_keep_the_history_of_their_own_snapshot() {
     let mock = MockTransport::scripted([MockReply::events(concat!(
         "event: snapshot\ndata: {\"revision\":100,\"id\":1,\"history\":{\"group\":\"root\",\"incarnation\":\"9\"},\"value\":1}\n\n",

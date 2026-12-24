@@ -510,13 +510,18 @@ struct Reopen {
     options: WatchOptions,
 }
 
+enum Connection {
+    Open(ByteStream),
+    Resync,
+    Finished,
+}
+
 /// A raw watch: one logical watch yielding whole values. Patches apply
 /// to the value it holds; a gap reopens the connection once for a fresh
 /// snapshot, yielded as [`WatchEvent::Reset`].
 pub struct DeltaStream {
-    stream: ByteStream,
+    connection: Connection,
     parser: SseParser,
-    finished: bool,
     /// History of the last delivered value. A chunk can buffer several
     /// snapshots and patches, each belonging to its own base.
     history: Option<flower_protocol::WatchHistory>,
@@ -536,7 +541,7 @@ impl std::fmt::Debug for DeltaStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeltaStream")
             .field("buffered", &self.parser.buffered())
-            .field("finished", &self.finished)
+            .field("finished", &matches!(self.connection, Connection::Finished))
             .field("deltas", &self.deltas)
             .field("gaps", &self.gaps)
             .finish()
@@ -547,9 +552,8 @@ impl DeltaStream {
     /// Parse a connected body stream.
     fn new(stream: ByteStream, reopen: Option<Reopen>, deltas: bool) -> Self {
         DeltaStream {
-            stream,
+            connection: Connection::Open(stream),
             parser: SseParser::new(MAX_EVENT_BYTES),
-            finished: false,
             history: None,
             current: None,
             reopen,
@@ -559,20 +563,21 @@ impl DeltaStream {
         }
     }
 
-    // A failed reconnect abandons the old connection, including any
-    // events buffered after the gap that prompted it.
-    fn finish(&mut self) {
-        self.finished = true;
+    fn disconnect(&mut self, next: Connection) {
+        self.connection = next;
         self.current = None;
         self.history = None;
         self.parser = SseParser::new(MAX_EVENT_BYTES);
-        self.stream = Box::pin(futures_util::stream::empty());
+    }
+
+    fn finish(&mut self) {
+        self.disconnect(Connection::Finished);
     }
 
     /// Poll the next event: `None` is a clean EOF.
     pub async fn next_event(&mut self) -> Option<Result<WatchEvent, FlowerError>> {
         loop {
-            if self.finished {
+            if matches!(self.connection, Connection::Finished) {
                 return None;
             }
             let cancel = self.reopen.as_ref().and_then(|r| r.options.cancel.clone());
@@ -595,9 +600,8 @@ impl DeltaStream {
     }
 
     /// Poll one step: a buffered event, else the next chunk read.
-    /// Cancel-safe while reading: a dropped poll loses no bytes. A
-    /// resync dropped mid-reconnect keeps the old connection without a
-    /// value, so its next patch resyncs again.
+    /// Cancel-safe while reading and reconnecting. Record the gap before
+    /// awaiting a new stream so a dropped poll cannot reuse the old one.
     async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
             return match self.absorb(wire) {
@@ -608,19 +612,33 @@ impl DeltaStream {
                     }
                     Some(Frame::Event(Err(error)))
                 }
-                Err(Gap::Resync(reason)) => match self.resync(&reason).await {
-                    Ok(()) => Some(Frame::Activity),
-                    Err(error) => {
+                Err(Gap::Resync(reason)) => {
+                    if self.reopen.is_none() {
                         self.finish();
-                        Some(Frame::Event(Err(error)))
+                        return Some(Frame::Event(Err(FlowerError::Decode(format!(
+                            "{reason}; reconnect to resync"
+                        )))));
                     }
-                },
+                    self.gaps += 1;
+                    self.disconnect(Connection::Resync);
+                    Some(Frame::Activity)
+                }
             };
         }
-        if self.finished {
-            return None;
-        }
-        match self.stream.next().await {
+        let stream = match &mut self.connection {
+            Connection::Finished => return None,
+            Connection::Resync => {
+                return Some(match self.resync().await {
+                    Ok(()) => Frame::Activity,
+                    Err(error) => {
+                        self.finish();
+                        Frame::Event(Err(error))
+                    }
+                });
+            }
+            Connection::Open(stream) => stream,
+        };
+        match stream.next().await {
             None => {
                 self.finish();
                 None
@@ -697,13 +715,11 @@ impl DeltaStream {
 
     /// Reconnect for a fresh snapshot after a gap, without deltas once
     /// [`MAX_GAPS`] gaps came in a row.
-    async fn resync(&mut self, reason: &str) -> Result<(), FlowerError> {
-        let Some(reopen) = &self.reopen else {
-            return Err(FlowerError::Decode(format!(
-                "{reason}; reconnect to resync"
-            )));
-        };
-        self.gaps += 1;
+    async fn resync(&mut self) -> Result<(), FlowerError> {
+        let reopen = self
+            .reopen
+            .as_ref()
+            .expect("resync requires a watch request");
         let deltas = self.deltas && self.gaps < MAX_GAPS;
         let stream = reopen
             .client
@@ -716,10 +732,7 @@ impl DeltaStream {
                 deltas,
             )
             .await?;
-        self.stream = stream;
-        self.parser = SseParser::new(MAX_EVENT_BYTES);
-        self.history = None;
-        self.finished = false;
+        self.connection = Connection::Open(stream);
         self.deltas = deltas;
         self.resynced = true;
         Ok(())
