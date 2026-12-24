@@ -449,6 +449,59 @@ test("eviction clears only a superseded projection and accepts a refill at the s
   assert.deepEqual(view.subscription.latest.snapshot.value, []);
 });
 
+test("a peer's newer revision hides a stale route even if restoring its payload fails", async (t) => {
+  for (const failure of ["read", "ifCurrent"]) {
+    const store = memoryStore();
+    const view = await observe(t, store, undefined, "routes", undefined, {
+      refreshOnProjection: true,
+    });
+    view.events.onSnapshot(snapshot(["delivered"], 5n));
+    await settled();
+    view.events.onError({ kind: "transport" }, true);
+    await settled();
+    assert.equal(view.subscription.latest.kind, "cached");
+
+    // A peer has saved the later route and can now forget its delivery receipt.
+    store.entry = { snapshot: snapshot([], 7n), confirmedAt: 13 };
+    const original = store[failure];
+    store[failure] = async (_lease, _newerThan, observeOrder) => {
+      observeOrder?.(store.entry.snapshot.history, store.entry.snapshot.revision);
+      throw new Error("Cannot restore the cached payload");
+    };
+    await refreshProjectedViews("local-alice");
+    assert.equal(view.subscription.latest.kind, "empty", failure);
+
+    store[failure] = original;
+    view.events.onSnapshot(snapshot(["late"], 6n));
+    await settled();
+    assert.equal(view.subscription.latest.kind, "empty");
+    await refreshProjectedViews("local-alice");
+    assert.equal(view.subscription.latest.kind, "cached");
+    assert.deepEqual(view.subscription.latest.snapshot.value, []);
+    view.subscription.cancel();
+  }
+});
+
+test("a failed delivery check for wider coverage keeps the saved route at the same revision", async (t) => {
+  const store = memoryStore({ snapshot: snapshot(["a"], 5n), confirmedAt: 12 });
+  const view = await observe(t, store, undefined, "routes", undefined, {
+    refreshOnProjection: true,
+    coverage: (parcels) => parcels.length,
+  });
+  const original = view.subscription.latest;
+  store.entry = { snapshot: snapshot(["a", "b"], 5n), confirmedAt: 13 };
+  store.read = async (_lease, _newerThan, observeOrder) => {
+    observeOrder(store.entry.snapshot.history, store.entry.snapshot.revision);
+    return store.entry;
+  };
+  store.ifCurrent = async () => {
+    throw new Error("Cannot verify the cached payload");
+  };
+  await refreshProjectedViews("local-alice");
+  assert.equal(view.subscription.latest, original);
+  assert.equal(view.storageErrors.length, 1);
+});
+
 test("an ordinary watch remembers the saved revision when it cannot display the payload", async (t) => {
   for (const reason of ["evicted", "check failed"]) {
     const saved = snapshot("saved", 7n);

@@ -315,7 +315,11 @@ export function startOfflineWatch<T, E>(
         if (delivered || !active || refused) return;
         // Never restore a disk result without its transactional generation check.
         if (source === "disk") {
-          if (!received) publish({ kind: "empty" });
+          // A peer may already have retired receipts against a newer revision.
+          // Wider coverage alone leaves the existing projection usable.
+          const staleRoute =
+            options.refreshOnProjection && order.missing && latest?.kind !== "empty";
+          if (staleRoute || (!received && !latest)) publish({ kind: "empty" });
           return;
         }
         // While IndexedDB is unreachable, a live value can still be displayed
@@ -360,7 +364,8 @@ export function startOfflineWatch<T, E>(
       }
     } catch (error) {
       if (error instanceof StaleView) return clearStaleLease();
-      diskHistory = undefined;
+      // The read-only transaction may already have returned the committed
+      // lease order before its separate payload request failed.
       storageError(error);
     }
     if (!active || refused) return;
