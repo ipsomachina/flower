@@ -18,6 +18,7 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -25,7 +26,7 @@ use serde::de::DeserializeOwned;
 
 use crate::client::{FlowerClient, QueryResult, decode_result, stream_body};
 use crate::error::FlowerError;
-use crate::retry::{Retry, backoff};
+use crate::retry::{Retry, reconnect_delay};
 use crate::transport::{ByteStream, Credentials};
 
 /// Bound on one buffered SSE event (field lines plus data) in bytes.
@@ -788,6 +789,7 @@ pub struct Subscription<T> {
     history: Option<flower_protocol::WatchHistory>,
     fresh: bool,
     reconnects: u32,
+    backoff: Option<Pin<Box<tokio::time::Sleep>>>,
     done: bool,
     marker: PhantomData<T>,
 }
@@ -815,7 +817,22 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             {
                 self.done = true;
                 self.deltas = None;
+                self.backoff = None;
                 return Some(Err(FlowerError::Cancelled));
+            }
+            // Keep the timer across dropped next() futures. A select!
+            // loop must not shorten or restart the peer's Retry-After.
+            if let Some(wait) = &mut self.backoff {
+                if let Some(cancel) = &self.options.watch.cancel {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => continue,
+                        () = wait => {}
+                    }
+                } else {
+                    wait.await;
+                }
+                self.backoff = None;
             }
             if self.deltas.is_none() {
                 match self.connect().await {
@@ -833,8 +850,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                                 reason: crate::error::RetryStop::Attempts,
                             }));
                         }
-                        self.sleep_backoff_hint(error.problem().and_then(|p| p.retry_after_ms))
-                            .await;
+                        self.schedule_backoff(error.problem().and_then(|p| p.retry_after_ms));
                         continue;
                     }
                     Err(error) => {
@@ -875,7 +891,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                             execution: flower_protocol::Execution::Unknown,
                         }));
                     }
-                    self.sleep_backoff().await;
+                    self.schedule_backoff(None);
                     continue;
                 }
             };
@@ -902,8 +918,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                             reason: crate::error::RetryStop::Attempts,
                         }));
                     }
-                    self.sleep_backoff_hint(error.problem().and_then(|p| p.retry_after_ms))
-                        .await;
+                    self.schedule_backoff(error.problem().and_then(|p| p.retry_after_ms));
                     continue;
                 }
                 // One corrupt frame must not kill the subscription.
@@ -925,18 +940,18 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             // through connect(). Its reset also starts a new comparison
             // when neither side identified the history.
             self.fresh |= reset || changed;
-            if changed || (self.fresh && history.is_none()) {
-                self.max_revision = None;
-            }
-            self.history = history.clone();
-            // A lagging member may send older snapshots before catching
-            // up. Only a delivered value consumes the reset and renews
-            // the reconnect budget.
-            if self.options.monotonic && self.max_revision.is_some_and(|max| revision < max) {
+            // Compare against the last delivered value. A frame that
+            // fails to decode can neither advance nor erase that bound.
+            let comparable = !changed && (history.is_some() || !self.fresh);
+            if self.options.monotonic
+                && comparable
+                && self.max_revision.is_some_and(|max| revision < max)
+            {
                 continue;
             }
-            self.max_revision = Some(self.max_revision.map_or(revision, |max| max.max(revision)));
             return Some(decode_result(value).map(|value| {
+                self.history = history.clone();
+                self.max_revision = Some(revision);
                 self.reconnects = 0;
                 Update {
                     revision,
@@ -980,18 +995,10 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
         true
     }
 
-    /// Sleep the reconnect backoff for the spent attempt.
-    async fn sleep_backoff(&self) {
-        self.sleep_backoff_hint(None).await;
-    }
-    async fn sleep_backoff_hint(&self, hint: Option<u64>) {
+    fn schedule_backoff(&mut self, hint: Option<u64>) {
         let policy = self.options.retry.policy().unwrap_or_default();
-        let sleep = backoff(&policy, self.reconnects.saturating_sub(1), hint);
-        if let Some(cancel) = &self.options.watch.cancel {
-            tokio::select! {()=cancel.cancelled()=>{},()=sleep=>{}}
-        } else {
-            sleep.await;
-        }
+        let delay = reconnect_delay(&policy, self.reconnects.saturating_sub(1), hint);
+        self.backoff = (!delay.is_zero()).then(|| Box::pin(tokio::time::sleep(delay)));
     }
 }
 
@@ -1105,6 +1112,7 @@ impl FlowerClient {
             history: None,
             fresh: true,
             reconnects: 0,
+            backoff: None,
             done: false,
             marker: PhantomData,
         }

@@ -421,6 +421,40 @@ async fn resync_after_a_patch_gap_cannot_compare_unidentified_histories() {
 }
 
 #[tokio::test]
+async fn undecodable_snapshots_cannot_change_the_monotonic_delivery_bound() {
+    let frame = |incarnation: &str, revision: u64, value: serde_json::Value| {
+        let body = json!({
+            "revision": revision, "value": value,
+            "history": {"group": "root", "incarnation": incarnation},
+        });
+        format!("event: snapshot\ndata: {body}\n\n")
+    };
+    for (history, revision) in [("9", 14), ("10", 1)] {
+        let mock = MockTransport::scripted([
+            MockReply::events(
+                &(frame("9", 10, json!(10)) + &frame(history, revision, json!("bad"))),
+            ),
+            MockReply::events(&(frame("9", 5, json!(5)) + &frame("9", 11, json!(11)))),
+        ]);
+        let options = SubscribeOptions {
+            monotonic: true,
+            max_reconnects: Some(1),
+            ..SubscribeOptions::default()
+        };
+        let mut subscription =
+            mock.client()
+                .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+        assert_eq!(subscription.next().await.unwrap().unwrap().revision, 10);
+        assert!(matches!(
+            subscription.next().await,
+            Some(Err(FlowerError::Decode(_)))
+        ));
+        let update = subscription.next().await.unwrap().unwrap();
+        assert_eq!((update.revision, update.reset), (11, true));
+    }
+}
+
+#[tokio::test]
 async fn suppressed_snapshots_do_not_consume_the_reset_or_refresh_the_reconnect_budget() {
     let frame = |revision: u64| {
         let body = json!({
@@ -620,8 +654,38 @@ async fn watch_reconnect_respects_a_longer_delay_in_the_refusal_body() {
         mock.client()
             .subscribe::<u64>("db", "app", "get", &json!({}), &Default::default());
     let start = tokio::time::Instant::now();
+    // Another select! branch wins during backoff. The next poll must
+    // honor the original retry time even though the future was dropped.
+    {
+        let mut next = std::pin::pin!(subscription.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
     assert_eq!(subscription.next().await.unwrap().unwrap().value, 7);
     assert!(start.elapsed() >= Duration::from_millis(2500));
+    assert!(start.elapsed() < Duration::from_millis(3500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_a_pending_watch_backoff() {
+    let mock = MockTransport::scripted([MockReply::overloaded(Some(60_000))]);
+    let cancel = CancellationToken::new();
+    let mut options = SubscribeOptions::default();
+    options.watch.cancel = Some(cancel.clone());
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    {
+        let mut next = std::pin::pin!(subscription.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut next),
+            std::task::Poll::Ready(Some(Err(FlowerError::Cancelled)))
+        ));
+    }
+    assert!(subscription.next().await.is_none());
+    assert_eq!(mock.requests().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
