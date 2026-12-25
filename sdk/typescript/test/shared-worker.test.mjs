@@ -90,3 +90,54 @@ test("losing the worker after denial headers cannot restart a refused watch", as
   t.after(() => subscription.cancel());
   assert.deepEqual(await done.promise, { status: 403, retry: false });
 });
+
+test("a hidden tab keeps a healthy shared watch and drops an unresponsive one", async (t) => {
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () =>
+      new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } }),
+  );
+  // Browsers can run a hidden tab's timers once a minute. The worker keeps
+  // its own clock, so watch for either side giving up.
+  let tick;
+  const { setInterval: startInterval } = globalThis;
+  t.mock.method(globalThis, "setInterval", (callback, delay) => {
+    if (delay !== 10_000) return startInterval(callback, delay);
+    tick = callback;
+    return startInterval(() => {}, 1 << 30);
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const expiries = [];
+  const { setTimeout: startTimeout } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (callback.name === "close") expiries.push(delay);
+    return startTimeout(callback, delay, ...args);
+  });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const request = { type: "watch", scope: "", payload: "{}", url: "https://example.test/" };
+  const remote = await sharedWatch(true, request, controller.signal, assert.fail);
+  let ended;
+  void remote.consume(assert.fail, assert.fail).then((error) => {
+    ended = error;
+  });
+  const settle = () => new Promise((resolve) => startTimeout(resolve, 20));
+  for (let minute = 0; minute < 10; minute++) {
+    now += 60_000;
+    tick();
+    await settle();
+    assert.equal(ended, undefined, `minute ${minute}`);
+  }
+  assert.ok(expiries.length > 1);
+  assert.ok(expiries.every((delay) => delay > 2 * 60_000));
+  // Three unanswered pings end the watch at the next tick.
+  activeWorker.port.onmessage = null;
+  for (let i = 0; i < 3; i++) tick();
+  await settle();
+  assert.equal(ended, undefined);
+  tick();
+  await settle();
+  assert.equal(ended.kind, "transport");
+});

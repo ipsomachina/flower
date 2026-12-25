@@ -377,9 +377,10 @@ export function classifyReply(
   const error = result.error;
   if (error.kind === "authorization" || response.status === 401 || response.status === 403) {
     // An auth gateway can use a non-JSON body. In that case the status gives
-    // actionable access advice but cannot establish nonexecution.
+    // actionable access advice but cannot establish nonexecution. Renewed
+    // credentials can still replay the same key and recover its receipt.
     const uncertain = previouslyUncertain || error.execution !== "not_started";
-    return { state: uncertain ? "verify" : "auth", uncertain, reason: "access_denied", ...wait };
+    return { state: "auth", uncertain, reason: "access_denied", ...wait };
   }
   const failureEnvelope = response.status === 422 || response.status === 200;
   // A matching receipt proves a guest refusal even when its code also names
@@ -433,7 +434,7 @@ export function classifyReply(
   ) {
     if (error.code === "ACCESS_DENIED" || error.code === "unauthorized")
       return {
-        state: previouslyUncertain ? "verify" : "auth",
+        state: "auth",
         uncertain: previouslyUncertain,
         reason: "access_denied",
         ...wait,

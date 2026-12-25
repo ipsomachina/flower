@@ -111,7 +111,7 @@ export function sharedWatch<T, E>(
     let refused: ((status: 401 | 403) => void) | undefined;
     let denial: CallError<never> | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
-    let last = Date.now();
+    let unanswered = 0;
     const timeout = setTimeout(fallback, 2000);
     const connection = connect(option, receive, fallback);
     function close() {
@@ -132,7 +132,7 @@ export function sharedWatch<T, E>(
       resolve(local());
     }
     function receive(message: CoordinatorMessage) {
-      last = Date.now();
+      unanswered = 0;
       switch (message.type) {
         case "ready":
           clearTimeout(timeout);
@@ -143,9 +143,12 @@ export function sharedWatch<T, E>(
                 snapshot = deliver;
                 refused = denied;
                 if (signal.aborted) return cancel();
+                // Count pings, not time. A hidden tab may run this timer only
+                // once a minute, and a suspended one not at all.
                 heartbeat = setInterval(() => {
-                  if (Date.now() - last > 30_000) fallback();
-                  else connection?.send({ type: "ping" });
+                  if (unanswered >= 3) return fallback();
+                  unanswered++;
+                  connection?.send({ type: "ping" });
                 }, 10_000);
                 connection?.send(request);
               });

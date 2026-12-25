@@ -185,68 +185,91 @@ test("a lost committed response, browser exit and two resumed tabs recover one F
   t.diagnostic("positive control: two distinct executions of the identical gesture count as 2");
 });
 
-for (const incident of ["expired", "revoked"]) {
-  test(`after commit and ${incident} recovery, two tabs expose uncertainty until authorized business proof`, {
-    timeout: 60_000,
-  }, async (t) => {
-    const { proxy, browser, parcel, intent, action, key } = await loseCommitted(t);
-    if (incident === "expired") await expireReceipts();
-    else {
-      await auth(tokens.actionRenewed, null);
-      t.after(() => auth(tokens.actionRenewed, driver));
-    }
-    const [a, b] = await twoTabs(browser, proxy, key);
-    const [first, second] = await Promise.all(
-      [a, b].map((page) => until(page, action.id, ["verify"])),
-    );
-    assert.equal(first.certainty, "unknown");
-    assert.equal(first.reason, second.reason);
-    if (incident === "expired") assert.match(first.reason, /epoch_retired/);
-    const before = proxy.mutationCount;
-    assert.equal(before, 2);
-    await a.evaluate(() => window.q.resume());
-    const verify = await until(a, action.id, ["verify"]);
-    assert.equal(verify.certainty, "unknown");
-    assert.equal(proxy.mutationCount, before);
-    const effects = await count(parcel);
-    assert.equal(effects, 1);
-    diagnostic(t, `${incident}: ${first.reason}`, effects, proxy);
-    assert.equal(await proof(tokens.karim, intent), null);
-    if (incident === "revoked") await auth(tokens.actionRenewed, driver);
-    // Inspect a further cold restart before reconciling. Moving the phone
-    // clock cannot make an expired receipt replayable again.
-    const screen = await browser.open(true);
-    await startQueue(screen, { session: renewed });
-    assert.equal((await until(screen, action.id, ["verify"])).reason, first.reason);
-    await screen.evaluate(() => {
-      const now = Date.now();
-      Date.now = () => now + 10 * 365 * 86_400_000;
-    });
-    await screen.context().setOffline(false);
-    await mountExample(screen, renewed);
-    await screen.getByText("Tournée confirmée par Flower").waitFor();
-    // The parcel was reassigned before this proof lookup. An unrelated write
-    // advances the proof query's revision without changing Alice's watch.
-    await assign(randomUUID(), "archive");
-    await screen.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
-    await screen.getByText(/Livraison vérifiée/).waitFor();
-    const reconciled = await until(screen, action.id, ["confirmed"]);
-    assert.equal(reconciled.proof, `routes.delivery_evidence/${intent}`);
-    assert.equal(reconciled.proofToken.database, "sdk");
-    assert.equal(BigInt(reconciled.proofToken.incarnation), BigInt(`0x${key.split(":")[1]}`));
-    assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent, assigned_here: true });
-    await screen.getByRole("button", { name: "Effacer du journal" }).waitFor();
-    await screen
-      .locator("main > ul")
-      .first()
-      .getByRole("listitem")
-      .filter({ hasText: parcel })
-      .getByRole("button", { name: "Marquer livré" })
-      .waitFor();
-    assert.equal(proxy.mutationCount, before);
-    assert.equal(await count(parcel), 1);
+test("after commit and expired recovery, two tabs expose uncertainty until authorized business proof", {
+  timeout: 60_000,
+}, async (t) => {
+  const { proxy, browser, parcel, intent, action, key } = await loseCommitted(t);
+  await expireReceipts();
+  const [a, b] = await twoTabs(browser, proxy, key);
+  const [first, second] = await Promise.all(
+    [a, b].map((page) => until(page, action.id, ["verify"])),
+  );
+  assert.equal(first.certainty, "unknown");
+  assert.equal(first.reason, second.reason);
+  assert.match(first.reason, /epoch_retired/);
+  const before = proxy.mutationCount;
+  assert.equal(before, 2);
+  await a.evaluate(() => window.q.resume());
+  const verify = await until(a, action.id, ["verify"]);
+  assert.equal(verify.certainty, "unknown");
+  assert.equal(proxy.mutationCount, before);
+  const effects = await count(parcel);
+  assert.equal(effects, 1);
+  diagnostic(t, `expired: ${first.reason}`, effects, proxy);
+  assert.equal(await proof(tokens.karim, intent), null);
+  // Inspect a further cold restart before reconciling. Moving the phone
+  // clock cannot make an expired receipt replayable again.
+  const screen = await browser.open(true);
+  await startQueue(screen, { session: renewed });
+  assert.equal((await until(screen, action.id, ["verify"])).reason, first.reason);
+  await screen.evaluate(() => {
+    const now = Date.now();
+    Date.now = () => now + 10 * 365 * 86_400_000;
   });
-}
+  await screen.context().setOffline(false);
+  await mountExample(screen, renewed);
+  await screen.getByText("Tournée confirmée par Flower").waitFor();
+  // The parcel was reassigned before this proof lookup. An unrelated write
+  // advances the proof query's revision without changing Alice's watch.
+  await assign(randomUUID(), "archive");
+  await screen.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
+  await screen.getByText(/Livraison vérifiée/).waitFor();
+  const reconciled = await until(screen, action.id, ["confirmed"]);
+  assert.equal(reconciled.proof, `routes.delivery_evidence/${intent}`);
+  assert.equal(reconciled.proofToken.database, "sdk");
+  assert.equal(BigInt(reconciled.proofToken.incarnation), BigInt(`0x${key.split(":")[1]}`));
+  assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent, assigned_here: true });
+  await screen.getByRole("button", { name: "Effacer du journal" }).waitFor();
+  await screen
+    .locator("main > ul")
+    .first()
+    .getByRole("listitem")
+    .filter({ hasText: parcel })
+    .getByRole("button", { name: "Marquer livré" })
+    .waitFor();
+  assert.equal(proxy.mutationCount, before);
+  assert.equal(await count(parcel), 1);
+});
+
+test("after commit and revoked recovery, restored access replays the original key", {
+  timeout: 60_000,
+}, async (t) => {
+  const { proxy, browser, parcel, intent, action, key } = await loseCommitted(t);
+  await auth(tokens.actionRenewed, null);
+  t.after(() => auth(tokens.actionRenewed, driver));
+  const [a, b] = await twoTabs(browser, proxy, key);
+  const denied = await Promise.all([a, b].map((page) => until(page, action.id, ["auth"])));
+  for (const row of denied)
+    assert.deepEqual([row.certainty, row.reason], ["unknown", "access_denied"]);
+  assert.equal(proxy.mutationCount, 2);
+  // Another turn waits for the login instead of asking again.
+  await a.evaluate(() => window.q.resume());
+  assert.equal((await until(a, action.id, ["auth"])).certainty, "unknown");
+  assert.equal(proxy.mutationCount, 2);
+  assert.equal(await count(parcel), 1);
+  assert.equal(await proof(tokens.karim, intent), null);
+  await auth(tokens.actionRenewed, driver);
+  await a.evaluate(() => window.q.credentialsChanged());
+  const settled = await Promise.all([a, b].map((page) => until(page, action.id, ["confirmed"])));
+  for (const row of settled) {
+    assert.equal(row.receipt.metadata.duplicate, true);
+    assert.equal(row.receipt.value.intent, intent);
+  }
+  const effects = await count(parcel);
+  assert.equal(effects, 1);
+  assert.equal(proxy.duplicateCount, 1);
+  diagnostic(t, "revoked, then restored", effects, proxy);
+});
 
 test("a verified delivery can be cleared while another tab watches the unchanged route", async (t) => {
   const { browser, proxy, parcel } = await loseCommitted(t, { reassign: false });

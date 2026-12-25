@@ -735,7 +735,8 @@ export function createActionQueue<M extends Contract<M>>(
       return;
     }
     const prior = row.certainty === "unknown";
-    if (row.attempts >= budget) {
+    // Waiting for a login does not exhaust the budget. A renewal resets it.
+    if (row.attempts >= budget && row.status !== "auth") {
       await change(row, { status: "blocked", reason: "attempt_budget_exhausted" }, active);
       return;
     }
@@ -832,9 +833,7 @@ export function createActionQueue<M extends Contract<M>>(
       decision = networkFailure();
     }
     if (!current()) return;
-    const denied =
-      decision.state === "auth" ||
-      (decision.state === "verify" && decision.reason === "access_denied");
+    const denied = decision.state === "auth";
     const transitions = options.transitions?.() ?? defaultTransitions;
     let auth = false;
     const settled = await actionStore.update(

@@ -594,8 +594,12 @@ export class ActionJournalFull extends Error {
   }
 }
 
-function checkLimit(m: Scope) {
+function checkCounters(m: Scope) {
   if (!uint(m.count) || !uint(m.bytes)) throw new Error("Invalid action journal accounting");
+}
+
+function checkLimit(m: Scope) {
+  checkCounters(m);
   if (m.count > actionLimits.entries || m.bytes > actionLimits.bytes) throw new ActionJournalFull();
 }
 
@@ -906,7 +910,9 @@ export const actionStore = {
       m.bytes += charge(replacement) - charge(e);
       // The next claimant sees any server hold in the same commit that frees the slot.
       if (gate !== undefined) m.gate = mergeGate(m.gate, gate, now);
-      checkLimit(m);
+      // Only new actions are refused at the limit. Losing the outcome of one
+      // already sent would resend a committed action until it looks failed.
+      checkCounters(m);
       guard(current);
       records.put(replacement);
       saveScope(tx, r.scope, m);

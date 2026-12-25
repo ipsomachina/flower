@@ -15,6 +15,9 @@ interface Subscriber {
   offer(snapshot: Snapshot): void;
   finish(message: CoordinatorMessage, deliverPending: boolean): void;
 }
+// Release a tab that stopped pinging without closing its port. Browsers can
+// limit timers in a hidden tab to one run a minute, so allow missed pings.
+const silence = 4 * 60_000;
 const streams = new Map<string, Stream>();
 const owners = new Map<string, { subscriber: Subscriber; seen: number }>();
 
@@ -143,7 +146,7 @@ function attach(port: MessagePort) {
             lifetime.abort();
             stop();
           };
-          expiry = setTimeout(close, 60_000);
+          expiry = setTimeout(close, silence);
         }
         break;
       case "evaluate":
@@ -177,11 +180,11 @@ function attach(port: MessagePort) {
       case "watch":
         if (unsubscribe) return close();
         unsubscribe = subscribe(data, subscriber);
-        expiry = setTimeout(close, 60_000);
+        expiry = setTimeout(close, silence);
         break;
       case "ping":
         clearTimeout(expiry);
-        expiry = setTimeout(close, 60_000);
+        expiry = setTimeout(close, silence);
         subscriber.send({ type: "pong" });
         break;
       case "ack":

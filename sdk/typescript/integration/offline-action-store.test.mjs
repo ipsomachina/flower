@@ -542,7 +542,7 @@ test("unavailable opening and aborted schema initialization both permit later re
   assert.deepEqual(x, { openFailed: true, upgradeFailed: true, sequence: 1, rows: ["restored"] });
 });
 
-test("a full per-scope allocation leaves room to cancel or claim its existing intents", async (t) => {
+test("a full per-scope allocation still records replies and cancellations of existing intents", async (t) => {
   const [page] = await pages(t, 1);
   const x = await page.evaluate(async () => {
     const { actionLimits } = await import("/sdk/action-store.js");
@@ -561,51 +561,50 @@ test("a full per-scope allocation leaves room to cancel or claim its existing in
       };
     });
     actionLimits.bytes = allocated;
-    let full = false,
-      oversized = false;
-    try {
-      await store.enqueue(makeInput("three"));
-    } catch (e) {
-      full = e.message === "Action journal limit reached";
-    }
+    const full = async () => {
+      try {
+        await store.enqueue(makeInput("three"));
+        return false;
+      } catch (e) {
+        return e.message === "Action journal limit reached";
+      }
+    };
+    const refused = [await full()];
     const sent = await claim(a, 5000);
-    try {
-      await store.update(sent, (r) => ({
-        ...r,
-        status: "confirmed",
-        certainty: "decided",
-        receipt: {
-          state: "confirmed",
-          uncertain: false,
-          reason: "server_receipt",
-          metadata: { revision: 1n, position: 1n },
-          value: "x".repeat(8192),
-        },
-      }));
-    } catch (e) {
-      oversized = e.message === "Action journal limit reached";
-    }
-    const stillSent = await store.get("alice", "one");
+    await store.update(sent, (r) => ({
+      ...r,
+      status: "confirmed",
+      certainty: "decided",
+      receipt: {
+        state: "confirmed",
+        uncertain: false,
+        reason: "server_receipt",
+        metadata: { revision: 1n, position: 1n },
+        value: "x".repeat(8192),
+      },
+    }));
+    const settled = await store.get("alice", "one");
+    refused.push(await full());
     const cancelled = await store.update(b, (r) => ({
       ...r,
       status: "cancelled",
       reason: "cancelled_locally",
     }));
-    const freed = await store.forget("alice", "two");
+    const freed = [await store.forget("alice", "two"), await store.forget("alice", "one")];
+    // Clearing the outcome over the limit makes room for new intents.
+    refused.push(await full());
     return {
-      full,
-      oversized,
-      sent: sent.key === stillSent.key && stillSent.generation === sent.generation,
+      refused,
+      settled: [settled.status, settled.receipt.value.length, settled.key === sent.key],
       cancelled: cancelled.status,
       freed,
     };
   });
   assert.deepEqual(x, {
-    full: true,
-    oversized: true,
-    sent: true,
+    refused: [true, true, false],
+    settled: ["confirmed", 8192, true],
     cancelled: "cancelled",
-    freed: true,
+    freed: [true, true],
   });
 });
 
