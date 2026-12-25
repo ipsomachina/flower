@@ -19,6 +19,54 @@ globalThis.SharedWorker = class {
 };
 await import("../dist/shared-worker.js");
 
+test("throttled tabs ping a live worker before declaring it lost", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let tick;
+  t.mock.method(globalThis, "setInterval", (callback) => {
+    tick = callback;
+  });
+  let source;
+  const body = new ReadableStream({
+    start(controller) {
+      source = controller;
+    },
+  });
+  const send = (text) => source.enqueue(new TextEncoder().encode(text));
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+  );
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const request = { type: "watch", scope: "", payload: "{}", url: "https://example.test/" };
+  const remote = await sharedWatch(true, request, controller.signal, assert.fail);
+  const first = Promise.withResolvers();
+  const ended = remote.consume(first.resolve);
+  send('event: snapshot\ndata: {"revision":1,"value":"first"}\n\n');
+  await first.promise;
+  const port = activeWorker.port;
+  // The worker still receives heartbeats, but a hidden tab only runs its
+  // interval once a minute, with some scheduling jitter.
+  for (let minute = 0; minute < 2; minute++) {
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(33_000);
+      send(": heartbeat\n\n");
+      await new Promise(setImmediate);
+    }
+    const pong = Promise.withResolvers();
+    port.addEventListener("message", (e) => pong.resolve(e.data.type), { once: true });
+    tick();
+    assert.equal(await Promise.race([pong.promise, ended]), "pong");
+  }
+  // A genuinely unanswered ping still triggers recovery.
+  t.mock.method(port, "postMessage", () => {});
+  tick();
+  t.mock.timers.tick(31_000);
+  tick();
+  assert.equal((await ended).kind, "transport");
+});
+
 async function watchBurst(t, ending = "") {
   const chunk =
     'event: snapshot\ndata: {"revision":1,"value":"first"}\n\n' +
