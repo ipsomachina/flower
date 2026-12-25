@@ -24,6 +24,24 @@ use crate::error::{FlowerError, engine_err};
 /// Intent log bound per device.
 const INTENT_BOUND: usize = 4096;
 
+// A retry can reach a hook or admission check before receipt lookup.
+// Keep retrying temporary refusals, but let the application reconcile
+// a permanent one instead of leaving the whole queue stuck in Submitted.
+fn retry_can_clear(code: &str, expected: Option<u64>, revision: Option<u64>) -> bool {
+    use flower_engine::{batch, placement, retention, runtime::wasm, txn};
+    match code {
+        "stale_revision" => !matches!((expected, revision), (Some(want), Some(now)) if now > want),
+        batch::STALE_BATCH
+        | placement::PARTITION_MOVING
+        | placement::PARTITION_MOVED
+        | retention::BUDGET_EXCEEDED
+        | retention::NOT_INITIALIZED
+        | wasm::DEADLINE_EXCEEDED
+        | txn::TXN_PREPARED => true,
+        _ => false,
+    }
+}
+
 /// One submission run's summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitSummary {
@@ -450,14 +468,7 @@ impl IntentQueue {
                             break;
                         }
                         if uncertain {
-                            // Once the database has passed our precondition,
-                            // another attempt cannot satisfy it. Leave the
-                            // earlier outcome for the application to resolve.
-                            if code == "stale_revision"
-                                && let (Some(expected), Some(actual)) =
-                                    (row.expected_revision, revision)
-                                && actual > expected
-                            {
+                            if !retry_can_clear(&code, row.expected_revision, revision) {
                                 Self::mark_current(
                                     &mut engine,
                                     &row,
@@ -644,15 +655,31 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_permanently_stale_retry_requires_explicit_resolution() {
+        assert_retry_requires_resolution("stale_revision", Some(1), stale_revision).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unrecorded_application_refusal_after_a_lost_reply_can_be_resolved() {
+        assert_retry_requires_resolution("ACCOUNT_SUSPENDED", None, || {
+            MockReply::error(422, "ACCOUNT_SUSPENDED", "account suspended")
+        })
+        .await;
+    }
+
+    async fn assert_retry_requires_resolution(
+        code: &str,
+        expected: Option<u64>,
+        refusal: impl Fn() -> MockReply,
+    ) {
         for automatic in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
             let mut engine = Engine::new(store);
-            let (first, later) = enqueue_pair(&mut engine, Some(1));
+            let (first, later) = enqueue_pair(&mut engine, expected);
             let engine = Arc::new(tokio::sync::Mutex::new(engine));
             let mock = MockTransport::scripted([
                 MockReply::error(502, "bad_gateway", "lost reply"),
-                stale_revision(),
+                refusal(),
                 MockReply::ok(serde_json::Value::Null),
             ]);
             let client = FlowerClient::builder("http://mock")
@@ -668,7 +695,7 @@ mod tests {
             let rows = engine.lock().await.list_intents(None).unwrap();
             assert!(matches!(
                 &rows[0].status,
-                IntentStatus::Unresolved { failure } if failure.code == "stale_revision"
+                IntentStatus::Unresolved { failure } if failure.code == code
             ));
             assert_eq!(rows[1].status, IntentStatus::Queued);
             assert_eq!(queue.submit_pending(2).await.unwrap().still_pending, 2);

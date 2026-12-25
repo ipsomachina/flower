@@ -291,9 +291,11 @@ in flight, the queue counts the synced outcome even if the retry is refused.
 If another caller already pruned the outcome, the refusal leaves both
 `submitted` and `failed_business` unchanged.
 A retry under a different principal cannot establish what happened to the
-original delivery. After a lost reply, an unrecorded `stale_revision` also
-requires explicit resolution when the server has advanced past the command's
-expected revision and no synced receipt is waiting for authorization.
+original delivery. After a lost reply, a permanent application refusal
+without a receipt leaves the intent `Unresolved` unless a synced receipt is
+waiting for authorization. This includes `stale_revision` when the server
+has advanced past the command's expected revision. Temporary admission
+failures and hook timeouts remain eligible for another submission.
 Unresolved intents block later submissions and the
 preview prefix until the application calls `resolve` with evidence of
 commitment or failure. They are never automatically pruned or assigned new
