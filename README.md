@@ -22,7 +22,7 @@ See [SQL semantics and limits](SQL.md) and the
 
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
-[dependency forks](vendor/) the [Bodoni Moda font](web/fonts/OFL.txt) and the
+[dependency forks](vendor/), the [Bodoni Moda font](web/fonts/OFL.txt) and the
 [interactive guide fonts](web/data-flow/assets/OFL.txt).
 
 ## Layout

@@ -2,7 +2,9 @@
 const name = "flower-routes-shell-" + __DIGEST__;
 const assets = __ASSETS__;
 self.addEventListener("install", event => {
-  event.waitUntil(caches.open(name).then(cache => cache.addAll(assets)).then(() => self.skipWaiting()));
+  // The browser's HTTP cache may still hold files from the previous build.
+  const requests = assets.map(path => new Request(path, { cache: "reload" }));
+  event.waitUntil(caches.open(name).then(cache => cache.addAll(requests)).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", event => {
   event.waitUntil((async () => {
