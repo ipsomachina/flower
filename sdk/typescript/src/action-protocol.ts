@@ -379,7 +379,10 @@ export function classifyReply(
     // An auth gateway can use a non-JSON body. In that case the status gives
     // actionable access advice but cannot establish nonexecution.
     const uncertain = previouslyUncertain || error.execution !== "not_started";
-    return { state: uncertain ? "verify" : "auth", uncertain, reason: "access_denied", ...wait };
+    // A 401 can be cleared by a new login. Keep the same key and any
+    // uncertainty while waiting. A 403 can mean access was revoked.
+    const state = uncertain && response.status !== 401 ? "verify" : "auth";
+    return { state, uncertain, reason: "access_denied", ...wait };
   }
   const failureEnvelope = response.status === 422 || response.status === 200;
   // A matching receipt proves a guest refusal even when its code also names

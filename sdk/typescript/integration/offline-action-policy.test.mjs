@@ -1205,6 +1205,45 @@ test("renewal that overtakes a pending denial write still retries the original k
   assert.deepEqual(result, ["confirmed", undefined, ["secret-test-token", "renewed"], 1]);
 });
 
+test("renewal after a persisted 401 replays an uncertain action before its lane advances", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const first = await q.enqueue("deliver", { seq: 1 }, { orderKey: "parcel" });
+    const second = await q.enqueue("deliver", { seq: 2 }, { orderKey: "parcel" });
+    window.mode = "lost";
+    await drain();
+    window.offset += 10_000;
+    window.mode = "late-denial";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    answer.resolve();
+    await drain();
+    openQueue();
+    const pending = await q.get("deliver", first.id);
+    login.credentials = "renewed";
+    window.mode = "duplicate";
+    await q.credentialsChanged();
+    await drain();
+    window.mode = "ok";
+    await drain();
+    const done = await q.get("deliver", first.id);
+    return {
+      pending: [pending.status, pending.certainty],
+      done: [done.status, done.metadata?.duplicate, (await q.get("deliver", second.id)).status],
+      sequence: calls.map((c) => c.args.seq),
+      sameKey: calls.slice(0, 3).every((c) => c.key === pending.requestId),
+      credential: calls[2]?.credential,
+    };
+  });
+  assert.deepEqual(result, {
+    pending: ["auth", "unknown"],
+    done: ["confirmed", true, "confirmed"],
+    sequence: [1, 1, 1, 2],
+    sameKey: true,
+    credential: "renewed",
+  });
+});
+
 test("after a lost response, a denial from the retired token preserves the key and renewed delivery", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {

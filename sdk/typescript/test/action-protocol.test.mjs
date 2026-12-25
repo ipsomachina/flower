@@ -241,7 +241,7 @@ test("timeouts, undecodable replies, repeated not_started and auth refusals reta
       reason: "access_denied",
     });
     assert.deepEqual(reply(auth, status, true), {
-      state: "verify",
+      state: status === 401 ? "auth" : "verify",
       uncertain: true,
       reason: "access_denied",
     });
