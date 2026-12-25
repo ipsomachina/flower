@@ -1600,6 +1600,71 @@ async fn an_archive_gap_leaves_the_restore_target_and_raft_log_intact() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn point_in_time_recovery_can_stop_before_a_missing_archive_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("a leader", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [9u8; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let store = Arc::new(InMemory::new());
+    let driver = Driver::new(
+        store.clone(),
+        &dir.path().join("keystore.json"),
+        kek(),
+        node.engine().clone(),
+        node.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    let put = async |key: &str| {
+        node.mutate(
+            b"db",
+            "app",
+            "put",
+            &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+            &flower_engine::engine::MutationOptions::default(),
+        )
+        .await
+        .unwrap()
+        .position
+    };
+    put("before").await;
+    let target_ms = now_ms();
+    wait_until("a later millisecond", || now_ms() > target_ms).await;
+    let after = put("after").await;
+    driver.archive_now().await.unwrap();
+    put("missing").await;
+    driver.archive_now().await.unwrap();
+    node.shutdown().await.unwrap();
+    let uploaded = segments(&store).await;
+    assert_eq!(uploaded.len(), 2);
+    store
+        .delete(&ObjPath::from(uploaded[1].as_str()))
+        .await
+        .unwrap();
+
+    let target = restore_target(dir.path(), "early");
+    let result = driver.pitr(&target, target_ms).await.unwrap();
+    assert_eq!(result.stopped_index, Some(after));
+    assert_eq!((result.replayed, revision(&target)), (1, 1));
+    // No recorded entry proves the later cutoff. Refuse before replacing
+    // the already restored state.
+    for later in [
+        driver.pitr(&target, now_ms()).await,
+        driver.restore_newest(&target).await,
+    ] {
+        assert!(
+            matches!(later, Err(BackupError::Refused(reason)) if reason.contains("archive gap"))
+        );
+    }
+    assert_eq!(revision(&target), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn restore_to_index_reaches_exactly_the_index_asked_for() {
     let history = History::record(&[&[("a", "1")], &[("b", "2"), ("c", "3")], &[("d", "4")]]).await;
     let logs = history.logs();

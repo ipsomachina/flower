@@ -931,7 +931,10 @@ impl Driver {
             }));
         }
         let needed = chain.spans.into_iter().filter(|span| span.first <= index);
-        let segments = self.download_segments(needed).await?;
+        let mut segments = Vec::new();
+        for span in needed {
+            segments.push(self.download_segment(span).await?);
+        }
         let views = self.download_views(&base, group_path).await?;
         let mut engine = self.install_views(group_path, views, &base, true)?;
         let replay =
@@ -972,10 +975,10 @@ impl Driver {
                 let last_write = match last_writes.get(&span.name) {
                     Some(last_write) => *last_write,
                     None => {
-                        let segment = self.download_segments([*span]).await?;
+                        let segment = self.download_segment(span).await?;
                         let last_write = segment
-                            .first()
-                            .and_then(|segment| segment.entries.last())
+                            .entries
+                            .last()
                             .map(|entry| (entry.index, entry.proposed_ms));
                         last_writes.insert(span.name.clone(), last_write);
                         last_write
@@ -1054,8 +1057,8 @@ impl Driver {
     /// replayed stamp, as live members did. Recovered state is always
     /// a consistent prefix; under clock skew it may sit seconds before
     /// the target, and a base taken before the group established its
-    /// incarnation has no archived history to replay. Archive gaps
-    /// refuse loudly.
+    /// incarnation has no archived history to replay. Gaps before the
+    /// stopping point refuse recovery.
     pub async fn pitr(
         &self,
         group_path: &Path,
@@ -1094,7 +1097,7 @@ impl Driver {
         let views = self.download_views(&base, group_path).await?;
         // Check the archive before replacing the group and removing its Raft log.
         let segments = self
-            .load_segments_after(base.incarnation, base.covered_index)
+            .load_segments_after(base.incarnation, base.covered_index, target_ms)
             .await?;
         let mut engine = self.install_views(group_path, views, &base, true)?;
         let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
@@ -2273,24 +2276,42 @@ impl Driver {
     /// furthest among those starting at or before it. Overlap left by
     /// interrupted archive runs is harmless (replay skips indexes
     /// already replayed). A gap before a later segment or through the
-    /// recorded archive position refuses recovery.
+    /// recorded archive position refuses recovery unless the contiguous
+    /// prefix already proves where replay must stop.
     async fn load_segments_after(
         &self,
         incarnation: u64,
         covered: u64,
+        target_ms: u64,
     ) -> Result<Vec<LogSegment>, BackupError> {
         // The position follows successful uploads. Read it before listing
         // so a concurrent archive cannot make the listing look incomplete.
         let archived = self.archive_position(incarnation).await?;
         let spans = self.segment_spans(incarnation).await?;
         let chain = plan_chain(&spans, covered);
+        let mut segments = Vec::new();
+        let mut through = covered;
+        for span in chain.spans {
+            let segment = self.download_segment(span).await?;
+            // Stamps can go backwards. Only the first write strictly past
+            // the target in replay order proves that later gaps are harmless.
+            let stop = segment
+                .entries
+                .iter()
+                .any(|entry| entry.index > through && entry.proposed_ms > target_ms);
+            segments.push(segment);
+            if stop {
+                return Ok(segments);
+            }
+            through = span.last;
+        }
         if chain.stranded || chain.next <= archived {
             return Err(BackupError::Refused(format!(
                 "archive gap: no segment covers entry {}",
                 chain.next
             )));
         }
-        self.download_segments(chain.spans).await
+        Ok(segments)
     }
 
     /// One history's segments by name, sorted by range.
@@ -2301,32 +2322,25 @@ impl Driver {
         ))
     }
 
-    /// Download, open and check segments in order.
-    async fn download_segments<'a>(
-        &self,
-        spans: impl IntoIterator<Item = &'a Span>,
-    ) -> Result<Vec<LogSegment>, BackupError> {
-        let mut segments = Vec::new();
-        for span in spans {
-            let name = &span.name;
-            let bytes = self.get_object(name, true).await?;
-            let segment: LogSegment = serde_json::from_slice(&bytes)
-                .map_err(|error| BackupError::Format(error.to_string()))?;
-            if segment.version != SEGMENT_VERSION {
-                return Err(BackupError::Format(format!(
-                    "segment {name} version {} is not {SEGMENT_VERSION}",
-                    segment.version
-                )));
-            }
-            if (segment.first_index, segment.last_index) != (span.first, span.last) {
-                return Err(BackupError::Format(format!(
-                    "segment {name} holds {}..{}",
-                    segment.first_index, segment.last_index
-                )));
-            }
-            segments.push(segment);
+    /// Download, open and check one segment against its name.
+    async fn download_segment(&self, span: &Span) -> Result<LogSegment, BackupError> {
+        let name = &span.name;
+        let bytes = self.get_object(name, true).await?;
+        let segment: LogSegment = serde_json::from_slice(&bytes)
+            .map_err(|error| BackupError::Format(error.to_string()))?;
+        if segment.version != SEGMENT_VERSION {
+            return Err(BackupError::Format(format!(
+                "segment {name} version {} is not {SEGMENT_VERSION}",
+                segment.version
+            )));
         }
-        Ok(segments)
+        if (segment.first_index, segment.last_index) != (span.first, span.last) {
+            return Err(BackupError::Format(format!(
+                "segment {name} holds {}..{}",
+                segment.first_index, segment.last_index
+            )));
+        }
+        Ok(segment)
     }
 
     /// List live manifests, excluding superseded garbage.
