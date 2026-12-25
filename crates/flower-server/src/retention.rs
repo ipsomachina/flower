@@ -30,6 +30,7 @@ use flower_sdk::{Failure, Value};
 
 use crate::api::{ApiError, AppState, PrincipalDto, value_to_json};
 use crate::queue::Outcome;
+use crate::telemetry::TimedJson;
 
 /// Client routes: identities and sessions.
 pub fn routes() -> Router<AppState> {
@@ -118,7 +119,7 @@ struct SessionRequest {
 async fn post_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<SessionRequest>,
+    TimedJson(body): TimedJson<SessionRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
     let options = state.trust(&headers).call_options(
         body.principal.as_ref(),

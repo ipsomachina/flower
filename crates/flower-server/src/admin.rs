@@ -40,6 +40,7 @@ use flower_engine::engine::{ModuleSummary, StagingStatus};
 use flower_engine::hex::encode as encode_hex;
 
 use crate::api::{ApiError, AppState, CallResponse, decode_bundle, response_from};
+use crate::telemetry::TimedJson;
 
 /// Records an `advance` builds when the request names no bound.
 const DEFAULT_ADVANCE_RECORDS: usize = 4096;
@@ -273,7 +274,7 @@ fn staged_json(staged: &StagedDeployment) -> serde_json::Value {
 /// Drive a staged deployment one step.
 async fn post_deployments(
     State(state): State<AppState>,
-    Json(body): Json<DeploymentBody>,
+    TimedJson(body): TimedJson<DeploymentBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let node = &state.node;
     let staged = match body.step {

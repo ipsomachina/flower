@@ -220,18 +220,28 @@ async fn deploy_db(http: &reqwest::Client, base: &str, db: &str) -> serde_json::
     response.json().await.unwrap()
 }
 
+fn nested_json(depth: usize) -> serde_json::Value {
+    (0..depth).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    })
+}
+
 #[tokio::test]
 async fn deployment_manifests_preserve_literal_policy_operands() {
     let (_dir, served) = serve_node().await;
     let http = admin_http();
     let mut manifest = manifest();
+    // Include a valid operand near the manifest depth limit. The deployment
+    // request itself is transport framing, including on the staged path.
+    let nested = nested_json(flower_sdk::value::MAX_VALUE_DEPTH - 8);
     manifest["collections"][0]["access"] = serde_json::json!({
         "read": {"eq": [
             {"ref": ["principal", "claims", "metadata"]},
             {"value": [
                 {"$serde_json::private::RawValue": "null"},
                 {"$serde_json::private::Number": "42"},
-                2.5
+                2.5,
+                nested
             ]}
         ]}
     });
@@ -470,10 +480,7 @@ async fn call_wrappers_do_not_reduce_the_depth_of_guest_arguments() {
 
     // Leave one level for the guest ABI's [name, args] pair and one
     // for the argument object. HTTP framing must not consume any more.
-    let nested = (0..flower_sdk::value::MAX_VALUE_DEPTH - 2)
-        .fold(serde_json::Value::Null, |v, _| {
-            serde_json::Value::Array(vec![v])
-        });
+    let nested = nested_json(flower_sdk::value::MAX_VALUE_DEPTH - 2);
     let args = serde_json::json!({"key": k("a"), "title": "first", "extra": nested});
     for (path, name) in [
         ("mutate", "put"),
@@ -493,6 +500,44 @@ async fn call_wrappers_do_not_reduce_the_depth_of_guest_arguments() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn retry_sessions_accept_the_same_nested_credentials_as_mutations() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    deploy(&http, &served.base).await;
+    let credentials = nested_json(flower_sdk::value::MAX_VALUE_DEPTH - 1);
+    for (path, body) in [
+        (
+            "admin/retention",
+            serde_json::json!({"db": "db", "operation": "rotate", "keep_epochs": 2}),
+        ),
+        (
+            "retry/session",
+            serde_json::json!({
+                "db": "db", "module": "app", "credentials": credentials,
+                "session": "0123456789abcdef0123456789abcdef", "operation": "open"
+            }),
+        ),
+        (
+            "mutate",
+            serde_json::json!({
+                "db": "db", "module": "app", "credentials": credentials,
+                "name": "put", "args": {"key": k("a"), "title": "first"}
+            }),
+        ),
+    ] {
+        let response = http
+            .post(format!("{}/v1/{path}", served.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let result: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(result["ok"], true, "{result}");
     }
 }
 

@@ -1379,7 +1379,7 @@ pub(crate) fn decode_bundle(
 #[tracing::instrument(skip(state, body), fields(db = %body.db, module = %body.module))]
 async fn post_deploy(
     State(state): State<AppState>,
-    Json(body): Json<DeployRequest>,
+    TimedJson(body): TimedJson<DeployRequest>,
 ) -> Result<CallResponse, ApiError> {
     let (wasm, manifest, identity) =
         decode_bundle(&body.wasm_b64, &body.manifest, body.identity.as_deref())?;
