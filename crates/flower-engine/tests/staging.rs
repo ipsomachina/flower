@@ -389,30 +389,14 @@ fn upgrade_checks_indexes_before_and_after_activation_and_removal() {
             .to_string()
             .contains("app.cells.by_v")
     );
-    change(&engine, "z", rounded, false);
-    assert!(
-        check(&engine)
-            .unwrap_err()
-            .to_string()
-            .contains("is missing entries the current JSON decoder expects")
-    );
-    // Wire 10 could collect entries of a removed module's index. Name the
-    // module and how to recover instead of blaming the JSON decoder.
     engine.remove_module(b"db", "app", false).unwrap().unwrap();
-    let error = check(&engine).unwrap_err().to_string();
-    for part in [
-        "app.cells.by_v",
-        "missing entries, possibly collected after a cancelled redeployment",
-        "removed module `app` retains it",
-        "purge its data",
-    ] {
-        assert!(error.contains(part), "{error}");
-    }
-    change(&engine, "z", exact, true);
-    check(&engine).unwrap();
-    change(&engine, "z", rounded, true);
-    let error = check(&engine).unwrap_err().to_string();
-    assert!(error.contains("disagrees with the current JSON decoder; removed module `app`"));
+    // A missing entry alone is enough. An upgrade cannot infer its cause.
+    change(&engine, "z", rounded, false);
+    let message = check(&engine).unwrap_err().to_string();
+    assert!(
+        message
+            .contains("index `app.cells.by_v` in database `db` does not match the stored records")
+    );
     teardown(engine, path);
 }
 

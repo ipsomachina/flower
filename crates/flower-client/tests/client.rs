@@ -1884,8 +1884,7 @@ async fn intent_queue_stops_at_first_unknown_outcome() {
         flower_client::queue::SubmitSummary {
             submitted: 0,
             failed_business: 0,
-            still_pending: 2,
-            refused: None,
+            still_pending: 2
         }
     );
     let statuses: Vec<IntentStatus> = engine

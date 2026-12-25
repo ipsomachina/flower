@@ -15,11 +15,11 @@ interface Subscriber {
   offer(snapshot: Snapshot): void;
   finish(message: CoordinatorMessage, deliverPending: boolean): void;
 }
-// Release a tab that stopped pinging without closing its port. Browsers can
-// limit timers in a hidden tab to one run a minute, so allow missed pings.
-const silence = 4 * 60_000;
 const streams = new Map<string, Stream>();
 const owners = new Map<string, { subscriber: Subscriber; seen: number }>();
+// Hidden tabs can run their ping timer only once a minute. Allow for
+// scheduling jitter and a missed tick before releasing a watch or model.
+const subscriberTimeoutMs = 3 * 60_000;
 
 // One connection attempt. Each subscriber reconstructs its own credentials
 // and page guard on reconnect. Never merge different request bodies.
@@ -146,7 +146,7 @@ function attach(port: MessagePort) {
             lifetime.abort();
             stop();
           };
-          expiry = setTimeout(close, silence);
+          expiry = setTimeout(close, subscriberTimeoutMs);
         }
         break;
       case "evaluate":
@@ -180,11 +180,11 @@ function attach(port: MessagePort) {
       case "watch":
         if (unsubscribe) return close();
         unsubscribe = subscribe(data, subscriber);
-        expiry = setTimeout(close, silence);
+        expiry = setTimeout(close, subscriberTimeoutMs);
         break;
       case "ping":
         clearTimeout(expiry);
-        expiry = setTimeout(close, silence);
+        expiry = setTimeout(close, subscriberTimeoutMs);
         subscriber.send({ type: "pong" });
         break;
       case "ack":

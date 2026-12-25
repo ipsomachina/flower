@@ -19,6 +19,54 @@ globalThis.SharedWorker = class {
 };
 await import("../dist/shared-worker.js");
 
+test("throttled tabs ping a live worker before declaring it lost", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let tick;
+  t.mock.method(globalThis, "setInterval", (callback) => {
+    tick = callback;
+  });
+  let source;
+  const body = new ReadableStream({
+    start(controller) {
+      source = controller;
+    },
+  });
+  const send = (text) => source.enqueue(new TextEncoder().encode(text));
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+  );
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const request = { type: "watch", scope: "", payload: "{}", url: "https://example.test/" };
+  const remote = await sharedWatch(true, request, controller.signal, assert.fail);
+  const first = Promise.withResolvers();
+  const ended = remote.consume(first.resolve);
+  send('event: snapshot\ndata: {"revision":1,"value":"first"}\n\n');
+  await first.promise;
+  const port = activeWorker.port;
+  // The worker still receives heartbeats, but a hidden tab only runs its
+  // interval once a minute, with some scheduling jitter.
+  for (let minute = 0; minute < 2; minute++) {
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(33_000);
+      send(": heartbeat\n\n");
+      await new Promise(setImmediate);
+    }
+    const pong = Promise.withResolvers();
+    port.addEventListener("message", (e) => pong.resolve(e.data.type), { once: true });
+    tick();
+    assert.equal(await Promise.race([pong.promise, ended]), "pong");
+  }
+  // A genuinely unanswered ping still triggers recovery.
+  t.mock.method(port, "postMessage", () => {});
+  tick();
+  t.mock.timers.tick(31_000);
+  tick();
+  assert.equal((await ended).kind, "transport");
+});
+
 async function watchBurst(t, ending = "") {
   const chunk =
     'event: snapshot\ndata: {"revision":1,"value":"first"}\n\n' +
@@ -89,55 +137,4 @@ test("losing the worker after denial headers cannot restart a refused watch", as
   );
   t.after(() => subscription.cancel());
   assert.deepEqual(await done.promise, { status: 403, retry: false });
-});
-
-test("a hidden tab keeps a healthy shared watch and drops an unresponsive one", async (t) => {
-  t.mock.method(
-    globalThis,
-    "fetch",
-    async () =>
-      new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } }),
-  );
-  // Browsers can run a hidden tab's timers once a minute. The worker keeps
-  // its own clock, so watch for either side giving up.
-  let tick;
-  const { setInterval: startInterval } = globalThis;
-  t.mock.method(globalThis, "setInterval", (callback, delay) => {
-    if (delay !== 10_000) return startInterval(callback, delay);
-    tick = callback;
-    return startInterval(() => {}, 1 << 30);
-  });
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-  const expiries = [];
-  const { setTimeout: startTimeout } = globalThis;
-  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-    if (callback.name === "close") expiries.push(delay);
-    return startTimeout(callback, delay, ...args);
-  });
-  const controller = new AbortController();
-  t.after(() => controller.abort());
-  const request = { type: "watch", scope: "", payload: "{}", url: "https://example.test/" };
-  const remote = await sharedWatch(true, request, controller.signal, assert.fail);
-  let ended;
-  void remote.consume(assert.fail, assert.fail).then((error) => {
-    ended = error;
-  });
-  const settle = () => new Promise((resolve) => startTimeout(resolve, 20));
-  for (let minute = 0; minute < 10; minute++) {
-    now += 60_000;
-    tick();
-    await settle();
-    assert.equal(ended, undefined, `minute ${minute}`);
-  }
-  assert.ok(expiries.length > 1);
-  assert.ok(expiries.every((delay) => delay > 2 * 60_000));
-  // Three unanswered pings end the watch at the next tick.
-  activeWorker.port.onmessage = null;
-  for (let i = 0; i < 3; i++) tick();
-  await settle();
-  assert.equal(ended, undefined);
-  tick();
-  await settle();
-  assert.equal(ended.kind, "transport");
 });

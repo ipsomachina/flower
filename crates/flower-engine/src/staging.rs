@@ -73,7 +73,7 @@ use crate::descriptors::{DefKind, ModuleDef};
 use crate::error::{Error, Result};
 use crate::host::index_components;
 use crate::storage::keys::{HASH_LEN, Reader, push_count, push_sized};
-use crate::storage::{IndexCheck, ReadTxn, WriteTxn};
+use crate::storage::{ReadTxn, WriteTxn};
 
 /// Meta-name prefix for a module's staging row: `staging\0<module>`.
 pub(crate) const STAGING_PREFIX: &[u8] = b"staging\x00";
@@ -245,45 +245,24 @@ pub fn deployed_versions(
 /// stored declarations even when no runtimes have been loaded. A removed
 /// module can reuse its indexes on redeployment unless it was purged.
 pub fn check_indexes(read: &ReadTxn, db: &[u8]) -> Result<()> {
-    let check =
-        |module: &str, removed: bool, collection: &CollectionPlan, through: Option<&[u8]>| {
-            for index in &collection.added {
-                let found = read.check_index(db, collection.id, index.id, through, |json| {
-                    index_components(json, &index.fields)
-                })?;
-                let problem = match found {
-                    IndexCheck::Matches => continue,
-                    // Wire 10 could collect a removed module's index after
-                    // cancelling its redeployment.
-                    IndexCheck::Incomplete if removed => {
-                        "is missing entries, possibly collected after a cancelled redeployment"
-                    }
-                    IndexCheck::Incomplete => "is missing entries the current JSON decoder expects",
-                    IndexCheck::Disagrees => "disagrees with the current JSON decoder",
-                };
-                let owner = if removed {
-                    format!(
-                        "; removed module `{module}` retains it: on the previous version, \
-                     redeploy the module without this index or purge its data"
-                    )
-                } else {
-                    String::new()
-                };
+    let check = |module: &str, collection: &CollectionPlan, through: Option<&[u8]>| {
+        for index in &collection.added {
+            if !read.index_matches(db, collection.id, index.id, through, |json| {
+                index_components(json, &index.fields)
+            })? {
                 return Err(Error::corrupt(format!(
-                    "index `{module}.{}.{}` in database `{}` {problem}{owner}",
+                    "index `{module}.{}.{}` in database `{}` does not match the stored records",
                     collection.name,
                     index.name,
                     String::from_utf8_lossy(db)
                 )));
             }
-            Ok(())
-        };
-    let active = deployed_versions(read, db)?.into_iter();
-    let kept = crate::purge::removed(read, db)?.into_iter();
-    let versions = active
-        .map(|version| (version, false))
-        .chain(kept.map(|version| (version, true)));
-    for ((module, identity), removed) in versions {
+        }
+        Ok(())
+    };
+    let mut versions = deployed_versions(read, db)?;
+    versions.extend(crate::purge::removed(read, db)?);
+    for (module, identity) in versions {
         let target = read
             .with_code(db, &identity, |_, manifest| {
                 crate::descriptors::load_module(&crate::json::parse_value(manifest)?)
@@ -298,7 +277,7 @@ pub fn check_indexes(read: &ReadTxn, db: &[u8]) -> Result<()> {
             &|collection, index| crate::host::qualify_index(&module, collection, index),
         )?;
         for collection in &plan {
-            check(&module, removed, collection, None)?;
+            check(&module, collection, None)?;
         }
     }
     for (module, state) in open_stagings(read.scan_meta_prefix(db, STAGING_PREFIX)?)? {
@@ -308,7 +287,7 @@ pub fn check_indexes(read: &ReadTxn, db: &[u8]) -> Result<()> {
                 std::cmp::Ordering::Equal => Some(state.key_cursor.as_slice()),
                 std::cmp::Ordering::Greater => Some(&[][..]),
             };
-            check(&module, false, collection, through)?;
+            check(&module, collection, through)?;
         }
     }
     Ok(())

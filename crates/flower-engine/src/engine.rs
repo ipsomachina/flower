@@ -1908,7 +1908,6 @@ impl Engine {
     /// new rows deploy, so no module or cached outcome outlives the
     /// rows it came from.
     pub fn forget_database(&mut self, db: &[u8]) {
-        // A replaced view may reuse the same revisions for different rows.
         self.shared.journal.forget(db);
         if self.catalog.modules.contains_key(db) {
             Arc::make_mut(&mut self.catalog).modules.remove(db);

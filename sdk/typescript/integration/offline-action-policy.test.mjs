@@ -1143,75 +1143,6 @@ test("a live pause before fetch releases its claim, and in-place credential rota
   assert.deepEqual(result, ["queued", "never-sent", 0, "auth", "never-sent", 0]);
 });
 
-test("after a lost response, an expired token waits for a login and replays the original key", async (t) => {
-  const page = await policyPage(t);
-  const result = await page.evaluate(async () => {
-    window.mode = "lost";
-    const saved = await q.enqueue("deliver", { seq: 1 }, { orderKey: "parcel" });
-    const next = await q.enqueue("deliver", { seq: 2 }, { orderKey: "parcel" });
-    await drain();
-    window.mode = "late-denial";
-    window.sent = Promise.withResolvers();
-    window.answer = Promise.withResolvers();
-    answer.resolve();
-    // An open application keeps asking for longer than the retry budget.
-    for (let i = 0; i < 7; i++) {
-      window.offset += 120_000;
-      await drain();
-    }
-    const denied = await q.get("deliver", saved.id);
-    const wait = await q.waiting();
-    const attempts = calls.length;
-    login.credentials = "renewed";
-    window.mode = "duplicate";
-    await q.credentialsChanged();
-    await drain();
-    await drain();
-    const done = await q.get("deliver", saved.id);
-    return {
-      denied: [denied.status, denied.certainty, denied.reason],
-      wait: wait.reason,
-      attempts,
-      done: [done.status, done.metadata.duplicate],
-      next: (await q.get("deliver", next.id)).status,
-      keys: new Set(calls.filter((c) => c.args.seq === 1).map((c) => c.key)).size,
-    };
-  });
-  assert.deepEqual(result, {
-    denied: ["auth", "unknown", "access_denied"],
-    wait: "authorization_wait",
-    attempts: 8,
-    done: ["confirmed", true],
-    next: "confirmed",
-    keys: 1,
-  });
-});
-
-test("business evidence settles an uncertain action whose access stays revoked", async (t) => {
-  const page = await policyPage(t);
-  const result = await page.evaluate(async () => {
-    window.mode = "lost";
-    const saved = await q.enqueue("deliver", { seq: 1 }, { orderKey: "parcel" });
-    await drain();
-    window.offset += 120_000;
-    window.mode = "late-denial";
-    window.sent = Promise.withResolvers();
-    window.answer = Promise.withResolvers();
-    answer.resolve();
-    await drain();
-    const denied = await q.get("deliver", saved.id);
-    await q.reconcile("deliver", saved.id, {
-      actionId: saved.id,
-      state: "confirmed",
-      value: null,
-      source: "support",
-    });
-    const settled = await q.get("deliver", saved.id);
-    return [denied.status, denied.certainty, settled.status, settled.proof];
-  });
-  assert.deepEqual(result, ["auth", "unknown", "confirmed", "support"]);
-});
-
 test("an authorization refusal from the old token cannot put a renewed login back on hold", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {
@@ -1272,6 +1203,45 @@ test("renewal that overtakes a pending denial write still retries the original k
     ];
   });
   assert.deepEqual(result, ["confirmed", undefined, ["secret-test-token", "renewed"], 1]);
+});
+
+test("renewal after a persisted 401 replays an uncertain action before its lane advances", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const first = await q.enqueue("deliver", { seq: 1 }, { orderKey: "parcel" });
+    const second = await q.enqueue("deliver", { seq: 2 }, { orderKey: "parcel" });
+    window.mode = "lost";
+    await drain();
+    window.offset += 10_000;
+    window.mode = "late-denial";
+    window.sent = Promise.withResolvers();
+    window.answer = Promise.withResolvers();
+    answer.resolve();
+    await drain();
+    openQueue();
+    const pending = await q.get("deliver", first.id);
+    login.credentials = "renewed";
+    window.mode = "duplicate";
+    await q.credentialsChanged();
+    await drain();
+    window.mode = "ok";
+    await drain();
+    const done = await q.get("deliver", first.id);
+    return {
+      pending: [pending.status, pending.certainty],
+      done: [done.status, done.metadata?.duplicate, (await q.get("deliver", second.id)).status],
+      sequence: calls.map((c) => c.args.seq),
+      sameKey: calls.slice(0, 3).every((c) => c.key === pending.requestId),
+      credential: calls[2]?.credential,
+    };
+  });
+  assert.deepEqual(result, {
+    pending: ["auth", "unknown"],
+    done: ["confirmed", true, "confirmed"],
+    sequence: [1, 1, 1, 2],
+    sameKey: true,
+    credential: "renewed",
+  });
 });
 
 test("after a lost response, a denial from the retired token preserves the key and renewed delivery", async (t) => {

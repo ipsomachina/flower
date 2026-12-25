@@ -67,7 +67,7 @@ use flower_cluster::health::{STORAGE_FAILED, StorageFailure};
 use flower_cluster::logstore::LogStore;
 use flower_cluster::network::constant_time_eq;
 use flower_cluster::node::{
-    ISOLATED, MEMBERSHIP, MembershipChange, Node, NodeError, OUTCOME_PENDING, Readiness,
+    ISOLATED, MEMBERSHIP, MembershipChange, Node, NodeError, RECEIPT_COMMIT_TIMEOUT, Readiness,
     TRANSFER_FAILED, TRANSFERRING,
 };
 use flower_cluster::peer::{FORWARD_FAILED, Forwarder};
@@ -676,8 +676,8 @@ pub(crate) fn own_failure(code: &str) -> bool {
 
 /// The status a failure with `code` answers with. Quorum loss is retryable,
 /// and so is a member whose storage failed or that still recovers its log, a
-/// replica too stale to prove a fresh read, a forward whose outcome is
-/// unknown, or a replay whose original still commits: another attempt, or another member, can serve the request. A
+/// replica too stale to prove a fresh read, or a forward whose outcome is
+/// unknown: another attempt, or another member, can serve the request. A
 /// call's own failure is 422. Other host failures are 500.
 fn failure_status(code: &str) -> StatusCode {
     if code == "invalid_read_token" {
@@ -687,13 +687,13 @@ fn failure_status(code: &str) -> StatusCode {
         return StatusCode::CONFLICT;
     }
     if code == "quorum"
+        || code == RECEIPT_COMMIT_TIMEOUT
         || code == flower_cluster::partitions::GROUP_UNREACHABLE
         || code == STORAGE_FAILED
         || code == IO_FAILURE
         || code == RECOVERING
         || code == STALE_REPLICA
         || code == FORWARD_FAILED
-        || code == OUTCOME_PENDING
     {
         StatusCode::SERVICE_UNAVAILABLE
     } else if code == UNAUTHORIZED || code == codes::ACCESS_DENIED {
@@ -2299,10 +2299,27 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    #[tokio::test]
+    async fn a_pending_replay_is_retryable_with_unknown_execution() {
+        let response = ApiError::node(NodeError::Failure {
+            code: RECEIPT_COMMIT_TIMEOUT.into(),
+            message: "waiting for the original receipt".into(),
+        })
+        .into_response();
+        let status = response.status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let problem = flower_protocol::Problem::from_body(status.as_u16(), &body, None);
+        assert_eq!(problem.code, "receipt_commit_timeout");
+        assert!(problem.retryable);
+        assert_eq!(problem.origin, flower_protocol::Origin::Host);
+        assert_eq!(problem.execution, flower_protocol::Execution::Unknown);
+    }
+
     #[test]
     fn work_another_attempt_clears_answers_503() {
-        // The original of a replayed write may commit before the next try.
-        assert_eq!(status_of(OUTCOME_PENDING), 503);
         // A queue a purge is deleting takes operations again once the
         // purge ends; a member without the wrapping key cannot change
         // keys until one that has it leads.
@@ -2395,6 +2412,7 @@ mod tests {
             "partition_moved",
             "partition_retired",
             "transaction_too_large",
+            RECEIPT_COMMIT_TIMEOUT,
             "overloaded",
         ] {
             let failure = flower_sdk::fail(code, "decided by the guest");

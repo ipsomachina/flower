@@ -24,6 +24,24 @@ use crate::error::{FlowerError, engine_err};
 /// Intent log bound per device.
 const INTENT_BOUND: usize = 4096;
 
+// A retry can reach a hook or admission check before receipt lookup.
+// Keep retrying temporary refusals, but let the application reconcile
+// a permanent one instead of leaving the whole queue stuck in Submitted.
+fn retry_can_clear(code: &str, expected: Option<u64>, revision: Option<u64>) -> bool {
+    use flower_engine::{batch, placement, retention, runtime::wasm, txn};
+    match code {
+        "stale_revision" => !matches!((expected, revision), (Some(want), Some(now)) if now > want),
+        batch::STALE_BATCH
+        | placement::PARTITION_MOVING
+        | placement::PARTITION_MOVED
+        | retention::BUDGET_EXCEEDED
+        | retention::NOT_INITIALIZED
+        | wasm::DEADLINE_EXCEEDED
+        | txn::TXN_PREPARED => true,
+        _ => false,
+    }
+}
+
 /// One submission run's summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitSummary {
@@ -35,20 +53,6 @@ pub struct SubmitSummary {
     /// Queued, submitted and unresolved intents at the end of the run,
     /// including changes made by other callers while requests were in flight.
     pub still_pending: usize,
-    /// Why the run stopped at a submitted intent whose earlier delivery may
-    /// have committed: the server refused the retry without recording an
-    /// outcome. The intent stays submitted and holds back later ones. Retry
-    /// once the cause clears, for example after renewing credentials, or
-    /// settle it with [`IntentQueue::resolve`].
-    pub refused: Option<RefusedRetry>,
-}
-
-/// A refusal that cannot decide an intent's earlier delivery.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefusedRetry {
-    pub intent: IntentHandle,
-    pub code: String,
-    pub message: String,
 }
 
 /// Hex-encode bytes for stable request identities.
@@ -320,7 +324,6 @@ impl IntentQueue {
         drop(engine);
         let mut submitted = 0usize;
         let mut failed_business = 0usize;
-        let mut refused = None;
         for intent in &intents {
             let id = request_id(&intent.identity);
             if !id.starts_with("f1:") && !id.starts_with("f2:") {
@@ -460,38 +463,17 @@ impl IntentQueue {
                     // receipt. That refusal says nothing about an earlier
                     // submission, or a receipt synced during this POST.
                     if !receipt_recorded && row.status == IntentStatus::Submitted {
-                        let handle = IntentHandle {
-                            sequence: row.sequence,
-                            request_id: request_id(&row.identity),
-                        };
-                        let undecided = RefusedRetry {
-                            intent: handle,
-                            code: code.clone(),
-                            message,
-                        };
                         let read = engine.store().begin_read().map_err(engine_err)?;
                         if row.awaiting_authorization(&read).map_err(engine_err)? {
-                            refused = Some(undecided);
                             break;
                         }
                         if uncertain {
-                            // Once the database has passed our precondition,
-                            // another attempt cannot satisfy it. Leave the
-                            // earlier outcome for the application to resolve.
-                            if code == "stale_revision"
-                                && let (Some(expected), Some(actual)) =
-                                    (row.expected_revision, revision)
-                                && actual > expected
-                            {
+                            if !retry_can_clear(&code, row.expected_revision, revision) {
                                 Self::mark_current(
                                     &mut engine,
                                     &row,
                                     IntentStatus::Unresolved { failure },
                                 )?;
-                            } else {
-                                // The cause may clear, so keep the intent
-                                // ready to retry. Report what stopped it.
-                                refused = Some(undecided);
                             }
                             break;
                         }
@@ -512,13 +494,10 @@ impl IntentQueue {
             submitted,
             failed_business,
             still_pending,
-            refused,
         })
     }
 
     /// Resolve an unavailable outcome from application evidence. Never re-keys or resubmits it.
-    /// Accepts an unresolved intent, or a submitted one whose reply was lost
-    /// while no run is submitting from this device.
     pub async fn resolve(
         &self,
         identity: &[u8],
@@ -529,25 +508,10 @@ impl IntentQueue {
             .get_intent(identity)
             .map_err(engine_err)?
             .ok_or_else(|| FlowerError::Decode("unknown intent".into()))?;
-        match intent.status {
-            IntentStatus::Unresolved { .. } => {}
-            IntentStatus::Submitted => {
-                // A run in progress may be about to learn the real outcome.
-                if engine.try_begin_intent_submission().is_none() {
-                    return Err(FlowerError::Decode(
-                        "a submission is in progress; resolve the intent after it ends".into(),
-                    ));
-                }
-                let failure = fail("reply_lost", "resolved by the application");
-                engine
-                    .mark_intent(identity, IntentStatus::Unresolved { failure })
-                    .map_err(engine_err)?;
-            }
-            _ => {
-                return Err(FlowerError::Decode(
-                    "only submitted or unresolved intents accept explicit resolution".into(),
-                ));
-            }
+        if !matches!(intent.status, IntentStatus::Unresolved { .. }) {
+            return Err(FlowerError::Decode(
+                "only unresolved intents accept explicit resolution".into(),
+            ));
         }
         let status = match resolution {
             Ok(revision) => IntentStatus::Committed {
@@ -691,15 +655,31 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_permanently_stale_retry_requires_explicit_resolution() {
+        assert_retry_requires_resolution("stale_revision", Some(1), stale_revision).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unrecorded_application_refusal_after_a_lost_reply_can_be_resolved() {
+        assert_retry_requires_resolution("ACCOUNT_SUSPENDED", None, || {
+            MockReply::error(422, "ACCOUNT_SUSPENDED", "account suspended")
+        })
+        .await;
+    }
+
+    async fn assert_retry_requires_resolution(
+        code: &str,
+        expected: Option<u64>,
+        refusal: impl Fn() -> MockReply,
+    ) {
         for automatic in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
             let mut engine = Engine::new(store);
-            let (first, later) = enqueue_pair(&mut engine, Some(1));
+            let (first, later) = enqueue_pair(&mut engine, expected);
             let engine = Arc::new(tokio::sync::Mutex::new(engine));
             let mock = MockTransport::scripted([
                 MockReply::error(502, "bad_gateway", "lost reply"),
-                stale_revision(),
+                refusal(),
                 MockReply::ok(serde_json::Value::Null),
             ]);
             let client = FlowerClient::builder("http://mock")
@@ -715,7 +695,7 @@ mod tests {
             let rows = engine.lock().await.list_intents(None).unwrap();
             assert!(matches!(
                 &rows[0].status,
-                IntentStatus::Unresolved { failure } if failure.code == "stale_revision"
+                IntentStatus::Unresolved { failure } if failure.code == code
             ));
             assert_eq!(rows[1].status, IntentStatus::Queued);
             assert_eq!(queue.submit_pending(2).await.unwrap().still_pending, 2);
@@ -728,68 +708,6 @@ mod tests {
                 .unwrap();
             assert_eq!(queue.submit_pending(2).await.unwrap().submitted, 1);
             assert_eq!(mock.requests()[2].json()["idempotency_key"], later);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_retry_is_reported_and_can_clear_or_be_resolved() {
-        for clears in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
-            let mut engine = Engine::new(store);
-            let (first, later) = enqueue_pair(&mut engine, None);
-            let engine = Arc::new(tokio::sync::Mutex::new(engine));
-            let suspended = || MockReply::error(422, "ACCOUNT_SUSPENDED", "suspended");
-            let (held_reply, held) = MockReply::event_stream(
-                r#"{"ok":false,"code":"ACCOUNT_SUSPENDED","message":"suspended"}"#,
-            );
-            let mock = MockTransport::scripted([
-                MockReply::error(502, "bad_gateway", "lost reply"),
-                suspended(),
-                MockReply {
-                    status: 422,
-                    ..held_reply
-                },
-                MockReply::ok(serde_json::Value::Null),
-                MockReply::ok(serde_json::Value::Null),
-            ]);
-            let queue = IntentQueue::new(mock.client(), engine.clone());
-            assert_eq!(queue.submit_pending(2).await.unwrap().refused, None);
-            // The refusal cannot decide the lost delivery. Say what stopped it.
-            let summary = queue.submit_pending(2).await.unwrap();
-            assert_eq!((summary.submitted, summary.failed_business), (0, 0));
-            assert_eq!(summary.still_pending, 2);
-            let refused = summary.refused.unwrap();
-            assert_eq!(refused.intent.request_id, first);
-            assert_eq!(refused.code, "ACCOUNT_SUSPENDED");
-            let id = refused.intent.identity();
-            let evidence = || Err(fail("not_applied", "checked by support"));
-            // The run in progress may still learn the real outcome.
-            let mut run = std::pin::pin!(queue.submit_pending(2));
-            assert!(futures_util::poll!(&mut run).is_pending());
-            assert!(queue.resolve(id, evidence()).await.is_err());
-            drop(held);
-            assert!(run.await.unwrap().refused.is_some());
-            if !clears {
-                queue.resolve(id, evidence()).await.unwrap();
-                assert!(queue.resolve(id, evidence()).await.is_err());
-            }
-            // Either way the queue moves on, replaying only what is unsettled.
-            let summary = queue.submit_pending(2).await.unwrap();
-            assert_eq!(summary.submitted, if clears { 2 } else { 1 });
-            assert_eq!((summary.still_pending, summary.refused), (0, None));
-            let sent: Vec<_> = mock
-                .requests()
-                .iter()
-                .map(|request| {
-                    request.json()["idempotency_key"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect();
-            assert_eq!(sent[..3], [first.clone(), first.clone(), first.clone()]);
-            assert_eq!(sent[3], if clears { first } else { later });
         }
     }
 

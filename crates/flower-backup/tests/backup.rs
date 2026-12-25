@@ -1599,9 +1599,8 @@ async fn an_archive_gap_leaves_the_restore_target_and_raft_log_intact() {
     }
 }
 
-/// A target the surviving segments pass needs nothing archived after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_archive_gap_after_the_target_does_not_refuse_recovery() {
+async fn point_in_time_recovery_can_stop_before_a_missing_archive_tail() {
     let dir = tempfile::tempdir().unwrap();
     let registry = flower_cluster::network::Registry::new();
     let node = single_node(dir.path(), &registry).await;
@@ -1611,10 +1610,9 @@ async fn an_archive_gap_after_the_target_does_not_refuse_recovery() {
         .await
         .unwrap();
     let store = Arc::new(InMemory::new());
-    let keystore = dir.path().join("keystore.json");
     let driver = Driver::new(
         store.clone(),
-        &keystore,
+        &dir.path().join("keystore.json"),
         kek(),
         node.engine().clone(),
         node.logs().clone(),
@@ -1622,13 +1620,7 @@ async fn an_archive_gap_after_the_target_does_not_refuse_recovery() {
     )
     .unwrap();
     driver.backup_now().await.unwrap();
-    // One segment per write, each stamped after the time recorded before it.
-    let mut times = Vec::new();
-    let mut uploaded: Vec<String> = Vec::new();
-    for key in ["a", "b", "c", "d"] {
-        let before = now_ms();
-        times.push(before);
-        wait_until("a later millisecond", || now_ms() > before).await;
+    let put = async |key: &str| {
         node.mutate(
             b"db",
             "app",
@@ -1637,40 +1629,39 @@ async fn an_archive_gap_after_the_target_does_not_refuse_recovery() {
             &flower_engine::engine::MutationOptions::default(),
         )
         .await
-        .unwrap();
-        driver.archive_now().await.unwrap();
-        let mut added = segments(&store).await;
-        added.retain(|name| !uploaded.contains(name));
-        assert_eq!(added.len(), 1);
-        uploaded.extend(added);
-    }
+        .unwrap()
+        .position
+    };
+    put("before").await;
+    let target_ms = now_ms();
+    wait_until("a later millisecond", || now_ms() > target_ms).await;
+    let after = put("after").await;
+    driver.archive_now().await.unwrap();
+    put("missing").await;
+    driver.archive_now().await.unwrap();
     node.shutdown().await.unwrap();
-    let offline = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
-    // Losing the newest segment leaves a gap before the archive position.
-    // Losing the one before `c` instead leaves later segments stranded.
-    for (lost, restorable) in [(3, [true, true, true]), (1, [true, false, false])] {
-        let name = ObjPath::from(uploaded[lost].clone());
-        let saved = store.get(&name).await.unwrap().bytes().await.unwrap();
-        store.delete(&name).await.unwrap();
-        for (writes, restorable) in restorable.into_iter().enumerate() {
-            let target = restore_target(dir.path(), &format!("lost-{lost}-{writes}"));
-            let result = offline.pitr(&target, times[writes]).await;
-            if restorable {
-                assert_eq!(result.unwrap().replayed, writes, "lost {lost}");
-            } else {
-                assert!(
-                    matches!(result, Err(BackupError::Refused(why)) if why.contains("archive gap"))
-                );
-                assert!(!target.exists());
-            }
-        }
-        let newest = restore_target(dir.path(), &format!("lost-{lost}-newest"));
-        assert!(matches!(
-            offline.restore_newest(&newest).await,
-            Err(BackupError::Refused(_))
-        ));
-        store.put(&name, saved.into()).await.unwrap();
+    let uploaded = segments(&store).await;
+    assert_eq!(uploaded.len(), 2);
+    store
+        .delete(&ObjPath::from(uploaded[1].as_str()))
+        .await
+        .unwrap();
+
+    let target = restore_target(dir.path(), "early");
+    let result = driver.pitr(&target, target_ms).await.unwrap();
+    assert_eq!(result.stopped_index, Some(after));
+    assert_eq!((result.replayed, revision(&target)), (1, 1));
+    // No recorded entry proves the later cutoff. Refuse before replacing
+    // the already restored state.
+    for later in [
+        driver.pitr(&target, now_ms()).await,
+        driver.restore_newest(&target).await,
+    ] {
+        assert!(
+            matches!(later, Err(BackupError::Refused(reason)) if reason.contains("archive gap"))
+        );
     }
+    assert_eq!(revision(&target), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

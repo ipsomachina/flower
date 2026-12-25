@@ -241,7 +241,7 @@ test("timeouts, undecodable replies, repeated not_started and auth refusals reta
       reason: "access_denied",
     });
     assert.deepEqual(reply(auth, status, true), {
-      state: "auth",
+      state: status === 401 ? "auth" : "verify",
       uncertain: true,
       reason: "access_denied",
     });
@@ -497,7 +497,7 @@ test("admission at position zero preserves earlier uncertainty; unstamped duplic
     reason: "access_denied",
   });
   assert.deepEqual(reply(access, 422, true), {
-    state: "auth",
+    state: "verify",
     uncertain: true,
     reason: "access_denied",
   });
@@ -608,7 +608,7 @@ test("a stored guest refusal can share a code with admission; access refusals di
     assert.deepEqual(replay.refusal, { code, message: body.message, details: body.details });
     assert.equal(replay.metadata.duplicate, true);
     const denied = reply(body, 403, true);
-    assert.deepEqual(denied, { state: "auth", uncertain: true, reason: "access_denied" });
+    assert.deepEqual(denied, { state: "verify", uncertain: true, reason: "access_denied" });
     assert.notEqual(
       reply({ ...body, position: 12, duplicate: false }, status, true).state,
       "rejected",
@@ -645,7 +645,7 @@ test("legacy duplicate receipts reject contradictory explicit outcomes", () => {
       status,
       true,
     );
-    assert.deepEqual(denied, { state: "auth", uncertain: true, reason: "access_denied" });
+    assert.deepEqual(denied, { state: "verify", uncertain: true, reason: "access_denied" });
   }
 });
 
@@ -691,7 +691,7 @@ test("a first recorded refusal resolves an uncertain action even when its code i
     ])
       assert.equal(reply(malformed, 422, true).reason, "invalid_response");
     assert.notEqual(reply({ ...body, receipt_recorded: false }, 422, true).state, "rejected");
-    assert.equal(reply(body, 403, true).state, "auth");
+    assert.equal(reply(body, 403, true).state, "verify");
   }
   const ordinary = {
     ok: false,

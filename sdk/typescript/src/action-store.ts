@@ -247,6 +247,7 @@ function inventory(scope: string, m: Scope) {
 }
 
 function saveScope(tx: IDBTransaction, scope: string, m: Scope) {
+  if (!uint(m.count) || !uint(m.bytes)) throw new Error("Invalid action journal accounting");
   tx.objectStore(META).put({ ...m, integrity: inventory(scope, m) }, scope);
 }
 
@@ -594,15 +595,6 @@ export class ActionJournalFull extends Error {
   }
 }
 
-function checkCounters(m: Scope) {
-  if (!uint(m.count) || !uint(m.bytes)) throw new Error("Invalid action journal accounting");
-}
-
-function checkLimit(m: Scope) {
-  checkCounters(m);
-  if (m.count > actionLimits.entries || m.bytes > actionLimits.bytes) throw new ActionJournalFull();
-}
-
 function canonicalArgs(wire: string) {
   // Compare across runtimes, including older browsers reopening raw numeric
   // tokens written by a newer browser. Tag strings (including keys) and encode
@@ -687,7 +679,8 @@ export const actionStore = {
       m.count++;
       m.bytes += charge(e);
       m.last = r.sequence;
-      checkLimit(m);
+      if (m.count > actionLimits.entries || m.bytes > actionLimits.bytes)
+        throw new ActionJournalFull();
       guard(current);
       records.add(e);
       addBindings(bindings, r);
@@ -907,12 +900,11 @@ export const actionStore = {
       if (leases.length) m.dispatches = leases;
       else delete m.dispatches;
       if (!m.count || m.bytes < charge(e)) throw new Error("Invalid action journal accounting");
+      // Only enqueue enforces the admission budget. Charge the full receipt
+      // even when it exceeds the reserve so settlement and lane release can commit.
       m.bytes += charge(replacement) - charge(e);
       // The next claimant sees any server hold in the same commit that frees the slot.
       if (gate !== undefined) m.gate = mergeGate(m.gate, gate, now);
-      // Only new actions are refused at the limit. Losing the outcome of one
-      // already sent would resend a committed action until it looks failed.
-      checkCounters(m);
       guard(current);
       records.put(replacement);
       saveScope(tx, r.scope, m);

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use flower_cluster::deadline;
-use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
@@ -15,52 +15,14 @@ use crate::api::ApiError;
 
 const CHUNK: usize = 256 << 10;
 const IDLE: Duration = Duration::from_secs(60);
-
-/// Concurrent snapshot downloads, including those waiting on slow devices.
-const MAX_DELIVERIES: usize = 64;
+// Bound time each encoder spends waiting for the HTTP consumer. Reading
+// and compressing a large image do not spend this allowance.
+const MAX_BACKPRESSURE: Duration = Duration::from_secs(15 * 60);
 
 // A process can host many groups. Bound their combined compression work
 // separately from query admission and the workers needed for Raft I/O.
-struct Limits {
-    /// Held only while compressing, never while waiting for a consumer.
-    encoders: Semaphore,
-    /// Each delivery keeps a thread, its buffers and a read transaction.
-    deliveries: Semaphore,
-}
-
-static LIMITS: LazyLock<Limits> = LazyLock::new(|| Limits {
-    encoders: Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from)),
-    deliveries: Semaphore::new(MAX_DELIVERIES),
-});
-
-/// One snapshot's share of the [`Limits`].
-struct Slot {
-    encoders: &'static Semaphore,
-    encoding: Option<SemaphorePermit<'static>>,
-    _delivery: SemaphorePermit<'static>,
-}
-
-impl Slot {
-    fn claim(limits: &'static Limits) -> Result<Self, ApiError> {
-        let busy = |what: &str| ApiError::Overloaded {
-            message: format!("all snapshot {what} are busy"),
-            retry_after_ms: 1000,
-        };
-        Ok(Self {
-            _delivery: limits
-                .deliveries
-                .try_acquire()
-                .map_err(|_| busy("downloads"))?,
-            encoding: Some(
-                limits
-                    .encoders
-                    .try_acquire()
-                    .map_err(|_| busy("encoders"))?,
-            ),
-            encoders: &limits.encoders,
-        })
-    }
-}
+static ENCODERS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from)));
 
 // A caller may set a long deadline for a large image. It cannot
 // extend the idle allowance for any single blocked send.
@@ -68,43 +30,36 @@ fn send_budget(deadline: Option<Instant>, now: Instant) -> Duration {
     deadline.map_or(IDLE, |at| IDLE.min(at.saturating_duration_since(now)))
 }
 
+// Backpressure across the whole transfer is cumulative. A trickle of
+// reads just inside the idle limit must eventually free the encoder.
+async fn send_blocked(
+    tx: &mpsc::Sender<Vec<u8>>,
+    chunk: Vec<u8>,
+    deadline: Option<Instant>,
+    remaining: &mut Duration,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let wait = send_budget(deadline, start).min(*remaining);
+    let slot = tokio::time::timeout_at(start + wait, tx.reserve())
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    // A receiver could free a slot after expiry but before we wake up.
+    let elapsed = start.elapsed();
+    if elapsed >= wait {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    *remaining -= elapsed;
+    slot.send(chunk);
+    Ok(())
+}
+
 struct Chunks {
     tx: mpsc::Sender<Vec<u8>>,
     tail: Vec<u8>,
     runtime: tokio::runtime::Handle,
     deadline: Option<Instant>,
-    slot: Option<Slot>,
-}
-
-impl Chunks {
-    /// Wait for a slow consumer without keeping an encoder from others.
-    fn send_blocked(&mut self, chunk: Vec<u8>) -> io::Result<()> {
-        if let Some(slot) = &mut self.slot {
-            slot.encoding = None;
-        }
-        let wait = send_budget(self.deadline, Instant::now());
-        self.runtime
-            .block_on(async { self.tx.send_timeout(chunk, wait).await })
-            .map_err(|e| match e {
-                mpsc::error::SendTimeoutError::Timeout(_) => io::ErrorKind::TimedOut,
-                mpsc::error::SendTimeoutError::Closed(_) => io::ErrorKind::BrokenPipe,
-            })?;
-        let Some(slot) = &mut self.slot else {
-            return Ok(());
-        };
-        // Permits go to waiters in order, ahead of new downloads. A closed
-        // body must not wait for its turn.
-        let wait = send_budget(self.deadline, Instant::now());
-        slot.encoding = Some(self.runtime.block_on(async {
-            tokio::select! {
-                permit = tokio::time::timeout(wait, slot.encoders.acquire()) => permit
-                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-                    .map_err(io::Error::other),
-                () = self.tx.closed() => Err(io::ErrorKind::BrokenPipe.into()),
-            }
-        })?);
-        Ok(())
-    }
+    remaining_wait: Duration,
 }
 
 impl Write for Chunks {
@@ -122,7 +77,14 @@ impl Write for Chunks {
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                Err(mpsc::error::TrySendError::Full(chunk)) => self.send_blocked(chunk)?,
+                Err(mpsc::error::TrySendError::Full(chunk)) => {
+                    self.runtime.block_on(send_blocked(
+                        &self.tx,
+                        chunk,
+                        self.deadline,
+                        &mut self.remaining_wait,
+                    ))?;
+                }
             }
         }
         let n = bytes.len().min(CHUNK - self.tail.len());
@@ -141,22 +103,19 @@ pub(crate) fn snapshot(
     prefix: Vec<u8>,
     encode: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static,
 ) -> Result<Body, ApiError> {
-    limited(&LIMITS, prefix, encode)
-}
-
-fn limited(
-    limits: &'static Limits,
-    prefix: Vec<u8>,
-    encode: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static,
-) -> Result<Body, ApiError> {
-    let slot = Slot::claim(limits)?;
-    stream(prefix, Some(slot), encode)
-        .map_err(|e| ApiError::Unavailable(format!("starting snapshot encoder: {e}")))
+    let permit = ENCODERS.try_acquire().map_err(|_| ApiError::Overloaded {
+        message: "all snapshot encoders are busy".to_string(),
+        retry_after_ms: 1000,
+    })?;
+    stream(prefix, move |out| {
+        let _permit = permit;
+        encode(out)
+    })
+    .map_err(|e| ApiError::Unavailable(format!("starting snapshot encoder: {e}")))
 }
 
 fn stream(
     prefix: Vec<u8>,
-    slot: Option<Slot>,
     encode: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static,
 ) -> io::Result<Body> {
     let (tx, rx) = mpsc::channel(1);
@@ -167,7 +126,7 @@ fn stream(
         tail: Vec::with_capacity(CHUNK),
         runtime: tokio::runtime::Handle::current(),
         deadline,
-        slot,
+        remaining_wait: MAX_BACKPRESSURE,
     };
     // A client in this same runtime may need the last blocking worker
     // to spool its response before reading another chunk.
@@ -179,6 +138,8 @@ fn stream(
         })?;
     let first = tokio_stream::once(Ok(prefix));
     let chunks = ReceiverStream::new(rx).map(Ok);
+    // The final chunk uses the oneshot after the encoder releases its
+    // permit. It never waits on the consumer.
     let last = futures_util::stream::once(async move { result.await.map_err(io::Error::other)? });
     let body = first.chain(chunks).chain(last);
     let Some(at) = deadline else {
@@ -204,7 +165,7 @@ mod tests {
     async fn bounds_chunks_and_withholds_the_end_on_error() {
         for fail in [false, true] {
             for tail in [5, CHUNK] {
-                let body = stream(vec![1], None, move |out| {
+                let body = stream(vec![1], move |out| {
                     out.write_all(&vec![2; 2 * CHUNK + tail])?;
                     if fail {
                         return Err(io::Error::other("bad checksum"));
@@ -240,7 +201,7 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let (ready, waiting) = oneshot::channel();
-                let body = stream(vec![1], None, move |out| {
+                let body = stream(vec![1], move |out| {
                     out.write_all(&vec![2; 2 * CHUNK])?;
                     ready.send(()).unwrap();
                     out.write_all(&[3])
@@ -257,47 +218,6 @@ mod tests {
             });
     }
 
-    #[tokio::test]
-    async fn slow_downloads_do_not_hold_the_encoders() {
-        let limits: &'static Limits = Box::leak(Box::new(Limits {
-            encoders: Semaphore::new(1),
-            deliveries: Semaphore::new(2),
-        }));
-        let image = |chunks: usize| {
-            limited(limits, vec![1], move |out| {
-                out.write_all(&vec![2; chunks * CHUNK])
-            })
-            .map_err(|error| error.describe())
-        };
-        let slow = image(4).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while limits.encoders.available_permits() == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("a stalled download returns its encoder");
-        // Another device can download while the first consumer stalls.
-        let fast = axum::body::to_bytes(image(4).unwrap(), usize::MAX).await;
-        assert_eq!(fast.unwrap().len(), 1 + 4 * CHUNK);
-        // Stalled downloads still count towards their own limit.
-        let second = image(4).unwrap();
-        assert!(image(4).is_err_and(|error| error.starts_with("overloaded")));
-        drop(second);
-        // The slow download takes an encoder again and completes.
-        let slow = axum::body::to_bytes(slow, usize::MAX).await;
-        assert_eq!(slow.unwrap().len(), 1 + 4 * CHUNK);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while limits.deliveries.available_permits() < 2
-                || limits.encoders.available_permits() < 1
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("finished downloads return their permits");
-    }
-
     #[test]
     fn a_long_deadline_cannot_extend_the_idle_limit() {
         let now = Instant::now();
@@ -307,13 +227,44 @@ mod tests {
         assert_eq!(send_budget(Some(now), now), Duration::ZERO);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn trickle_downloads_exhaust_the_encoder_wait_budget() {
+        for late_read in [false, true] {
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(vec![1]).unwrap();
+            let mut remaining = MAX_BACKPRESSURE;
+            let deadline = late_read.then(|| Instant::now() + 2 * MAX_BACKPRESSURE);
+            let interval = IDLE / 2;
+            // Read often enough to clear the idle timer, spending all
+            // but one interval of the cumulative allowance.
+            for _ in 1..MAX_BACKPRESSURE.as_secs() / interval.as_secs() {
+                let mut send = std::pin::pin!(send_blocked(&tx, vec![1], deadline, &mut remaining));
+                assert!(futures_util::poll!(&mut send).is_pending());
+                tokio::time::advance(interval).await;
+                assert_eq!(rx.try_recv().unwrap(), vec![1]);
+                send.await.unwrap();
+            }
+            assert_eq!(remaining, interval);
+            let start = Instant::now();
+            let mut send = std::pin::pin!(send_blocked(&tx, vec![2], deadline, &mut remaining));
+            assert!(futures_util::poll!(&mut send).is_pending());
+            if late_read {
+                tokio::time::advance(interval).await;
+                assert_eq!(rx.try_recv().unwrap(), vec![1]);
+            }
+            assert_eq!(send.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(start.elapsed(), interval);
+            assert_eq!(rx.len(), usize::from(!late_read));
+        }
+    }
+
     #[tokio::test]
     async fn stalled_download_expires_at_the_request_deadline() {
         let (done, stopped) = oneshot::channel();
         let body = deadline::scoped(
             Some(Instant::now() + Duration::from_millis(100)),
             async move {
-                stream(vec![1], None, move |out| {
+                stream(vec![1], move |out| {
                     let error = out.write_all(&vec![2; 3 * CHUNK]).unwrap_err();
                     done.send(error.kind()).unwrap();
                     Err(error)
@@ -333,7 +284,7 @@ mod tests {
     #[tokio::test]
     async fn a_ready_chunk_cannot_outlive_the_request_deadline() {
         let body = deadline::scoped(Some(Instant::now()), async {
-            stream(vec![1], None, |_| Ok(())).unwrap()
+            stream(vec![1], |_| Ok(())).unwrap()
         })
         .await;
         // The prefix is ready but the HTTP consumer did not poll in time.
@@ -348,7 +299,7 @@ mod tests {
         let body = deadline::scoped(
             Some(Instant::now() + Duration::from_millis(100)),
             async move {
-                stream(vec![1], None, move |out| {
+                stream(vec![1], move |out| {
                     out.write_all(&[2])?;
                     // A final read or checksum can stall without another write.
                     let _ = stalled.blocking_recv();
@@ -370,7 +321,7 @@ mod tests {
     async fn dropping_body_unblocks_snapshot_encoding() {
         let (ready, waiting) = tokio::sync::oneshot::channel();
         let (done, stopped) = tokio::sync::oneshot::channel();
-        let body = stream(vec![1], None, move |out| {
+        let body = stream(vec![1], move |out| {
             out.write_all(&vec![2; 2 * CHUNK])?;
             ready.send(()).unwrap();
             let result = out.write_all(&[3]);

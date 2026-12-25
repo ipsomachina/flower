@@ -768,7 +768,6 @@ mod tests {
                     submitted: usize::from(!prune && !failed),
                     failed_business: usize::from(!prune && failed),
                     still_pending: 0,
-                    refused: None,
                 },
                 "{code}, prune={prune}"
             );

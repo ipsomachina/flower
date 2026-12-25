@@ -625,6 +625,26 @@ fn code_principals_and_budgets_separate_results() {
 }
 
 #[test]
+fn forgetting_one_database_preserves_other_databases_cached_results() {
+    let mut fixture = Fixture::new("forget-database");
+    fixture.put("a", 1.0);
+    assert_eq!(fixture.query("get", key("a")), n(1.0));
+    let reader = fixture.engine.reader();
+    let before = reader.view().unwrap();
+    let old = before.anchor(b"moving").unwrap().unwrap();
+    let mark = fixture.mark();
+    fixture.engine.forget_database(b"moving");
+
+    // A replacement may reuse the same revision, but never its old chain.
+    assert!(before.anchor(b"moving").unwrap().is_none());
+    let new = reader.view().unwrap().anchor(b"moving").unwrap().unwrap();
+    assert_eq!(old.revision, new.revision);
+    assert_ne!(old.chain, new.chain);
+    assert_eq!(fixture.query("get", key("a")), n(1.0));
+    assert_eq!(fixture.since(mark), (0, 1));
+}
+
+#[test]
 fn scratch_staging_reaches_no_journal() {
     // A leader's writer stages the writes queued before the one it
     // prepares in a scratch transaction it drops. Only the commit that
