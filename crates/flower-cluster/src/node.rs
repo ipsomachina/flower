@@ -210,6 +210,10 @@ impl Decided {
     }
 }
 
+/// Failure code: a replayed write's original has not committed yet. Its
+/// outcome is unknown for now: retry with the same idempotency key.
+pub const OUTCOME_PENDING: &str = "outcome_pending";
+
 fn unavailable_receipt() -> NodeError {
     NodeError::coded(
         "outcome_unavailable",
@@ -3146,7 +3150,9 @@ impl Node {
     /// waiting up to [`RECEIPT_COMMIT_WAIT`] while none is committed yet
     /// (its original still in a batch being applied). `None` when the
     /// committed receipt predates location stamps. A timeout without a
-    /// committed receipt cannot confirm the staged result.
+    /// committed receipt cannot confirm the staged result, but the original
+    /// may still commit, so it answers a retryable [`OUTCOME_PENDING`]. A
+    /// committed receipt that does not match never will.
     async fn committed_receipt(
         &self,
         db: &[u8],
@@ -3173,7 +3179,10 @@ impl Node {
                     return Ok(committed);
                 }
                 None if tokio::time::Instant::now() >= deadline => {
-                    return Err(unavailable_receipt());
+                    return Err(NodeError::coded(
+                        OUTCOME_PENDING,
+                        "the original request is still committing",
+                    ));
                 }
                 None => tokio::time::sleep(Duration::from_millis(10)).await,
             }
@@ -3376,7 +3385,7 @@ mod receipt_tests {
             .await;
         assert!(matches!(
             outcome,
-            Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable"
+            Err(NodeError::Failure { code, .. }) if code == OUTCOME_PENDING
         ));
         // A log entry can win with a different owner or a different result.
         // Coordinates under the same key cannot prove the staged outcome.

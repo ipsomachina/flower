@@ -67,8 +67,8 @@ use flower_cluster::health::{STORAGE_FAILED, StorageFailure};
 use flower_cluster::logstore::LogStore;
 use flower_cluster::network::constant_time_eq;
 use flower_cluster::node::{
-    ISOLATED, MEMBERSHIP, MembershipChange, Node, NodeError, Readiness, TRANSFER_FAILED,
-    TRANSFERRING,
+    ISOLATED, MEMBERSHIP, MembershipChange, Node, NodeError, OUTCOME_PENDING, Readiness,
+    TRANSFER_FAILED, TRANSFERRING,
 };
 use flower_cluster::peer::{FORWARD_FAILED, Forwarder};
 use flower_cluster::read::{ReadMetrics, ReadOptions, STALE_REPLICA, Served};
@@ -676,8 +676,8 @@ pub(crate) fn own_failure(code: &str) -> bool {
 
 /// The status a failure with `code` answers with. Quorum loss is retryable,
 /// and so is a member whose storage failed or that still recovers its log, a
-/// replica too stale to prove a fresh read, or a forward whose outcome is
-/// unknown: another attempt, or another member, can serve the request. A
+/// replica too stale to prove a fresh read, a forward whose outcome is
+/// unknown, or a replay whose original still commits: another attempt, or another member, can serve the request. A
 /// call's own failure is 422. Other host failures are 500.
 fn failure_status(code: &str) -> StatusCode {
     if code == "invalid_read_token" {
@@ -693,6 +693,7 @@ fn failure_status(code: &str) -> StatusCode {
         || code == RECOVERING
         || code == STALE_REPLICA
         || code == FORWARD_FAILED
+        || code == OUTCOME_PENDING
     {
         StatusCode::SERVICE_UNAVAILABLE
     } else if code == UNAUTHORIZED || code == codes::ACCESS_DENIED {
@@ -2300,6 +2301,8 @@ mod tests {
 
     #[test]
     fn work_another_attempt_clears_answers_503() {
+        // The original of a replayed write may commit before the next try.
+        assert_eq!(status_of(OUTCOME_PENDING), 503);
         // A queue a purge is deleting takes operations again once the
         // purge ends; a member without the wrapping key cannot change
         // keys until one that has it leads.

@@ -207,7 +207,7 @@ impl Answer {
 
 /// Whether a failure code is this member's, not the request's.
 fn server_code(code: &str) -> bool {
-    use crate::node::{ISOLATED, TRANSFERRING};
+    use crate::node::{ISOLATED, OUTCOME_PENDING, TRANSFERRING};
     [
         "quorum",
         crate::health::STORAGE_FAILED,
@@ -215,6 +215,7 @@ fn server_code(code: &str) -> bool {
         crate::recovery::RECOVERING,
         crate::read::STALE_REPLICA,
         crate::peer::FORWARD_FAILED,
+        OUTCOME_PENDING,
         TRANSFERRING,
         crate::rejoin::REJOINING,
         ISOLATED,
