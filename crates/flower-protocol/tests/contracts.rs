@@ -229,6 +229,20 @@ fn sync_coverage_is_checked_even_for_empty_batches() {
 }
 
 #[test]
+fn problem_round_trip_distinguishes_null_details_from_missing_details() {
+    for body in [serde_json::json!({}), serde_json::json!({"details": null})] {
+        let problem = Problem::from_body(502, &serde_json::to_vec(&body).unwrap(), None);
+        assert_eq!(problem.details.as_ref(), body.get("details"));
+        let encoded = serde_json::to_vec(&problem).unwrap();
+        let restored: Problem = json::decode_record(&encoded).unwrap();
+        assert_eq!(restored, problem);
+        let envelope = serde_json::json!({"problem": problem});
+        let explicit = Problem::from_body(502, &serde_json::to_vec(&envelope).unwrap(), None);
+        assert_eq!(explicit, problem);
+    }
+}
+
+#[test]
 fn retry_wait_respects_both_http_and_flower_deadlines() {
     let legacy = br#"{"ok":false,"code":"overloaded","message":"full","retry_after_ms":2500}"#;
     let extended = br#"{"ok":false,"code":"overloaded","message":"full","problem":{

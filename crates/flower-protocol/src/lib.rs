@@ -232,9 +232,11 @@ pub struct Problem {
     pub origin: Origin,
     pub execution: Execution,
     pub retryable: bool,
+    // from_body preserves explicit null. Dropping that field on reload
+    // would change the checksum of a persisted HTTP failure.
     #[serde(
         default,
-        deserialize_with = "json::optional_value",
+        deserialize_with = "json::present_value",
         skip_serializing_if = "Option::is_none"
     )]
     pub details: Option<Value>,

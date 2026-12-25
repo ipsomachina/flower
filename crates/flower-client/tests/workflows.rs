@@ -189,6 +189,29 @@ fn legacy_commands_and_transaction_steps_restore_deep_arguments() {
 }
 
 #[tokio::test]
+async fn null_problem_details_cannot_invalidate_the_outbox_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let mock = MockTransport::scripted([MockReply::json(
+        502,
+        &json!({"ok":false, "code":"gateway", "message":"lost reply", "details":null}),
+    )]);
+    let scope = mock.client().database("db").module("app");
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    let handle = open()
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap_err();
+    let records = open().records().await.unwrap();
+    assert_eq!(records[0].status, CommandStatus::Unknown);
+    let failure = records[0].failure.as_ref().unwrap();
+    let problem = failure.source.problem().unwrap();
+    assert_eq!(problem.code, "gateway");
+    assert_eq!(problem.details, Some(serde_json::Value::Null));
+}
+
+#[tokio::test]
 async fn unreadable_reconciliation_evidence_does_not_break_journal_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("commands.journal");
@@ -199,25 +222,36 @@ async fn unreadable_reconciliation_evidence_does_not_break_journal_recovery() {
     let handle = open().enqueue(&scope, &PUT, &command).await.unwrap();
     handle.execute(&CommandOptions::new()).await.unwrap_err();
     let before = std::fs::read(&path).unwrap();
-    let result = CommandResult {
-        value: (0..=flower_sdk::value::MAX_VALUE_DEPTH).fold(serde_json::Value::Null, |v, _| {
-            serde_json::Value::Array(vec![v])
-        }),
-        revision: Revision(7),
-        position: LogPosition(12),
-        duplicate: true,
-        request_id: command.request_id().into(),
-        read_token: None,
-    };
-    assert!(matches!(
-        handle
-            .resolve(Resolution::Succeeded(Box::new(result)), "lookup")
-            .await,
-        Err(OutboxError::Store(_))
-    ));
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    let records = open().records().await.unwrap();
-    assert_eq!(records[0].status, CommandStatus::Unresolved);
+    let deep = (0..=flower_sdk::value::MAX_VALUE_DEPTH).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    });
+    let mut invalid = vec![deep];
+    // With serde_json/arbitrary_precision, reconciliation can supply an
+    // integer whose exact value the journal's guest JSON decoder cannot keep.
+    let wide = "18446744073709551617";
+    let value = serde_json::from_str(wide).unwrap();
+    if value != flower_protocol::json::parse_json(wide.as_bytes()).unwrap() {
+        invalid.push(value);
+    }
+    for value in invalid {
+        let result = CommandResult {
+            value,
+            revision: Revision(7),
+            position: LogPosition(12),
+            duplicate: true,
+            request_id: command.request_id().into(),
+            read_token: None,
+        };
+        assert!(matches!(
+            handle
+                .resolve(Resolution::Succeeded(Box::new(result)), "lookup")
+                .await,
+            Err(OutboxError::Store(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let records = open().records().await.unwrap();
+        assert_eq!(records[0].status, CommandStatus::Unresolved);
+    }
 }
 
 #[tokio::test]
