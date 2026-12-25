@@ -1,0 +1,35 @@
+[package]
+name = "delivery-connector"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+version = "0.1.0"
+publish = false
+
+# The POSIX operator links libpq. Keep it out of the platform-independent host
+# and Wasm builds. Its locked checks run with the pinned PostgreSQL server.
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+httpdate = "1"
+libc = "0.2"
+libpq = "=5.0.0"
+libpq-sys = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+signal-hook = "0.3"
+tempfile = "3"
+thiserror = "2"
+uuid = {version = "1", features = ["v4"]}

@@ -107,6 +107,7 @@ cargo flower membership \
     <tr><td><code>--admission-max-wait-ms</code></td><td>10,000</td><td>Longest wait for admission before refusing.</td></tr>
     <tr><td><code>--admission-target-ms</code> / <code>--admission-interval-ms</code></td><td>50 / 500</td><td>Queueing-delay target for early shedding of requests with deadlines.</td></tr>
     <tr><td><code>--writer-preparation-workers</code></td><td>min(CPUs, 8)</td><td>Threads preparing mutations speculatively.</td></tr>
+    <tr><td><code>--writer-successor-wait-us</code></td><td>0</td><td>Wait up to this many microseconds (0–1000) for one more request to share a small prepared Raft entry after the preceding commit. Zero submits immediately.</td></tr>
     <tr><td><code>--guest-timeout-ms</code></td><td>5,000</td><td>The deadline of a call whose method declares no <code>timeout</code>.</td></tr>
     <tr><td><code>--guest-max-timeout-ms</code></td><td>60,000</td><td>The longest deadline a method may declare; longer declarations run to this.</td></tr>
     <tr><td><code>--guest-memory-bytes</code></td><td>128 MiB</td><td>Memory one guest instance may reach.</td></tr>

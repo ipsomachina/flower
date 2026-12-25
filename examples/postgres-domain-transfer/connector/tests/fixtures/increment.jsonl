@@ -1,0 +1,3 @@
+{"boundary":{"generation":"1-initial","position":"1/C","snapshot":"1/A","source":"original"},"format":"flower.delivery","kind":"plan_tx","previous":"1/B","schema":{"plans":[["id","text:key"],["route","nullable:text"],["stops","int64:string"]],"receipts":[["command_id","text:key"],["id","text"],["version","positive:int32"]]},"version":1}
+{"change":{"id":"end","old_id":"start-📦","op":"move","stops":"-9223372036854775808"}}
+{"commit":{"records":1,"sha256":"4c8c183adb73d827af6b093a3bda65596ff977998912930102f9ea4a1b770641"}}

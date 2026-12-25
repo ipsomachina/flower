@@ -16,10 +16,10 @@
 //! batch commits at a time. While it does, the writer keeps preparing
 //! arrivals into the next group on top of it, until that batch resolves,
 //! the group holds [`GROUP_ITEMS`] writes or [`GROUP_BYTES`] bytes, or it
-//! was rebuilt [`GROUP_CHUNKS`] times; then it proposes the next group at
-//! once. Batches therefore grow with the arrival rate times the commit
-//! time: one write per entry when idle, hundreds under load, with no
-//! timer to tune.
+//! was rebuilt [`GROUP_CHUNKS`] times. By default the next group is then
+//! proposed immediately. An optional [`SuccessorWait`] can give one
+//! newly arriving request a chance to share a small prepared group after
+//! its predecessor resolves. Idle writes still go immediately.
 //!
 //! A batch applies only directly after the data entry it was prepared
 //! after (its head, see [`flower_engine::batch`]). A deployment, an
@@ -60,7 +60,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use flower_engine::batch::{BatchItem, Head};
@@ -108,6 +108,29 @@ pub const WRITE_ATTEMPTS: u32 = 8;
 /// Positions staged writes take in the throwaway transaction: far past
 /// any real one, increasing per item so each advances its database.
 const STAGED_POSITION: u64 = 1 << 62;
+
+/// Limit how much of a finished successor the optional join stages again.
+const JOIN_PREFIX_ITEMS: usize = 8;
+const JOIN_PREFIX_BYTES: usize = 64 * 1024;
+
+/// How long a small prepared successor may wait for one more request
+/// after its predecessor commits. Zero keeps immediate submission. The timer
+/// bounds waiting for arrival; preparation still uses its ordinary limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SuccessorWait(u16);
+
+impl std::str::FromStr for SuccessorWait {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<u16>()
+            .ok()
+            .filter(|us| *us <= 1000)
+            .map(Self)
+            .ok_or("writer successor wait must be an integer from 0 to 1000 microseconds")
+    }
+}
 
 /// What one write's preparation decided.
 pub(crate) enum Prepared<T> {
@@ -392,6 +415,23 @@ impl Group {
             && self.chunks < GROUP_CHUNKS
     }
 
+    /// One bounded opportunity to add one arrival to a small successor. Idle
+    /// writes neither read the setting nor wait. A full or backlogged group
+    /// goes directly to submission.
+    fn successor_wait(&self, setting: &AtomicU16, queued: usize, closed: bool) -> Option<Duration> {
+        if !self.on_predecessor {
+            return None;
+        }
+        let us = setting.load(Ordering::Relaxed);
+        (us > 0
+            && !closed
+            && queued <= 1
+            && self.has_room()
+            && (1..=JOIN_PREFIX_ITEMS).contains(&self.items.len())
+            && self.bytes <= JOIN_PREFIX_BYTES)
+            .then(|| Duration::from_micros(us.into()))
+    }
+
     /// Why it stopped growing: what left it no room, or its
     /// predecessor resolving, or nothing committing at all.
     fn stop_reason(&self) -> StopReason {
@@ -480,12 +520,18 @@ impl Counters {
     }
 }
 
+/// Per-member writer settings shared by the submission handle and its task.
+#[derive(Default)]
+struct WriterSettings {
+    speculation: std::sync::Mutex<SpeculationSettings>,
+    successor_wait_us: AtomicU16,
+}
+
 /// The queue's sending side, which every client write path submits to.
 pub(crate) struct WriterHandle {
     queue: mpsc::UnboundedSender<Box<dyn Job>>,
     counters: Arc<Counters>,
-    /// How the writer speculates; read before every chunk.
-    settings: Arc<std::sync::Mutex<SpeculationSettings>>,
+    settings: Arc<WriterSettings>,
     /// Watched for a leader cut off from its quorum (see [`cut_off`]).
     raft: Raft<TypeConfig>,
     /// The group's instruments.
@@ -510,11 +556,23 @@ impl WriterHandle {
         health: Arc<StorageHealth>,
         reporting: Reporting,
     ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (handle, writer, receiver) = Self::channel(engine, raft, leadership, health, reporting);
+        (handle, tokio::spawn(writer.run(receiver)))
+    }
+
+    fn channel(
+        engine: Arc<AsyncMutex<Engine>>,
+        raft: Raft<TypeConfig>,
+        leadership: Arc<Leadership>,
+        health: Arc<StorageHealth>,
+        reporting: Reporting,
+    ) -> (Self, Writer, mpsc::UnboundedReceiver<Box<dyn Job>>) {
         let (queue, receiver) = mpsc::unbounded_channel();
         let counters = Arc::new(Counters::default());
         let observer = reporting.observer.clone();
-        let settings = Arc::new(std::sync::Mutex::new(SpeculationSettings::default()));
+        let settings = Arc::new(WriterSettings::default());
         let writer = Writer {
+            settings: settings.clone(),
             engine,
             raft: raft.clone(),
             leadership,
@@ -532,7 +590,6 @@ impl WriterHandle {
                 last_clock: 0,
             })),
         };
-        let task = tokio::spawn(writer.run(receiver));
         (
             WriterHandle {
                 queue,
@@ -541,14 +598,22 @@ impl WriterHandle {
                 raft,
                 observer,
             },
-            task,
+            writer,
+            receiver,
         )
+    }
+
+    pub(crate) fn set_successor_wait(&self, wait: SuccessorWait) {
+        self.settings
+            .successor_wait_us
+            .store(wait.0, Ordering::Relaxed);
     }
 
     /// Change how the writer speculates, from its next chunk on.
     pub(crate) fn set_speculation(&self, settings: SpeculationSettings) {
         *self
             .settings
+            .speculation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
     }
@@ -557,6 +622,7 @@ impl WriterHandle {
     pub(crate) fn speculation(&self) -> SpeculationSettings {
         *self
             .settings
+            .speculation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -763,6 +829,7 @@ impl Drop for Submission {
 
 /// The writer task's state.
 struct Writer {
+    settings: Arc<WriterSettings>,
     engine: Arc<AsyncMutex<Engine>>,
     raft: Raft<TypeConfig>,
     leadership: Arc<Leadership>,
@@ -784,7 +851,7 @@ struct Writer {
 /// The writer's speculation state between chunks.
 struct Speculating {
     /// The settings its member last set.
-    settings: Arc<std::sync::Mutex<SpeculationSettings>>,
+    settings: Arc<WriterSettings>,
     /// The settings the policy and pool were built for.
     applied: Option<SpeculationSettings>,
     policy: Policy,
@@ -798,6 +865,7 @@ impl Speculating {
     fn refresh(&mut self) -> SpeculationSettings {
         let current = *self
             .settings
+            .speculation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.applied != Some(current) {
@@ -813,6 +881,13 @@ impl Speculating {
         self.last_clock = now_ms().max(self.last_clock);
         self.last_clock
     }
+}
+
+/// Which committed state may underlie a chunk of prepared writes.
+enum PreparationBase {
+    Current,
+    InFlight(Predecessor),
+    Applied(Head),
 }
 
 impl Writer {
@@ -837,8 +912,8 @@ impl Writer {
                 self.resolve(flight, resolved, &mut group, &mut pending);
                 continue;
             }
-            // A group grows only while its predecessor commits; with none
-            // in flight it goes as soon as it is prepared.
+            // Ordinary arrivals grow a group while its predecessor commits.
+            // The one optional post-commit join is handled before submission.
             let room = match &group {
                 None => true,
                 Some(building) => in_flight.is_some() && building.has_room(),
@@ -872,8 +947,12 @@ impl Writer {
                     },
                     proposed_ms: flight.group.proposed_ms,
                 });
-                self.prepare_chunk(building, predecessor, &mut pending)
-                    .await;
+                self.prepare_chunk(
+                    building,
+                    predecessor.map_or(PreparationBase::Current, PreparationBase::InFlight),
+                    &mut pending,
+                )
+                .await;
                 continue;
             }
             if let Some(flight) = in_flight.as_mut() {
@@ -889,7 +968,21 @@ impl Writer {
                 }
                 continue;
             }
-            if let Some(ready) = group.take() {
+            if let Some(mut ready) = group.take() {
+                if let Some(wait) =
+                    ready.successor_wait(&self.settings.successor_wait_us, pending.len(), closed)
+                {
+                    if pending.is_empty() {
+                        match tokio::time::timeout(wait, receiver.recv()).await {
+                            Ok(Some(job)) => pending.push_back(Queued::new(job)),
+                            Ok(None) => closed = true,
+                            Err(_) => {}
+                        }
+                    }
+                    if !pending.is_empty() {
+                        self.join_successor(&mut ready, &mut pending).await;
+                    }
+                }
                 in_flight = self.submit(ready, pending.len()).await;
                 continue;
             }
@@ -903,13 +996,22 @@ impl Writer {
         }
     }
 
+    /// Join one waiting job to a small prepared group after its predecessor
+    /// resolved. Only the exact applied head can be extended.
+    async fn join_successor(&self, group: &mut Group, pending: &mut VecDeque<Queued>) {
+        debug_assert_eq!(pending.len(), 1);
+        let head = group.follows;
+        self.prepare_chunk(group, PreparationBase::Applied(head), pending)
+            .await;
+    }
+
     /// Prepare every queued write that fits into `group`, in order, on
     /// the staged state: committed state, the predecessor if it has not
     /// applied yet, then the group's writes so far.
     async fn prepare_chunk(
         &self,
         group: &mut Group,
-        predecessor: Option<Predecessor>,
+        predecessor: PreparationBase,
         pending: &mut VecDeque<Queued>,
     ) {
         let mut jobs = Vec::new();
@@ -962,6 +1064,7 @@ impl Writer {
         let started = Instant::now();
         let (speculating, counters) = (self.speculating.clone(), self.counters.clone());
         let observer = self.observer.clone();
+        let joining_applied = matches!(&predecessor, PreparationBase::Applied(_));
         let staged = with_engine(&self.engine, move |engine| {
             // Evaluations inside are this span's children.
             let _entered = span.enter();
@@ -974,13 +1077,21 @@ impl Writer {
                 observer: &observer,
                 span: &span,
             };
-            let (jobs, result) =
-                stage_and_prepare(engine, predecessor, &items, proposed_ms, jobs, waves);
-            (items, jobs, result)
+            let prepare =
+                || stage_and_prepare(engine, predecessor, &items, proposed_ms, jobs, waves);
+            // The prepared prefix would have been submitted before this join.
+            // Keep ownership of its patch bytes across unwinding of the new job.
+            // Dropping that job's sender reports its failure to its caller.
+            let result = if joining_applied {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare)).ok()
+            } else {
+                Some(prepare())
+            };
+            (items, result)
         })
         .await;
         group.preparing += started.elapsed();
-        let (items, jobs, result) = match staged {
+        let (items, prepared) = match staged {
             Ok(staged) => staged,
             Err(panic) => {
                 // The jobs went down with the task: their callers see the
@@ -991,6 +1102,10 @@ impl Writer {
             }
         };
         group.items = items;
+        let Some((jobs, result)) = prepared else {
+            tracing::error!(target: "flower::writer", "a joining preparation panicked");
+            return;
+        };
         match result {
             Ok(Chunk::Staged { follows, proposed }) => {
                 if first {
@@ -1031,7 +1146,12 @@ impl Writer {
             Ok(Chunk::Moved) => {
                 // The head moved past the predecessor's: everything built
                 // on it is void. Requeue once the predecessor resolves.
-                group.doomed = true;
+                // An intervening deployment can invalidate a resolved
+                // base. Keep the arrived jobs pending; the staged group's
+                // ordinary head check will retry its earlier jobs first.
+                if !joining_applied {
+                    group.doomed = true;
+                }
                 for job in jobs.into_iter().rev() {
                     pending.push_front(job);
                 }
@@ -1476,7 +1596,7 @@ enum Plan {
 /// docs). The jobs come back in their order, whatever happened.
 fn stage_and_prepare(
     engine: &mut Engine,
-    predecessor: Option<Predecessor>,
+    predecessor: PreparationBase,
     items: &[BatchItem],
     proposed_ms: u64,
     jobs: Vec<Queued>,
@@ -1491,7 +1611,7 @@ fn stage_and_prepare(
 /// its candidates prepare elsewhere and fills again.
 fn stage_and_prepare_in(
     engine: &mut Engine,
-    predecessor: Option<Predecessor>,
+    predecessor: PreparationBase,
     items: &[BatchItem],
     proposed_ms: u64,
     slots: &mut [Option<Queued>],
@@ -1510,9 +1630,10 @@ fn stage_and_prepare_in(
     let head = Head::read(&staged.read()).map_err(NodeError::engine)?;
     let mut position = STAGED_POSITION;
     let follows = match predecessor {
-        None => head,
-        Some(predecessor) if head == predecessor.batch => predecessor.batch,
-        Some(predecessor) if head == predecessor.follows => {
+        PreparationBase::Current => head,
+        PreparationBase::Applied(expected) if expected == head => head,
+        PreparationBase::InFlight(predecessor) if head == predecessor.batch => predecessor.batch,
+        PreparationBase::InFlight(predecessor) if head == predecessor.follows => {
             stage(
                 engine,
                 &staged,
@@ -1522,7 +1643,7 @@ fn stage_and_prepare_in(
             )?;
             predecessor.batch
         }
-        Some(_) => return Ok(Chunk::Moved),
+        _ => return Ok(Chunk::Moved),
     };
     stage(engine, &staged, items, &mut position, proposed_ms)?;
     let mut proposed = Vec::with_capacity(slots.len());
@@ -1824,3 +1945,6 @@ fn stage(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod successor_tests;

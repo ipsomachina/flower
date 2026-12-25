@@ -1,0 +1,17 @@
+[package]
+name = "delivery-transfer"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Flower-owned delivery decisions and checkpointed PostgreSQL route planning"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+flower-sdk = { path = "../../../crates/flower-sdk" }
+
+[lints]
+workspace = true
