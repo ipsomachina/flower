@@ -294,6 +294,11 @@ A retry under a different principal cannot establish what happened to the
 original delivery. After a lost reply, an unrecorded `stale_revision` also
 requires explicit resolution when the server has advanced past the command's
 expected revision and no synced receipt is waiting for authorization.
+Any other unrecorded refusal after a lost reply, such as a suspended account,
+leaves the intent submitted because its cause may clear. The summary's `refused`
+names the intent and the refusal. Renew credentials and submit again, or call
+`resolve` with evidence. `resolve` accepts a submitted intent only while no run
+is submitting from the device.
 Unresolved intents block later submissions and the
 preview prefix until the application calls `resolve` with evidence of
 commitment or failure. They are never automatically pruned or assigned new
