@@ -67,8 +67,8 @@ use flower_cluster::health::{STORAGE_FAILED, StorageFailure};
 use flower_cluster::logstore::LogStore;
 use flower_cluster::network::constant_time_eq;
 use flower_cluster::node::{
-    ISOLATED, MEMBERSHIP, MembershipChange, Node, NodeError, Readiness, TRANSFER_FAILED,
-    TRANSFERRING,
+    ISOLATED, MEMBERSHIP, MembershipChange, Node, NodeError, RECEIPT_COMMIT_TIMEOUT, Readiness,
+    TRANSFER_FAILED, TRANSFERRING,
 };
 use flower_cluster::peer::{FORWARD_FAILED, Forwarder};
 use flower_cluster::read::{ReadMetrics, ReadOptions, STALE_REPLICA, Served};
@@ -687,6 +687,7 @@ fn failure_status(code: &str) -> StatusCode {
         return StatusCode::CONFLICT;
     }
     if code == "quorum"
+        || code == RECEIPT_COMMIT_TIMEOUT
         || code == flower_cluster::partitions::GROUP_UNREACHABLE
         || code == STORAGE_FAILED
         || code == IO_FAILURE
@@ -2298,6 +2299,25 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    #[tokio::test]
+    async fn a_pending_replay_is_retryable_with_unknown_execution() {
+        let response = ApiError::node(NodeError::Failure {
+            code: RECEIPT_COMMIT_TIMEOUT.into(),
+            message: "waiting for the original receipt".into(),
+        })
+        .into_response();
+        let status = response.status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let problem = flower_protocol::Problem::from_body(status.as_u16(), &body, None);
+        assert_eq!(problem.code, "receipt_commit_timeout");
+        assert!(problem.retryable);
+        assert_eq!(problem.origin, flower_protocol::Origin::Host);
+        assert_eq!(problem.execution, flower_protocol::Execution::Unknown);
+    }
+
     #[test]
     fn work_another_attempt_clears_answers_503() {
         // A queue a purge is deleting takes operations again once the
@@ -2392,6 +2412,7 @@ mod tests {
             "partition_moved",
             "partition_retired",
             "transaction_too_large",
+            RECEIPT_COMMIT_TIMEOUT,
             "overloaded",
         ] {
             let failure = flower_sdk::fail(code, "decided by the guest");

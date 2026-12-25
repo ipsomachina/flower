@@ -156,6 +156,9 @@ const FILES_RELEASE_WAIT: Duration = Duration::from_secs(10);
 /// when admission found it in the writer's staged state: one batch's
 /// commit, with room.
 const RECEIPT_COMMIT_WAIT: Duration = Duration::from_secs(5);
+/// A replay found a staged receipt but timed out waiting for its commit.
+/// The original outcome is still unknown. Retry with the same identity.
+pub const RECEIPT_COMMIT_TIMEOUT: &str = "receipt_commit_timeout";
 
 /// Whether a refusal says the database does not serve here right now:
 /// its placement (frozen, moving, moved, retired) or a prepared
@@ -3153,18 +3156,19 @@ impl Node {
         options: &MutationOptions,
         expected: [u8; HASH_LEN],
     ) -> Result<Option<Committed>, NodeError> {
-        let deadline = tokio::time::Instant::now() + RECEIPT_COMMIT_WAIT;
-        loop {
-            let (read_db, read_options) = (db.to_vec(), options.clone());
-            let found = self
-                .with_engine(move |engine| {
-                    let read = engine.store().begin_read().map_err(NodeError::engine)?;
-                    Engine::read_call_receipt(&read, &read_db, &read_options)
-                        .map_err(NodeError::engine)
-                })
-                .await?;
-            match found {
-                Some(durable) => {
+        // Bound the entire wait, including time queued behind an apply.
+        let deadline = crate::deadline::bounded(RECEIPT_COMMIT_WAIT);
+        let wait = async {
+            loop {
+                let (read_db, read_options) = (db.to_vec(), options.clone());
+                let found = self
+                    .with_engine(move |engine| {
+                        let read = engine.store().begin_read().map_err(NodeError::engine)?;
+                        Engine::read_call_receipt(&read, &read_db, &read_options)
+                            .map_err(NodeError::engine)
+                    })
+                    .await?;
+                if let Some(durable) = found {
                     let (evidence, committed) =
                         durable.replay_evidence().map_err(NodeError::engine)?;
                     if evidence != expected {
@@ -3172,12 +3176,15 @@ impl Node {
                     }
                     return Ok(committed);
                 }
-                None if tokio::time::Instant::now() >= deadline => {
-                    return Err(unavailable_receipt());
-                }
-                None => tokio::time::sleep(Duration::from_millis(10)).await,
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }
+        };
+        tokio::time::timeout_at(deadline, wait).await.map_err(|_| {
+            NodeError::coded(
+                RECEIPT_COMMIT_TIMEOUT,
+                "timed out waiting for the original receipt to commit",
+            )
+        })?
     }
 }
 
@@ -3344,7 +3351,7 @@ mod receipt_tests {
     use flower_engine::retry::Receipt;
 
     #[tokio::test]
-    async fn staged_replay_without_a_committed_receipt_never_decides_an_outcome() {
+    async fn staged_replay_distinguishes_a_pending_commit_from_invalid_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let node = Node::open(
             1,
@@ -3367,6 +3374,19 @@ mod receipt_tests {
             committed: None,
         };
         let (evidence, _) = expected.clone().replay_evidence().unwrap();
+        // No receipt on the preparation snapshot means the replay has
+        // no evidence, even before waiting for a commit.
+        let missing_options = options.clone();
+        let missing = node
+            .with_engine(move |engine| {
+                Decided::replay(engine, b"db", &missing_options, Ok(Value::Null), None)
+            })
+            .await;
+        assert!(
+            matches!(missing, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")
+        );
+        // A staged receipt exists, but its original has yet to commit.
+        tokio::time::pause();
         let outcome = node
             .done_response(
                 b"db",
@@ -3376,8 +3396,24 @@ mod receipt_tests {
             .await;
         assert!(matches!(
             outcome,
-            Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable"
+            Err(NodeError::Failure { code, .. }) if code == RECEIPT_COMMIT_TIMEOUT
         ));
+        // A shorter caller deadline also bounds waiting for the engine.
+        let guard = node.engine().lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let waited = crate::deadline::scoped(
+            Some(deadline),
+            node.committed_receipt(b"db", &options, evidence),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), waited)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(NodeError::Failure { code, .. }) if code == RECEIPT_COMMIT_TIMEOUT
+        ));
+        drop(guard);
+        tokio::time::resume();
         // A log entry can win with a different owner or a different result.
         // Coordinates under the same key cannot prove the staged outcome.
         let stamped = Some(Committed {
