@@ -542,70 +542,86 @@ test("unavailable opening and aborted schema initialization both permit later re
   assert.deepEqual(x, { openFailed: true, upgradeFailed: true, sequence: 1, rows: ["restored"] });
 });
 
-test("a full per-scope allocation leaves room to cancel or claim its existing intents", async (t) => {
+test("a full journal saves large receipts and releases the lane without resending", async (t) => {
   const [page] = await pages(t, 1);
-  const x = await page.evaluate(async () => {
-    const { actionLimits } = await import("/sdk/action-store.js");
-    await store.remember("alice", source);
-    const a = await store.enqueue(makeInput("one"));
-    const b = await store.enqueue(makeInput("two"));
-    const allocated = await new Promise((resolve) => {
-      const req = indexedDB.open("flower.offline-actions");
-      req.onsuccess = () => {
-        const db = req.result;
-        const m = db.transaction("scopes").objectStore("scopes").get("alice");
-        m.onsuccess = () => {
-          db.close();
-          resolve(m.result.bytes);
-        };
-      };
-    });
-    actionLimits.bytes = allocated;
-    let full = false,
-      oversized = false;
-    try {
-      await store.enqueue(makeInput("three"));
-    } catch (e) {
-      full = e.message === "Action journal limit reached";
-    }
-    const sent = await claim(a, 5000);
-    try {
-      await store.update(sent, (r) => ({
-        ...r,
-        status: "confirmed",
-        certainty: "decided",
-        receipt: {
-          state: "confirmed",
-          uncertain: false,
-          reason: "server_receipt",
-          metadata: { revision: 1n, position: 1n },
-          value: "x".repeat(8192),
+  const result = await page.evaluate(async () => {
+    const { actionLimits, ActionJournalFull } = await import("/sdk/action-store.js");
+    const { createActionQueue } = await import("/sdk/actions.js");
+    const calls = [];
+    const payload = "x".repeat(8192);
+    function open() {
+      const queue = createActionQueue({
+        endpoint: location.origin,
+        db: "db",
+        module: "app",
+        contract: "1",
+        session: () => ({ account: "alice", credentials: "token" }),
+        fetch: async (url, init) => {
+          if (url.pathname === "/v1/retry")
+            return Response.json({
+              initialized: true,
+              incarnation: source.incarnation,
+              epoch: 1,
+              min_epoch: 0,
+              epoch_ms: null,
+            });
+          const { seq } = JSON.parse(init.body).args;
+          calls.push(seq);
+          return Response.json({ ok: true, revision: seq, position: seq, value: payload });
         },
-      }));
-    } catch (e) {
-      oversized = e.message === "Action journal limit reached";
+      });
+      queue.pause();
+      return queue;
     }
-    const stillSent = await store.get("alice", "one");
-    const cancelled = await store.update(b, (r) => ({
-      ...r,
-      status: "cancelled",
-      reason: "cancelled_locally",
-    }));
-    const freed = await store.forget("alice", "two");
-    return {
-      full,
-      oversized,
-      sent: sent.key === stillSent.key && stillSent.generation === sent.generation,
-      cancelled: cancelled.status,
-      freed,
-    };
+    let queue = open();
+    const enqueue = (seq) => queue.enqueue("mark", { seq }, { orderKey: "parcel" });
+    const first = await enqueue(1);
+    const second = await enqueue(2);
+    const third = await enqueue(3);
+    await journal((scopes) => {
+      const read = scopes.getAll();
+      read.onsuccess = () => {
+        actionLimits.bytes = read.result[0].bytes;
+      };
+    }, "scopes");
+    async function full() {
+      try {
+        await enqueue(4);
+        return false;
+      } catch (e) {
+        if (!(e instanceof ActionJournalFull)) throw e;
+        return true;
+      }
+    }
+    const atLimit = await full();
+    await queue.resume();
+    queue.pause();
+    await queue.cancel("mark", third.id);
+    await queue.forget("mark", third.id);
+    queue.lock();
+    // Reopen after the first claim would have expired.
+    const now = Date.now() + 60_000;
+    Date.now = () => now;
+    queue = open();
+    await queue.resume();
+    queue.pause();
+    const saved = [];
+    const charged = await full();
+    for (const row of [first, second]) {
+      const action = await queue.get("mark", row.id);
+      saved.push([action.status, action.attempts, action.receipt?.value === payload]);
+      await queue.forget("mark", row.id);
+    }
+    const fresh = await enqueue(4);
+    queue.lock();
+    return { atLimit, calls, saved, charged, fresh: fresh.status };
   });
-  assert.deepEqual(x, {
-    full: true,
-    oversized: true,
-    sent: true,
-    cancelled: "cancelled",
-    freed: true,
+  assert.deepEqual(result, {
+    atLimit: true,
+    calls: [1, 2],
+    saved: Array(2).fill(["confirmed", 1, true]),
+    charged: true,
+    fresh: "queued",
   });
 });
 
