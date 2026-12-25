@@ -797,6 +797,17 @@ macro_rules! with_table {
     };
 }
 
+/// How an index's stored entries compare with the ones its rows need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexCheck {
+    /// Exactly those entries.
+    Matches,
+    /// Some are missing and none are extra.
+    Incomplete,
+    /// Some belong to no row's current value.
+    Disagrees,
+}
+
 /// Pinned read snapshot over the group file, a view of what an
 /// uncommitted [`StagedWrite`] holds, or a snapshot seen through a
 /// staged transaction's [`Overlay`]; recording what it reads into a
@@ -936,14 +947,14 @@ impl ReadTxn {
     /// Verify a complete index or a backfill through an inclusive cursor.
     /// Dual writes may also have indexed rows beyond the cursor. Count every
     /// matching key, even there, so an extra obsolete key cannot go unnoticed.
-    pub(crate) fn index_matches(
+    pub(crate) fn check_index(
         &self,
         db: &[u8],
         collection: u32,
         index: u32,
         through: Option<&[u8]>,
         components: impl Fn(&[u8]) -> Result<Option<Vec<Vec<u8>>>>,
-    ) -> Result<bool> {
+    ) -> Result<IndexCheck> {
         let prefix = index_prefix(db, index, &[])?;
         let end = prefix_end(&prefix);
         with_table!(self, SnapshotTable::IndexEntries, |entries| {
@@ -968,7 +979,11 @@ impl ReadTxn {
                 actual += 1;
                 Ok(actual <= matched)
             })?;
-            Ok(!missing && actual == matched)
+            Ok(match (missing, actual == matched) {
+                (false, true) => IndexCheck::Matches,
+                (true, true) => IndexCheck::Incomplete,
+                (_, false) => IndexCheck::Disagrees,
+            })
         })
     }
 

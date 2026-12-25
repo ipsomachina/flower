@@ -579,6 +579,20 @@ impl ChangeJournal {
         journal.epoch += 1;
     }
 
+    /// Forget one database's chain: its rows were replaced or removed, and
+    /// new rows may reuse its revisions. Other databases keep theirs, but
+    /// evaluations in flight cannot anchor, since one may have read the
+    /// old rows before the replacement.
+    pub fn forget(&self, db: &[u8]) {
+        let mut journal = self.lock();
+        if let Some(old) = journal.chains.remove(db) {
+            let dropped: usize = old.changes.iter().map(|(_, changes)| changes.keys()).sum();
+            journal.keys = journal.keys.saturating_sub(dropped);
+            journal.order.retain(|(name, _)| name != db);
+        }
+        journal.epoch += 1;
+    }
+
     /// A mark to take before capturing a snapshot, for
     /// [`ChangeJournal::anchor`].
     pub fn mark(&self) -> u64 {
@@ -873,5 +887,32 @@ mod tests {
         assert!(journal.unchanged(b"db", recent, JOURNAL_CHANGES as u64 + 1, &reads));
         journal.reset();
         assert!(!journal.unchanged(b"db", recent, JOURNAL_CHANGES as u64 + 1, &reads));
+    }
+
+    #[test]
+    fn forgetting_a_database_keeps_the_others_anchored() {
+        let journal = ChangeJournal::default();
+        let elsewhere =
+            |records| Arc::new(ChangeSet::of_patch(&patch(b"other", records, Vec::new())).unwrap());
+        let reads = certificate(vec![encode_record_dep(2, b"y").unwrap()]);
+        let moved = journal.anchor(b"db", journal.mark(), 0).unwrap();
+        let kept = journal.anchor(b"other", journal.mark(), 0).unwrap();
+        journal.record(1, changes(&[(1, b"x")]));
+        journal.record(1, elsewhere(&[(1, b"x")]));
+        let evaluating = journal.mark();
+        journal.forget(b"db");
+        // Replacement rows can reuse revision 1. An evaluation of the old
+        // ones that began before the replacement cannot anchor there.
+        assert!(!journal.unchanged(b"db", moved, 1, &reads));
+        assert!(journal.anchor(b"db", evaluating, 1).is_none());
+        let replaced = journal.anchor(b"db", journal.mark(), 1).unwrap();
+        assert!(journal.unchanged(b"db", replaced, 1, &reads));
+        assert!(!journal.unchanged(b"db", moved, 1, &reads));
+        // The other database still follows changes from its own anchor.
+        assert!(journal.unchanged(b"other", kept, 1, &reads));
+        journal.record(2, elsewhere(&[(2, b"y")]));
+        assert!(!journal.unchanged(b"other", kept, 2, &reads));
+        assert_eq!(journal.lock().keys, 2);
+        assert_eq!(journal.lock().order.len(), 2);
     }
 }
