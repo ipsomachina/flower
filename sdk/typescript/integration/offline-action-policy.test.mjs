@@ -1244,6 +1244,42 @@ test("renewal after a persisted 401 replays an uncertain action before its lane 
   });
 });
 
+test("an expired token does not exhaust the retry budget while an action waits for a login", async (t) => {
+  const page = await policyPage(t);
+  const result = await page.evaluate(async () => {
+    const waiting = [];
+    for (const lost of [false, true]) {
+      login.credentials = "expired";
+      const saved = await q.enqueue("deliver", { lost });
+      window.mode = "lost";
+      if (lost) await drain();
+      window.mode = "late-denial";
+      window.sent = Promise.withResolvers();
+      window.answer = Promise.withResolvers();
+      answer.resolve();
+      // An open application keeps asking until somebody signs in.
+      for (let i = 0; i < 7; i++) {
+        window.offset += 120_000;
+        await drain();
+      }
+      const held = await q.get("deliver", saved.id);
+      const attempts = calls.filter((c) => c.args.lost === lost).length;
+      login.credentials = "renewed";
+      window.mode = "duplicate";
+      await q.credentialsChanged();
+      await drain();
+      const done = await q.get("deliver", saved.id);
+      const keys = new Set(calls.filter((c) => c.args.lost === lost).map((c) => c.key)).size;
+      waiting.push([held.status, held.reason, attempts, done.status, keys]);
+    }
+    return waiting;
+  });
+  assert.deepEqual(result, [
+    ["auth", "access_denied", 7, "confirmed", 1],
+    ["auth", "access_denied", 8, "confirmed", 1],
+  ]);
+});
+
 test("after a lost response, a denial from the retired token preserves the key and renewed delivery", async (t) => {
   const page = await policyPage(t);
   const result = await page.evaluate(async () => {

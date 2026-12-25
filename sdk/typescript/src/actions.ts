@@ -735,7 +735,8 @@ export function createActionQueue<M extends Contract<M>>(
       return;
     }
     const prior = row.certainty === "unknown";
-    if (row.attempts >= budget) {
+    // Waiting for a login does not exhaust the budget. A renewal resets it.
+    if (row.attempts >= budget && row.status !== "auth") {
       await change(row, { status: "blocked", reason: "attempt_budget_exhausted" }, active);
       return;
     }
