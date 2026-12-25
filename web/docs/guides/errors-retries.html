@@ -18,7 +18,7 @@
     </tr>
     <tr>
       <td><strong>You cannot tell</strong></td>
-      <td>A timeout, a dropped connection, a cancelled request, <code>503 leader_isolated</code>, <code>503 forward_failed</code>.</td>
+      <td>A timeout, a dropped connection, a cancelled request, <code>503 leader_isolated</code>, <code>503 forward_failed</code>, <code>503 receipt_commit_timeout</code>.</td>
       <td>A write may have committed. Retry <strong>with the same request ID</strong>: if it committed, the retry answers the original outcome with <code>"duplicate": true</code>.</td>
     </tr>
   </tbody>

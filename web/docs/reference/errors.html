@@ -108,6 +108,7 @@
     <tr><td><code>leadership_transfer</code></td><td>503</td><td>Leadership is moving.</td><td>not run</td></tr>
     <tr><td><code>leader_isolated</code></td><td>503</td><td>The leader lost its quorum and gave up the writes it held.</td><td><strong>unknown</strong></td></tr>
     <tr><td><code>forward_failed</code></td><td>503</td><td>A forward to the leader broke mid-way.</td><td><strong>unknown</strong></td></tr>
+    <tr><td><code>receipt_commit_timeout</code></td><td>503</td><td>A replayed write's original is still committing. Retry with the same request ID.</td><td><strong>unknown</strong></td></tr>
     <tr><td><code>partition_moving</code>, <code>partition_moved</code></td><td>503</td><td>The partition is moving or has moved; retry after <code>Retry-After</code>.</td><td>not run</td></tr>
     <tr><td><code>partition_retired</code></td><td>410</td><td>The partition no longer exists.</td><td>not run</td></tr>
     <tr><td><code>transaction_prepared</code>, <code>transaction_conflict</code></td><td>—</td><td>A database is held by another cross-group transaction's prepare.</td><td>not run</td></tr>
