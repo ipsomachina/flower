@@ -49,8 +49,8 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 [dev-dependencies]
 tempfile = "3"
 # `io-util`: raw HTTP clients that stall mid-body; `signal`: the
-# dashboard demo stops on Ctrl-C.
-tokio = { version = "1", features = ["io-util", "signal"] }
+# dashboard demo stops on Ctrl-C. Sync backpressure tests use paused time.
+tokio = { version = "1", features = ["io-util", "signal", "test-util"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-json", "trace", "metrics"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 # Raw HTTP/1.1 and HTTP/2 clients over TCP and TLS, for listener tests.
