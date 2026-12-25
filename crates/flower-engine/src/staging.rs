@@ -251,7 +251,7 @@ pub fn check_indexes(read: &ReadTxn, db: &[u8]) -> Result<()> {
                 index_components(json, &index.fields)
             })? {
                 return Err(Error::corrupt(format!(
-                    "index `{module}.{}.{}` in database `{}` disagrees with the current JSON decoder",
+                    "index `{module}.{}.{}` in database `{}` does not match the stored records",
                     collection.name,
                     index.name,
                     String::from_utf8_lossy(db)

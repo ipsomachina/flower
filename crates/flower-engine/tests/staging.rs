@@ -390,7 +390,13 @@ fn upgrade_checks_indexes_before_and_after_activation_and_removal() {
             .contains("app.cells.by_v")
     );
     engine.remove_module(b"db", "app", false).unwrap().unwrap();
-    assert!(check(&engine).is_err());
+    // A missing entry alone is enough. An upgrade cannot infer its cause.
+    change(&engine, "z", rounded, false);
+    let message = check(&engine).unwrap_err().to_string();
+    assert!(
+        message
+            .contains("index `app.cells.by_v` in database `db` does not match the stored records")
+    );
     teardown(engine, path);
 }
 
