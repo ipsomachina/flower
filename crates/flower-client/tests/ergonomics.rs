@@ -1084,6 +1084,34 @@ async fn dropped_polls_and_empty_chunks_do_not_restart_the_watch_stall_timeout()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_late_watch_chunk_cannot_revive_a_stalled_connection_after_a_dropped_poll() {
+    let (silent, handle) = MockReply::event_stream("");
+    let mock = MockTransport::scripted([
+        silent,
+        MockReply::events("event: snapshot\ndata: {\"revision\":2,\"value\":2}\n\n"),
+    ]);
+    let options = SubscribeOptions {
+        stall_timeout: Duration::from_secs(5),
+        max_reconnects: Some(1),
+        ..Default::default()
+    };
+    let mut subscription = mock
+        .client()
+        .subscribe::<u64>("db", "app", "get", &json!({}), &options);
+    {
+        let mut next = std::pin::pin!(subscription.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+    }
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(handle.push("event: snapshot\ndata: {\"revision\":1,\"value\":1}\n\n"));
+    let update = subscription.next().await.unwrap().unwrap();
+    assert_eq!(update.value, 2);
+    assert!(update.reset);
+    assert!(!handle.open());
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn watch_reconnect_keeps_retry_after_on_forwards_and_interrupted_bodies() {
     let (mut truncated, handle) = MockReply::event_stream("{");
     truncated.status = 429;

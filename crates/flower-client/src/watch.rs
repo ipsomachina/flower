@@ -57,7 +57,9 @@ pub struct SubscribeOptions {
     /// event restarts the budget and the backoff. Defaults to `None`.
     pub max_reconnects: Option<u32>,
     /// Reconnect when no bytes (events, heartbeats or comments)
-    /// arrive within this long. Defaults to 45 s.
+    /// arrive within this long. Dropping a pending `next()` leaves the
+    /// timer running. If it expires before the next poll, the subscription
+    /// discards that connection and any buffered bytes. Defaults to 45 s.
     pub stall_timeout: Duration,
     /// Suppress revisions older than the newest seen. Equal revisions
     /// still deliver. Defaults to false.
@@ -962,11 +964,21 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                         Ok(deltas.next_frame().await)
                     } else {
                         // Dropping next() in a select! loop is not stream activity.
-                        let start = self
-                            .waiting_since
-                            .get_or_insert_with(tokio::time::Instant::now);
-                        let left = self.options.stall_timeout.saturating_sub(start.elapsed());
-                        tokio::time::timeout(left, deltas.next_frame()).await
+                        let left = if let Some(start) = self.waiting_since {
+                            let left = self.options.stall_timeout.saturating_sub(start.elapsed());
+                            // A zero Tokio timeout still polls a ready chunk first.
+                            // Never let late bytes revive an expired read on resume.
+                            if left.is_zero() {
+                                return Err(());
+                            }
+                            left
+                        } else {
+                            self.waiting_since = Some(tokio::time::Instant::now());
+                            self.options.stall_timeout
+                        };
+                        tokio::time::timeout(left, deltas.next_frame())
+                            .await
+                            .map_err(|_| ())
                     }
                 };
                 if let Some(cancel) = &self.options.watch.cancel {
