@@ -1599,6 +1599,80 @@ async fn an_archive_gap_leaves_the_restore_target_and_raft_log_intact() {
     }
 }
 
+/// A target the surviving segments pass needs nothing archived after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_gap_after_the_target_does_not_refuse_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = flower_cluster::network::Registry::new();
+    let node = single_node(dir.path(), &registry).await;
+    wait_until("a leader", || node.status().leader == Some(1)).await;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [9u8; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let store = Arc::new(InMemory::new());
+    let keystore = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        store.clone(),
+        &keystore,
+        kek(),
+        node.engine().clone(),
+        node.logs().clone(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    // One segment per write, each stamped after the time recorded before it.
+    let mut times = Vec::new();
+    let mut uploaded: Vec<String> = Vec::new();
+    for key in ["a", "b", "c", "d"] {
+        let before = now_ms();
+        times.push(before);
+        wait_until("a later millisecond", || now_ms() > before).await;
+        node.mutate(
+            b"db",
+            "app",
+            "put",
+            &obj(vec![("key", s(&k(key))), ("title", s(key))]),
+            &flower_engine::engine::MutationOptions::default(),
+        )
+        .await
+        .unwrap();
+        driver.archive_now().await.unwrap();
+        let mut added = segments(&store).await;
+        added.retain(|name| !uploaded.contains(name));
+        assert_eq!(added.len(), 1);
+        uploaded.extend(added);
+    }
+    node.shutdown().await.unwrap();
+    let offline = Driver::offline(store.clone(), &keystore, kek(), builder()).unwrap();
+    // Losing the newest segment leaves a gap before the archive position.
+    // Losing the one before `c` instead leaves later segments stranded.
+    for (lost, restorable) in [(3, [true, true, true]), (1, [true, false, false])] {
+        let name = ObjPath::from(uploaded[lost].clone());
+        let saved = store.get(&name).await.unwrap().bytes().await.unwrap();
+        store.delete(&name).await.unwrap();
+        for (writes, restorable) in restorable.into_iter().enumerate() {
+            let target = restore_target(dir.path(), &format!("lost-{lost}-{writes}"));
+            let result = offline.pitr(&target, times[writes]).await;
+            if restorable {
+                assert_eq!(result.unwrap().replayed, writes, "lost {lost}");
+            } else {
+                assert!(
+                    matches!(result, Err(BackupError::Refused(why)) if why.contains("archive gap"))
+                );
+                assert!(!target.exists());
+            }
+        }
+        let newest = restore_target(dir.path(), &format!("lost-{lost}-newest"));
+        assert!(matches!(
+            offline.restore_newest(&newest).await,
+            Err(BackupError::Refused(_))
+        ));
+        store.put(&name, saved.into()).await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_to_index_reaches_exactly_the_index_asked_for() {
     let history = History::record(&[&[("a", "1")], &[("b", "2"), ("c", "3")], &[("d", "4")]]).await;

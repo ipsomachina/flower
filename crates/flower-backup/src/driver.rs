@@ -1093,13 +1093,12 @@ impl Driver {
     ) -> Result<PitrSummary, BackupError> {
         let views = self.download_views(&base, group_path).await?;
         // Check the archive before replacing the group and removing its Raft log.
+        let past = |entry: &SegmentEntry| entry.proposed_ms > target_ms;
         let segments = self
-            .load_segments_after(base.incarnation, base.covered_index)
+            .load_segments_after(base.incarnation, base.covered_index, past)
             .await?;
         let mut engine = self.install_views(group_path, views, &base, true)?;
-        let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
-            entry.proposed_ms > target_ms
-        })?;
+        let replay = self.replay_segments(&mut engine, &segments, &base, past)?;
         Ok(PitrSummary {
             backup_id: base.backup_id,
             manifest: base_name,
@@ -2273,24 +2272,32 @@ impl Driver {
     /// furthest among those starting at or before it. Overlap left by
     /// interrupted archive runs is harmless (replay skips indexes
     /// already replayed). A gap before a later segment or through the
-    /// recorded archive position refuses recovery.
+    /// recorded archive position refuses recovery, unless replay stops at
+    /// an entry `past` the target before reaching it.
     async fn load_segments_after(
         &self,
         incarnation: u64,
         covered: u64,
+        past: impl Fn(&SegmentEntry) -> bool,
     ) -> Result<Vec<LogSegment>, BackupError> {
         // The position follows successful uploads. Read it before listing
         // so a concurrent archive cannot make the listing look incomplete.
         let archived = self.archive_position(incarnation).await?;
         let spans = self.segment_spans(incarnation).await?;
         let chain = plan_chain(&spans, covered);
-        if chain.stranded || chain.next <= archived {
+        let gap = (chain.stranded || chain.next <= archived).then_some(chain.next);
+        let segments = self.download_segments(chain.spans).await?;
+        if let Some(next) = gap
+            && !segments
+                .iter()
+                .flat_map(|segment| &segment.entries)
+                .any(|entry| entry.index > covered && past(entry))
+        {
             return Err(BackupError::Refused(format!(
-                "archive gap: no segment covers entry {}",
-                chain.next
+                "archive gap: no segment covers entry {next}"
             )));
         }
-        self.download_segments(chain.spans).await
+        Ok(segments)
     }
 
     /// One history's segments by name, sorted by range.
