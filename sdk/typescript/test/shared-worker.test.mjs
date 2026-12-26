@@ -3,6 +3,7 @@ import test from "node:test";
 import { createClient } from "@flower-local/browser";
 import { createPagingClient } from "../dist/client.js";
 import { sharedWatch } from "../dist/coordinator.js";
+import { defaultMaxWatchEventBytes } from "../dist/sse.js";
 import { startWatch } from "../dist/watch.js";
 
 // Use real message ports so the worker consumes the whole SSE chunk before
@@ -19,6 +20,94 @@ globalThis.SharedWorker = class {
   }
 };
 await import("../dist/shared-worker.js");
+
+function watchFixture(t) {
+  const fetches = t.mock.method(globalThis, "fetch", async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('event: snapshot\ndata: {"revision":1,"value":"ok"}\n\n'),
+        );
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  });
+  function subscribe(maxWatchEventBytes) {
+    const app = createClient({
+      endpoint: "https://example.test/",
+      db: "db",
+      module: "test",
+      sharedWorker: true,
+      maxWatchEventBytes,
+    });
+    const result = Promise.withResolvers();
+    const watch = app.watch(
+      "view",
+      {},
+      {
+        onSnapshot: (snapshot) => result.resolve(snapshot.value),
+        onError: (error) => result.resolve(error.kind),
+      },
+    );
+    t.after(() => watch.cancel());
+    return result.promise;
+  }
+  return { fetches, subscribe };
+}
+
+test("shared watches respect each client's event byte budget", { timeout: 5000 }, async (t) => {
+  const { fetches, subscribe } = watchFixture(t);
+  assert.equal(await subscribe(128), "ok");
+  assert.equal(await subscribe(128), "ok");
+  assert.equal(await subscribe(8), "invalid-response");
+  assert.equal(fetches.mock.callCount(), 2);
+});
+
+test("a tab enforces a custom watch limit locally with an older worker", {
+  timeout: 5000,
+}, async (t) => {
+  const original = globalThis.SharedWorker;
+  t.after(() => {
+    globalThis.SharedWorker = original;
+  });
+  globalThis.SharedWorker = class {
+    constructor() {
+      const { port1, port2 } = new MessageChannel();
+      this.port = port1;
+      port2.onmessage = ({ data }) => {
+        if (data.type === "watch") {
+          port2.postMessage({ type: "snapshot", snapshot: { revision: 1n, value: "shared" } });
+        }
+      };
+      port2.postMessage({ type: "ready" });
+    }
+  };
+  const { fetches, subscribe } = watchFixture(t);
+  assert.equal(await subscribe(), "shared");
+  assert.equal(await subscribe(8), "invalid-response");
+  assert.equal(fetches.mock.callCount(), 1);
+});
+
+test("older tabs can share a default-sized watch with a newer tab", {
+  timeout: 5000,
+}, async (t) => {
+  const { fetches } = watchFixture(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const request = { type: "watch", scope: "", payload: "{}", url: "https://example.test/" };
+  for (const options of [{}, { maxWatchEventBytes: defaultMaxWatchEventBytes }]) {
+    const remote = await sharedWatch(
+      true,
+      { ...request, ...options },
+      controller.signal,
+      assert.fail,
+    );
+    const result = Promise.withResolvers();
+    remote.consume(result.resolve).then(result.reject);
+    assert.equal((await result.promise).value, "ok");
+  }
+  assert.equal(fetches.mock.callCount(), 1);
+});
 
 async function retrySharedPage(t, staleVersion) {
   let fetches = 0;

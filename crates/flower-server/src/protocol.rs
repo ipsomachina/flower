@@ -31,7 +31,7 @@ pub async fn decorate(request: Request, next: Next) -> Response {
         .size_hint()
         .exact()
         .and_then(|size| usize::try_from(size).ok())
-        .unwrap_or(crate::forward::CALL_LIMIT);
+        .unwrap_or(crate::api::DEFAULT_CALL_LIMIT);
     let bytes = match to_bytes(body, limit).await {
         Ok(bytes) => bytes,
         Err(error) => {

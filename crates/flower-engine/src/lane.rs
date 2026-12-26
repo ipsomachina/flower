@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashSet};
 use flower_sdk::error::codes;
 use flower_sdk::{CallFailure, Failure, Value, fail};
 
-use crate::certificate::{Certificate, Graph, Validity};
+use crate::certificate::{Certificate, Graph, MAX_DEPENDENCIES, Validity};
 use crate::derived::{IndexChange, RecordChange, failure_value};
 use crate::descriptors::{CollectionDef, DefKind, OnDelete, PlaceDescriptor};
 use crate::error::Error;
@@ -40,7 +40,7 @@ use crate::retry::{FailureData, HASH_LEN, Outcome, Receipt};
 use crate::runtime::CallKind;
 use crate::session::{CallerKind, Invocation, StagedOp};
 use crate::storage::codec::decode_outcome;
-use crate::storage::keys::decode_derived_key;
+use crate::storage::keys::{DEP_DERIVED, decode_derived_key};
 use crate::storage::{GroupStore, IndexEntry, ReadTxn, ScanRange, WriteTxn, meta};
 
 /// Deepest commit cascade: trigger and foreign-key rounds past this abort
@@ -151,7 +151,7 @@ pub fn run_query(
     target: Target,
     current: &dyn Fn() -> bool,
 ) -> Result<Value, Failure> {
-    run_query_with(store, read, session, env, target, current, false).map(|(value, _)| value)
+    run_query_with(store, read, session, env, target, current, None).map(|(value, _)| value)
 }
 
 /// [`run_query`], also returning the certificate of what the query
@@ -165,9 +165,8 @@ pub fn run_query_certified(
     target: Target,
     current: &dyn Fn() -> bool,
 ) -> Result<(Value, Certificate), Failure> {
-    let (value, observation) = run_query_with(store, read, session, env, target, current, true)?;
-    let certificate = observation.map_or_else(Certificate::broad, |(certificate, _)| certificate);
-    Ok((value, certificate))
+    run_query_observed(store, read, session, env, target, current)
+        .map(|(value, certificate, _)| (value, certificate))
 }
 
 /// [`run_query_certified`], also returning the derived graph the query
@@ -182,7 +181,28 @@ pub fn run_query_observed(
     target: Target,
     current: &dyn Fn() -> bool,
 ) -> Result<(Value, Certificate, Option<Graph>), Failure> {
-    let (value, observation) = run_query_with(store, read, session, env, target, current, true)?;
+    run_query_observed_with_limit(store, read, session, env, target, current, MAX_DEPENDENCIES)
+}
+
+/// [`run_query_observed`] with the engine's read certificate budget.
+pub(crate) fn run_query_observed_with_limit(
+    store: &GroupStore,
+    read: &ReadTxn,
+    session: &mut Invocation,
+    env: &Env,
+    target: Target,
+    current: &dyn Fn() -> bool,
+    max_dependencies: usize,
+) -> Result<(Value, Certificate, Option<Graph>), Failure> {
+    let (value, observation) = run_query_with(
+        store,
+        read,
+        session,
+        env,
+        target,
+        current,
+        Some(max_dependencies),
+    )?;
     let (certificate, graph) = observation.unwrap_or_else(|| (Certificate::broad(), None));
     Ok((value, certificate, graph))
 }
@@ -199,7 +219,7 @@ fn run_query_with(
     env: &Env,
     target: Target,
     current: &dyn Fn() -> bool,
-    certify: bool,
+    max_dependencies: Option<usize>,
 ) -> Result<(Value, Option<Observation>), Failure> {
     let target = Target {
         kind: CallKind::Query,
@@ -212,11 +232,10 @@ fn run_query_with(
             if let Some(poison) = host.session.take_poison() {
                 return Err(poison);
             }
-            let observation = if certify {
-                Some(observed_graph(&mut host).map_err(Failure::from)?)
-            } else {
-                None
-            };
+            let observation = max_dependencies
+                .map(|limit| observed_graph(&mut host, limit))
+                .transpose()
+                .map_err(Failure::from)?;
             commit_query_caches(store, &mut host, current);
             Ok((value, observation))
         }
@@ -227,24 +246,27 @@ fn run_query_with(
 
 /// [`observed`], with the derived graph a stable result read through.
 /// A graph that cannot be told leaves the result without one.
-fn observed_graph(host: &mut Host) -> crate::error::Result<Observation> {
+fn observed_graph(host: &mut Host, max_dependencies: usize) -> crate::error::Result<Observation> {
     let deps = host.session.take_observed();
-    let certificate = Certificate::observe(
-        host.read,
-        &host.session.staged,
-        &host.session.db,
-        deps.clone(),
-        host.session.changes_at(),
-        host.session.timestamp_ms,
-    )?;
+    // Avoid copying the entire input for a graph we can't build.
+    if deps.len() > max_dependencies || !deps.iter().any(|dep| dep.first() == Some(&DEP_DERIVED)) {
+        return Ok((read_certificate(host, deps, max_dependencies)?, None));
+    }
+    let certificate = read_certificate(host, deps.clone(), max_dependencies)?;
     let stable = !certificate.is_broad()
         && !certificate.reads_keys()
         && certificate.validity() == Validity::Stable;
     let graph = if stable {
-        Graph::observe(host.read, &host.session.staged, &host.session.db, &deps)
-            .ok()
-            .flatten()
-            .filter(Graph::is_stable)
+        Graph::observe_with_limit(
+            host.read,
+            &host.session.staged,
+            &host.session.db,
+            &deps,
+            max_dependencies,
+        )
+        .ok()
+        .flatten()
+        .filter(Graph::is_stable)
     } else {
         None
     };
@@ -332,16 +354,29 @@ pub(crate) fn rederive(
 
 /// The certificate of what a finished invocation read, its staged
 /// derived edges included.
-pub(crate) fn observed(host: &mut Host) -> crate::error::Result<Certificate> {
+pub(crate) fn observed(
+    host: &mut Host,
+    max_dependencies: usize,
+) -> crate::error::Result<Certificate> {
     let deps = host.session.take_observed();
-    Certificate::observe(
+    read_certificate(host, deps, max_dependencies)
+}
+
+fn read_certificate(
+    host: &Host,
+    deps: Vec<Vec<u8>>,
+    max_dependencies: usize,
+) -> crate::error::Result<Certificate> {
+    Certificate::observe_with_limit(
         host.read,
         &host.session.staged,
         &host.session.db,
         deps,
         host.session.changes_at(),
         host.session.timestamp_ms,
+        max_dependencies,
     )
+    .map(Certificate::compact)
 }
 
 /// Evaluate one top-level call without committing it, extracting the

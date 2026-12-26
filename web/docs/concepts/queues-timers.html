@@ -59,7 +59,7 @@
 <ul>
   <li>The handler is a mutation of the same module. It needs no <code>http</code>, and an internal handler should have none: then no client can call it, as the 404 <code>UNKNOWN_METHOD</code> for <code>end_trial</code> shows.</li>
   <li><code>Timers::after(ctx, id, delay, &amp;HANDLER, &amp;args)</code> takes a <code>core::time::Duration</code>; <code>Timers::at</code> an epoch-millisecond due time. <code>Timers::schedule</code> is the full form, over any mutation descriptor and raw arguments, with <code>ScheduleOptions</code>.</li>
-  <li>The due time means "not before". The leader fires due timers through the log on its maintenance tick (<code>--timer-sweep-ms</code>, one second by default) and as soon as a timer falls due, using the module's <em>current</em> code.</li>
+  <li>The due time means "not before". The leader fires due timers through the log on its maintenance tick (<code>--timer-sweep-ms</code>, one second by default) and when a timer falls due, using the module's <em>current</em> code. Each sweep handles up to 64 due timers per database by default (<a href="../reference/cli.html#serve-maintenance"><code>--timer-sweep-limit</code></a>).</li>
   <li>A handler that fails is retried, up to <code>max_attempts</code> (3 by default, at most 100, set through <code>ScheduleOptions</code>); after that the timer is <code>dead</code>. Operators inspect and revive timers with <code>cargo flower timer</code>, and guests with <code>Timers::get</code> and <code>scan</code> (from any context) and <code>retry</code>.</li>
   <li>Timer IDs are any text of 1 to 128 bytes without control characters, so free-form identifiers work as they are:
 <pre><code class="language-console">$ cargo flower timer --db shop list

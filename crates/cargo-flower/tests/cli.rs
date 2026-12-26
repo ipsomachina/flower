@@ -397,6 +397,8 @@ async fn groups_partitions_and_moves_from_the_command_line() {
 
 #[tokio::test]
 async fn serve_roundtrip() {
+    use flower_client::transport::{HttpTransport, Transport};
+
     let _turn = SERVER_TEST.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let node_dir = dir.path().join("node");
@@ -412,7 +414,7 @@ async fn serve_roundtrip() {
     let Booted {
         mut child,
         endpoint,
-    } = serve_node(
+    } = serve_node_with(
         &node_dir,
         &[
             "--query-cache-bytes",
@@ -421,7 +423,36 @@ async fn serve_roundtrip() {
             "262144",
             "--decision-memo-bytes",
             "2097152",
+            "--certificate-max-dependencies",
+            "128",
+            "--watch-queue-events",
+            "3",
+            "--change-journal-bytes",
+            "524288",
+            "--dedup-cache-bytes",
+            "0",
+            "--writer-queue",
+            "17",
+            "--writer-batch-items",
+            "1",
+            "--sync-batch-bytes",
+            "65536",
+            "--call-max-bytes",
+            "1048576",
+            "--admin-max-streams",
+            "2",
+            "--activity-max-streams",
+            "7",
+            "--admin-backlog",
+            "32",
+            "--activity-max-watches",
+            "1",
+            "--task-units",
+            "3",
+            "--timer-sweep-limit",
+            "5",
         ],
+        &[("FLOWER_WATCH_RETAINED_BYTES", "1024")],
     )
     .await;
 
@@ -514,6 +545,18 @@ async fn serve_roundtrip() {
             .status
             .success()
     );
+    // The budget fits one subscriber. A second on the same query still
+    // pays for its own inputs and receives a retry hint before streaming.
+    let timeout = Duration::from_secs(10);
+    let http = HttpTransport::new(&endpoint, timeout).unwrap();
+    let body = br#"{"db":"db","module":"app","name":"get","args":{"key":"a"}}"#;
+    let open = || tokio::time::timeout(timeout, http.post_stream("/v1/watch", body, None));
+    let watch = open().await.unwrap().unwrap();
+    assert_eq!(watch.status, 200);
+    let refused = open().await.unwrap().unwrap();
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.retry_after_ms, Some(1_000));
+
     let output = Command::new(bin())
         .args([
             "metrics",
@@ -537,7 +580,28 @@ async fn serve_roundtrip() {
     let flights = &metrics["queries"]["flights"];
     assert_eq!(flights["budget_bytes"], 262_144, "{flights}");
     assert!(flights["led"].as_u64().unwrap() >= 1, "{flights}");
-    assert!(metrics["queries"]["watch_evaluations"].is_u64());
+    let queries = &metrics["queries"];
+    assert!(queries["watch_evaluations"].is_u64());
+    assert_eq!(queries["certificate_max_dependencies"], 128);
+    assert_eq!(queries["watch_queue_events"], 3);
+    assert_eq!(queries["change_journal"]["budget_bytes"], 524_288);
+    assert_eq!(metrics["dedup_cache"]["budget_bytes"], 0);
+    let limits = &metrics["limits"];
+    assert_eq!(limits["writer_queue"], 17);
+    assert_eq!(limits["node"]["writer_batch_items"], 1);
+    assert_eq!(limits["node"]["sync_batch_bytes"], 65_536);
+    assert_eq!(limits["api"]["call_max_bytes"], 1_048_576);
+    assert_eq!(limits["api"]["admin_max_streams"], 2);
+    assert_eq!(limits["api"]["activity_max_streams"], 7);
+    assert_eq!(limits["api"]["operator"]["admin_backlog"], 32);
+    assert_eq!(limits["api"]["operator"]["activity_max_watches"], 1);
+    assert_eq!(limits["node"]["task_units"], 3);
+    assert_eq!(limits["node"]["timer_sweep_limit"], 5);
+    let budget = queries["watch_retained_budget_bytes"].as_u64().unwrap();
+    let held = queries["watch_retained_bytes"].as_u64().unwrap();
+    assert_eq!(budget, 1_024);
+    assert!(held <= budget && 2 * held > budget, "{queries}");
+    drop(watch);
     // The decision memo, sized by its flag.
     let decisions = &metrics["authorization"]["decisions"];
     assert_eq!(decisions["budget_bytes"], 2_097_152, "{decisions}");

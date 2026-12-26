@@ -23,6 +23,8 @@ bash integration/run.sh --sql</code></pre>
 
 <pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#offline_shop"></code></pre>
 
+<p>Use <code>createClient({ ...options, maxWatchEventBytes: bytes })</code> to size the buffer for one watch event or HTTP refusal. It defaults to 16 MiB. Use a positive safe integer and allow for UTF-8 field names and comments. Both <code>watch</code> and <code>watchOffline</code> keep this setting across reconnects. An oversized event stops the watch with <code>invalid-response</code>.</p>
+
 <p><code>empty</code> means this view has no usable local result. <code>cached</code> carries the last known snapshot and the device time when it arrived. Permissions or records may have changed since then. <code>confirmed</code> carries a full server response. Replace the whole display even when the response is an empty list or a valid <code>null</code>. On a first offline visit there is nothing to restore. Fetching more data or getting a mutation receipt requires a connection.</p>
 
 <h2 id="sign-out">Close a view or sign out</h2>

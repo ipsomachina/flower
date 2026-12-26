@@ -34,7 +34,7 @@ use flower_sdk::auth::AUTHORIZE;
 use flower_sdk::error::codes;
 use flower_sdk::{Failure, FlowerType, Principal, Value, fail};
 
-use crate::certificate::{Certificate, ChangeJournal, KeySequence};
+use crate::certificate::{Certificate, ChangeJournal, KeySequence, MAX_DEPENDENCIES};
 use crate::decisions::{DecisionMemo, Standing, call_key};
 use crate::error::{HostResult, IO_FAILURE};
 use crate::host::{Env, Host};
@@ -103,6 +103,7 @@ pub(crate) struct Presented<'a> {
 /// came with and the marks taken before it.
 pub(crate) struct Recall<'a> {
     pub memo: &'a DecisionMemo,
+    pub max_dependencies: usize,
     pub journal: &'a ChangeJournal,
     pub keys: &'a KeySequence,
     pub code: CodeVersion,
@@ -228,7 +229,8 @@ fn decide(
             name,
             args,
             presented,
-            certify || memo.is_some(),
+            (certify || memo.is_some())
+                .then(|| recall.map_or(MAX_DEPENDENCIES, |recall| recall.max_dependencies)),
         )?),
         // Unknown modules fail later, as unknown definitions do.
         _ => None,
@@ -284,7 +286,7 @@ fn run_hook(
     method: &str,
     args: &Value,
     presented: &Presented<'_>,
-    certify: bool,
+    max_dependencies: Option<usize>,
 ) -> HostResult<(Decided, Option<Certificate>)> {
     let mut request = std::collections::BTreeMap::new();
     request.insert(
@@ -333,13 +335,13 @@ fn run_hook(
             ),
         )
     })?;
-    let certificate = if certify {
+    let certificate = if let Some(limit) = max_dependencies {
         // The decision's own expiry bounds it like a declared instant.
         if let Some(until) = decided.until {
             session.declare_change(until)?;
         }
         let mut host = Host::new(read, &mut session, env);
-        Some(crate::lane::observed(&mut host).map_err(Failure::from)?)
+        Some(crate::lane::observed(&mut host, limit).map_err(Failure::from)?)
     } else {
         None
     };

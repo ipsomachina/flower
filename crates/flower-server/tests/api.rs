@@ -15,7 +15,7 @@ use flower_cluster::statemachine::RuntimeFactory;
 use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
 use flower_sdk::abi::HostOp;
 use flower_sdk::{Failure, Value, fail};
-use flower_server::api::{AppState, serve};
+use flower_server::api::{ApiLimits, AppState, DEFAULT_CALL_LIMIT, OperatorLimits, serve};
 
 fn opt(value: Value) -> Option<Value> {
     if value == Value::Null {
@@ -157,6 +157,13 @@ async fn serve_node() -> (tempfile::TempDir, Served) {
 async fn serve_configured(
     configure: impl FnOnce(AppState) -> AppState,
 ) -> (tempfile::TempDir, Served) {
+    serve_with_limits(ApiLimits::default(), configure).await
+}
+
+async fn serve_with_limits(
+    limits: ApiLimits,
+    configure: impl FnOnce(AppState) -> AppState,
+) -> (tempfile::TempDir, Served) {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new();
     let node = Node::open(
@@ -180,7 +187,10 @@ async fn serve_configured(
     }
     assert_eq!(node.status().leader, Some(1));
     let node = Arc::new(node);
-    let state = configure(AppState::new(node.clone()).with_admin_token("secret".to_string()));
+    let state = configure(
+        AppState::new_with_limits(node.clone(), Default::default(), limits)
+            .with_admin_token("secret".to_string()),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(serve(listener, state));
@@ -192,6 +202,129 @@ async fn serve_configured(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     (dir, Served { base, node })
+}
+
+#[test]
+fn api_limits_validate_before_starting_the_server() {
+    assert_eq!(
+        ApiLimits::default(),
+        ApiLimits::new(2 * 1024 * 1024, 16, 16).unwrap()
+    );
+    for invalid in [0, usize::MAX] {
+        assert!(ApiLimits::new(invalid, 1, 1).is_err());
+        assert!(ApiLimits::new(1, invalid, 1).is_err());
+        assert!(ApiLimits::new(1, 1, invalid).is_err());
+    }
+    let defaults = OperatorLimits::default();
+    for invalid in [
+        OperatorLimits {
+            admin_backlog: 0,
+            ..defaults
+        },
+        OperatorLimits {
+            admin_backlog: usize::MAX,
+            ..defaults
+        },
+        OperatorLimits {
+            admin_transitions: 0,
+            ..defaults
+        },
+        OperatorLimits {
+            admin_max_queues: 0,
+            ..defaults
+        },
+        OperatorLimits {
+            activity_max_writes: 0,
+            ..defaults
+        },
+        OperatorLimits {
+            activity_max_watches: 0,
+            ..defaults
+        },
+        OperatorLimits {
+            activity_label_bytes: 0,
+            ..defaults
+        },
+    ] {
+        assert!(ApiLimits::default().with_operator_limits(invalid).is_err());
+    }
+}
+
+#[tokio::test]
+async fn call_and_deployment_limits_are_independent() {
+    for size in [128, DEFAULT_CALL_LIMIT + 128] {
+        let limits = ApiLimits::new(size, 1, 1).unwrap();
+        let (_dir, served) = serve_with_limits(limits, |state| state.with_deploy_limit(4096)).await;
+        let http = reqwest::Client::new();
+        deploy(&http, &served.base).await;
+        let query = serde_json::json!({
+            "db": "db", "module": "app", "name": "get", "args": {"key": k("a")}
+        });
+        let status = serde_json::json!({"db": "db", "module": "app", "operation": "status"});
+        for (path, json, cap) in [("query", query, size), ("admin/deployments", status, 4096)] {
+            let post = || {
+                http.post(format!("{}/v1/{path}", served.base))
+                    .bearer_auth("secret")
+                    .header("content-type", "application/json")
+            };
+            let mut body = serde_json::to_vec(&json).unwrap();
+            body.resize(cap, b' ');
+            assert_eq!(
+                post().body(body.clone()).send().await.unwrap().status(),
+                200
+            );
+            body.push(b' ');
+            assert_eq!(post().body(body).send().await.unwrap().status(), 413);
+        }
+    }
+}
+
+#[tokio::test]
+async fn metrics_remain_available_when_the_user_input_budget_is_full() {
+    use flower_cluster::admission::Class;
+
+    let (_dir, served) = serve_node().await;
+    let admission = served.node.admission();
+    let _full = admission
+        .lease(Class::Query, admission.config().queued_input_bytes)
+        .unwrap();
+    let http = admin_http();
+    let query = http
+        .post(format!("{}/v1/query", served.base))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query.status(), 503);
+    let metrics = http
+        .get(format!("{}/v1/metrics", served.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), 200);
+}
+
+#[tokio::test]
+async fn operator_stream_limits_are_independent() {
+    for (admin, activity) in [(1, 17), (17, 1)] {
+        let limits = ApiLimits::new(DEFAULT_CALL_LIMIT, admin, activity).unwrap();
+        let (_dir, served) = serve_with_limits(limits, |state| state).await;
+        let http = reqwest::Client::new();
+        let mut held = Vec::new();
+        for (path, count) in [("stream", admin), ("activity/stream", activity)] {
+            let open = || {
+                http.get(format!("{}/v1/admin/{path}", served.base))
+                    .bearer_auth("secret")
+                    .send()
+            };
+            for _ in 0..count {
+                let response = open().await.unwrap();
+                assert_eq!(response.status(), 200);
+                held.push(response);
+            }
+            assert_eq!(open().await.unwrap().status(), 429);
+        }
+    }
 }
 
 /// Serve a node that never initializes: every call forwards.

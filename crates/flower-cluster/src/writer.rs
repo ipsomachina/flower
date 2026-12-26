@@ -15,8 +15,8 @@
 //! while each keeps its own patch, receipt, revision and answer. One
 //! batch commits at a time. While it does, the writer keeps preparing
 //! arrivals into the next group on top of it, until that batch resolves,
-//! the group holds [`GROUP_ITEMS`] writes or [`GROUP_BYTES`] bytes, or it
-//! was rebuilt [`GROUP_CHUNKS`] times; then it proposes the next group at
+//! the group reaches its configured writes, bytes or preparation chunks
+//! (see [`NodeLimits`]). It then proposes the next group at
 //! once. Batches therefore grow with the arrival rate times the commit
 //! time: one write per entry when idle, hundreds under load, with no
 //! timer to tune.
@@ -25,7 +25,7 @@
 //! after (its head, see [`flower_engine::batch`]). A deployment, an
 //! incarnation, or a new leader's entries landing in between make it
 //! stale on every member alike; the writer prepares its writes again,
-//! up to [`WRITE_ATTEMPTS`] times. A batch prepared on top of one that
+//! up to [`NodeLimits::writer_attempts`] times. A batch prepared on top of one that
 //! went stale, or failed, goes the same way. Every answer a group's
 //! preparation decided waits for the group's batch, since it may have
 //! read writes that had not committed yet.
@@ -82,8 +82,8 @@ use crate::admission::{Permit, WRITER_QUEUE};
 use crate::exec::{now_ms, with_engine};
 use crate::health::{GROUP, STORAGE_FAILED, StorageHealth};
 use crate::methods;
-use crate::node::NodeError;
 use crate::node::leadership::{AdmittedOwned, Leadership, cut_off, isolated, isolation_window};
+use crate::node::{NodeError, NodeLimits};
 use crate::speculation::{self, Policy, Pool, Speculable, SpeculationSettings, SpeculationStats};
 use crate::stages::{self, Stage};
 use crate::statemachine::{StateMachine, is_stale_batch};
@@ -93,10 +93,9 @@ use crate::telemetry::{
 };
 use crate::types::{ClusterWrite, NodeId, TypeConfig, WriteResponse};
 
-/// Most writes one batch entry carries.
+/// Default maximum writes one batch entry carries.
 pub const GROUP_ITEMS: usize = 256;
-/// Encoded bytes past which a group takes no more writes (one larger
-/// write still goes alone).
+/// Default encoded byte target, checked between preparation chunks.
 pub const GROUP_BYTES: usize = 4 * 1024 * 1024;
 /// Most times one group is rebuilt to take arrivals while its
 /// predecessor commits: each rebuild stages the predecessor and the
@@ -384,24 +383,24 @@ struct Group {
 }
 
 impl Group {
-    fn has_room(&self) -> bool {
+    fn has_room(&self, limits: &NodeLimits) -> bool {
         !self.doomed
             && !self.full
-            && self.items.len() < GROUP_ITEMS
-            && self.bytes < GROUP_BYTES
-            && self.chunks < GROUP_CHUNKS
+            && self.items.len() < limits.writer_batch_items
+            && self.bytes < limits.writer_batch_bytes
+            && self.chunks < limits.writer_batch_chunks
     }
 
     /// Why it stopped growing: what left it no room, or its
     /// predecessor resolving, or nothing committing at all.
-    fn stop_reason(&self) -> StopReason {
+    fn stop_reason(&self, limits: &NodeLimits) -> StopReason {
         if !self.on_predecessor {
             StopReason::Idle
-        } else if self.items.len() >= GROUP_ITEMS {
+        } else if self.items.len() >= limits.writer_batch_items {
             StopReason::Items
-        } else if self.bytes >= GROUP_BYTES || self.full {
+        } else if self.bytes >= limits.writer_batch_bytes || self.full {
             StopReason::Bytes
-        } else if self.chunks >= GROUP_CHUNKS {
+        } else if self.chunks >= limits.writer_batch_chunks {
             StopReason::Chunks
         } else {
             StopReason::Resolved
@@ -480,12 +479,19 @@ impl Counters {
     }
 }
 
+/// A conflict can cool off for up to one admission queue of calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PolicySettings {
+    speculation: SpeculationSettings,
+    queue: usize,
+}
+
 /// The queue's sending side, which every client write path submits to.
 pub(crate) struct WriterHandle {
     queue: mpsc::UnboundedSender<Box<dyn Job>>,
     counters: Arc<Counters>,
     /// How the writer speculates; read before every chunk.
-    settings: Arc<std::sync::Mutex<SpeculationSettings>>,
+    settings: Arc<std::sync::Mutex<PolicySettings>>,
     /// Watched for a leader cut off from its quorum (see [`cut_off`]).
     raft: Raft<TypeConfig>,
     /// The group's instruments.
@@ -504,6 +510,7 @@ pub(crate) struct Reporting {
 impl WriterHandle {
     /// Start a member's writer.
     pub(crate) fn spawn(
+        limits: NodeLimits,
         engine: Arc<AsyncMutex<Engine>>,
         raft: Raft<TypeConfig>,
         leadership: Arc<Leadership>,
@@ -513,8 +520,12 @@ impl WriterHandle {
         let (queue, receiver) = mpsc::unbounded_channel();
         let counters = Arc::new(Counters::default());
         let observer = reporting.observer.clone();
-        let settings = Arc::new(std::sync::Mutex::new(SpeculationSettings::default()));
+        let settings = Arc::new(std::sync::Mutex::new(PolicySettings {
+            speculation: SpeculationSettings::default(),
+            queue: WRITER_QUEUE,
+        }));
         let writer = Writer {
+            limits,
             engine,
             raft: raft.clone(),
             leadership,
@@ -525,6 +536,7 @@ impl WriterHandle {
             marks: reporting.marks,
             observer: reporting.observer,
             speculating: Arc::new(std::sync::Mutex::new(Speculating {
+                batch_items: limits.writer_batch_items,
                 settings: settings.clone(),
                 applied: None,
                 policy: Policy::new(SpeculationSettings::default(), WRITER_QUEUE),
@@ -547,18 +559,25 @@ impl WriterHandle {
 
     /// Change how the writer speculates, from its next chunk on.
     pub(crate) fn set_speculation(&self, settings: SpeculationSettings) {
-        *self
-            .settings
+        self.settings
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .speculation = settings;
+    }
+
+    pub(crate) fn set_queue_capacity(&self, places: usize) {
+        self.settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue = places;
     }
 
     /// How the writer speculates.
     pub(crate) fn speculation(&self) -> SpeculationSettings {
-        *self
-            .settings
+        self.settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .speculation
     }
 
     /// Resolves once this member leads cut off from its quorum.
@@ -763,6 +782,7 @@ impl Drop for Submission {
 
 /// The writer task's state.
 struct Writer {
+    limits: NodeLimits,
     engine: Arc<AsyncMutex<Engine>>,
     raft: Raft<TypeConfig>,
     leadership: Arc<Leadership>,
@@ -783,10 +803,12 @@ struct Writer {
 
 /// The writer's speculation state between chunks.
 struct Speculating {
+    /// No wave can use more threads than there are batch slots.
+    batch_items: usize,
     /// The settings its member last set.
-    settings: Arc<std::sync::Mutex<SpeculationSettings>>,
+    settings: Arc<std::sync::Mutex<PolicySettings>>,
     /// The settings the policy and pool were built for.
-    applied: Option<SpeculationSettings>,
+    applied: Option<PolicySettings>,
     policy: Policy,
     pool: Option<Pool>,
     /// The last wave's clock: clocks never go back.
@@ -796,16 +818,24 @@ struct Speculating {
 impl Speculating {
     /// Bring the policy and pool up to the member's settings.
     fn refresh(&mut self) -> SpeculationSettings {
-        let current = *self
+        let mut current = *self
             .settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.speculation.workers = current
+            .speculation
+            .workers
+            .min(self.batch_items)
+            .min(current.queue);
         if self.applied != Some(current) {
-            self.policy = Policy::new(current, WRITER_QUEUE);
-            self.pool = current.speculates().then(|| Pool::new(current.workers - 1));
+            self.policy = Policy::new(current.speculation, current.queue);
+            self.pool = current
+                .speculation
+                .speculates()
+                .then(|| Pool::new(current.speculation.workers - 1));
             self.applied = Some(current);
         }
-        current
+        current.speculation
     }
 
     /// A new wave's clock.
@@ -841,7 +871,7 @@ impl Writer {
             // in flight it goes as soon as it is prepared.
             let room = match &group {
                 None => true,
-                Some(building) => in_flight.is_some() && building.has_room(),
+                Some(building) => in_flight.is_some() && building.has_room(&self.limits),
             };
             if !pending.is_empty() && room {
                 let building = group.get_or_insert_with(|| {
@@ -913,7 +943,11 @@ impl Writer {
         pending: &mut VecDeque<Queued>,
     ) {
         let mut jobs = Vec::new();
-        let mut budget = GROUP_ITEMS.saturating_sub(group.items.len()).max(1);
+        let mut budget = self
+            .limits
+            .writer_batch_items
+            .saturating_sub(group.items.len())
+            .max(1);
         while budget > 0
             && let Some(mut job) = pending.pop_front()
         {
@@ -1193,7 +1227,7 @@ impl Writer {
         let submitted = Instant::now();
         match self.raft.client_write_ff(write).await {
             Ok(receiver) => Some(InFlight {
-                stop: group.stop_reason(),
+                stop: group.stop_reason(&self.limits),
                 group,
                 receiver,
                 _admitted: admitted,
@@ -1325,7 +1359,7 @@ impl Writer {
                         ended(&next.trace, "stale");
                         again.extend(next.jobs);
                     }
-                    requeue(again, pending, &response);
+                    requeue(again, pending, &response, self.limits.writer_attempts);
                     return;
                 }
                 let phases = self.report(&flight, BatchOutcome::Ok, Some(index));
@@ -1345,7 +1379,7 @@ impl Writer {
                     && let Some(next) = group.take()
                 {
                     ended(&next.trace, "stale");
-                    requeue(next.jobs, pending, &response);
+                    requeue(next.jobs, pending, &response, self.limits.writer_attempts);
                 }
             }
             Ok(Err(error)) => {
@@ -1401,12 +1435,17 @@ fn ended(span: &tracing::Span, status: &'static str) {
 /// Put writes back at the front of the queue, in order, to prepare
 /// again; one that already used its attempts is answered with an
 /// overload instead.
-fn requeue(jobs: Vec<Queued>, pending: &mut VecDeque<Queued>, response: &WriteResponse) {
+fn requeue(
+    jobs: Vec<Queued>,
+    pending: &mut VecDeque<Queued>,
+    response: &WriteResponse,
+    attempts: u32,
+) {
     let mut again = Vec::with_capacity(jobs.len());
     for mut job in jobs {
         job.attempts += 1;
         job.item = None;
-        if job.attempts >= WRITE_ATTEMPTS {
+        if job.attempts >= attempts {
             let message = match &response.items.first() {
                 Some(item) if is_stale_batch(item) => {
                     format!(

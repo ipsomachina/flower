@@ -1,5 +1,5 @@
-/** Maximum bytes in one SSE event, including field names and comments. */
-const MAX_EVENT_BYTES = 16 * 1024 * 1024;
+/** Default bytes in one SSE event, including field names and comments. */
+export const defaultMaxWatchEventBytes = 16 * 1024 * 1024;
 
 export class InvalidEventStream extends Error {}
 
@@ -22,16 +22,20 @@ function valueStart(block: Uint8Array, start: number, end: number, field: string
 // Buffer bytes, not a string or an array entry per transport chunk. Both a
 // multiline event and an HTTP refusal can be split into one-byte reads.
 class ByteBuffer {
-  private storage = new Uint8Array(1024);
+  private storage: Uint8Array;
   length = 0;
+
+  constructor(private readonly limit: number) {
+    this.storage = new Uint8Array(Math.min(1024, limit));
+  }
 
   append(bytes: Uint8Array, newline = false) {
     const end = this.length + bytes.length;
     const needed = end + Number(newline);
-    if (needed > MAX_EVENT_BYTES) throw new InvalidEventStream("Watch data exceeds 16 MiB");
+    if (needed > this.limit) throw new InvalidEventStream(`Watch data exceeds ${this.limit} bytes`);
     if (needed > this.storage.length) {
       const larger = new Uint8Array(
-        Math.min(MAX_EVENT_BYTES, Math.max(needed, this.storage.length * 2)),
+        Math.min(this.limit, Math.max(needed, this.storage.length * 2)),
       );
       larger.set(this.storage.subarray(0, this.length));
       this.storage = larger;
@@ -57,11 +61,15 @@ class ByteBuffer {
 /** Buffer just the current block. Recognize CR, LF and CRLF before decoding so
  * split UTF-8 characters and a CRLF spanning two reads both survive intact. */
 class EventParser {
-  private readonly buffer = new ByteBuffer();
+  private readonly buffer: ByteBuffer;
   private lineStart = 0;
   private afterCR = false;
   private firstBlock = true;
   private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+  constructor(limit: number) {
+    this.buffer = new ByteBuffer(limit);
+  }
 
   private dispatch(): EventFrame | undefined {
     const block = this.buffer.take();
@@ -155,8 +163,12 @@ async function* readChunks(body: ReadableStream<Uint8Array>, signal: AbortSignal
   }
 }
 
-export async function* readEvents(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
-  const parser = new EventParser();
+export async function* readEvents(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  limit = defaultMaxWatchEventBytes,
+) {
+  const parser = new EventParser(limit);
   for await (const chunk of readChunks(body, signal)) {
     if (signal.aborted) return;
     for (const frame of parser.push(chunk)) {
@@ -166,9 +178,13 @@ export async function* readEvents(body: ReadableStream<Uint8Array>, signal: Abor
   }
 }
 
-export async function readErrorText(body: ReadableStream<Uint8Array> | null, signal: AbortSignal) {
+export async function readErrorText(
+  body: ReadableStream<Uint8Array> | null,
+  signal: AbortSignal,
+  limit: number,
+) {
   if (!body) return "";
-  const buffer = new ByteBuffer();
+  const buffer = new ByteBuffer(limit);
   for await (const chunk of readChunks(body, signal)) buffer.append(chunk);
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buffer.take());

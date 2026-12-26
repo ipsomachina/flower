@@ -236,6 +236,11 @@ unknown history resets that comparison. Application and authorization failures
 terminate the stream; transient infrastructure failures can reconnect using the
 server's retry hint. Cancellation releases the connection. `into_stream()` adapts
 typed watches and subscriptions to the standard futures stream interface.
+Use `FlowerClient::builder(url).max_watch_event_bytes(bytes)` to set the
+buffer limit per SSE event for every watch, including reconnects. The default
+is 16 MiB. The builder rejects zero. An oversized event yields one
+`FlowerError::Decode` and the parser resumes at the next event.
+
 Scoped streams retain the descriptor's declared error type as
 `DeclaredWatch<T,E>` and `DeclaredSubscription<T,E>`. Both opening failures and
 terminal stream failures return `RemoteError<E>` with the original source.
@@ -289,6 +294,13 @@ New intents preserve slashes in both module and method names. Use
 Older rows still split at the first slash. If you previously queued work
 for a module containing a slash, check the stored target before resuming
 delivery. The old alias alone cannot identify the original boundary.
+
+`IntentQueue::new(client, engine).with_capacity(count)` sets how many entries
+the device log may hold when this queue admits new work. The default is
+4,096 across all databases, including finished entries. At capacity, new
+enqueues fail with `intent_queue_full`. Even a capacity of zero preserves
+existing work and allows lookup by the same command identity.
+Use `prune_finished(keep)` to reclaim space after resolving outcomes.
 
 Only one `submit_pending` run at a time sends requests from a device engine.
 An overlapping call returns the pending count without sending another request.

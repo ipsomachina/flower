@@ -1248,6 +1248,21 @@ impl ReadTxn {
         ))
     }
 
+    /// Full encoded key of the last receipt in this database, for bounding
+    /// a paginated sweep without holding this snapshot between pages.
+    pub fn last_receipt_key(&self, db: &[u8]) -> Result<Option<Vec<u8>>> {
+        let start = encode_db(db)?;
+        let end = prefix_end(&start);
+        let mut last = None;
+        with_table!(self, SnapshotTable::Receipts, |table| {
+            table.walk(&start, end.as_deref(), true, &mut |key, _| {
+                last = Some(key.to_vec());
+                Ok(false)
+            })
+        })?;
+        Ok(last)
+    }
+
     /// All `(identity, receipt)` pairs for one database, for retention
     /// sweeps. Identities carry their namespace prefix, if any.
     pub fn scan_receipts(&self, db: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -2714,8 +2729,14 @@ mod tests {
         for identity in [b"r1", b"r3", b"r5", b"r7"] {
             write.put_receipt(b"db", identity, b"x").unwrap();
         }
+        write.put_receipt(b"dc", b"r9", b"x").unwrap();
         write.commit().unwrap();
         let read = store.begin_read().unwrap();
+        assert_eq!(
+            read.last_receipt_key(b"db").unwrap(),
+            Some(encode_receipt_key(b"db", b"r7").unwrap())
+        );
+        assert_eq!(read.last_receipt_key(b"da").unwrap(), None);
         let identities = |rows: Vec<Row>| -> Vec<Vec<u8>> {
             rows.into_iter().map(|(identity, _)| identity).collect()
         };

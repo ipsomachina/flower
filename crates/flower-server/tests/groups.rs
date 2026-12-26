@@ -20,7 +20,7 @@ use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
 use flower_engine::txn::PlacedDb;
 use flower_sdk::abi::HostOp;
 use flower_sdk::{Value, fail};
-use flower_server::api::AppState;
+use flower_server::api::{ApiLimits, AppState};
 use flower_server::forward::LEADER_URL;
 use flower_server::groups::{EPOCH_HEADER, GROUP_HEADER, HostApi, StateFactory, serve_host};
 use flower_server::listener::HttpOptions;
@@ -96,6 +96,10 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
+        Self::with_limits([ApiLimits::default(); 3]).await
+    }
+
+    async fn with_limits(limits: [ApiLimits; 3]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new();
         let (mut hosts, mut bases, mut stops, mut served) = (vec![], vec![], vec![], vec![]);
@@ -121,8 +125,9 @@ impl Cluster {
             );
             let factory: StateFactory = {
                 let host = host.clone();
+                let limits = limits[(id - 1) as usize];
                 Arc::new(move |node| {
-                    AppState::new(node)
+                    AppState::new_with_limits(node, Default::default(), limits)
                         .with_admin_token("secret".to_string())
                         .with_host(host.clone())
                 })
@@ -662,7 +667,12 @@ async fn get_json(http: &reqwest::Client, url: String) -> serde_json::Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_process_routes_a_partition_to_its_group() {
-    let cluster = Cluster::start().await;
+    let cluster = Cluster::with_limits([
+        ApiLimits::new(512, 16, 16).unwrap(),
+        ApiLimits::default(),
+        ApiLimits::default(),
+    ])
+    .await;
     let http = reqwest::Client::new();
     let one = &cluster.bases[0];
     // `east` on nodes 2 and 3; node 1 hosts none of it.
@@ -733,6 +743,25 @@ async fn every_process_routes_a_partition_to_its_group() {
         serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}});
     let (_, read) = post_ok(&http, format!("{one}/v1/query"), query.clone()).await;
     assert_eq!(read["value"].as_f64(), Some(3.0));
+    // Both database routing and explicit remote group routing enforce
+    // the ingress member's smaller cap, even when east would accept it.
+    let mut padded = serde_json::to_string(&query).unwrap();
+    padded.push_str(&" ".repeat(512));
+    for (base, suffix, status) in [
+        (one, "", 413),
+        (one, "?group=east", 413),
+        (&cluster.bases[1], "?group=east", 200),
+    ] {
+        let response = http
+            .post(format!("{base}/v1/query{suffix}"))
+            .header("content-type", "application/json")
+            .body(padded.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+
     // A single peer reply cannot carry a live stream. The non-member
     // must answer promptly and tell the client where to open its watch.
     let remote = tokio::time::timeout(

@@ -58,10 +58,10 @@
 //! would freeze a clock-reading query and every token's expiry, and a
 //! request's `x-flower-timeout-ms` bounds that request, not the stream
 //! (nor the other subscribers sharing its entry). Arguments and
-//! credentials are held once, shared by every round, and the hub holds
-//! at most [`DEFAULT_MAX_RETAINED_BYTES`] of them
-//! ([`Hub::with_max_retained_bytes`]): past it, a subscription is refused
-//! as an overload, to retry once watches end.
+//! credentials are held once, shared by every round. [`WatchLimits`]
+//! sizes the queues and bounds the bytes held across the member's hubs.
+//! A subscription past that budget is refused as an overload, to retry
+//! once watches end.
 //!
 //! When a refresh fails (this member could not prove a fresh read, or
 //! the query itself now fails), the hub sends each affected subscriber
@@ -93,13 +93,10 @@ use opentelemetry::trace::SpanContext;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tracing::Instrument;
 
-/// Subscriber queue depth: past this, the hub drops the lagged
-/// subscriber instead of buffering.
-const SUBSCRIBER_BUFFER: usize = 32;
-/// Idle sweep for entries whose subscribers all disconnected.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-/// How often watches of queries declaring a staleness bound check it
-/// between commits.
+/// Default number of pending events per subscriber.
+pub const DEFAULT_QUEUE_EVENTS: usize = 32;
+/// Check staleness bounds and release disconnected subscribers' input
+/// charges between commits, in step with the overload retry interval.
 const BOUND_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Default bound on how long a watch outlives credentials that stop
 /// being accepted without any commit, such as an expiring token.
@@ -117,6 +114,86 @@ pub const DEFAULT_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 /// What a subscriber costs the bound beyond its arguments and
 /// credentials, so empty ones are bounded too.
 const SUBSCRIBER_BYTES: usize = 512;
+
+/// Per-subscriber queue depth and a member's budget for watch inputs.
+/// Clone this for each group's hub to share the same byte budget.
+#[derive(Clone, Debug)]
+pub struct WatchLimits {
+    queue_events: usize,
+    budget: Arc<WatchBudget>,
+}
+
+#[derive(Debug)]
+struct WatchBudget {
+    limit: AtomicUsize,
+    retained: AtomicUsize,
+}
+
+impl Default for WatchLimits {
+    fn default() -> Self {
+        Self::new(DEFAULT_QUEUE_EVENTS, DEFAULT_MAX_RETAINED_BYTES)
+            .expect("valid default watch limits")
+    }
+}
+
+impl WatchLimits {
+    /// Validate the queue capacity before opening any streams.
+    pub fn new(queue_events: usize, max_retained_bytes: usize) -> Result<Self, String> {
+        let max_events = tokio::sync::Semaphore::MAX_PERMITS;
+        if !(1..=max_events).contains(&queue_events) {
+            return Err(format!(
+                "--watch-queue-events must be between 1 and {max_events}"
+            ));
+        }
+        if max_retained_bytes == 0 {
+            return Err("--watch-retained-bytes must be positive".to_string());
+        }
+        Ok(Self {
+            queue_events,
+            budget: Arc::new(WatchBudget {
+                limit: AtomicUsize::new(max_retained_bytes),
+                retained: AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    /// Pending events each subscriber can hold before the next send drops it.
+    pub fn queue_events(&self) -> usize {
+        self.queue_events
+    }
+
+    /// Total bytes available for watch inputs across the member's hubs.
+    pub fn max_retained_bytes(&self) -> usize {
+        self.budget.limit.load(Ordering::Relaxed)
+    }
+
+    /// Bytes currently charged for watch inputs, including subscriptions opening.
+    pub fn retained_bytes(&self) -> usize {
+        self.budget.retained.load(Ordering::Relaxed)
+    }
+
+    /// Reserve one subscriber's inputs until it leaves the hub.
+    fn charge(&self, bytes: usize) -> Result<Charge, NodeError> {
+        let bytes = bytes.saturating_add(SUBSCRIBER_BYTES);
+        self.budget
+            .retained
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                held.checked_add(bytes)
+                    .filter(|next| *next <= self.max_retained_bytes())
+            })
+            .map_err(|held| NodeError::Overloaded {
+                message: format!(
+                    "watches hold {held} of the member's {} bytes of arguments and credentials",
+                    self.max_retained_bytes()
+                ),
+                retry_after_ms: BOUND_CHECK_INTERVAL.as_millis() as u64,
+            })?;
+        Ok(Charge {
+            budget: self.budget.clone(),
+            bytes,
+        })
+    }
+}
 
 /// Map an engine failure into a node failure.
 fn engine_error(error: flower_engine::error::Error) -> NodeError {
@@ -290,30 +367,11 @@ struct QueryKey {
     module: String,
     /// Method name, as callers reach it over HTTP.
     name: String,
-    /// Canonical argument bytes.
-    args: Vec<u8>,
+    /// Canonical argument bytes, shared with pending refreshes.
+    args: Arc<[u8]>,
     /// Canonical bytes of the principal the call runs as, empty when
     /// anonymous.
-    principal: Vec<u8>,
-}
-
-impl QueryKey {
-    /// Key a subscription by everything its evaluation depends on.
-    fn new(
-        db: &[u8],
-        module: &str,
-        name: &str,
-        args: &Value,
-        principal: Option<&Principal>,
-    ) -> Result<Self, NodeError> {
-        Ok(QueryKey {
-            db: db.to_vec(),
-            module: module.to_string(),
-            name: name.to_string(),
-            args: render(args).map_err(engine_error)?,
-            principal: principal_bytes(principal)?,
-        })
-    }
+    principal: Arc<[u8]>,
 }
 
 /// What one evaluation needs, cloned out of the entry table.
@@ -334,9 +392,10 @@ struct Spec {
 #[derive(Clone, Debug)]
 struct Observed {
     certificate: Arc<Certificate>,
-    /// Its place in the engine's change journal; `None` when the
-    /// journal could not follow it, which wakes it on every commit.
-    anchor: Option<Anchor>,
+    /// Keep the snapshot revision even when the journal cannot anchor it.
+    /// Otherwise a disabled journal would keep scheduling the same catch-up.
+    revision: u64,
+    chain: Option<u64>,
     /// The code it ran.
     code: CodeVersion,
     /// The clock it read.
@@ -353,9 +412,14 @@ impl Observed {
         certificate: Arc<Certificate>,
         timestamp_ms: u64,
     ) -> Result<Self, NodeError> {
+        let anchor = view.anchor(db).map_err(failed)?;
         Ok(Observed {
             certificate,
-            anchor: view.anchor(db).map_err(failed)?,
+            revision: match anchor {
+                Some(anchor) => anchor.revision,
+                None => view.revision(db).map_err(failed)?,
+            },
+            chain: anchor.map(|anchor| anchor.chain),
             code: view.code_version(db),
             evaluated_ms: timestamp_ms,
             keys: view.key_mark(),
@@ -375,19 +439,20 @@ impl Observed {
         if self.code != *code {
             return true;
         }
-        if self.certificate.is_empty() {
+        if self.certificate.is_empty() || self.revision >= revision {
             return false;
         }
-        let Some(anchor) = self.anchor.as_mut() else {
+        let Some(chain) = self.chain else {
             return true;
         };
-        if anchor.revision >= revision {
-            return false;
-        }
-        if !reader.unchanged(db, *anchor, revision, &self.certificate) {
+        let anchor = Anchor {
+            chain,
+            revision: self.revision,
+        };
+        if !reader.unchanged(db, anchor, revision, &self.certificate) {
             return true;
         }
-        anchor.revision = revision;
+        self.revision = revision;
         false
     }
 
@@ -430,16 +495,18 @@ struct Subscriber {
     _charge: Charge,
 }
 
-/// Bytes a subscriber holds against [`Hub::with_max_retained_bytes`],
+/// Bytes a subscriber holds against [`WatchLimits`],
 /// given back when it is dropped, however it goes.
 struct Charge {
-    retained: Arc<AtomicUsize>,
+    budget: Arc<WatchBudget>,
     bytes: usize,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.retained.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget
+            .retained
+            .fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -545,6 +612,11 @@ impl Entry {
                 report(subscriber.id, Delivery::Unchanged, 0);
                 return true;
             }
+            // Reserve before cloning a potentially large snapshot for a slow reader.
+            let Ok(slot) = subscriber.tx.try_reserve() else {
+                report(subscriber.id, Delivery::Ended, 0);
+                return false;
+            };
             let message = match delta {
                 Some(delta) if subscriber.deltas && delta.from == subscriber.last.id => {
                     HubMessage::Delta(HubDelta {
@@ -560,15 +632,11 @@ impl Entry {
                 HubMessage::Delta(delta) => delta.patch.len(),
                 _ => event.value.len(),
             };
-            let sent = subscriber.tx.try_send(message).is_ok();
-            if sent {
-                subscriber.last = event.clone();
-                subscriber.delivered = event.id;
-                report(subscriber.id, Delivery::Delivered, bytes);
-            } else {
-                report(subscriber.id, Delivery::Ended, 0);
-            }
-            sent
+            slot.send(message);
+            subscriber.last = event.clone();
+            subscriber.delivered = event.id;
+            report(subscriber.id, Delivery::Delivered, bytes);
+            true
         });
         if self
             .last
@@ -970,14 +1038,17 @@ pub struct Hub {
     wake: Notify,
     reauthorize: Duration,
     poll: Duration,
-    /// Bytes every subscriber's arguments and credentials hold.
-    retained: Arc<AtomicUsize>,
-    max_retained: usize,
+    limits: WatchLimits,
 }
 
 impl Hub {
     /// Open a hub; [`Hub::run`] pumps it until stopped.
     pub fn new(node: Arc<Node>) -> Self {
+        Self::new_with_limits(node, WatchLimits::default())
+    }
+
+    /// Open a hub sharing the member's watch budget.
+    pub fn new_with_limits(node: Arc<Node>, limits: WatchLimits) -> Self {
         Hub {
             node,
             entries: Mutex::new(HashMap::new()),
@@ -990,50 +1061,20 @@ impl Hub {
             wake: Notify::new(),
             reauthorize: REAUTHORIZE_INTERVAL,
             poll: POLL_INTERVAL,
-            retained: Arc::new(AtomicUsize::new(0)),
-            max_retained: DEFAULT_MAX_RETAINED_BYTES,
+            limits,
         }
     }
 
-    /// Hold at most this many bytes of subscribers' arguments and
-    /// credentials; a subscription past it is refused as an overload.
-    pub fn with_max_retained_bytes(mut self, bytes: usize) -> Self {
-        self.max_retained = bytes;
+    /// The active queue size and input budget.
+    pub fn limits(&self) -> &WatchLimits {
+        &self.limits
+    }
+
+    /// Set the input budget for all hubs sharing these limits. Existing
+    /// subscriptions keep their charges. New ones past the limit are refused.
+    pub fn with_max_retained_bytes(self, bytes: usize) -> Self {
+        self.limits.budget.limit.store(bytes, Ordering::Relaxed);
         self
-    }
-
-    /// Take `bytes` of the bound for one subscriber, or refuse.
-    fn charge(&self, bytes: usize) -> Result<Charge, NodeError> {
-        let bytes = bytes.saturating_add(SUBSCRIBER_BYTES);
-        let mut held = self.retained.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = held
-                .checked_add(bytes)
-                .filter(|next| *next <= self.max_retained)
-            else {
-                return Err(NodeError::Overloaded {
-                    message: format!(
-                        "watches hold {held} of the hub's {} bytes of arguments and credentials",
-                        self.max_retained
-                    ),
-                    retry_after_ms: 1_000,
-                });
-            };
-            match self.retained.compare_exchange_weak(
-                held,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    return Ok(Charge {
-                        retained: self.retained.clone(),
-                        bytes,
-                    });
-                }
-                Err(actual) => held = actual,
-            }
-        }
     }
 
     /// Reauthorize every subscriber at least this often, commits or not.
@@ -1206,6 +1247,12 @@ impl Hub {
         options: &CallOptions,
         deltas: bool,
     ) -> Result<(HubEvent, mpsc::Receiver<HubMessage>), NodeError> {
+        // Charge before copying credentials or starting a read. Reuse the
+        // argument encoding in the entry key once we know the principal.
+        let encoded_args = render(args).map_err(engine_error)?;
+        let charge = self
+            .limits
+            .charge(encoded_args.len() + presentation_key(options)?.len())?;
         // Later rounds run on the member's clock without the request's
         // deadline; the first snapshot keeps the deadline, never a
         // pinned clock.
@@ -1214,9 +1261,6 @@ impl Hub {
             timestamp_ms: None,
             ..options.clone()
         };
-        let charge = self.charge(
-            render(args).map_err(engine_error)?.len() + presentation_key(&standing)?.len(),
-        )?;
         let plan = self
             .node
             .plan_read(db, module, name, options, &ReadOptions::default())
@@ -1246,14 +1290,20 @@ impl Hub {
             mut observed,
             evaluated_ms,
         } = first;
-        let key = QueryKey::new(db, module, name, args, authorized.principal())?;
+        let key = QueryKey {
+            db: db.to_vec(),
+            module: module.to_string(),
+            name: name.to_string(),
+            args: encoded_args.into(),
+            principal: principal_bytes(authorized.principal())?.into(),
+        };
         let event = Arc::new(HubEvent {
             revision,
             value,
             id: self.event_id(),
             evaluated_ms,
         });
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
+        let (tx, rx) = mpsc::channel(self.limits.queue_events);
         let behind = {
             let mut entries = self.entries.lock().await;
             // Commits the pump handled before this registration were
@@ -1331,7 +1381,6 @@ impl Hub {
     /// every subscriber's stream.
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut notices = self.node.subscribe_commits();
-        let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
         let mut reauthorize = tokio::time::interval_at(
             tokio::time::Instant::now() + self.reauthorize,
             self.reauthorize,
@@ -1370,7 +1419,6 @@ impl Hub {
                 () = sleep_until_ms(due) => self.refresh_due().await,
                 _ = reauthorize.tick() => self.refresh_where(|_, _| Some(Mode::Reauthorize)).await,
                 _ = bounds.tick() => self.recheck_bounds().await,
-                _ = sweep.tick() => self.sweep().await,
                 changed = stop.changed() => {
                     if changed.is_err() {
                         break;
@@ -1485,28 +1533,25 @@ impl Hub {
     async fn recheck_bounds(&self) {
         let staleness = self.node.staleness();
         let reader = self.node.reader();
-        let past: HashSet<QueryKey> = {
-            let entries = self.entries.lock().await;
-            entries
-                .iter()
-                .filter(|(key, entry)| {
-                    match reader.call_consistency(
-                        &key.db,
-                        &key.module,
-                        &key.name,
-                        &entry.spec.options,
-                    ) {
-                        Some(ReadConsistency::ReplicaLocal {
-                            max_staleness_ms: Some(bound),
-                        }) => staleness.is_none_or(|staleness| {
-                            staleness > Duration::from_millis(u64::from(bound))
-                        }),
-                        _ => false,
-                    }
-                })
-                .map(|(key, _)| key.clone())
-                .collect()
-        };
+        let mut past = HashSet::new();
+        self.entries.lock().await.retain(|key, entry| {
+            // Return idle subscribers' bytes to all groups even when this
+            // group has no commits or clock-driven deliveries.
+            entry
+                .subscribers
+                .retain(|subscriber| !subscriber.tx.is_closed());
+            if entry.subscribers.is_empty() {
+                return false;
+            }
+            if let Some(ReadConsistency::ReplicaLocal {
+                max_staleness_ms: Some(bound),
+            }) = reader.call_consistency(&key.db, &key.module, &key.name, &entry.spec.options)
+                && staleness.is_none_or(|age| age > Duration::from_millis(u64::from(bound)))
+            {
+                past.insert(key.clone());
+            }
+            true
+        });
         if !past.is_empty() {
             self.refresh_where(|key, _| past.contains(key).then_some(Mode::Evaluate))
                 .await;
@@ -1707,17 +1752,6 @@ impl Hub {
         }
     }
 
-    /// Drop entries whose subscribers all disconnected.
-    async fn sweep(&self) {
-        let mut entries = self.entries.lock().await;
-        entries.retain(|_, entry| {
-            entry
-                .subscribers
-                .retain(|subscriber| !subscriber.tx.is_closed());
-            !entry.subscribers.is_empty()
-        });
-    }
-
     /// Live watch keys, for tests and metrics.
     pub async fn keys(&self) -> usize {
         self.entries.lock().await.len()
@@ -1785,7 +1819,8 @@ mod tests {
     fn observed() -> Observed {
         Observed {
             certificate: Arc::new(Certificate::default()),
-            anchor: None,
+            revision: 0,
+            chain: None,
             code: CodeVersion::default(),
             evaluated_ms: 0,
             keys: 0,
@@ -1809,7 +1844,7 @@ mod tests {
     }
 
     fn subscriber(id: u64, authorized_at: u64) -> (Subscriber, mpsc::Receiver<HubMessage>) {
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_BUFFER);
+        let (tx, rx) = mpsc::channel(DEFAULT_QUEUE_EVENTS);
         let last = event(1, "a");
         let subscriber = Subscriber {
             id,
@@ -1821,10 +1856,7 @@ mod tests {
             last,
             deltas: false,
             trace: None,
-            _charge: Charge {
-                retained: Arc::new(AtomicUsize::new(0)),
-                bytes: 0,
-            },
+            _charge: WatchLimits::default().charge(0).unwrap(),
         };
         (subscriber, rx)
     }

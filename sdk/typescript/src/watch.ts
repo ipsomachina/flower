@@ -11,7 +11,7 @@ import {
   transportError,
   unsupportedProtocol,
 } from "./protocol.js";
-import { InvalidEventStream, readErrorText, readEvents } from "./sse.js";
+import { defaultMaxWatchEventBytes, InvalidEventStream, readErrorText, readEvents } from "./sse.js";
 
 export const credentialsChanged = Symbol("credentialsChanged");
 export const credentialsUnavailable = Symbol("credentialsUnavailable");
@@ -130,6 +130,7 @@ function eventError<E>(text: string, headers: Headers): CallError<E> {
 async function consume<T, E>(
   response: Response,
   signal: AbortSignal,
+  maxWatchEventBytes: number,
   deliver: (update: WatchSnapshot<T>) => void,
 ): Promise<CallError<E>> {
   try {
@@ -142,7 +143,7 @@ async function consume<T, E>(
       return incompatible;
     }
     if (response.status !== 200) {
-      const text = await readErrorText(response.body, signal);
+      const text = await readErrorText(response.body, signal, maxWatchEventBytes);
       const result = decodeCall<never, E>(text, response, false);
       if (!result.ok) return result.error;
       return invalidResponse("Watch refused with a success envelope", response);
@@ -158,7 +159,7 @@ async function consume<T, E>(
     }
     let first = true;
     let history: WatchSnapshot<T>["history"];
-    for await (const frame of readEvents(response.body, signal)) {
+    for await (const frame of readEvents(response.body, signal, maxWatchEventBytes)) {
       let update: WatchSnapshot<T>;
       try {
         switch (frame.type) {
@@ -214,8 +215,6 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-const defaultRetry = { retryDelayMs: 250, maxRetryDelayMs: 10_000 };
-
 /** End the attempt at its deadline even when an injected fetch settles late.
  * A late successful response still owns a body that must be closed. */
 function waitForHeaders<T, E>(
@@ -268,7 +267,11 @@ export function startWatch<T, E>(
   identity: AbortSignal,
   options: WatchObserver<T, E>,
   onAccessRefused?: (status: 401 | 403) => void,
-  { retryDelayMs, maxRetryDelayMs } = defaultRetry,
+  {
+    retryDelayMs = 250,
+    maxRetryDelayMs = 10_000,
+    maxWatchEventBytes = defaultMaxWatchEventBytes,
+  }: { retryDelayMs?: number; maxRetryDelayMs?: number; maxWatchEventBytes?: number } = {},
 ): LiveWatch<T> {
   let latest: WatchSnapshot<T> | undefined;
   let catchUp: (() => void) | undefined;
@@ -382,7 +385,7 @@ export function startWatch<T, E>(
           error = await response.consume(deliver, denied);
         } else {
           if (response?.status === 401 || response?.status === 403) denied(response.status);
-          error = await consume<T, E>(response, request.signal, deliver);
+          error = await consume<T, E>(response, request.signal, maxWatchEventBytes, deliver);
         }
       } catch (cause) {
         error = transportError(cause);

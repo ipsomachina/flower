@@ -90,8 +90,10 @@ use tokio_stream::StreamExt;
 use crate::forward::{MAX_STALENESS, NotLeader, RouterForwarder, STALENESS};
 use crate::listener::HttpOptions;
 use crate::telemetry::TimedJson;
-use crate::watch::HubMessage;
+use crate::watch::{Hub, HubMessage, WatchLimits};
 
+/// Default cap on an ordinary API request body, in bytes.
+pub const DEFAULT_CALL_LIMIT: usize = 2 * 1024 * 1024;
 /// Default cap on a deploy request body: the base64 Wasm bundle plus
 /// its manifest. The peer frame cap must stay several times larger:
 /// the replicated entry encodes the bundle as a JSON byte array.
@@ -116,13 +118,140 @@ pub(crate) enum Role {
     Sync,
 }
 
+/// Operator event history and activity detail retained for each group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OperatorLimits {
+    /// Pushed events buffered for lagging streams. Tokio rounds up to a power of two.
+    pub admin_backlog: usize,
+    /// Raft transitions per group in an opening or resync snapshot.
+    pub admin_transitions: usize,
+    /// Queue names one operator stream may request.
+    pub admin_max_queues: usize,
+    /// Recent applied writes detailed in activity snapshots.
+    pub activity_max_writes: usize,
+    /// Live watches detailed in activity snapshots.
+    pub activity_max_watches: usize,
+    /// UTF-8 bytes retained per activity label.
+    pub activity_label_bytes: usize,
+}
+
+impl Default for OperatorLimits {
+    fn default() -> Self {
+        Self {
+            admin_backlog: crate::admin_stream::BACKLOG,
+            admin_transitions: crate::admin_stream::TRANSITIONS_KEPT,
+            admin_max_queues: crate::admin_stream::MAX_QUEUES,
+            activity_max_writes: crate::activity::MAX_WRITES,
+            activity_max_watches: crate::activity::MAX_WATCHES,
+            activity_label_bytes: crate::activity::MAX_LABEL_BYTES,
+        }
+    }
+}
+
+impl OperatorLimits {
+    /// Check the settings before creating the shared event buffer.
+    pub fn validate(&self) -> Result<(), String> {
+        for (flag, value) in [
+            ("admin-backlog", self.admin_backlog),
+            ("admin-transitions", self.admin_transitions),
+            ("admin-max-queues", self.admin_max_queues),
+            ("activity-max-writes", self.activity_max_writes),
+            ("activity-max-watches", self.activity_max_watches),
+            ("activity-label-bytes", self.activity_label_bytes),
+        ] {
+            if value == 0 {
+                return Err(format!("--{flag} must be positive"));
+            }
+        }
+        crate::admin_stream::validate_backlog(self.admin_backlog)
+    }
+}
+
+/// Per-request body limit and independent operator stream capacities per group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ApiLimits {
+    call_max_bytes: usize,
+    admin_max_streams: usize,
+    activity_max_streams: usize,
+    operator: OperatorLimits,
+}
+
+impl Default for ApiLimits {
+    fn default() -> Self {
+        Self {
+            call_max_bytes: DEFAULT_CALL_LIMIT,
+            admin_max_streams: crate::admin_stream::MAX_STREAMS,
+            activity_max_streams: crate::activity::MAX_STREAMS,
+            operator: OperatorLimits::default(),
+        }
+    }
+}
+
+impl ApiLimits {
+    /// Validate capacities before creating any stream semaphores.
+    pub fn new(
+        call_max_bytes: usize,
+        admin_max_streams: usize,
+        activity_max_streams: usize,
+    ) -> Result<Self, String> {
+        if !(1..=isize::MAX as usize).contains(&call_max_bytes) {
+            return Err(format!(
+                "--call-max-bytes must be between 1 and {}",
+                isize::MAX
+            ));
+        }
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        for (flag, value) in [
+            ("--admin-max-streams", admin_max_streams),
+            ("--activity-max-streams", activity_max_streams),
+        ] {
+            if !(1..=max).contains(&value) {
+                return Err(format!("{flag} must be between 1 and {max}"));
+            }
+        }
+        Ok(Self {
+            call_max_bytes,
+            admin_max_streams,
+            activity_max_streams,
+            operator: OperatorLimits::default(),
+        })
+    }
+
+    /// Set event history and activity detail limits.
+    pub fn with_operator_limits(mut self, operator: OperatorLimits) -> Result<Self, String> {
+        operator.validate()?;
+        self.operator = operator;
+        Ok(self)
+    }
+
+    /// Event history and activity detail limits for this group's API.
+    pub fn operator_limits(&self) -> OperatorLimits {
+        self.operator
+    }
+
+    /// Maximum request body in bytes, excluding deployments.
+    pub fn call_max_bytes(&self) -> usize {
+        self.call_max_bytes
+    }
+
+    /// Concurrent subscriptions to `/v1/admin/stream`.
+    pub fn admin_max_streams(&self) -> usize {
+        self.admin_max_streams
+    }
+
+    /// Concurrent subscriptions to `/v1/admin/activity/stream`.
+    pub fn activity_max_streams(&self) -> usize {
+        self.activity_max_streams
+    }
+}
+
 /// Shared handler state.
 #[derive(Clone)]
 pub struct AppState {
     /// The cluster node serving calls.
     pub node: Arc<Node>,
     /// Watch hub sharing query evaluation across subscribers.
-    pub hub: Arc<crate::watch::Hub>,
+    pub hub: Arc<Hub>,
     /// Backup driver for admin-triggered backups, if configured.
     pub backup: Option<Arc<BackupDriver>>,
     /// Admin bearer token; admin endpoints 403 without one.
@@ -131,6 +260,8 @@ pub struct AppState {
     pub worker_token: Option<Arc<str>>,
     /// Sync bearer token for `/v1/sync`.
     pub sync_token: Option<Arc<str>>,
+    /// Request and operator stream limits used to build this group's API.
+    limits: ApiLimits,
     /// Largest accepted deploy body, in bytes.
     pub deploy_limit: usize,
     /// Last admin-triggered backup summary.
@@ -152,21 +283,37 @@ pub struct AppState {
 impl AppState {
     /// Share a node with no backup driver and no credentials.
     pub fn new(node: Arc<Node>) -> Self {
+        Self::new_with_watch_limits(node, WatchLimits::default())
+    }
+
+    /// Share a node using this member's watch budget across groups.
+    pub fn new_with_watch_limits(node: Arc<Node>, limits: WatchLimits) -> Self {
+        Self::new_with_limits(node, limits, ApiLimits::default())
+    }
+
+    /// Build a group's API using the member's watch budget and API limits.
+    pub fn new_with_limits(node: Arc<Node>, watches: WatchLimits, limits: ApiLimits) -> Self {
         AppState {
-            hub: Arc::new(crate::watch::Hub::new(node.clone())),
+            hub: Arc::new(Hub::new_with_limits(node.clone(), watches)),
             node,
             backup: None,
             admin_token: None,
             worker_token: None,
             sync_token: None,
+            limits,
             deploy_limit: DEFAULT_DEPLOY_LIMIT,
             last_backup: Arc::new(tokio::sync::Mutex::new(None)),
             snapshot_policy: SnapshotPolicy::default(),
-            activity: Arc::default(),
-            admin_events: Arc::default(),
+            activity: Arc::new(crate::activity::Activity::new(limits)),
+            admin_events: Arc::new(crate::admin_stream::AdminEvents::new(limits)),
             admin_ui: true,
             host: None,
         }
+    }
+
+    /// Limits used to build the group's routes and operator streams.
+    pub fn limits(&self) -> ApiLimits {
+        self.limits
     }
 
     /// Serve as one group of `host`.
@@ -404,6 +551,8 @@ pub fn router(state: AppState) -> Router {
         .merge(worker)
         .merge(sync)
         .merge(dashboard)
+        // The inner deployment routes override this for their larger bodies.
+        .layer(DefaultBodyLimit::max(state.limits.call_max_bytes))
         // Every request runs under its client deadline, and is traced
         // when OpenTelemetry exports.
         .layer(middleware::from_fn(crate::forward::deadline))
@@ -1401,7 +1550,7 @@ async fn post_deploy(
 struct SyncParams {
     /// Position to continue after.
     since: u64,
-    /// Maximum entries; defaults to 512, capped at 4096.
+    /// Maximum log positions, default 512. The member also bounds decoded bytes.
     limit: Option<u64>,
 }
 
@@ -1729,6 +1878,10 @@ pub(crate) struct MetricsDto {
     /// Admission gauges and counters: slots, queues, held bytes and
     /// refusals.
     admission: AdmissionMetrics,
+    /// Effective local limits for the API, group and writer queue.
+    limits: serde_json::Value,
+    /// In-memory retry receipt cache occupancy.
+    dedup_cache: serde_json::Value,
     /// Fresh-read counters: lease reads, quorum rounds, read fences.
     reads: ReadMetrics,
     /// The writer: batches, the writes they carried, stale batches.
@@ -1883,6 +2036,7 @@ pub(crate) async fn metrics(state: &AppState) -> Result<MetricsDto, ApiError> {
             objects: summary.objects,
             covered_index: summary.covered_index,
         });
+    let dedup = state.node.reader().dedup_cache_stats();
     Ok(MetricsDto {
         node,
         dbs,
@@ -1890,6 +2044,16 @@ pub(crate) async fn metrics(state: &AppState) -> Result<MetricsDto, ApiError> {
         storage_failure,
         compaction,
         admission: state.node.admission().metrics(),
+        limits: serde_json::json!({
+            "api": state.limits,
+            "node": state.node.limits(),
+            "writer_queue": state.node.writer_admission().config().writer_queue,
+        }),
+        dedup_cache: serde_json::json!({
+            "entries": dedup.entries,
+            "bytes": dedup.bytes,
+            "budget_bytes": dedup.budget,
+        }),
         reads: state.node.read_metrics(),
         writer: state.node.writer_stats(),
         retention: state.node.retention_stats(),
@@ -1903,12 +2067,19 @@ pub(crate) async fn metrics(state: &AppState) -> Result<MetricsDto, ApiError> {
     })
 }
 
-/// The query result cache, identical queries in flight and the watch
-/// hub's evaluations.
+/// The query result cache, identical queries in flight, certificate limit
+/// and watch hub usage. Watch input bytes include all groups on this member.
 fn queries_json(state: &AppState) -> serde_json::Value {
     let cache = state.node.reader().query_cache_stats();
     let flights = state.node.flight_stats();
+    let watches = state.hub.limits();
+    let journal = state.node.reader().change_journal_stats();
     serde_json::json!({
+        "change_journal": {
+            "entries": journal.entries,
+            "bytes": journal.bytes,
+            "budget_bytes": journal.budget,
+        },
         "cache": {
             "hits": cache.hits,
             "misses": cache.misses,
@@ -1926,7 +2097,11 @@ fn queries_json(state: &AppState) -> serde_json::Value {
             "bytes": flights.bytes,
             "budget_bytes": flights.budget,
         },
+        "certificate_max_dependencies": state.node.reader().certificate_max_dependencies(),
         "watch_evaluations": state.hub.evaluations(),
+        "watch_queue_events": watches.queue_events(),
+        "watch_retained_bytes": watches.retained_bytes(),
+        "watch_retained_budget_bytes": watches.max_retained_bytes(),
     })
 }
 

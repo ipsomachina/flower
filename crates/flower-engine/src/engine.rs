@@ -25,6 +25,7 @@
 //! double-apply.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,7 +36,10 @@ use flower_sdk::{Failure, Principal, Value, fail};
 use crate::auth::{
     Authorized, Presented, Recall, authorize, authorize_certified, foreign_receipt, receipt_owner,
 };
-use crate::certificate::{Anchor, Certificate, ChangeJournal, ChangeSet, KeySequence, Validity};
+use crate::certificate::{
+    Anchor, Certificate, ChangeJournal, ChangeJournalStats, ChangeSet, KeySequence,
+    MAX_DEPENDENCIES, Validity,
+};
 use crate::decisions::{DecisionMemo, DecisionMemoStats};
 use crate::descriptors::{DefKind, ModuleDef, ReadConsistency, load_module};
 use crate::error::{Error, HostResult};
@@ -55,8 +59,9 @@ use crate::placement;
 use crate::preview::{self, Preview, PreviewOptions};
 use crate::query_cache::{Cached, Check, CodeVersion, Encoded, Entry, QueryCache, QueryCacheStats};
 use crate::retry::{
-    Admit, Committed, HASH_LEN, IDEMPOTENCY_TTL_MS, Outcome, Receipt, RejectReason, ScopedIdentity,
-    UNSCOPED_PREFIX, UnscopedDedup, admit, unscoped_identity_key,
+    Admit, Committed, DEFAULT_DEDUP_CACHE_BYTES, DedupCacheStats, HASH_LEN, IDEMPOTENCY_TTL_MS,
+    Outcome, Receipt, RejectReason, ScopedIdentity, UNSCOPED_PREFIX, UnscopedDedup, admit,
+    unscoped_identity_key,
 };
 use crate::runtime::{CallKind, Runtime};
 use crate::session::{CallerKind, Invocation, Staged};
@@ -66,8 +71,8 @@ use crate::staging::{
     target_names,
 };
 use crate::storage::codec::decode_floors;
-use crate::storage::keys::push_sized;
-use crate::storage::{GroupStore, ReadTxn, ScanRange, StagedWrite, WriteTxn, meta};
+use crate::storage::keys::{Reader, encode_db, push_sized};
+use crate::storage::{GroupStore, ReadTxn, ScanRange, SnapshotTable, StagedWrite, WriteTxn, meta};
 use crate::txn;
 
 mod operator;
@@ -159,8 +164,11 @@ fn begin_invocation(
     };
     session
 }
-/// Retained unscoped idempotency results.
+
+/// Former retry cache capacity, retained for source compatibility.
+#[deprecated(note = "use crate::retry::DEFAULT_DEDUP_CACHE_BYTES for the retry cache budget")]
 pub const DEFAULT_DEDUP_CAPACITY: usize = 1024;
+
 /// Most records one backfill page builds in a single transaction.
 pub const STAGING_PAGE: usize = 512;
 
@@ -761,6 +769,10 @@ pub(crate) struct Shared {
     journal: Arc<ChangeJournal>,
     /// Managed-key catalog changes on this member ([`KeyChange`]).
     keys: KeySequence,
+    /// Expansion budget for query results and authorization decisions.
+    certificate_max_dependencies: AtomicUsize,
+    /// Unscoped idempotency outcomes, shared with speculative preparations.
+    dedup: RwLock<UnscopedDedup>,
     /// Query results reused while their certificates hold.
     queries: QueryCache,
     /// Authorization decisions reused while they hold.
@@ -768,11 +780,17 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// Unscoped retry cache shared by the writer and speculative preparations.
+    pub(crate) fn dedup(&self) -> std::sync::RwLockReadGuard<'_, UnscopedDedup> {
+        self.dedup.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// What a decision on a committed snapshot of `db`, taken after
     /// `marks` with `catalog`, may be recalled from and kept in.
     fn recall(&self, catalog: &Catalog, db: &[u8], marks: Marks) -> Recall<'_> {
         Recall {
             memo: &self.decisions,
+            max_dependencies: self.certificate_max_dependencies.load(Ordering::Relaxed),
             journal: &self.journal,
             keys: &self.keys,
             code: CodeVersion::of(catalog.modules.get(db)),
@@ -855,6 +873,54 @@ impl EngineReader {
     /// change begins and when it ends (see [`ReadView::key_mark`]).
     pub fn key_mark(&self) -> u64 {
         self.shared.keys.mark()
+    }
+
+    /// Maximum dependencies expanded for each query result or authorization
+    /// decision on this engine. Defaults to [`MAX_DEPENDENCIES`].
+    pub fn certificate_max_dependencies(&self) -> usize {
+        self.shared
+            .certificate_max_dependencies
+            .load(Ordering::Relaxed)
+    }
+
+    /// Bound read certificate expansion. Past this many dependencies every
+    /// database change counts. Zero makes any dependency broad. This local
+    /// setting leaves replicated transaction proofs unchanged.
+    pub fn set_certificate_max_dependencies(&self, limit: usize) {
+        if self
+            .shared
+            .certificate_max_dependencies
+            .swap(limit, Ordering::Relaxed)
+            != limit
+        {
+            // Invalidate cached results and decisions certified under the
+            // previous limit, including evaluations still in flight.
+            self.shared.journal.reset();
+        }
+    }
+
+    /// Change journal occupancy across this engine's databases.
+    pub fn change_journal_stats(&self) -> ChangeJournalStats {
+        self.shared.journal.stats()
+    }
+
+    /// Bound retained changes and anchors. Zero disables journal reuse.
+    pub fn set_change_journal_bytes(&self, bytes: usize) {
+        self.shared.journal.set_budget(bytes);
+    }
+
+    /// Unscoped retry cache occupancy.
+    pub fn dedup_cache_stats(&self) -> DedupCacheStats {
+        self.shared.dedup().stats()
+    }
+
+    /// Bound cached unscoped results. Zero leaves only durable replay.
+    pub fn set_dedup_cache_bytes(&self, bytes: usize) {
+        self.shared
+            .dedup
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_budget(bytes);
     }
 
     /// Query cache counters and occupancy.
@@ -1316,7 +1382,7 @@ fn run_authorized(
         name: authorized.definition(),
         args,
     };
-    let (value, certificate, graph) = lane::run_query_observed(
+    let (value, certificate, graph) = lane::run_query_observed_with_limit(
         &shared.store,
         read,
         &mut session,
@@ -1325,6 +1391,7 @@ fn run_authorized(
         // A key change since the snapshot may have served the old
         // catalog over state it already invalidated: such caches drop.
         &|| shared.current(catalog) && shared.keys.settled(mark.keys),
+        shared.certificate_max_dependencies.load(Ordering::Relaxed),
     )?;
     let certificate = Arc::new(certificate);
     if let Some(key) = key
@@ -1668,9 +1735,6 @@ pub struct Engine {
     replicated: HashSet<Vec<u8>>,
     /// One intent submission at a time across all queues sharing this device.
     intent_submission: std::sync::Weak<()>,
-    /// The unscoped idempotency fast path, shared with speculative
-    /// preparations ([`Engine::speculation`]), which only read it.
-    dedup: Arc<RwLock<UnscopedDedup>>,
     /// While set, the writer paths ([`Engine::on_staged`]) read this
     /// uncommitted state instead of the committed one.
     staged: Option<StagedWrite>,
@@ -1684,7 +1748,10 @@ pub struct Engine {
 impl Engine {
     /// The idempotency cache, to change.
     fn dedup_mut(&self) -> std::sync::RwLockWriteGuard<'_, UnscopedDedup> {
-        self.dedup.write().unwrap_or_else(PoisonError::into_inner)
+        self.shared
+            .dedup
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Open an engine over a store with empty history, a permissive
@@ -1701,6 +1768,8 @@ impl Engine {
                 catalog: RwLock::new(catalog.clone()),
                 journal: Arc::default(),
                 keys: KeySequence::default(),
+                certificate_max_dependencies: AtomicUsize::new(MAX_DEPENDENCIES),
+                dedup: RwLock::new(UnscopedDedup::with_budget(DEFAULT_DEDUP_CACHE_BYTES)),
                 queries: QueryCache::default(),
                 decisions: DecisionMemo::default(),
             }),
@@ -1708,7 +1777,6 @@ impl Engine {
             exclusive: false,
             replicated: HashSet::new(),
             intent_submission: std::sync::Weak::new(),
-            dedup: Arc::new(RwLock::new(UnscopedDedup::new(DEFAULT_DEDUP_CAPACITY))),
             staged: None,
             recording: None,
             clock: None,
@@ -2719,8 +2787,7 @@ impl Engine {
         args: &Value,
         options: &MutationOptions,
     ) -> HostResult<PrepareOutcome> {
-        let dedup = self.dedup.clone();
-        let dedup = dedup.read().unwrap_or_else(PoisonError::into_inner);
+        let dedup = self.shared.dedup();
         let on = self.prepare_on(&dedup)?;
         prepare_mutation_on(on, db, module, name, args, options).0
     }
@@ -3572,35 +3639,76 @@ impl Engine {
         now: u64,
         limit: usize,
     ) -> HostResult<usize> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let rows = read.scan_receipts(db).map_err(Failure::from)?;
-        drop(read);
-        let mut victims = Vec::new();
-        for (identity, bytes) in &rows {
-            if victims.len() >= limit {
-                break;
-            }
-            if !identity.starts_with(UNSCOPED_PREFIX) {
-                continue;
-            }
-            match Receipt::decode(bytes) {
-                Ok(receipt) if receipt.expired(now) => victims.push(identity.clone()),
-                _ => {}
-            }
-        }
-        if victims.is_empty() {
+        if limit == 0 {
             return Ok(0);
+        }
+        self.purge_receipts(db, now, limit, usize::MAX, None)
+            .map(|(deleted, _)| deleted)
+    }
+
+    /// Reclaim expired unscoped receipts one page at a time. Every row,
+    /// including live and scoped receipts, counts its full encoded key and
+    /// value against `byte_budget`. Always visit at least one row if present.
+    ///
+    /// Returns the deletion count and, if more rows remain, the last key
+    /// visited. Pass that key as `after` to resume strictly past it, even
+    /// when the row was deleted or the page reclaimed nothing.
+    pub fn purge_expired_idempotency_page(
+        &mut self,
+        db: &[u8],
+        now: u64,
+        byte_budget: usize,
+        after: Option<&[u8]>,
+    ) -> HostResult<(usize, Option<Vec<u8>>)> {
+        self.purge_receipts(db, now, usize::MAX, byte_budget, after)
+    }
+
+    fn purge_receipts(
+        &mut self,
+        db: &[u8],
+        now: u64,
+        limit: usize,
+        mut remaining: usize,
+        after: Option<&[u8]>,
+    ) -> HostResult<(usize, Option<Vec<u8>>)> {
+        let read = self.shared.store.begin_read().map_err(Failure::from)?;
+        let skip = encode_db(db).map_err(Failure::from)?.len();
+        let mut victims = Vec::new();
+        let mut last_key = Vec::new();
+        let mut more = false;
+        read.walk_db_raw_from(SnapshotTable::Receipts, db, after, |key, value| {
+            let size = key.len().saturating_add(value.len());
+            if size > remaining && !last_key.is_empty() {
+                more = true;
+                return Ok(false);
+            }
+            remaining = remaining.saturating_sub(size);
+            key.clone_into(&mut last_key);
+            let identity = Reader::new(&key[skip..]).sized_slice()?;
+            if identity.starts_with(UNSCOPED_PREFIX)
+                && Receipt::decode(value).is_ok_and(|receipt| receipt.expired(now))
+            {
+                victims.push(identity.to_vec());
+            }
+            Ok(victims.len() < limit)
+        })
+        .map_err(Failure::from)?;
+        drop(read);
+        let next = more.then_some(last_key);
+        if victims.is_empty() {
+            return Ok((0, next));
         }
         let write = self.shared.store.begin_write().map_err(Failure::from)?;
         for identity in &victims {
             write.delete_receipt(db, identity).map_err(Failure::from)?;
         }
         write.commit().map_err(Failure::from)?;
+        let mut dedup = self.dedup_mut();
         for identity in &victims {
-            self.dedup_mut()
+            dedup
                 .remove(&dedup_key(db, &identity[UNSCOPED_PREFIX.len()..]).map_err(Failure::from)?);
         }
-        Ok(victims.len())
+        Ok((victims.len(), next))
     }
 
     /// Enqueue an intent for later submission, returning its sequence.
@@ -4481,8 +4589,7 @@ impl Engine {
         options: &MutationOptions,
         system: bool,
     ) -> HostResult<BeginOutcome> {
-        let dedup = self.dedup.clone();
-        let dedup = dedup.read().unwrap_or_else(PoisonError::into_inner);
+        let dedup = self.shared.dedup();
         let prepare = self.prepare_on(&dedup)?;
         begin_mutation_in(prepare, db, module, name, args, options, system)
     }
@@ -4532,7 +4639,6 @@ impl Engine {
         crate::speculation::Speculation {
             shared: self.shared.clone(),
             catalog: self.catalog.clone(),
-            dedup: self.dedup.clone(),
             overlay,
             clock,
         }
@@ -4749,6 +4855,9 @@ fn dedup_hit(
     owner: &[u8; HASH_LEN],
     now: u64,
 ) -> HostResult<Option<Hit>> {
+    if dedup.is_empty() {
+        return Ok(None);
+    }
     let Some(bytes) = dedup_key(db, key)
         .ok()
         .and_then(|scoped| dedup.get(&scoped, now))
@@ -4788,7 +4897,7 @@ impl Engine {
         owner: &[u8; HASH_LEN],
         now: u64,
     ) -> HostResult<Option<Hit>> {
-        let dedup = self.dedup.read().unwrap_or_else(PoisonError::into_inner);
+        let dedup = self.shared.dedup();
         dedup_hit(&dedup, read, db, key, owner, now)
     }
 
@@ -4849,6 +4958,9 @@ impl Engine {
         let Some(key) = options.idempotency_key.as_deref() else {
             return;
         };
+        if self.shared.dedup().stats().budget == 0 {
+            return;
+        }
         let now = options.call.timestamp_ms.unwrap_or_else(now_ms);
         let found = self
             .shared
@@ -4888,6 +5000,9 @@ impl Engine {
         outcome: &Result<Value, Failure>,
         horizon: u64,
     ) {
+        if self.shared.dedup().stats().budget == 0 {
+            return;
+        }
         let found = self.shared.store.begin_read().ok().and_then(|read| {
             Self::durable_receipt(&read, db, key, now_ms())
                 .ok()

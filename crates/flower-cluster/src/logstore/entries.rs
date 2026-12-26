@@ -255,6 +255,30 @@ mod tests {
     }
 
     #[test]
+    fn sync_uses_the_byte_budget_past_four_thousand_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        let write = store.inner.db.begin_write().unwrap();
+        {
+            let mut log = write.open_table(LOG).unwrap();
+            for index in 1u64..=4100 {
+                let mut entry = sample(index);
+                entry.payload = openraft::EntryPayload::Blank;
+                let bytes = encode(&entry, true).unwrap();
+                log.insert(index.to_be_bytes().as_slice(), bytes.as_slice())
+                    .unwrap();
+            }
+        }
+        write.commit().unwrap();
+        let batch =
+            crate::sync::try_open_since(&store, 0, u64::MAX, 4100, 1, crate::sync::SYNC_BYTES)
+                .unwrap()
+                .unwrap();
+        assert_eq!(batch.current, 4100);
+        assert!(batch.entries.is_empty());
+    }
+
+    #[test]
     fn sync_byte_budget_stops_between_entries_and_never_skips_a_gap() {
         for compact in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -291,6 +315,13 @@ mod tests {
             assert!(pull(last.current, 5, 1).is_err());
             assert_eq!(store.open_sync_view(0, 3, None).unwrap().entries.len(), 3);
             assert_eq!(store.read_entries(1, 4).unwrap().len(), 3);
+            assert_eq!(
+                store.snapshot_bytes(1, 4).unwrap(),
+                (1..=3)
+                    .map(|index| crate::snapshot_policy::entry_bytes(&sample(index)))
+                    .sum::<u64>()
+            );
+            assert_eq!(store.snapshot_bytes(4, 4).unwrap(), 0);
             assert_eq!(store.read_retained(1, 4).unwrap().len(), 3);
         }
     }

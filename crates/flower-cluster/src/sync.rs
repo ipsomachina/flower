@@ -98,13 +98,14 @@ pub struct PreparedSync<S> {
     pub incarnation: u64,
 }
 
-/// Most entries one batch covers, whatever the caller asked for.
+/// Former position cap. Sync now bounds work by decoded log bytes.
+#[deprecated(note = "sync batches now use a decoded-byte budget")]
 pub const MAX_SYNC_LIMIT: u64 = 4096;
 
 /// Soft byte limit for decoded log entries. The last entry may exceed it.
-pub(crate) const SYNC_BYTES: u64 = 16 << 20;
+pub const SYNC_BYTES: u64 = 16 << 20;
 
-/// Serve up to `limit` (capped at [`MAX_SYNC_LIMIT`]) entries after
+/// Serve up to `limit` entries after
 /// `since`, stopping after the entry that reaches 16 MiB of decoded
 /// log data. Never go past `applied`: only entries this member applied,
 /// hence committed, ship, so a device never applies a write a new
@@ -170,7 +171,7 @@ pub(crate) fn try_open_since(
     incarnation: u64,
     budget: u64,
 ) -> Result<Option<PreparedSync<DeviceImage>>, StorageIOError<NodeId>> {
-    let limit = limit.clamp(1, MAX_SYNC_LIMIT);
+    let limit = limit.max(1);
     let last = applied.min(since.saturating_add(limit));
     let mut remaining = budget.max(1);
     let view = logs.open_sync_view(since, last, Some(&mut remaining))?;

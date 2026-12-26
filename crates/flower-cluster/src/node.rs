@@ -80,10 +80,10 @@ use crate::peer::MemberDesk;
 use crate::read::{ReadOptions, Reads};
 use crate::recovery::{RECOVERING, RECOVERY_WAIT, RecoveryFence};
 use crate::rejoin::{self, Rejoin};
-use crate::snapshot_policy::{Accounting, SnapshotPolicy, SnapshotPolicyStats, entry_bytes};
+use crate::snapshot_policy::{Accounting, SnapshotPolicy, SnapshotPolicyStats};
 use crate::speculation::{Speculable, SpeculationSettings};
 use crate::stages::{self, Stage};
-use crate::statemachine::{CatalogChanges, RuntimeFactory, StateMachine};
+use crate::statemachine::{CatalogChanges, ReceiptSweep, RuntimeFactory, StateMachine};
 use crate::sync::{DeviceImage, PreparedSync, SYNC_BYTES, SyncBatch, try_open_since};
 use crate::telemetry::{self, ObservedFactory, Observer, QueryStage};
 use crate::types::{
@@ -122,33 +122,8 @@ pub use txn::{LOCK_WAIT, PREPARE_PATIENCE};
 const GROUP_FILE: &str = "group.redb";
 /// Raft file name inside a node's directory.
 const RAFT_FILE: &str = "raft.redb";
-/// Backfill records drained per staging call on deploy; the engine
-/// lock is released between pages.
-const DEPLOY_DRAIN: usize = 4096;
-/// Longest one task pass keeps running due tasks in one database before
-/// moving on: a task that always has work never starves the other databases.
-const TASK_BURST: Duration = Duration::from_millis(50);
-/// Least time between the starts of two task passes: a stream of writes wakes
-/// the leader at most this often.
-const TASK_FLOOR: Duration = Duration::from_millis(250);
-/// Most units of one task one step of a task pass submits together.
-const TASK_UNITS: usize = 16;
-/// Most due timers one sweep pass fires per database.
-const SWEEP_LIMIT: usize = 64;
-/// Commit notices buffered for watch hubs.
-const COMMIT_BUFFER: usize = 64;
-/// Minimum gap between idempotency purges: hygiene runs rarely even
-/// though the sweep ticks every second.
-const IDEMPOTENCY_PURGE_EVERY: Duration = Duration::from_secs(600);
-/// Most receipts one purge pass deletes per database.
-const IDEMPOTENCY_PURGE_PAGE: usize = 4096;
-/// Queue lock entries kept before idle ones are pruned.
-const WORK_LOCKS_PRUNE: usize = 1024;
 /// How often a failed member probes its directory for recovery.
 const RECOVERY_PROBE_EVERY: Duration = Duration::from_secs(1);
-/// Entries read per page while counting the bytes applied since the
-/// snapshot on open.
-const SNAPSHOT_SEED_PAGE: u64 = 1024;
 /// The longest shutdown waits for the state machine to let go of the
 /// files after the Raft core stopped.
 const FILES_RELEASE_WAIT: Duration = Duration::from_secs(10);
@@ -599,9 +574,101 @@ impl Drop for Deploying<'_> {
     }
 }
 
+/// Local resource limits for each hosted group. These do not change
+/// how a follower interprets or applies a committed entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct NodeLimits {
+    /// Recent notices kept for subscribers such as the watch hub.
+    pub commit_buffer_events: usize,
+    /// Decoded log bytes per sync batch, including skipped entries.
+    pub sync_batch_bytes: u64,
+    /// Receipt bytes examined per cleanup step.
+    pub receipt_purge_bytes: usize,
+    /// Due timers fired per database per maintenance sweep.
+    pub timer_sweep_limit: usize,
+    /// Time per database before yielding between task steps, in milliseconds.
+    pub task_burst_ms: u64,
+    /// Minimum interval between task passes, in milliseconds.
+    pub task_floor_ms: u64,
+    /// Units of one maintenance task submitted together, within the writer queue and batch limits.
+    pub task_units: usize,
+    /// Records drained between engine lock releases during a one-call deployment.
+    pub deploy_drain_records: usize,
+    /// Delay after a complete receipt sweep, in milliseconds.
+    pub receipt_purge_interval_ms: u64,
+    /// Maximum proposed writes per batch.
+    pub writer_batch_items: usize,
+    /// Stop adding preparation chunks after this many encoded bytes.
+    pub writer_batch_bytes: usize,
+    /// Maximum preparation chunks while a preceding batch commits.
+    pub writer_batch_chunks: usize,
+    /// Preparations before a repeatedly stale write is refused.
+    pub writer_attempts: u32,
+}
+
+impl Default for NodeLimits {
+    fn default() -> Self {
+        Self {
+            commit_buffer_events: 64,
+            sync_batch_bytes: SYNC_BYTES,
+            receipt_purge_bytes: 4 * 1024 * 1024,
+            timer_sweep_limit: 64,
+            task_burst_ms: 50,
+            task_floor_ms: 250,
+            task_units: 16,
+            deploy_drain_records: 4096,
+            receipt_purge_interval_ms: 600000,
+            writer_batch_items: crate::writer::GROUP_ITEMS,
+            writer_batch_bytes: crate::writer::GROUP_BYTES,
+            writer_batch_chunks: crate::writer::GROUP_CHUNKS,
+            writer_attempts: crate::writer::WRITE_ATTEMPTS,
+        }
+    }
+}
+
+impl NodeLimits {
+    /// Check local bounds before starting the member.
+    pub fn validate(&self) -> Result<(), String> {
+        for (flag, zero) in [
+            ("commit-buffer-events", self.commit_buffer_events == 0),
+            ("sync-batch-bytes", self.sync_batch_bytes == 0),
+            ("receipt-purge-bytes", self.receipt_purge_bytes == 0),
+            ("timer-sweep-limit", self.timer_sweep_limit == 0),
+            ("task-burst-ms", self.task_burst_ms == 0),
+            ("task-floor-ms", self.task_floor_ms == 0),
+            ("task-units", self.task_units == 0),
+            ("deploy-drain-records", self.deploy_drain_records == 0),
+            (
+                "receipt-purge-interval-ms",
+                self.receipt_purge_interval_ms == 0,
+            ),
+            ("writer-batch-items", self.writer_batch_items == 0),
+            ("writer-batch-bytes", self.writer_batch_bytes == 0),
+            ("writer-batch-chunks", self.writer_batch_chunks == 0),
+            ("writer-attempts", self.writer_attempts == 0),
+        ] {
+            if zero {
+                return Err(format!("--{flag} must be positive"));
+            }
+        }
+        // Tokio rounds up and allocates its ring when the channel opens.
+        if self
+            .commit_buffer_events
+            .checked_next_power_of_two()
+            .is_none_or(|slots| {
+                slots > isize::MAX as usize / (std::mem::size_of::<CommitNotice>() + 64)
+            })
+        {
+            return Err("--commit-buffer-events exceeds addressable memory".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// A cluster member.
 pub struct Node {
     id: NodeId,
+    limits: NodeLimits,
     /// The group this member belongs to.
     group: GroupId,
     raft: Raft<TypeConfig>,
@@ -619,7 +686,7 @@ pub struct Node {
     writers: Admission,
     logs: LogStore,
     commits: tokio::sync::broadcast::Sender<CommitNotice>,
-    last_idempotency_purge: std::sync::Mutex<Instant>,
+    receipt_sweep: Arc<std::sync::Mutex<(Instant, ReceiptSweep)>>,
     /// Per-queue (and per-database timer) operation locks: each queue
     /// operation holds its lock from prepare through commit.
     work_locks: std::sync::Mutex<HashMap<Vec<u8>, Arc<AsyncMutex<()>>>>,
@@ -757,10 +824,12 @@ impl Node {
             runtimes,
             durability,
             DEFAULT_STORAGE_CACHE_BYTES,
+            NodeLimits::default(),
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_with_storage<N: PeerFactory>(
         id: NodeId,
         dir: &Path,
@@ -769,6 +838,7 @@ impl Node {
         runtimes: Arc<dyn RuntimeFactory>,
         durability: Durability,
         cache_bytes: usize,
+        limits: NodeLimits,
     ) -> Result<Self, NodeError> {
         let synced = durability.fsync;
         // A file an earlier boot left unsynced may lack writes this member
@@ -790,7 +860,8 @@ impl Node {
         let opener = durability.clone();
         let files: FileOpener =
             Arc::new(move |path| fsync::open_with_cache(path, &opener, cache_bytes));
-        let mut node = Self::open_files(id, dir, config, network, runtimes, files, lost).await?;
+        let mut node =
+            Self::open_files(id, dir, config, network, runtimes, files, lost, limits).await?;
         if lost {
             // The rejoining mark is in the Raft file, unsynced with fsync
             // off: make it durable before the markers that caught the loss
@@ -825,11 +896,22 @@ impl Node {
     where
         N: PeerFactory,
     {
-        Self::open_files(id, dir, config, network, runtimes, files, false).await
+        Self::open_files(
+            id,
+            dir,
+            config,
+            network,
+            runtimes,
+            files,
+            false,
+            NodeLimits::default(),
+        )
+        .await
     }
 
     /// [`Node::open_with`], rejoining whatever the files hold when they
     /// `lost` writes.
+    #[allow(clippy::too_many_arguments)]
     async fn open_files<N>(
         id: NodeId,
         dir: &Path,
@@ -838,10 +920,14 @@ impl Node {
         runtimes: Arc<dyn RuntimeFactory>,
         files: FileOpener,
         lost: bool,
+        limits: NodeLimits,
     ) -> Result<Self, NodeError>
     where
         N: PeerFactory,
     {
+        limits
+            .validate()
+            .map_err(|error| NodeError::coded("configuration", error))?;
         let dir = dir.to_path_buf();
         // Every runtime the member builds reports its invocations to the
         // group's instruments.
@@ -887,7 +973,7 @@ impl Node {
         let group_compactor = engine.store().compactor();
         let reader = engine.reader();
         let engine = Arc::new(AsyncMutex::new(engine));
-        let (commits, _) = tokio::sync::broadcast::channel(COMMIT_BUFFER);
+        let (commits, _) = tokio::sync::broadcast::channel(limits.commit_buffer_events);
         let accounting = Arc::new(accounting);
         let keys = Arc::new(KeyCatalogCell::default());
         let catalog = Arc::new(CatalogChanges::default());
@@ -975,6 +1061,7 @@ impl Node {
         }
         let desk = Arc::new(MemberDesk::new(reads.clone()));
         let (writer, writer_task) = WriterHandle::spawn(
+            limits,
             engine.clone(),
             raft.clone(),
             leadership.clone(),
@@ -987,6 +1074,7 @@ impl Node {
         let admission = Admission::default();
         Ok(Node {
             id,
+            limits,
             group,
             raft,
             engine,
@@ -995,7 +1083,10 @@ impl Node {
             admission,
             logs,
             commits,
-            last_idempotency_purge: std::sync::Mutex::new(Instant::now()),
+            receipt_sweep: Arc::new(std::sync::Mutex::new((
+                Instant::now(),
+                ReceiptSweep::default(),
+            ))),
             work_locks: std::sync::Mutex::new(HashMap::new()),
             deploying: std::sync::Mutex::new(HashSet::new()),
             interning: tokio::sync::RwLock::new(()),
@@ -1147,19 +1238,11 @@ impl Node {
             .map_err(|error| NodeError::coded("raft_log", error))?
             .and_then(|meta| meta.last_log_id)
             .map(|id| id.index);
-        let mut bytes = 0u64;
-        let mut next = snapshot.map_or(0, |index| index + 1);
+        let start = snapshot.map_or(0, |index| index + 1);
         let end = applied.map_or(0, |index| index + 1);
-        while next < end {
-            let page = logs
-                .read_entries(next, end.min(next.saturating_add(SNAPSHOT_SEED_PAGE)))
-                .map_err(|error| NodeError::coded("raft_log", error))?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            next = last.log_id.index + 1;
-            bytes = bytes.saturating_add(page.iter().map(entry_bytes).sum());
-        }
+        let bytes = logs
+            .snapshot_bytes(start, end)
+            .map_err(|error| NodeError::coded("raft_log", error))?;
         Ok(Accounting::new(id, bytes, applied, snapshot))
     }
 
@@ -1325,6 +1408,8 @@ impl Node {
     pub fn with_admission(mut self, config: AdmissionConfig) -> Self {
         self.admission = Admission::new(config);
         self.writers = self.admission.clone();
+        self.writer
+            .set_queue_capacity(self.writers.config().writer_queue);
         self
     }
 
@@ -1335,6 +1420,8 @@ impl Node {
     pub fn with_shared_admission(mut self, shared: Admission, writers: AdmissionConfig) -> Self {
         self.admission = shared;
         self.writers = Admission::new(writers);
+        self.writer
+            .set_queue_capacity(self.writers.config().writer_queue);
         self
     }
 
@@ -1348,6 +1435,11 @@ impl Node {
     /// for a lone group (see [`Node::with_shared_admission`]).
     pub fn writer_admission(&self) -> &Admission {
         &self.writers
+    }
+
+    /// This group's configured local limits.
+    pub fn limits(&self) -> NodeLimits {
+        self.limits
     }
 
     /// The group this member belongs to.
@@ -1795,12 +1887,13 @@ impl Node {
                 .map_err(NodeError::failure)
         })
         .await?;
+        let drain = self.limits.deploy_drain_records;
         let activation = loop {
             let (page_db, page_module) = (db.to_vec(), module.to_string());
             let activation = self
                 .with_engine(move |engine| {
                     let progress = engine
-                        .staging_drain(&page_db, &page_module, DEPLOY_DRAIN)
+                        .staging_drain(&page_db, &page_module, drain)
                         .map_err(NodeError::failure)?;
                     if !progress.done {
                         return Ok(None);
@@ -2004,7 +2097,8 @@ impl Node {
     /// database's timers) from prepare through commit.
     fn work_lock(&self, scope: &[u8]) -> Arc<AsyncMutex<()>> {
         let mut locks = self.work_locks.lock().expect("work locks poisoned");
-        if locks.len() >= WORK_LOCKS_PRUNE {
+        // Keep at most one writer queue's worth of idle scopes.
+        if locks.len() >= self.writers.config().writer_queue {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         locks.entry(scope.to_vec()).or_default().clone()
@@ -2167,6 +2261,13 @@ impl Node {
     /// in turn and report the pass. Followers report without firing;
     /// forwards mid-pass stop the pass; fatal errors abort it.
     pub async fn sweep_timers_once(&self) -> Result<SweepReport, NodeError> {
+        self.sweep_timers_until(|| false).await
+    }
+
+    async fn sweep_timers_until(
+        &self,
+        stopping: impl Fn() -> bool,
+    ) -> Result<SweepReport, NodeError> {
         let mut report = SweepReport::default();
         if !self.is_leader() {
             return Ok(report);
@@ -2179,15 +2280,22 @@ impl Node {
             .await?;
         report.dbs = dbs.len();
         for db in dbs {
+            if stopping() {
+                break;
+            }
             let list_db = db.clone();
+            let limit = self.limits.timer_sweep_limit;
             let due = self
                 .with_engine(move |engine| {
                     engine
-                        .list_due_timers(&list_db, now_ms(), SWEEP_LIMIT)
+                        .list_due_timers(&list_db, now_ms(), limit)
                         .map_err(NodeError::failure)
                 })
                 .await?;
             for timer in due {
+                if stopping() {
+                    return Ok(report);
+                }
                 let fired = match self.fire_timer(&db, &timer.id).await {
                     // A database that does not serve here now (frozen,
                     // moving, moved, retired, or held by a prepared
@@ -2255,10 +2363,17 @@ impl Node {
     /// the leader: in each database, plan on the read side
     /// ([`EngineReader::due_tasks`]), run the task due earliest, and plan
     /// again, until nothing is due or the database had its burst
-    /// ([`TASK_BURST`]). Followers report without running anything; a
+    /// ([`NodeLimits::task_burst_ms`]). Followers report without running anything; a
     /// database that does not serve here keeps its tasks for a later
     /// pass or its new group; forwards mid-pass stop the pass.
     pub async fn sweep_tasks_once(&self) -> Result<TaskSweepReport, NodeError> {
+        self.sweep_tasks_until(|| false).await
+    }
+
+    async fn sweep_tasks_until(
+        &self,
+        stopping: impl Fn() -> bool,
+    ) -> Result<TaskSweepReport, NodeError> {
         let mut report = TaskSweepReport::default();
         if !self.is_leader() {
             return Ok(report);
@@ -2275,13 +2390,24 @@ impl Node {
             .await?;
         report.dbs = dbs.len();
         let earliest = |next: Option<u64>, at: u64| Some(next.map_or(at, |next| next.min(at)));
+        let burst = Duration::from_millis(self.limits.task_burst_ms);
+        let max_units = self
+            .limits
+            .task_units
+            .min(self.limits.writer_batch_items)
+            .min(self.writers.config().writer_queue);
         for db in dbs {
             let started = Instant::now();
             // Units of one task submitted at once: the writer prepares each
             // on the state the ones before it staged and commits them in one
             // entry. Doubles while every unit runs.
-            let mut units = 1;
+            let mut units = 1usize;
             loop {
+                // Finish any batch already submitted, but do not make group
+                // shutdown wait for a long configured burst.
+                if stopping() {
+                    return Ok(report);
+                }
                 let plan_db = db.clone();
                 let planned = self
                     .with_reader(move |reader| {
@@ -2327,12 +2453,12 @@ impl Node {
                 // A plan the writer's state disagreed with waits for the
                 // next pass rather than spinning on it, as does work left
                 // past the burst: both soon.
-                if !moved || started.elapsed() >= TASK_BURST {
+                if !moved || started.elapsed() >= burst {
                     report.next_ms = earliest(report.next_ms, now_ms());
                     break;
                 }
                 units = if every {
-                    (units * 2).min(TASK_UNITS)
+                    units.saturating_mul(2).min(max_units)
                 } else {
                     1
                 };
@@ -2344,7 +2470,7 @@ impl Node {
     /// Run this member's maintenance tasks until `shutdown` turns true,
     /// waking at the next time a task may be due, after a write (which may
     /// make one due), on a change of leader, and at least every `interval`;
-    /// never starting two passes within [`TASK_FLOOR`]. Only the leader runs
+    /// respecting [`NodeLimits::task_floor_ms`]. Only the leader runs
     /// anything (see [`Node::sweep_tasks_once`]). After a storage failure no
     /// pass runs.
     pub async fn run_tasks(
@@ -2357,10 +2483,10 @@ impl Node {
         let mut leader = metrics.borrow().current_leader;
         while !*shutdown.borrow() {
             let started = tokio::time::Instant::now();
-            let floor = started + TASK_FLOOR;
+            let floor = started + Duration::from_millis(self.limits.task_floor_ms);
             let mut wake = started + interval;
             if self.storage_failure().is_none()
-                && let Ok(report) = self.sweep_tasks_once().await
+                && let Ok(report) = self.sweep_tasks_until(|| *shutdown.borrow()).await
             {
                 use crate::telemetry::MaintenanceOutcome as Ended;
                 self.observer.maintenance_ran(Ended::Ran, report.ran);
@@ -2377,13 +2503,13 @@ impl Node {
             tokio::select! {
                 _ = tokio::time::sleep_until(wake.max(floor)) => {
                     self.observer.maintenance_woke(crate::telemetry::MaintenanceWake::Due);
+                    continue;
                 }
                 notice = commits.recv() => {
                     if matches!(notice, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         return;
                     }
                     self.observer.maintenance_woke(crate::telemetry::MaintenanceWake::Write);
-                    tokio::time::sleep_until(floor).await;
                 }
                 changed = async {
                     // The metrics guard must not live across an await.
@@ -2399,13 +2525,14 @@ impl Node {
                 } => {
                     leader = changed;
                     self.observer.maintenance_woke(crate::telemetry::MaintenanceWake::Leadership);
-                    tokio::time::sleep_until(floor).await;
                 }
-                changed = shutdown.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                }
+                _ = shutdown.wait_for(|&stop| stop) => return,
+            }
+            // A write or leadership change woke us early. Only the next
+            // pass must wait for the floor, never shutdown.
+            tokio::select! {
+                _ = tokio::time::sleep_until(floor) => {}
+                _ = shutdown.wait_for(|&stop| stop) => return,
             }
         }
     }
@@ -2583,7 +2710,7 @@ impl Node {
     /// purges removed modules' data (see [`Node::maintain_purges`]) and
     /// collects what deployments retired (see
     /// [`Node::maintain_staging`]), and every member purges expired
-    /// receipts every ten minutes and lets go of move bases it no longer
+    /// receipts periodically and lets go of move bases it no longer
     /// needs (see [`Node::release_stale_exports`]). Forwards, quorum loss
     /// and poison wait for the next tick: timers stay pending and visible
     /// until a pass lands them. After a storage failure no pass runs but
@@ -2597,7 +2724,10 @@ impl Node {
             self.release_stale_exports();
             if self.storage_failure().is_none() {
                 let _ = self.establish_incarnation().await;
-                let _ = self.sweep_timers_once().await;
+                let _ = self.sweep_timers_until(|| *shutdown.borrow()).await;
+                if *shutdown.borrow() {
+                    return;
+                }
                 self.maintain_retention(interval).await;
                 self.maintain_purges(interval).await;
                 self.maintain_staging(interval).await;
@@ -2614,32 +2744,39 @@ impl Node {
         }
     }
 
-    /// Delete expired unscoped idempotency receipts across replicated
-    /// databases, returning rows deleted. Local hygiene on every
+    /// Examine one page of unscoped idempotency receipts, resuming
+    /// across replicated databases, returning rows deleted. Local hygiene on every
     /// member: it deletes only receipts expired at the replicated
     /// expiry clock (the largest applied proposal stamp), which every
     /// later entry reads expiry at or past, so whether and when a
     /// member purged never changes a duplicate verdict (see
     /// [`StateMachine`]).
     pub async fn purge_expired_idempotency(&self) -> Result<usize, NodeError> {
-        self.with_engine(|engine| {
-            StateMachine::purge_expired_receipts(engine, IDEMPOTENCY_PURGE_PAGE)
-                .map_err(NodeError::failure)
+        let sweep = self.receipt_sweep.clone();
+        let bytes = self.limits.receipt_purge_bytes;
+        self.with_engine(move |engine| {
+            let mut state = sweep.lock().expect("receipt sweep poisoned");
+            let deleted = state.1.step(engine, bytes).map_err(NodeError::failure)?;
+            if !state.1.pending() {
+                state.0 = Instant::now();
+            }
+            Ok(deleted)
         })
         .await
     }
 
-    /// Purge expired idempotency receipts when the hygiene interval
-    /// elapsed; failures only skip the pass.
+    /// Finish an active sweep one page per maintenance tick, then wait
+    /// for the hygiene interval before starting again.
     async fn maybe_purge_idempotency(&self) {
         {
-            let Ok(mut last) = self.last_idempotency_purge.lock() else {
+            let Ok(state) = self.receipt_sweep.try_lock() else {
                 return;
             };
-            if last.elapsed() < IDEMPOTENCY_PURGE_EVERY {
+            if !state.1.pending()
+                && state.0.elapsed() < Duration::from_millis(self.limits.receipt_purge_interval_ms)
+            {
                 return;
             }
-            *last = Instant::now();
         }
         let _ = self.purge_expired_idempotency().await;
     }
@@ -2704,12 +2841,19 @@ impl Node {
         // Published before Raft reports an entry applied, so read after
         // `applied` it covers every entry the batch can carry.
         let incarnation = self.incarnation();
-        try_open_since(&self.logs, since, limit, applied, incarnation, SYNC_BYTES)
-            .map_err(|error| NodeError::coded("sync", error))?
-            .ok_or_else(|| NodeError::Overloaded {
-                message: "snapshot is not ready at the applied position".into(),
-                retry_after_ms: 1000,
-            })
+        try_open_since(
+            &self.logs,
+            since,
+            limit,
+            applied,
+            incarnation,
+            self.limits.sync_batch_bytes,
+        )
+        .map_err(|error| NodeError::coded("sync", error))?
+        .ok_or_else(|| NodeError::Overloaded {
+            message: "snapshot is not ready at the applied position".into(),
+            retry_after_ms: 1000,
+        })
     }
 
     /// Current Raft status.
@@ -3345,10 +3489,42 @@ pub struct NodeStatus {
 }
 
 #[cfg(test)]
-mod receipt_tests {
+mod tests {
     use super::*;
     use crate::network::{InProcessFactory, Registry};
     use flower_engine::retry::Receipt;
+
+    #[tokio::test]
+    async fn shutdown_interrupts_the_task_floor_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Node::open(
+            1,
+            dir.path(),
+            Arc::new(Config::default()),
+            InProcessFactory::new(Registry::new()),
+            Arc::new(crate::wasm::WasmFactory::default()),
+        )
+        .await
+        .unwrap();
+        node.limits.task_floor_ms = 60_000;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        tokio::time::pause();
+        {
+            let mut tasks = std::pin::pin!(node.run_tasks(Duration::from_secs(60), stopped));
+            let tick = Duration::from_millis(1);
+            // First poll subscribes to commits. The second handles the
+            // notice and waits for the floor before starting another pass.
+            assert!(tokio::time::timeout(tick, &mut tasks).await.is_err());
+            node.commits
+                .send(CommitNotice::commit(b"db".to_vec(), 1, 1))
+                .unwrap();
+            assert!(tokio::time::timeout(tick, &mut tasks).await.is_err());
+            stop.send(true).unwrap();
+            tokio::time::timeout(tick, &mut tasks).await.unwrap();
+        }
+        tokio::time::resume();
+        node.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn staged_replay_distinguishes_a_pending_commit_from_invalid_evidence() {

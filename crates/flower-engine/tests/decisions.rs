@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flower_engine::batch::BatchItem;
+use flower_engine::certificate::Validity;
 use flower_engine::engine::{CallOptions, Engine, MutationOptions, PrepareOutcome};
 use flower_engine::runtime::{CallKind, HostCall, Runtime};
 use flower_engine::speculation::{PrepareMutation, Verdict};
@@ -305,6 +306,37 @@ impl Fixture {
 }
 
 #[test]
+fn hook_certificates_obey_the_read_limit_even_without_memoization() {
+    let mut fixture = fixture("read-limit");
+    fixture.grant("t1", "ada");
+    let reader = fixture.engine.reader();
+    let mut options = credentials(obj(vec![
+        ("token", s("t1")),
+        ("mode", s("keys")),
+        ("until", Value::Number(1000.0)),
+    ]));
+    options.timestamp_ms = Some(1);
+    let decide = || {
+        reader
+            .view()
+            .unwrap()
+            .authorize_certified(b"db", "app", "whoami", &Value::Null, &options)
+            .unwrap()
+            .1
+    };
+    assert!(!decide().is_broad());
+    reader.set_certificate_max_dependencies(1);
+    for budget in [reader.decision_memo_stats().budget, 0] {
+        reader.set_decision_memo_bytes(budget);
+        let certificate = decide();
+        assert!(certificate.is_broad());
+        assert!(certificate.reads_keys());
+        assert_eq!(certificate.validity(), Validity::Until(1000));
+        assert_eq!(certificate.dependencies(), 0);
+    }
+}
+
+#[test]
 fn repeated_calls_reuse_the_decision_instead_of_running_the_hook() {
     let mut fixture = fixture("reuse");
     fixture.grant("t1", "ada");
@@ -338,6 +370,43 @@ fn repeated_calls_reuse_the_decision_instead_of_running_the_hook() {
     }
     assert_eq!(fixture.hooks(), before + 5);
     assert_eq!(fixture.engine.reader().decision_memo_stats().entries, 0);
+}
+
+#[test]
+fn argument_index_follows_live_entries_and_the_memo_budget() {
+    let mut fixture = fixture("memo-budget");
+    fixture.grant("t1", "ada");
+    let reader = fixture.engine.reader();
+    reader.set_decision_memo_bytes(0);
+    reader.set_decision_memo_bytes(128 * 1024);
+    let args = Value::String("x".repeat(32 * 1024));
+    let before = fixture.hooks();
+    for _ in 0..2 {
+        assert_eq!(fixture.whoami_with(&args, &token("t1")).unwrap(), "ada");
+    }
+    assert_eq!(fixture.hooks(), before + 1);
+    let one = reader.decision_memo_stats().bytes;
+    assert_eq!(
+        fixture.whoami_with(&s("small"), &token("t1")).unwrap(),
+        "ada"
+    );
+    assert_eq!(reader.decision_memo_stats().entries, 2);
+    reader.set_decision_memo_bytes(one);
+    assert_eq!(reader.decision_memo_stats().entries, 1);
+    // Eviction of the older arguments must preserve the newer hint.
+    let before = fixture.hooks();
+    assert_eq!(
+        fixture.whoami_with(&s("small"), &token("t1")).unwrap(),
+        "ada"
+    );
+    assert_eq!(fixture.hooks(), before);
+    // Larger than the current budget, so neither lookup nor insertion
+    // should render the big arguments for a cache key.
+    for _ in 0..2 {
+        assert_eq!(fixture.whoami_with(&args, &token("t1")).unwrap(), "ada");
+    }
+    assert_eq!(fixture.hooks(), before + 2);
+    assert_eq!(reader.decision_memo_stats().bytes, one);
 }
 
 #[test]

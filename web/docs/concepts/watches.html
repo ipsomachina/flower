@@ -36,7 +36,7 @@ data: {"revision":5,"id":3,"base":2,"patch":[{"op":"remove","path":"/1"}]}</code
 
 <h2 id="when-a-watch-wakes">When a watch wakes</h2>
 
-<p>Each evaluation of the query produces a <strong>dependency certificate</strong>: the records it read (present or absent), the scan and index ranges it covered (so an insertion into an empty range counts), and the derived values it read, expanded transitively. A commit wakes a watch only if it touched something in that certificate, or changed the module's code. Unrelated writes cost one check against the change journal.</p>
+<p>Each evaluation of the query produces a <strong>dependency certificate</strong> covering the records it read (present or absent), scan and index ranges (so an insertion into an empty range counts), and derived values, expanded transitively. A commit wakes a watch when it touches one of these dependencies or changes the module's code. The member checks the change journal to skip unrelated writes. If the journal is disabled or lacks the needed history, the watch refreshes on the next database change.</p>
 
 <p>A woken watch re-evaluates its query and publishes only if the result's bytes changed. Revisions are ordered within one identified history. After a reset, a new history can start at a lower revision. Several commits in quick succession may be coalesced into one event. Time also wakes watches: at an instant the query declared with <code>changes_at</code>, or every 250 ms for a query that read <code>now()</code>. See <a href="time.html">Time</a>.</p>
 
@@ -56,9 +56,13 @@ data: {"revision":5,"id":3,"base":2,"patch":[{"op":"remove","path":"/1"}]}</code
 
 <h2 id="limits">Limits</h2>
 
+<p>Set the queue, memory and dependency limits on each member with <a href="../reference/cli.html#serve-watches"><code>cargo flower serve</code> flags or environment variables</a>. Set the number of watches per connection in the client.</p>
+
 <ul>
-  <li>Each subscriber has a 32-event queue. A subscriber that falls that far behind is dropped and its stream closes without an error event; reconnect.</li>
-  <li>A query that reads more than 4,096 dependencies gets a broad certificate: any change to its database wakes it. Clock and managed-key dependencies still wake the watch. If a derived dependency cannot be expanded within the limit, the watch also polls the clock and responds to managed-key changes.</li>
-  <li>Each watch is an HTTP/2 stream. The Rust client opens another connection per 100 watches.</li>
-  <li>A member holds at most 64 MiB of watches' arguments and credentials. Past that, a new watch is refused as an overload (503, retryable) until others end.</li>
+  <li>Each <strong>subscriber queue</strong> holds up to 32 events by default (<code>--watch-queue-events</code>). If another event arrives while the queue is full, the stream closes without an error event. Reconnect for a fresh snapshot. A deeper queue absorbs longer bursts but can hold more snapshots in memory.</li>
+  <li>The member buffers <strong>commit notices</strong> for the watch hub separately (<code>--commit-buffer-events</code>, default 64 per group). If the hub falls behind and misses a notice, it refreshes all watched queries in the group. The change journal uses its own byte budget (<code>--change-journal-bytes</code>, default 16 MiB per engine).</li>
+  <li>All groups on a member share a budget for <strong>retained inputs</strong> (<code>--watch-retained-bytes</code>, default 64 MiB). Each watch counts its rendered arguments, credentials and asserted principal plus 512 bytes of overhead. Queued events use separate memory. A new watch that would exceed the budget gets <code>503 overloaded</code>. Retry once other watches end.</li>
+  <li>A query or authorization decision that exceeds <code>--certificate-max-dependencies</code> (default 4,096) gets a <strong>broad certificate</strong>. Any change to its database then wakes the query or triggers reauthorization. Clock and managed-key dependencies still apply. If the member cannot expand a derived dependency within the limit, the watch also polls the clock and responds to managed-key changes.</li>
+  <li>Over HTTP/2, each watch uses one stream. The <a href="../guides/rust-client.html#watch-connections">Rust client</a> opens another connection when all its <strong>watch connections</strong> are full. Each carries up to 100 watches by default (<code>TransportOptions::watch_streams</code>).</li>
+  <li>Both clients buffer up to 16 MiB per <strong>watch event</strong> by default. Allow room for the first full snapshot with <code>max_watch_event_bytes</code> in Rust or <code>maxWatchEventBytes</code> in <a href="../guides/browser-client.html">TypeScript</a>.</li>
 </ul>

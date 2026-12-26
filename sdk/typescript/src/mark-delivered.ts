@@ -15,6 +15,7 @@ import type {
   RouteResult,
   Search,
 } from "./route-projection.js";
+import { defaultMaxWatchEventBytes } from "./sse.js";
 import { loadRouteRuntime } from "./worker-model.js";
 
 // Public subset of the routes guest. The pack test checks this signature against
@@ -54,6 +55,7 @@ export const deliveryDefaults = Object.freeze({
   journalPageSize: actionLimits.defaultPageSize,
   maxRouteBytes: defaultOfflineModelBytes,
   maxModelBytes: defaultOfflineModelBytes,
+  maxWatchEventBytes: defaultMaxWatchEventBytes,
   pageTimeoutMs: 20_000,
   retryDelayMs: 250,
   maxRetryDelayMs: 5_000,
@@ -90,6 +92,11 @@ export function deliverySettings(options: Partial<DeliverySettings>): DeliverySe
     journalPageSize: setting("journalPageSize", options.journalPageSize, actionLimits.entries),
     maxRouteBytes,
     maxModelBytes: setting("maxModelBytes", options.maxModelBytes, 0x7fff_ffff),
+    maxWatchEventBytes: setting(
+      "maxWatchEventBytes",
+      options.maxWatchEventBytes,
+      Number.MAX_SAFE_INTEGER,
+    ),
     pageTimeoutMs: setting("pageTimeoutMs", options.pageTimeoutMs, 0x7fff_ffff),
     retryDelayMs: setting("retryDelayMs", options.retryDelayMs, 0x7fff_ffff),
     maxRetryDelayMs: setting("maxRetryDelayMs", options.maxRetryDelayMs, 0x7fff_ffff),
@@ -155,6 +162,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
     journalPageSize,
     maxRouteBytes,
     maxModelBytes,
+    maxWatchEventBytes,
     pageTimeoutMs,
     retryDelayMs,
     maxRetryDelayMs,
@@ -207,6 +215,7 @@ export function mountDeliveryScreen(root: HTMLElement, options: DeliveryScreenOp
   const first = element("button", "First page");
   const app = createPagingClient<DeliveryQueries, DeliveryMutations>({
     ...destination,
+    maxWatchEventBytes,
     credentials: () => {
       const current = currentSession();
       if (!current) throw new Error("Session ended");

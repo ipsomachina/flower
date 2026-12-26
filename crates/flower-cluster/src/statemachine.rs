@@ -144,6 +144,70 @@ pub struct StateMachine {
     held: Arc<tokio::sync::watch::Sender<()>>,
 }
 
+/// One page per database per round, visiting the databases registered at
+/// the start of the sweep. Holding only cursors lets apply run between pages.
+#[derive(Default)]
+pub(crate) struct ReceiptSweep {
+    databases: std::collections::VecDeque<ReceiptCursor>,
+}
+
+#[derive(Default)]
+struct ReceiptCursor {
+    db: Vec<u8>,
+    after: Option<Vec<u8>>,
+    /// Last key at the first visit. Appending beyond it cannot extend the sweep.
+    last: Vec<u8>,
+}
+
+impl ReceiptSweep {
+    pub(crate) fn pending(&self) -> bool {
+        !self.databases.is_empty()
+    }
+
+    pub(crate) fn step(&mut self, engine: &mut Engine, bytes: usize) -> Result<usize, Failure> {
+        let read = engine.store().begin_read().map_err(Failure::from)?;
+        let clock = read
+            .meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK)
+            .map_err(Failure::from)?;
+        if !self.pending() {
+            self.databases = registered(&read)
+                .map_err(Failure::from)?
+                .into_iter()
+                .map(|db| ReceiptCursor {
+                    db,
+                    ..Default::default()
+                })
+                .collect();
+        }
+        let Some(cursor) = self.databases.front_mut() else {
+            return Ok(0);
+        };
+        if cursor.after.is_none() {
+            let Some(last) = read.last_receipt_key(&cursor.db).map_err(Failure::from)? else {
+                self.databases.pop_front();
+                return Ok(0);
+            };
+            cursor.last = last;
+        }
+        drop(read);
+        let (deleted, after) = engine.purge_expired_idempotency_page(
+            &cursor.db,
+            clock,
+            bytes,
+            cursor.after.as_deref(),
+        )?;
+        if let Some(after) = after
+            && after < cursor.last
+        {
+            cursor.after = Some(after);
+            self.databases.rotate_left(1);
+        } else {
+            self.databases.pop_front();
+        }
+        Ok(deleted)
+    }
+}
+
 /// A count of the changes to what operators see of a member's catalog:
 /// applied deployments, activations and staging steps, key-catalog
 /// changes, retention entries, the history incarnation, membership and
@@ -2091,6 +2155,60 @@ mod tests {
 
     fn engine(dir: &tempfile::TempDir, name: &str) -> Engine {
         Engine::new(GroupStore::create(dir.path().join(name)).unwrap())
+    }
+
+    #[test]
+    fn receipt_sweep_rotates_and_finishes_while_a_database_keeps_growing() {
+        use flower_engine::retry::{Receipt, unscoped_identity_key};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir, "receipts");
+        let receipt = Receipt {
+            result: None,
+            fingerprint: [0; 32],
+            floor: 0,
+            expires_at: 1,
+            committed: None,
+        }
+        .encode()
+        .unwrap();
+        let insert = |engine: &Engine, db: &[u8], key: u8| {
+            let write = engine.store().begin_write().unwrap();
+            replication::register(&write, db).unwrap();
+            replication::advance_expiry_clock(&write, 1).unwrap();
+            write
+                .put_receipt(db, &unscoped_identity_key(&[key]), &receipt)
+                .unwrap();
+            write.commit().unwrap();
+        };
+        let remaining = |engine: &Engine, db: &[u8]| {
+            let read = engine.store().begin_read().unwrap();
+            read.scan_receipts(db).unwrap().len()
+        };
+        let mut sweep = ReceiptSweep::default();
+        insert(&engine, b"a", 1);
+        insert(&engine, b"a", 2);
+        insert(&engine, b"b", 1);
+        // A one-byte budget admits a single oversized receipt each turn.
+        assert_eq!(sweep.step(&mut engine, 1).unwrap(), 1);
+        assert_eq!(remaining(&engine, b"a"), 1);
+        insert(&engine, b"a", 3);
+        insert(&engine, b"c", 1);
+        assert_eq!(sweep.step(&mut engine, 1).unwrap(), 1);
+        assert_eq!(remaining(&engine, b"b"), 0);
+        assert!(sweep.pending());
+        assert_eq!(sweep.step(&mut engine, 1).unwrap(), 1);
+        assert_eq!(remaining(&engine, b"a"), 1);
+        assert!(!sweep.pending());
+
+        // The next sweep sees the appended row, a completed database and
+        // the database registered while the first sweep was in progress.
+        insert(&engine, b"b", 2);
+        for db in [b"a", b"b", b"c"] {
+            assert_eq!(sweep.step(&mut engine, 1).unwrap(), 1);
+            assert_eq!(remaining(&engine, db), 0);
+        }
+        assert!(!sweep.pending());
     }
 
     #[test]

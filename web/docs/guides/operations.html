@@ -91,6 +91,8 @@ cargo flower membership \
   <li><strong>OpenTelemetry</strong>: set <code>FLOWER_OTEL_ENABLED=1</code> and the standard <code>OTEL_EXPORTER_OTLP_*</code> variables (HTTP protobuf or JSON; no gRPC). Spans join an incoming <code>traceparent</code> and follow forwards; metrics are named <code>flower.http.*</code>, <code>flower.query.*</code>, <code>flower.writer.*</code>, <code>flower.evaluator.*</code>, <code>flower.storage.*</code>, <code>flower.raft.*</code> and <code>flower.watch.*</code>. Request bodies, arguments and credentials are never exported. Logs follow <code>RUST_LOG</code> (default <code>info</code>).</li>
 </ul>
 
+<p>Check <code>limits.api</code> in <code>GET /v1/metrics</code> for call body and stream limits. <code>limits.api.operator</code> shows the <a href="../reference/cli.html#serve-operator-streams">admin backlog and activity settings</a>. <code>limits.node</code> reports the group's commit buffer, sync, <a href="../reference/cli.html#serve-maintenance">maintenance</a> and writer settings. <code>limits.writer_queue</code> gives its writer capacity. Compare <code>bytes</code> with <code>budget_bytes</code> under <code>queries.change_journal</code> and <code>dedup_cache</code> to see how much of each budget is in use. Both also report <code>entries</code>.</p>
+
 <h2 id="dashboard">The admin dashboard</h2>
 
 <p>Every member serves a dashboard at <code>/admin</code> on its API port: Raft and readiness, replication, databases and modules, queues, deployments and stagings, backups, retention and live activity. It asks for the admin token, keeps it for the tab only, and talks only to its own origin. Actions that change things — taking a backup, transferring leadership, advancing or activating a staging — ask for confirmation. Turn it off with <code>--admin-ui false</code>. The same data streams as server-sent events from <code>GET /v1/admin/stream</code>.</p>
@@ -104,6 +106,7 @@ cargo flower membership \
   <tbody>
     <tr><td><code>--query-workers</code></td><td>CPU count</td><td>Concurrent query and watch evaluations.</td></tr>
     <tr><td><code>--queued-input-bytes</code></td><td>64 MiB</td><td>Request bytes queued or running.</td></tr>
+    <tr><td><code>--writer-queue</code></td><td>1,024</td><td>Admitted writes per group. See <a href="../reference/cli.html#serve-admission">writer batching and retries</a> for limits on each proposal.</td></tr>
     <tr><td><code>--admission-max-wait-ms</code></td><td>10,000</td><td>Longest wait for admission before refusing.</td></tr>
     <tr><td><code>--admission-target-ms</code> / <code>--admission-interval-ms</code></td><td>50 / 500</td><td>Queueing-delay target for early shedding of requests with deadlines.</td></tr>
     <tr><td><code>--writer-preparation-workers</code></td><td>min(CPUs, 8)</td><td>Threads preparing mutations speculatively.</td></tr>
@@ -159,7 +162,7 @@ cargo flower membership \
 
 <p>For large snapshots, direct <code>/v1/sync</code> requests to a member hosting the group. It streams from the open Raft image and limits active snapshot encoding to the process’s available parallelism. A slow download gives up its turn while it waits for the client. A process serves up to 64 snapshot downloads at a time. Beyond that, retry the 503 after the indicated delay. <code>SyncClient::run_forever</code> does so automatically. A late read or checksum error interrupts the body. Retry the sync from the last durable position. A forwarded response must fit a single frame on both peers. If the serving peer reports <code>502 sync_too_large</code>, retry directly against a member hosting the group.</p>
 
-<p>For incremental sync, repeat the pull from the returned <code>current</code> as long as it advances. A server can stop before the requested entry count once it has decoded 16 MiB of log entries. The entry that crosses the threshold is included.</p>
+<p>For incremental sync, repeat the pull from the returned <code>current</code> as long as it advances. The server stops at the requested position count or the <code>--sync-batch-bytes</code> threshold (default 16 MiB of decoded log entries). The entry that crosses the threshold is included. Even positions that yield no writes count toward both limits.</p>
 
 <p>Allow space in the device’s temporary directory for the compressed response. The native HTTP client spills multi-chunk responses above 512 KiB to an unnamed file that the OS removes on close. For incremental batches above 512 KiB before or after decompression, the client validates the full batch and replays the entries in order. An optional temporary cache of decoded entries can use up to twice the download size, capped at 256 MiB. If the cache cannot be written or exceeds that budget, the client decompresses the download again. Adjacent patch entries share one durable transaction, flushed after 256 entries or 4 MiB of patch data. Budget additional memory for the last entry, which can include several writes, the index list and pending submissions. After an interruption the next sync resumes from the last durable position using the device database alone.</p>
 

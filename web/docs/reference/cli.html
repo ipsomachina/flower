@@ -192,9 +192,28 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--listen-fd</code> · <code>FLOWER_LISTEN_FD</code></td><td></td><td>Serve on a socket inherited from a supervisor.</td></tr>
     <tr><td><code>--tls-cert</code>, <code>--tls-key</code> · <code>FLOWER_TLS_CERT_FILE</code>, <code>FLOWER_TLS_KEY_FILE</code></td><td></td><td>API TLS (PEM).</td></tr>
     <tr><td><code>--tls-handshake-timeout-ms</code></td><td>10000</td><td>TLS handshake deadline.</td></tr>
-    <tr><td><code>--http2-max-streams</code></td><td>hyper's</td><td>Concurrent HTTP/2 streams per connection.</td></tr>
+    <tr><td><code>--http2-max-streams</code> · <code>FLOWER_HTTP2_MAX_STREAMS</code></td><td>hyper's</td><td>Concurrent HTTP/2 streams per connection. Each watch uses one stream.</td></tr>
+    <tr><td><code>--call-max-bytes</code> · <code>FLOWER_CALL_MAX_BYTES</code></td><td>2 MiB</td><td>Largest request body, including a watch, on direct and forwarded calls. Deployment routes use <code>--deploy-max-bytes</code>.</td></tr>
     <tr><td><code>--admin-ui</code> · <code>FLOWER_ADMIN_UI</code></td><td><code>true</code></td><td>Serve the dashboard at <code>/admin</code>.</td></tr>
     <tr><td><code>--shutdown-timeout-ms</code></td><td>30000</td><td>Drain time for in-flight requests on shutdown.</td></tr>
+  </tbody>
+</table>
+
+<h3 id="serve-operator-streams">Operator streams and activity</h3>
+
+<p>Use positive integers. The two endpoints have independent stream limits per group. Additional subscriptions get <code>429 resource_exhausted</code>.</p>
+
+<table>
+  <thead><tr><th>Flag and environment variable</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>--admin-max-streams</code> · <code>FLOWER_ADMIN_MAX_STREAMS</code></td><td>16</td><td>Concurrent <code>/v1/admin/stream</code> subscriptions.</td></tr>
+    <tr><td><code>--admin-backlog</code> · <code>FLOWER_ADMIN_BACKLOG</code></td><td>256</td><td>Shared buffer for pushed events, rounded up to a power of two. Readers that fall behind get a fresh snapshot.</td></tr>
+    <tr><td><code>--admin-transitions</code> · <code>FLOWER_ADMIN_TRANSITIONS</code></td><td>64</td><td>Recent Raft transitions per group in an admin snapshot.</td></tr>
+    <tr><td><code>--admin-max-queues</code> · <code>FLOWER_ADMIN_MAX_QUEUES</code></td><td>32</td><td>Maximum <code>queue=db/name</code> parameters per admin stream. Extra parameters get 400.</td></tr>
+    <tr><td><code>--activity-max-streams</code> · <code>FLOWER_ACTIVITY_MAX_STREAMS</code></td><td>16</td><td>Concurrent <code>/v1/admin/activity/stream</code> subscriptions.</td></tr>
+    <tr><td><code>--activity-max-writes</code> · <code>FLOWER_ACTIVITY_MAX_WRITES</code></td><td>256</td><td>Recent writes retained in detail. Totals include older writes.</td></tr>
+    <tr><td><code>--activity-max-watches</code> · <code>FLOWER_ACTIVITY_MAX_WATCHES</code></td><td>256</td><td>Live watches shown in detail. Additional watches still run and count as omitted.</td></tr>
+    <tr><td><code>--activity-label-bytes</code> · <code>FLOWER_ACTIVITY_LABEL_BYTES</code></td><td>192</td><td>UTF-8 bytes per activity label. Truncation preserves whole characters.</td></tr>
   </tbody>
 </table>
 
@@ -228,11 +247,29 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--image-cache-bytes</code>, <code>--code-cache-bytes</code></td><td>512 MiB, 64 MiB</td><td>Compiled module caches.</td></tr>
     <tr><td><code>--storage-cache-bytes</code></td><td>64 MiB</td><td>Page cache per redb file. Each group has two files, one for state and one for the Raft log. Raise this for larger hot working sets.</td></tr>
     <tr><td><code>--query-cache-bytes</code>, <code>--query-flight-bytes</code></td><td>16 MiB, 512 KiB</td><td>Query result cache; joining identical queries in flight. 0 disables.</td></tr>
-    <tr><td><code>--decision-memo-bytes</code></td><td>4 MiB</td><td>Authorization decision memo. 0 runs the hook on every call.</td></tr>
+    <tr><td><code>--decision-memo-bytes</code></td><td>4 MiB</td><td>Authorization decisions and their argument index. Also bounds the size of arguments hashed for reuse. 0 runs the hook on every call.</td></tr>
+    <tr><td><code>--change-journal-bytes</code> · <code>FLOWER_CHANGE_JOURNAL_BYTES</code></td><td>16 MiB</td><td>Recent changes and anchors per engine. With 0, the engine skips tracking and dependent watches refresh on each database change.</td></tr>
+    <tr><td><code>--dedup-cache-bytes</code> · <code>FLOWER_DEDUP_CACHE_BYTES</code></td><td>16 MiB</td><td>Cached outcomes for unscoped request IDs per engine. 0 keeps durable receipt replay only.</td></tr>
   </tbody>
 </table>
 
 <p>Each reads <code>FLOWER_</code> plus the flag name in upper case (<code>FLOWER_GUEST_TIMEOUT_MS</code>, <code>FLOWER_MAX_TRANSACTION_BYTES</code>, …).</p>
+
+<h3 id="serve-watches">Watches and read certificates</h3>
+
+<p>Use positive integers. The <a href="../concepts/watches.html#limits">watch limits</a> apply to all groups this member serves.</p>
+
+<table>
+  <thead><tr><th>Flag and environment variable</th><th>Default</th><th>Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>--watch-queue-events</code> · <code>FLOWER_WATCH_QUEUE_EVENTS</code></td><td>32</td><td>Pending events per subscriber. The next event sent to a full queue ends the stream.</td></tr>
+    <tr><td><code>--commit-buffer-events</code> · <code>FLOWER_COMMIT_BUFFER_EVENTS</code></td><td>64</td><td>Commit notices buffered per group, rounded up to a power of two. A watch hub that misses notices refreshes every entry.</td></tr>
+    <tr><td><code>--watch-retained-bytes</code> · <code>FLOWER_WATCH_RETAINED_BYTES</code></td><td>64 MiB</td><td>Shared budget for watch inputs across the member. Count rendered arguments, credentials, the asserted principal and 512 bytes per subscriber. A watch that would exceed it gets <code>503 overloaded</code>.</td></tr>
+    <tr><td><code>--certificate-max-dependencies</code> · <code>FLOWER_CERTIFICATE_MAX_DEPENDENCIES</code></td><td>4,096</td><td>Dependencies per query or authorization certificate, including derived reads. A higher limit can avoid broad invalidation at the cost of more memory and work tracking reads.</td></tr>
+  </tbody>
+</table>
+
+<p>To check headroom, compare <code>queries.watch_retained_bytes</code> with <code>queries.watch_retained_budget_bytes</code> in <a href="http.html#admin"><code>GET /v1/metrics</code></a>. Both cover the whole member. The <code>queries</code> object also reports <code>watch_queue_events</code> and <code>certificate_max_dependencies</code> alongside the group's <code>watch_evaluations</code> count.</p>
 
 <h3 id="serve-admission">Admission and writer</h3>
 
@@ -246,7 +283,12 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--admission-target-ms</code>, <code>--admission-interval-ms</code></td><td>50, 500</td><td>Early shedding of requests with deadlines.</td></tr>
     <tr><td><code>--admission-refresh-share-percent</code></td><td>25</td><td>Watch refreshes' minimum share while queries wait.</td></tr>
     <tr><td><code>--evaluation-memory-bytes</code></td><td>256 MiB</td><td>Memory reserved per running evaluation.</td></tr>
-    <tr><td><code>--writer-preparation-workers</code></td><td>min(CPUs, 8)</td><td>Threads preparing mutations speculatively.</td></tr>
+    <tr><td><code>--writer-queue</code> · <code>FLOWER_WRITER_QUEUE</code></td><td>1,024</td><td>Admitted writes per group, including those preparing or committing.</td></tr>
+    <tr><td><code>--writer-batch-items</code> · <code>FLOWER_WRITER_BATCH_ITEMS</code></td><td>256</td><td>Maximum writes proposed in one batch.</td></tr>
+    <tr><td><code>--writer-batch-bytes</code> · <code>FLOWER_WRITER_BATCH_BYTES</code></td><td>4 MiB</td><td>Stop adding preparation chunks once the batch reaches this many encoded bytes. The last chunk can take it over the target.</td></tr>
+    <tr><td><code>--writer-batch-chunks</code> · <code>FLOWER_WRITER_BATCH_CHUNKS</code></td><td>8</td><td>Preparation chunks per batch while the previous batch commits.</td></tr>
+    <tr><td><code>--writer-attempts</code> · <code>FLOWER_WRITER_ATTEMPTS</code></td><td>8</td><td>Attempts per write, including the first. Repeatedly stale batches end in a retryable <code>503 overloaded</code>.</td></tr>
+    <tr><td><code>--writer-preparation-workers</code></td><td>min(CPUs, 8)</td><td>Threads preparing mutations per group, including the writer (1–65,535). The pool never exceeds the writer queue or batch item limit. Use 1 for serial preparation.</td></tr>
     <tr><td><code>--writer-conflict-prediction</code></td><td>1</td><td>Run methods whose speculation keeps conflicting in turn.</td></tr>
   </tbody>
 </table>
@@ -277,6 +319,7 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
     <tr><td><code>--apply-flush-ms</code></td><td>1000</td><td>How often applied state is flushed; 0 = every entry.</td></tr>
     <tr><td><code>--raft-snapshot-logs</code>, <code>--raft-keep-logs</code></td><td>10000, 10000</td><td>Snapshot every N entries; entries kept after a snapshot.</td></tr>
     <tr><td><code>--snapshot-after-bytes</code>, <code>--snapshot-max-age-ms</code></td><td>16 MiB, 300000</td><td>Extra snapshot triggers.</td></tr>
+    <tr><td><code>--sync-batch-bytes</code> · <code>FLOWER_SYNC_BATCH_BYTES</code></td><td>16 MiB</td><td>Decoded log bytes per incremental sync, including skipped entries. The entry that crosses the threshold counts in this batch.</td></tr>
     <tr><td><code>--compact-ratio</code></td><td>2</td><td>Compact a data file online at this waste ratio; 0 = never.</td></tr>
   </tbody>
 </table>
@@ -313,10 +356,19 @@ cargo flower backup restore --backup-url s3://BUCKET/PREFIX --keystore KS --kek-
 
 <h3 id="serve-maintenance">Maintenance</h3>
 
+<p>Use positive integers for the timer, task, deployment and receipt cleanup settings.</p>
+
 <table>
   <thead><tr><th>Flag</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>--timer-sweep-ms</code></td><td>Maintenance tick for timers, tasks and receipt collection (1000).</td></tr>
+    <tr><td><code>--timer-sweep-ms</code> · <code>FLOWER_TIMER_SWEEP_MS</code></td><td>Maintenance tick for timers, tasks and receipt collection (1,000 ms).</td></tr>
+    <tr><td><code>--timer-sweep-limit</code> · <code>FLOWER_TIMER_SWEEP_LIMIT</code></td><td>Due timers per database in one sweep (64).</td></tr>
+    <tr><td><code>--task-burst-ms</code> · <code>FLOWER_TASK_BURST_MS</code></td><td>Time per database in a task pass, checked between steps (50 ms).</td></tr>
+    <tr><td><code>--task-floor-ms</code> · <code>FLOWER_TASK_FLOOR_MS</code></td><td>Minimum time between the starts of task passes (250 ms).</td></tr>
+    <tr><td><code>--task-units</code> · <code>FLOWER_TASK_UNITS</code></td><td>Maximum units of one task submitted together (16), also bounded by <code>--writer-queue</code> and <code>--writer-batch-items</code>.</td></tr>
+    <tr><td><code>--deploy-drain-records</code> · <code>FLOWER_DEPLOY_DRAIN_RECORDS</code></td><td>Records per backfill page for a one-call deployment (4,096). The leader releases the engine lock between pages.</td></tr>
+    <tr><td><code>--receipt-purge-bytes</code> · <code>FLOWER_RECEIPT_PURGE_BYTES</code></td><td>Encoded keys and values examined per cleanup page (4 MiB). Each group processes one page per maintenance tick, taking at least one available row.</td></tr>
+    <tr><td><code>--receipt-purge-interval-ms</code> · <code>FLOWER_RECEIPT_PURGE_INTERVAL_MS</code></td><td>Minimum wait after a full pass before starting another (600,000 ms).</td></tr>
     <tr><td><code>--retry-window-ms</code> · <code>FLOWER_RETRY_WINDOW_MS</code></td><td>Default retry window for databases (24 h; 0 = none).</td></tr>
     <tr><td><code>--partition-freeze-max-ms</code></td><td>Longest a partition move may freeze its partition (30000).</td></tr>
     <tr><td><code>--leader-placement on|off</code></td><td>Reconcile preferred group leaders (on); <code>FLOWER_LEADER_PLACEMENT</code>.</td></tr>

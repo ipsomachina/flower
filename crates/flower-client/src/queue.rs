@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 use crate::client::{FlowerClient, MutationOptions, RequestOptions};
 use crate::error::{FlowerError, engine_err};
 
-/// Intent log bound per device.
-const INTENT_BOUND: usize = 4096;
+/// Default device log capacity, in intents.
+pub const DEFAULT_INTENT_CAPACITY: usize = 4096;
 
 // A retry can reach a hook or admission check before receipt lookup.
 // Keep retrying temporary refusals, but let the application reconcile
@@ -105,6 +105,7 @@ pub(crate) fn receipt_identity(identity: &[u8]) -> flower_engine::error::Result<
 pub struct IntentQueue {
     client: FlowerClient,
     engine: Arc<tokio::sync::Mutex<Engine>>,
+    capacity: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -172,7 +173,7 @@ impl IntentQueue {
                 command.request_id.as_bytes(),
                 &fingerprint,
                 command.expected_revision,
-                INTENT_BOUND,
+                self.capacity,
             )
             .map_err(engine_err)?;
         Ok(IntentHandle {
@@ -226,7 +227,21 @@ impl IntentQueue {
 
     /// Queue through a client into a device engine.
     pub fn new(client: FlowerClient, engine: Arc<tokio::sync::Mutex<Engine>>) -> Self {
-        IntentQueue { client, engine }
+        IntentQueue {
+            client,
+            engine,
+            capacity: DEFAULT_INTENT_CAPACITY,
+        }
+    }
+
+    /// Bound new enqueues through this queue by the number of intents
+    /// stored on the device, including finished entries. Defaults to
+    /// [`DEFAULT_INTENT_CAPACITY`]. At capacity, new work fails with
+    /// `intent_queue_full`. Existing commands still return their handles,
+    /// even at zero. Only [`Self::prune_finished`] removes finished work.
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = capacity;
+        self
     }
 
     /// Enqueue an intent for a UTF-8 database, returning its sequence.
@@ -298,7 +313,7 @@ impl IntentQueue {
                 identity.as_bytes(),
                 &fingerprint,
                 expected_revision,
-                INTENT_BOUND,
+                self.capacity,
             )
             .map_err(engine_err)
     }
@@ -790,6 +805,59 @@ mod tests {
                 "revision": 2, "position": 55
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn capacity_covers_both_enqueue_paths_and_preserves_unresolved_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("device.redb")).unwrap();
+        let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
+        let client = MockTransport::scripted([]).client();
+        let scope = client.database("db").module("app");
+        let queue = IntentQueue::new(client, engine.clone()).with_capacity(1);
+        let identity = crate::RetryIdentity {
+            incarnation: 9,
+            epoch: 1,
+            min_epoch: 1,
+            epoch_ms: None,
+            initialized: true,
+        };
+        queue.bind_identity(b"db", &identity).await.unwrap();
+        let op = flower_sdk::MutationOp::<Value, Value>::new("put");
+        let prepare = || {
+            scope
+                .prepare_with_identity(&op, &Value::Null, &identity)
+                .unwrap()
+        };
+        let first = prepare();
+        let handle = queue.enqueue_command(&first).await.unwrap();
+        let status = IntentStatus::Unresolved {
+            failure: fail("unknown", "lost reply"),
+        };
+        engine
+            .lock()
+            .await
+            .mark_intent(handle.identity(), status.clone())
+            .unwrap();
+
+        let enqueue = || queue.enqueue(b"db", "app", "put", &Value::Null, None);
+        for error in [
+            enqueue().await.unwrap_err(),
+            queue.enqueue_command(&prepare()).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, FlowerError::Engine(message) if message.contains("intent_queue_full"))
+            );
+        }
+        assert_eq!(queue.prune_finished(0).await.unwrap(), 0);
+        assert_eq!(queue.enqueue_command(&first).await.unwrap(), handle);
+        assert_eq!(queue.intent(&handle).await.unwrap().unwrap().status, status);
+        queue
+            .resolve(handle.identity(), Ok(flower_protocol::Revision(3)))
+            .await
+            .unwrap();
+        assert_eq!(queue.prune_finished(0).await.unwrap(), 1);
+        assert_eq!(enqueue().await.unwrap(), handle.sequence + 1);
     }
 
     #[tokio::test(start_paused = true)]

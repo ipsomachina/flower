@@ -23,7 +23,8 @@ use crate::error::{Error, Result};
 use crate::storage::keys::{Reader, encode_db, encode_meta_key};
 use crate::storage::{ReadTxn, Row, SnapshotTable, WriteTxn, meta};
 
-/// Row cap on each input window of a difference scan.
+/// Former record count, retained for source compatibility.
+#[deprecated(note = "window size now follows the caller's byte budget")]
 pub const PAGE_ROWS: usize = 4096;
 
 /// One row to put (`value`) or delete (`None`).
@@ -243,7 +244,10 @@ fn window(
     let mut remaining = max_bytes;
     let mut bound = None;
     read.walk_db_raw_from(table, db, after, |key, value| {
-        let size = key.len().saturating_add(value.len());
+        // Each side holds two Vec headers per row, even for empty values.
+        let size = size_of::<Row>()
+            .saturating_add(key.len())
+            .saturating_add(value.len());
         if size > remaining
             && let Some((last, _)) = rows.last()
         {
@@ -252,7 +256,7 @@ fn window(
         }
         remaining = remaining.saturating_sub(size);
         rows.push((key.to_vec(), value.to_vec()));
-        if remaining == 0 || rows.len() == PAGE_ROWS {
+        if remaining == 0 {
             bound = Some(key.to_vec());
         }
         Ok(bound.is_none())
@@ -464,6 +468,25 @@ mod tests {
         let last = next(big.after.as_deref());
         assert_eq!(last.rows.len(), 1);
         assert!(last.after.is_none());
+    }
+
+    #[test]
+    fn input_windows_charge_row_storage_against_the_byte_budget() {
+        let source = test_store("move-input-bytes");
+        let db = b"db";
+        let write = source.store.begin_write().unwrap();
+        for n in 0..4097u32 {
+            write.put_receipt(db, &n.to_be_bytes(), b"x").unwrap();
+        }
+        write.commit().unwrap();
+        let read = source.store.begin_read().unwrap();
+        let key = crate::storage::keys::encode_receipt_key(db, &0u32.to_be_bytes()).unwrap();
+        let row_bytes = size_of::<Row>() + key.len() + 1;
+        for count in [1, 2, 4097] {
+            let input =
+                window(&read, SnapshotTable::Receipts, db, None, count * row_bytes).unwrap();
+            assert_eq!(input.rows.len(), count);
+        }
     }
 
     #[test]

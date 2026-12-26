@@ -102,6 +102,8 @@ pub struct GroupDuties {
 /// How a host opens its groups.
 #[derive(Clone)]
 pub struct HostSettings {
+    /// Per-group notification, writer and maintenance limits.
+    pub limits: crate::node::NodeLimits,
     /// Raft settings, the same for every group.
     pub raft: Arc<Config>,
     /// fsync on or off, for every group's files.
@@ -140,6 +142,7 @@ impl HostSettings {
     /// admission, no duties.
     pub fn new(raft: Arc<Config>) -> Self {
         HostSettings {
+            limits: crate::node::NodeLimits::default(),
             raft,
             durability: Durability::on(),
             flush: FlushSettings::default(),
@@ -243,6 +246,10 @@ impl Host {
         settings: HostSettings,
         storage_cache_bytes: usize,
     ) -> Result<Host, NodeError> {
+        settings
+            .limits
+            .validate()
+            .map_err(|error| NodeError::coded("configuration", error))?;
         let (events, _) = broadcast::channel(64);
         let host = Host {
             id,
@@ -491,6 +498,7 @@ impl Host {
             runtimes,
             self.settings.durability.clone(),
             self.storage_cache_bytes,
+            self.settings.limits,
         )
         .await?
         .with_flush(self.settings.flush)

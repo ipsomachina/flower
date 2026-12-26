@@ -67,6 +67,8 @@ subscription.cancel();
 
 Flower delivers full snapshots. The first snapshot on each connection has `reset: true`, so a view can replace its state after missed updates. Reconnects use increasing, cancellable delays and honor the server's retry hint. If the server reports a leader transition as `forward` with `retryable: false`, reopen the subscription after election.
 
+Set `maxWatchEventBytes` in `createClient` to a positive safe integer to change the 16 MiB buffer limit for each event or HTTP refusal on a watch. The limit covers UTF-8 bytes including field names and comments. Both `watch` and `watchOffline` keep it across reconnects. An oversized event stops the stream with `invalid-response`.
+
 An access refusal stops the subscription and clears its in-memory snapshot. Call `app.invalidateIdentity()` synchronously when switching accounts or signing out, then open a watch for the new account. A credential change observed on another call or reconnect clears watches from the old context and calls `onError` with `client_identity_changed` and `reconnecting: false`. If reading the credentials throws, active watches clear their cached values and report `client_credentials_unavailable` once. Pass a `signal` or call `cancel()` to end a watch.
 
 ## Keep a personal view offline
@@ -161,7 +163,7 @@ Use `queue.forget(alias, id, { coveredBy: subscription })` with the active offli
 
 Set `sharedWorker: true` on `createClient` and `createActionQueue`, or once on `mountDeliveryScreen` to coordinate both and run the Rust model in the worker. The tasks demo enables it. Without this option, clients and queues run locally. The asynchronous `loadWorkerModel` loader uses the worker by default. Serve the installed ESM files together, including `shared-worker.js`, or pass a same-origin URL for your worker module. Bundlers can use `@flower-local/browser/shared-worker.js` as a separate module entry point. Include the worker and its imports in your offline shell.
 
-- The worker opens one event stream for watches with the same scope, URL and serialized request, including credentials and page arguments. A joining tab receives the latest full result as a reset. Each tab checks its login again on reconnect, follows its own cursors and applies its own download budget. Cancelling one watch leaves other subscribers connected. If a delivery proof is newer than the displayed route, the delivery screen opens a separate stream to get a fresh revision from Flower.
+- The worker opens one event stream for watches with the same scope, URL, event byte limit and serialized request, including credentials and page arguments. Tabs with a custom event limit open a local stream if the running worker predates that setting. A joining tab receives the latest full result as a reset. Each tab checks its login again on reconnect, follows its own cursors and applies its own download budget. Cancelling one watch leaves other subscribers connected. If a delivery proof is newer than the displayed route, the delivery screen opens a separate stream to get a fresh revision from Flower.
 - If a route watch opens before Flower establishes its history, the tab retries directly after the usual delay. When an offline watch lags a saved revision or an earlier stream in the same history, the tab gives the stream one retry interval to catch up before opening a fresh stream. This also applies to paged routes and evicted views. Other tabs keep their shared connection.
 - For each scope and contract the worker selects one signed-in tab for automatic dispatch. Other tabs can enqueue and wake it. The selected tab reads its credential provider immediately before sending. A pause releases the turn, and another tab can take over after six seconds without a renewal. Explicit resume and credential renewal can request a turn immediately. IndexedDB dispatch claims and the original request IDs also protect recovery when two senders overlap.
 - If the worker cannot start, the SDK runs locally. If a running worker loses its connection to the tab, the affected watch reconnects locally after the usual delay and credential check. Other watches can still use the worker. Providing a custom `fetch` keeps that client or queue local. Work resumes from IndexedDB when the application reopens. Closing every tab stops background processing.
@@ -378,15 +380,16 @@ When a tab downloads fewer stops, Flower keeps the wider saved route if the data
 
 The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass any of these positive integer settings to `mountDeliveryScreen`.
 
-| Option            |   Default | Meaning                                                                                                                              |
-| ----------------- | --------: | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `pageSize`        |       100 | Stops per server request, IndexedDB read batch and display page. The engine allows up to 10,000 rows per scan.                       |
-| `journalPageSize` |        32 | Entries per visible action page, up to 4,096.                                                                                        |
-| `maxRouteBytes`   | 1,048,576 | UTF-8 bytes for the JSON array of parcel IDs, including brackets and separators. A budget of at least two bytes fits an empty array. |
-| `maxModelBytes`   | 1,048,576 | UTF-8 bytes per Wasm request and per response.                                                                                       |
-| `pageTimeoutMs`   |    20,000 | Deadline for each continuation, including its response body.                                                                         |
-| `retryDelayMs`    |       250 | Initial delay before reconnecting the route watch or restarting an interrupted traversal.                                            |
-| `maxRetryDelayMs` |     5,000 | Backoff ceiling. The initial delay and server retry advice take precedence.                                                          |
+| Option               |    Default | Meaning                                                                                                                              |
+| -------------------- | ---------: | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `pageSize`           |        100 | Stops per server request, IndexedDB read batch and display page. The engine allows up to 10,000 rows per scan.                       |
+| `journalPageSize`    |         32 | Entries per visible action page, up to 4,096.                                                                                        |
+| `maxRouteBytes`      |  1,048,576 | UTF-8 bytes for the JSON array of parcel IDs, including brackets and separators. A budget of at least two bytes fits an empty array. |
+| `maxModelBytes`      |  1,048,576 | UTF-8 bytes per Wasm request and per response.                                                                                       |
+| `maxWatchEventBytes` | 16,777,216 | Bytes buffered per event or HTTP refusal on the route watch.                                                                         |
+| `pageTimeoutMs`      |     20,000 | Deadline for each continuation, including its response body.                                                                         |
+| `retryDelayMs`       |        250 | Initial delay before reconnecting the route watch or restarting an interrupted traversal.                                            |
+| `maxRetryDelayMs`    |      5,000 | Backoff ceiling. The initial delay and server retry advice take precedence.                                                          |
 
 Changing the page size preserves the saved view. A smaller route budget also applies to previously saved data. When the next stop would exceed the budget the screen marks the route **Partial route**. The model can evaluate independent stops in smaller groups and reassemble them in order. If even one stop and its action cannot fit, the screen shows the unfiltered saved route with a warning.
 

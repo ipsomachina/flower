@@ -77,7 +77,7 @@
 
 <ul>
   <li><code>due</code> must depend only on data and time. Before each run the engine evaluates it again in the run's own transaction, so a unit of work never runs twice.</li>
-  <li>The leader checks tasks after writes, at the earliest declared due time, on leadership changes and at least every <code>--timer-sweep-ms</code> (one second by default). Followers never run tasks; a new leader carries on from replicated state.</li>
+  <li>Writes, due times, leadership changes and the maintenance tick wake the leader. By default, passes start at least 250 ms apart. Each database gets a 50 ms burst, checked between steps of up to 16 units. See <a href="../reference/cli.html#serve-maintenance">maintenance settings</a>. Followers never run tasks. A new leader continues from replicated state.</li>
   <li>A failed run rolls back and the task backs off — one second, doubling up to a minute — unless it sets <code>HANDLES_FAILURES</code> and implements <code>on_error</code>. Operators see each task's failures in <code>cargo flower modules</code>.</li>
   <li>For work at a specific time, or triggered by a specific event, prefer a <a href="queues-timers.html#timers">timer</a>.</li>
 </ul>

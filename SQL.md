@@ -224,7 +224,8 @@ Declare the statement as `SqlQuery<TaskFilter, ProjectTask>`, register it with
 - The certificate records the driving access, the right keys it probes and
   policy reads. Renaming a parent therefore refreshes the watch even without a
   write to a task. An unrelated project leaves a precise certificate valid.
-  Above 4,096 dependencies the watch uses broad database invalidation. It
+  Above the member's `--certificate-max-dependencies` setting (4,096 by
+  default), the watch uses broad database invalidation. It
   still responds to clocks and managed-key changes observed by the query or
   its policies. If a derived value remains unexplored, either event can wake
   the watch. A watch that read only ordinary records keeps its original clock schedule.

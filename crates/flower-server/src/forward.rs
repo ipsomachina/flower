@@ -47,8 +47,6 @@ pub const MAX_STALENESS: &str = "x-flower-max-staleness-ms";
 /// serving replica's state may have been, in milliseconds, or
 /// `unknown`.
 pub const STALENESS: &str = "x-flower-staleness-ms";
-/// Largest body a call route accepts: axum's default body limit.
-pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The request headers a forwarded request carries.
 const REQUEST_HEADERS: [&str; 5] = [
@@ -102,11 +100,18 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
 /// Forward requests this member answered with a forward, and name the
 /// leader's API URL on every response.
 pub(crate) async fn layer(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.headers().contains_key(FORWARDED_BY) {
-        // Never forwarded again; the answer still names this group's
-        // leader for the member that relays it (another group's member
-        // has no other way to learn it).
-        let mut response = next.run(request).await;
+    let (parts, body) = request.into_parts();
+    let received = buffer(&state, &parts, body);
+    let (bytes, _lease) = match crate::telemetry::http_stage("body_receive", received).await {
+        Ok(buffered) => buffered,
+        Err(refused) => return *refused,
+    };
+    // A forwarding header prevents another hop. It cannot waive this
+    // member's body size or admission checks, even on a direct request.
+    if parts.headers.contains_key(FORWARDED_BY) {
+        let mut response = next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
         // A peer RPC carries a single reply. Collecting a live stream
         // would wait forever. Keep ordinary failures (including moves)
         // so the dispatcher can still retry against the current owner.
@@ -122,44 +127,6 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         }
         return name_leader(&state.node, response);
     }
-    let path = request.uri().path();
-    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
-        state.deploy_limit
-    } else {
-        CALL_LIMIT
-    };
-    // Operator bodies draw on the control budget, so user traffic
-    // filling its own cannot keep an operator out.
-    let class =
-        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
-        {
-            Class::Control
-        } else {
-            Class::Query
-        };
-    let prebuffered = request
-        .extensions()
-        .get::<crate::groups::Prebuffered>()
-        .is_some();
-    let (parts, body) = request.into_parts();
-    // The body's bytes are leased before it is read and held until the
-    // answer is ready: an oversubscribed member refuses a body instead
-    // of buffering it. One the group dispatcher read already holds its
-    // lease there.
-    let (bytes, _lease) = if prebuffered {
-        match axum::body::to_bytes(body, limit).await {
-            Ok(bytes) => (bytes, None),
-            Err(_) => {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
-            }
-        }
-    } else {
-        let received = buffer(&state, class, &parts.headers, body, limit);
-        match crate::telemetry::http_stage("body_receive", received).await {
-            Ok((bytes, lease)) => (bytes, Some(lease)),
-            Err(refused) => return *refused,
-        }
-    };
     // Kept for a forward: the body is shared, not copied.
     let method = parts.method.to_string();
     let path = parts
@@ -220,35 +187,69 @@ pub(crate) struct Forwarded {
     pub(crate) elapsed: std::time::Duration,
 }
 
-/// Read a request body of at most `limit` bytes under a lease of the
-/// `class` budget: a declared length is leased whole before reading, an
-/// undeclared body as it arrives. Too large answers 413; no room in the
-/// budget answers a retryable 503 `overloaded`.
+/// Apply one body policy to direct calls, group routing and forwards.
+/// A declared length is leased whole before reading, an undeclared body
+/// as it arrives. Too large answers 413; no room in the budget answers
+/// a retryable 503 `overloaded`.
 pub(crate) async fn buffer(
     state: &AppState,
-    class: Class,
-    headers: &axum::http::HeaderMap,
+    parts: &axum::http::request::Parts,
     body: Body,
-    limit: usize,
-) -> Result<(axum::body::Bytes, Lease), Box<Response>> {
+) -> Result<(axum::body::Bytes, Option<Lease>), Box<Response>> {
+    use axum::body::HttpBody;
     use http_body_util::BodyExt;
+    let path = parts.uri.path();
+    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
+        state.deploy_limit
+    } else {
+        state.limits().call_max_bytes()
+    };
     let too_large =
         || Box::new((StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response());
-    let declared = headers
+    // Only the local dispatcher can mark a body as already leased. Keep
+    // enforcing this group's limit if the root used a different setting.
+    if parts
+        .extensions
+        .get::<crate::groups::Prebuffered>()
+        .is_some()
+    {
+        return axum::body::to_bytes(body, limit)
+            .await
+            .map(|bytes| (bytes, None))
+            .map_err(|_| too_large());
+    }
+    let declared = parts
+        .headers
         .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
-    if declared.is_some_and(|declared| declared > limit) {
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(0);
+    if declared > limit {
         return Err(too_large());
     }
+    // Operator bodies draw on the control budget, so user traffic
+    // filling its own cannot keep an operator out.
+    let class = if matches!(path, "/v1/deploy" | "/v1/metrics")
+        || path.starts_with("/v1/admin/")
+        || path.starts_with("/v1/timer/")
+    {
+        Class::Control
+    } else {
+        Class::Query
+    };
     let overloaded =
         |overload: Overload| Box::new(ApiError::node(NodeError::from(overload)).into_response());
     let mut lease = state
         .node
         .admission()
-        .lease(class, REQUEST_OVERHEAD + declared.unwrap_or(0))
+        .lease(
+            class,
+            REQUEST_OVERHEAD
+                .checked_add(declared)
+                .ok_or_else(too_large)?,
+        )
         .map_err(overloaded)?;
-    let mut leased = declared.unwrap_or(0);
-    let mut buffered = Vec::with_capacity(declared.unwrap_or(0));
+    let mut leased = declared;
+    let mut buffered = Vec::new();
     let mut body = body;
     let deadline = deadline::current();
     while let Some(frame) = crate::api::before_deadline(deadline, body.frame())
@@ -263,17 +264,25 @@ pub(crate) async fn buffer(
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        if buffered.len() + data.len() > limit {
+        let needed = buffered.len() + data.len();
+        if needed > limit {
             return Err(too_large());
         }
-        let needed = buffered.len() + data.len();
         if needed > leased {
             lease.grow(needed - leased).map_err(overloaded)?;
             leased = needed;
         }
+        if buffered.is_empty() {
+            // A forwarded body is already contiguous. Keep its storage
+            // instead of copying it again on the receiving member.
+            if body.is_end_stream() {
+                return Ok((data, Some(lease)));
+            }
+            buffered.reserve_exact(declared);
+        }
         buffered.extend_from_slice(&data);
     }
-    Ok((axum::body::Bytes::from(buffered), lease))
+    Ok((axum::body::Bytes::from(buffered), Some(lease)))
 }
 
 /// Add the leader's API URL, when known.

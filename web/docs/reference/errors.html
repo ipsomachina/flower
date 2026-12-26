@@ -147,12 +147,16 @@
     <tr><td>Derived evaluation nesting</td><td>16 levels</td><td></td></tr>
     <tr><td>Value nesting depth</td><td>128</td><td></td></tr>
     <tr><td>Integers (<code>i64</code>, <code>u64</code>)</td><td>±(2<sup>53</sup> − 1)</td><td>use <code>DecimalI64</code>/<code>DecimalU64</code> beyond</td></tr>
-    <tr><td>Call request body (watches included)</td><td>2 MiB</td><td></td></tr>
+    <tr><td>Call request body (watches included)</td><td>2 MiB by default</td><td><code>--call-max-bytes</code></td></tr>
     <tr><td>Deployment request body</td><td>64 MiB</td><td><code>--deploy-max-bytes</code></td></tr>
     <tr><td>Transaction steps</td><td>at least one, one per database</td><td></td></tr>
     <tr><td>Trigger and cascade rounds</td><td>16</td><td></td></tr>
-    <tr><td>Watch dependencies before a broad certificate</td><td>4,096</td><td></td></tr>
-    <tr><td>Watch subscriber queue / held arguments and credentials</td><td>32 events / 64 MiB per member</td><td></td></tr>
+    <tr><td>Dependencies before a broad read certificate</td><td>4,096 by default</td><td><code>--certificate-max-dependencies</code></td></tr>
+    <tr><td>Pending watch events per subscriber</td><td>32 by default</td><td><code>--watch-queue-events</code></td></tr>
+    <tr><td><a href="cli.html#serve-watches">Retained watch inputs</a> per member</td><td>64 MiB by default</td><td><code>--watch-retained-bytes</code></td></tr>
+    <tr><td>Watches per HTTP/2 connection in the Rust client</td><td>100 by default</td><td><a href="../guides/rust-client.html#watch-connections"><code>TransportOptions::watch_streams</code></a></td></tr>
+    <tr><td>Buffered bytes per watch event</td><td>16 MiB by default</td><td>Rust <code>max_watch_event_bytes</code>, TypeScript <code>maxWatchEventBytes</code></td></tr>
+    <tr><td>Admin and activity streams per group</td><td>16 each by default</td><td><code>--admin-max-streams</code>, <code>--activity-max-streams</code></td></tr>
     <tr><td>Queue: claims per call / lease / delay</td><td>100 / 1 h / 30 days</td><td></td></tr>
     <tr><td>Queue: attempts / names, scopes, groups</td><td>1–100 (default 5) / 1,024 bytes</td><td></td></tr>
     <tr><td>Timer IDs / attempts</td><td>1–128 bytes of text without control characters / 1–100 (default 3)</td><td></td></tr>
