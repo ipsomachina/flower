@@ -255,7 +255,13 @@ async fn call_and_deployment_limits_are_independent() {
     for size in [128, DEFAULT_CALL_LIMIT + 128] {
         let limits = ApiLimits::new(size, 1, 1).unwrap();
         let (_dir, served) = serve_with_limits(limits, |state| state.with_deploy_limit(4096)).await;
-        let http = reqwest::Client::new();
+        // The server can reject Content-Length before reading the upload.
+        // With HTTP/1.1 on Windows, closing the socket mid-write can hide
+        // the 413 from the client. HTTP/2 can end just the request stream.
+        let http = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
         deploy(&http, &served.base).await;
         let query = serde_json::json!({
             "db": "db", "module": "app", "name": "get", "args": {"key": k("a")}
