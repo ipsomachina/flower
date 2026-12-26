@@ -1,6 +1,6 @@
 [package]
 name = "flower-crypto"
-version = "0.0.20261105"
+version = "0.0.20261226"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ homepage.workspace = true
 description = "Flower crypto lane: hashing, versioned AEAD envelopes, guest NaCl/JOSE/WebAuthn and managed keys"
 
 [dependencies]
-flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
 sha2 = "0.11"
 aes-gcm = "0.11"
 ed25519-dalek = "3"

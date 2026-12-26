@@ -1,6 +1,6 @@
 [package]
 name = "flower-client"
-version = "0.0.20261105"
+version = "0.0.20261226"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,9 +9,9 @@ homepage.workspace = true
 description = "Flower native client: typed calls, retry, sync-down replicas and offline intents"
 
 [dependencies]
-flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
-flower-engine = { version = "0.0.20261105", path = "../flower-engine", optional = true }
-flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+flower-protocol = { version = "0.0.20261226", path = "../flower-protocol" }
+flower-engine = { version = "0.0.20261226", path = "../flower-engine", optional = true }
+flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
 # HTTP/1.1 and HTTP/2 (h2c by prior knowledge, h2 by ALPN) over rustls with
 # the AWS-LC provider: the platform verifier plus extra PEM roots (needs clang
 # to build on Windows ARM64, like peer TLS).

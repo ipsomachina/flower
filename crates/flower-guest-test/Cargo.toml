@@ -13,7 +13,7 @@ description = "A real Flower guest for execution tests: compiled to wasm32 and r
 crate-type = ["cdylib"]
 
 [dependencies]
-flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
 
 [features]
 # Extra exports for the engine's runtime-limit tests (tests/limits.rs):

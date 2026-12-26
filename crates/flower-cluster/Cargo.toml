@@ -1,6 +1,6 @@
 [package]
 name = "flower-cluster"
-version = "0.0.20261105"
+version = "0.0.20261226"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,10 +9,10 @@ homepage.workspace = true
 description = "Flower replication layer: Raft ordering, sync serving and intent intake over the engine core"
 
 [dependencies]
-flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
-flower-engine = { version = "0.0.20261105", path = "../flower-engine", features = ["snapshot-transport"] }
-flower-crypto = { version = "0.0.20261105", path = "../flower-crypto" }
-flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+flower-protocol = { version = "0.0.20261226", path = "../flower-protocol" }
+flower-engine = { version = "0.0.20261226", path = "../flower-engine", features = ["snapshot-transport"] }
+flower-crypto = { version = "0.0.20261226", path = "../flower-crypto" }
+flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1", default-features = false, features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
 # Raft log, vote and snapshot pages live in their own file outside the
 # engine's ten-table layout: different write patterns, independent
