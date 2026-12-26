@@ -54,6 +54,7 @@ pub struct PreparedCommand<T, E = flower_sdk::Failure> {
     pub(crate) database: String,
     pub(crate) module: String,
     pub(crate) method: String,
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     pub(crate) args: serde_json::Value,
     pub(crate) request_id: String,
     pub(crate) expected_revision: Option<u64>,
@@ -68,6 +69,7 @@ struct LegacyCommand {
     database: String,
     module: String,
     method: String,
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     args: serde_json::Value,
     request_id: String,
     expected_revision: Option<u64>,
@@ -152,6 +154,18 @@ pub struct CommandResult<T> {
     pub request_id: String,
     pub read_token: Option<flower_protocol::ReadToken>,
 }
+impl<T> CommandResult<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> CommandResult<U> {
+        CommandResult {
+            value: f(self.value),
+            revision: self.revision,
+            position: self.position,
+            duplicate: self.duplicate,
+            request_id: self.request_id,
+            read_token: self.read_token,
+        }
+    }
+}
 impl<T> From<MutationResult<T>> for CommandResult<T> {
     fn from(result: MutationResult<T>) -> Self {
         Self {
@@ -163,6 +177,13 @@ impl<T> From<MutationResult<T>> for CommandResult<T> {
             read_token: result.read_token,
         }
     }
+}
+
+// A peer may commit the command without providing a causal token. Keep
+// the receipt for the outbox even when the session cannot advance.
+pub(crate) struct CommandDelivery {
+    pub result: CommandResult<serde_json::Value>,
+    pub observed: Result<(), FlowerError>,
 }
 
 #[derive(Debug)]
@@ -213,8 +234,8 @@ impl ModuleClient {
         original: &MutationOp<A, T, E>,
         bytes: &[u8],
     ) -> Result<PreparedCommand<T, E>, FlowerError> {
-        let legacy: LegacyCommand =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let legacy: LegacyCommand = flower_protocol::json::decode_record(bytes)
+            .map_err(|e| FlowerError::Decode(e.to_string()))?;
         if legacy.version != 1 {
             return Err(FlowerError::Unsupported(
                 "only format-one snapshots can be explicitly migrated".into(),
@@ -243,8 +264,8 @@ impl ModuleClient {
         op: &MutationOp<A, T, E>,
         bytes: &[u8],
     ) -> Result<PreparedCommand<T, E>, FlowerError> {
-        let command: PreparedCommand<T, E> =
-            serde_json::from_slice(bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let command: PreparedCommand<T, E> = flower_protocol::json::decode_record(bytes)
+            .map_err(|e| FlowerError::Decode(e.to_string()))?;
         command.validate()?;
         if command.database != self.database
             || command.module != self.module
@@ -330,28 +351,22 @@ impl ModuleClient {
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
     ) -> Result<CommandResult<T>, CommandError<E>> {
-        let result = self.execute_raw(command, options).await?;
-        let value = json_value(&result.value)
+        let CommandDelivery { result, observed } = self.execute_raw(command, options).await?;
+        let value = observed
+            .and_then(|()| json_value(&result.value))
             .and_then(|value| T::decode(value).map_err(|e| FlowerError::Decode(e.message)))
             .map_err(|error| CommandError {
                 request_id: command.request_id.clone(),
                 execution: flower_protocol::Execution::Decided,
                 source: crate::typed::declared(error),
             })?;
-        Ok(CommandResult {
-            value,
-            revision: result.revision,
-            position: result.position,
-            duplicate: result.duplicate,
-            request_id: result.request_id,
-            read_token: result.read_token,
-        })
+        Ok(result.map(|_| value))
     }
     pub(crate) async fn execute_raw<T: FlowerType, E: BusinessError>(
         &self,
         command: &PreparedCommand<T, E>,
         options: &crate::CommandOptions,
-    ) -> Result<CommandResult<serde_json::Value>, CommandError<E>> {
+    ) -> Result<CommandDelivery, CommandError<E>> {
         let mut execution = flower_protocol::Execution::NotStarted;
         let result = async {
             command.validate()?;
@@ -366,19 +381,7 @@ impl ModuleClient {
                     "command belongs to another scope".into(),
                 ));
             }
-            if options
-                .0.cancel
-                .as_ref()
-                .is_some_and(crate::CancellationToken::is_cancelled)
-            {
-                return Err(FlowerError::Cancelled);
-            }
-            if options
-                .0.deadline
-                .is_some_and(|deadline| deadline <= std::time::Instant::now())
-            {
-                return Err(FlowerError::Timeout);
-            }
+            self.client.delivery_timeout(&options.0)?;
             let options = MutationOptions {
                 request_id: Some(command.request_id.clone()),
                 expected_revision: command.expected_revision,
@@ -397,20 +400,26 @@ impl ModuleClient {
                 .inspect_err(|error| {
                     execution = error.execution();
                 })?;
-            execution = flower_protocol::Execution::Decided;
-            if let Some(held) = held.as_mut() {
-                crate::session::observe(held, &self.database, result.read_token.as_ref(), true)?;
-            }
-            Ok(result)
+            let observed = match held.as_mut() {
+                Some(held) => crate::session::observe(
+                    held,
+                    &self.database,
+                    result.read_token.as_ref(),
+                    true,
+                ),
+                None => Ok(()),
+            };
+            Ok(CommandDelivery {
+                result: result.into(),
+                observed,
+            })
         }
         .await;
-        result
-            .map(CommandResult::from)
-            .map_err(|error| CommandError {
-                request_id: command.request_id.clone(),
-                execution,
-                source: crate::typed::declared(error),
-            })
+        result.map_err(|error| CommandError {
+            request_id: command.request_id.clone(),
+            execution,
+            source: crate::typed::declared(error),
+        })
     }
     pub fn subscribe<A: FlowerType, T: FlowerType, E: BusinessError>(
         &self,

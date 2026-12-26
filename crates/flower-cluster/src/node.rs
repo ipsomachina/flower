@@ -46,7 +46,8 @@ use flower_engine::engine::{
 use flower_engine::error::IO_FAILURE;
 use flower_engine::json::{parse_value, render};
 use flower_engine::query_cache::Lookup;
-use flower_engine::retry::Committed;
+use flower_engine::retry::{Committed, HASH_LEN};
+use flower_engine::speculation::PrepareMutation;
 use flower_engine::staging::StagingPhase;
 use flower_engine::storage::compact::{CompactionSettings, CompactionStats, Compactor};
 use flower_engine::storage::{DEFAULT_STORAGE_CACHE_BYTES, GroupStore, database_builder, meta};
@@ -83,7 +84,7 @@ use crate::snapshot_policy::{Accounting, SnapshotPolicy, SnapshotPolicyStats, en
 use crate::speculation::{Speculable, SpeculationSettings};
 use crate::stages::{self, Stage};
 use crate::statemachine::{CatalogChanges, RuntimeFactory, StateMachine};
-use crate::sync::{SyncBatch, serve_since};
+use crate::sync::{DeviceImage, PreparedSync, SYNC_BYTES, SyncBatch, try_open_since};
 use crate::telemetry::{self, ObservedFactory, Observer, QueryStage};
 use crate::types::{
     ClusterWrite, CommitNotice, NodeId, ResponseOutcome, TypeConfig, WriteResponse,
@@ -155,6 +156,9 @@ const FILES_RELEASE_WAIT: Duration = Duration::from_secs(10);
 /// when admission found it in the writer's staged state: one batch's
 /// commit, with room.
 const RECEIPT_COMMIT_WAIT: Duration = Duration::from_secs(5);
+/// A replay found a staged receipt but timed out waiting for its commit.
+/// The original outcome is still unknown. Retry with the same identity.
+pub const RECEIPT_COMMIT_TIMEOUT: &str = "receipt_commit_timeout";
 
 /// Whether a refusal says the database does not serve here right now:
 /// its placement (frozen, moving, moved, retired) or a prepared
@@ -174,9 +178,46 @@ fn not_serving(code: &str) -> bool {
 pub(crate) enum Decided {
     /// Admission's answer: a refusal, or a decision on local state.
     Done(Result<Value, Failure>),
-    /// A stored receipt's outcome, and where it committed when the
-    /// receipt read records it.
-    Replayed(Result<Value, Failure>, Option<Committed>),
+    /// Replayed from a receipt already stamped with its commit location.
+    Replayed(Result<Value, Failure>, Committed),
+    /// The authorized outcome and its row's digest on the preparation snapshot.
+    /// The durable row must still prove this value or refusal before publication.
+    Unstamped(Result<Value, Failure>, [u8; HASH_LEN]),
+}
+
+impl Decided {
+    fn replay(
+        source: &dyn PrepareMutation,
+        db: &[u8],
+        options: &MutationOptions,
+        outcome: Result<Value, Failure>,
+        committed: Option<Committed>,
+    ) -> Result<Self, NodeError> {
+        if let Some(position) = committed {
+            return Ok(Self::Replayed(outcome, position));
+        }
+        let receipt = source
+            .replay_receipt(db, options)
+            .map_err(NodeError::engine)?
+            .ok_or_else(unavailable_receipt)?;
+        if receipt
+            .decoded_outcome()
+            .map_err(NodeError::engine)?
+            .as_ref()
+            != Some(&outcome)
+        {
+            return Err(unavailable_receipt());
+        }
+        let (evidence, _) = receipt.replay_evidence().map_err(NodeError::engine)?;
+        Ok(Self::Unstamped(outcome, evidence))
+    }
+}
+
+fn unavailable_receipt() -> NodeError {
+    NodeError::coded(
+        "outcome_unavailable",
+        "the authorized replay has no matching committed receipt",
+    )
 }
 
 /// Opens one of a member's redb files at a path, creating it when
@@ -629,6 +670,8 @@ pub struct Node {
     /// The startup serving fence, when this member opened with its log
     /// past its state (see [`crate::recovery`]).
     recovery: Option<Arc<RecoveryFence>>,
+    /// This member opened before its restored base had snapshot coverage.
+    pending_restore: bool,
     /// Files opened with fsync off, which shutdown syncs and unmarks.
     unsynced: Vec<PathBuf>,
     /// Fresh-read proofs: lease, rounds, fences, staleness.
@@ -848,7 +891,7 @@ impl Node {
         let accounting = Arc::new(accounting);
         let keys = Arc::new(KeyCatalogCell::default());
         let catalog = Arc::new(CatalogChanges::default());
-        let machine = StateMachine::new(
+        let mut machine = StateMachine::new(
             engine.clone(),
             logs.clone(),
             runtimes.clone(),
@@ -858,6 +901,13 @@ impl Node {
         .with_key_catalog(keys.clone())
         .with_catalog_changes(catalog.clone())
         .with_apply_durability(applies.clone());
+        machine
+            .upgrade_sync()
+            .await
+            .map_err(|error| NodeError::coded("sync", error))?;
+        let pending_restore = logs
+            .pending_restore()
+            .map_err(|error| NodeError::coded("sync", error))?;
         let incarnation = machine.incarnation_handle();
         let files_released = machine.files_released();
         // OpenRaft re-applies the remembered committed prefix in here.
@@ -877,6 +927,16 @@ impl Node {
             fence.watch(raft.clone());
         }
         let (lifetime, alive) = tokio::sync::watch::channel(());
+        if pending_restore {
+            let raft = raft.clone();
+            let mut closed = alive.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = Self::snapshot_restored_base(raft) => {}
+                    _ = closed.changed() => {}
+                }
+            });
+        }
         let apply_flusher = tokio::spawn(run_apply_flusher(
             Arc::downgrade(&engine),
             logs.downgrade(),
@@ -954,6 +1014,7 @@ impl Node {
             files_released,
             accounting,
             recovery,
+            pending_restore,
             unsynced: Vec::new(),
             reads,
             desk,
@@ -976,6 +1037,58 @@ impl Node {
     /// The group's instruments on this member (see [`crate::telemetry`]).
     pub fn observer(&self) -> &Arc<Observer> {
         &self.observer
+    }
+
+    /// Once the new history advances past zero, give devices a starting
+    /// image on each restored member. Keep the new log available for backup.
+    async fn snapshot_restored_base(raft: Raft<TypeConfig>) {
+        let mut metrics = raft.metrics();
+        if metrics
+            .wait_for(|m| m.last_applied.is_some_and(|id| id.index > 0) || m.running_state.is_err())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        // A concurrent build covering only the initial membership can
+        // absorb a trigger. Retry until a positive position is published.
+        let ready = |m: &openraft::RaftMetrics<NodeId, BasicNode>| {
+            m.snapshot.is_some_and(|id| id.index > 0) || m.running_state.is_err()
+        };
+        while !ready(&metrics.borrow()) {
+            if raft.trigger().snapshot().await.is_err() {
+                return;
+            }
+            if let Ok(Err(_)) =
+                tokio::time::timeout(Duration::from_secs(1), metrics.wait_for(ready)).await
+            {
+                return;
+            }
+        }
+        // A new learner also needs the base. Purging just the bootstrap
+        // membership forces a snapshot without deleting an archive entry.
+        if metrics.borrow().running_state.is_ok() {
+            let _ = raft.trigger().purge_log(0).await;
+        }
+    }
+
+    /// Do not start replicating to an empty learner while the bootstrap
+    /// entry is still available in a restored history.
+    async fn wait_for_restore(&self) -> Result<(), NodeError> {
+        if self.pending_restore {
+            self.raft
+                .wait(Some(RECOVERY_WAIT))
+                .metrics(
+                    |m| m.purged.is_some() && m.snapshot.is_some_and(|id| id.index > 0),
+                    "snapshot the restored base",
+                )
+                .await
+                .map_err(|_| NodeError::Overloaded {
+                    message: "waiting for the first snapshot after restore".into(),
+                    retry_after_ms: 1000,
+                })?;
+        }
+        Ok(())
     }
 
     /// Flush this member's log and group file as `settings` say (see
@@ -1063,6 +1176,25 @@ impl Node {
         lost: bool,
     ) -> Result<(Engine, LogStore, bool, bool), NodeError> {
         std::fs::create_dir_all(dir).map_err(|error| NodeError::coded("io", error))?;
+        // Reject unsupported snapshots before migrating any group data. A new
+        // Raft file must still wait until we reset the applied positions below.
+        let raft_path = dir.join(RAFT_FILE);
+        let open_logs = || -> Result<LogStore, NodeError> {
+            let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
+            let logs = LogStore::from_database(raft, Some(&raft_path))
+                .map_err(|error| NodeError::coded("raft_log", error))?;
+            let claimed = logs
+                .claim_contract(compat::storage_contract())
+                .map_err(|error| NodeError::coded("raft_log", error))?;
+            compat::check_store(&raft_path, claimed)
+                .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+            Ok(logs)
+        };
+        let existing_logs = raft_path
+            .try_exists()
+            .map_err(|error| NodeError::coded("io", error))?
+            .then(open_logs)
+            .transpose()?;
         let group_path = dir.join(GROUP_FILE);
         let group = files(&group_path).map_err(|error| NodeError::coded("io", error))?;
         let mut store =
@@ -1073,26 +1205,21 @@ impl Node {
             .map_err(NodeError::engine)?;
         compat::check_store(&group_path, claimed)
             .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
-        let compact = crate::snapshot_file::compact_storage()
-            .map_err(|error| NodeError::coded("snapshot", error))?;
+        let compact =
+            compat::compact_storage().map_err(|error| NodeError::coded("snapshot", error))?;
         store
             .migrate_record_fields(compat::storage_contract(), compact)
             .map_err(NodeError::engine)?;
         let mut engine = Engine::new(store);
         StateMachine::recover(&mut engine, runtimes)
             .map_err(|message| NodeError::coded("recover", message))?;
-        let raft_path = dir.join(RAFT_FILE);
-        if !raft_path.exists() {
-            Self::reset_applied_positions(&engine)?;
-        }
-        let raft = files(&raft_path).map_err(|error| NodeError::coded("raft_log", error))?;
-        let logs = LogStore::from_database(raft, Some(&raft_path))
-            .map_err(|error| NodeError::coded("raft_log", error))?;
-        let claimed = logs
-            .claim_contract(compat::storage_contract())
-            .map_err(|error| NodeError::coded("raft_log", error))?;
-        compat::check_store(&raft_path, claimed)
-            .map_err(|message| NodeError::coded(compat::INCOMPATIBLE_STORE, message))?;
+        let logs = match existing_logs {
+            Some(logs) => logs,
+            None => {
+                Self::reset_applied_positions(&engine)?;
+                open_logs()?
+            }
+        };
         StateMachine::resume_install(&mut engine, runtimes, &logs)
             .map_err(|error| NodeError::coded("install", error))?;
         let raft_log = |error| NodeError::coded("raft_log", error);
@@ -1382,9 +1509,9 @@ impl Node {
                         None,
                     ),
                     PrepareOutcome::Done(done) => Prepared::Answer(Some(Decided::Done(done))),
-                    PrepareOutcome::Replayed(done, committed) => {
-                        Prepared::Answer(Some(Decided::Replayed(done, committed)))
-                    }
+                    PrepareOutcome::Replayed(done, committed) => Prepared::Answer(Some(
+                        Decided::replay(engine, &db_owned, &prepare_options, done, committed)?,
+                    )),
                 })
             })
             .await;
@@ -1470,7 +1597,15 @@ impl Node {
                     ),
                     PrepareOutcome::Done(done) => Prepared::Answer(Some(Decided::Done(done))),
                     PrepareOutcome::Replayed(done, committed) => {
-                        Prepared::Answer(Some(Decided::Replayed(done, committed)))
+                        Prepared::Answer(Some(Decided::replay(
+                            engine,
+                            prepare_steps
+                                .first()
+                                .map_or(&[][..], |step| step.db.as_slice()),
+                            &prepare_options,
+                            done,
+                            committed,
+                        )?))
                     }
                 })
             })
@@ -2522,6 +2657,7 @@ impl Node {
     ) -> Result<ClientWriteResponse<TypeConfig>, NodeError> {
         self.check_storage()?;
         let _operation = self.membership_ops.lock().await;
+        self.wait_for_restore().await?;
         for (id, node) in &members {
             if node.addr.is_empty() {
                 continue;
@@ -2542,6 +2678,17 @@ impl Node {
     /// applied, from one consistent view of the log, stamped with the
     /// applied incarnation.
     pub fn sync_since(&self, since: u64, limit: u64) -> Result<SyncBatch, NodeError> {
+        self.open_sync(since, limit)?
+            .into_owned()
+            .map_err(|error| NodeError::coded("sync", error))
+    }
+
+    /// As [`Node::sync_since`], pinning the image file until the caller streams it.
+    pub fn open_sync(
+        &self,
+        since: u64,
+        limit: u64,
+    ) -> Result<PreparedSync<DeviceImage>, NodeError> {
         // Until it caught up, its applied history may lack its group's
         // incarnation and committed entries it once held.
         if self.rejoining() {
@@ -2557,8 +2704,12 @@ impl Node {
         // Published before Raft reports an entry applied, so read after
         // `applied` it covers every entry the batch can carry.
         let incarnation = self.incarnation();
-        serve_since(&self.logs, since, limit, applied, incarnation)
-            .map_err(|error| NodeError::coded("sync", error))
+        try_open_since(&self.logs, since, limit, applied, incarnation, SYNC_BYTES)
+            .map_err(|error| NodeError::coded("sync", error))?
+            .ok_or_else(|| NodeError::Overloaded {
+                message: "snapshot is not ready at the applied position".into(),
+                retry_after_ms: 1000,
+            })
     }
 
     /// Current Raft status.
@@ -2960,10 +3111,10 @@ impl Node {
     ) -> Result<WriteResponse, NodeError> {
         let (done, committed, duplicate) = match decided {
             Decided::Done(done) => (done, None, false),
-            Decided::Replayed(done, Some(committed)) => (done, Some(committed), true),
-            Decided::Replayed(done, None) => {
-                let committed = self.committed_receipt(db, options).await?;
-                (done, committed, true)
+            Decided::Replayed(done, committed) => (done, Some(committed), true),
+            Decided::Unstamped(outcome, evidence) => {
+                let committed = self.committed_receipt(db, options, evidence).await?;
+                (outcome, committed, true)
             }
         };
         let (revision, position) = match committed {
@@ -2997,28 +3148,43 @@ impl Node {
     /// Where a replayed call's committed receipt says it committed,
     /// waiting up to [`RECEIPT_COMMIT_WAIT`] while none is committed yet
     /// (its original still in a batch being applied). `None` when the
-    /// committed receipt records nothing or none appears in time.
+    /// committed receipt predates location stamps. A timeout without a
+    /// committed receipt cannot confirm the staged result.
     async fn committed_receipt(
         &self,
         db: &[u8],
         options: &MutationOptions,
+        expected: [u8; HASH_LEN],
     ) -> Result<Option<Committed>, NodeError> {
-        let deadline = tokio::time::Instant::now() + RECEIPT_COMMIT_WAIT;
-        loop {
-            let (read_db, read_options) = (db.to_vec(), options.clone());
-            let found = self
-                .with_engine(move |engine| {
-                    engine
-                        .receipt_commit(&read_db, &read_options)
-                        .map_err(NodeError::engine)
-                })
-                .await?;
-            match found {
-                Some(committed) => return Ok(committed),
-                None if tokio::time::Instant::now() >= deadline => return Ok(None),
-                None => tokio::time::sleep(Duration::from_millis(10)).await,
+        // Bound the entire wait, including time queued behind an apply.
+        let deadline = crate::deadline::bounded(RECEIPT_COMMIT_WAIT);
+        let wait = async {
+            loop {
+                let (read_db, read_options) = (db.to_vec(), options.clone());
+                let found = self
+                    .with_engine(move |engine| {
+                        let read = engine.store().begin_read().map_err(NodeError::engine)?;
+                        Engine::read_call_receipt(&read, &read_db, &read_options)
+                            .map_err(NodeError::engine)
+                    })
+                    .await?;
+                if let Some(durable) = found {
+                    let (evidence, committed) =
+                        durable.replay_evidence().map_err(NodeError::engine)?;
+                    if evidence != expected {
+                        return Err(unavailable_receipt());
+                    }
+                    return Ok(committed);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }
+        };
+        tokio::time::timeout_at(deadline, wait).await.map_err(|_| {
+            NodeError::coded(
+                RECEIPT_COMMIT_TIMEOUT,
+                "timed out waiting for the original receipt to commit",
+            )
+        })?
     }
 }
 
@@ -3176,4 +3342,131 @@ pub struct NodeStatus {
     pub last_log: Option<u64>,
     /// Last applied log index.
     pub last_applied: Option<u64>,
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::network::{InProcessFactory, Registry};
+    use flower_engine::retry::Receipt;
+
+    #[tokio::test]
+    async fn staged_replay_distinguishes_a_pending_commit_from_invalid_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open(
+            1,
+            dir.path(),
+            Arc::new(Config::default()),
+            InProcessFactory::new(Registry::new()),
+            Arc::new(crate::wasm::WasmFactory::default()),
+        )
+        .await
+        .unwrap();
+        let options = MutationOptions {
+            idempotency_key: Some(b"unfinished".to_vec()),
+            ..Default::default()
+        };
+        let expected = Receipt {
+            result: Some(flower_engine::retry::Outcome::Value(b"null".to_vec())),
+            fingerprint: [3; 32],
+            expires_at: 0,
+            floor: 0,
+            committed: None,
+        };
+        let (evidence, _) = expected.clone().replay_evidence().unwrap();
+        // No receipt on the preparation snapshot means the replay has
+        // no evidence, even before waiting for a commit.
+        let missing_options = options.clone();
+        let missing = node
+            .with_engine(move |engine| {
+                Decided::replay(engine, b"db", &missing_options, Ok(Value::Null), None)
+            })
+            .await;
+        assert!(
+            matches!(missing, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")
+        );
+        // A staged receipt exists, but its original has yet to commit.
+        tokio::time::pause();
+        let outcome = node
+            .done_response(
+                b"db",
+                &options,
+                Decided::Unstamped(Ok(Value::Null), evidence),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(NodeError::Failure { code, .. }) if code == RECEIPT_COMMIT_TIMEOUT
+        ));
+        // A shorter caller deadline also bounds waiting for the engine.
+        let guard = node.engine().lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let waited = crate::deadline::scoped(
+            Some(deadline),
+            node.committed_receipt(b"db", &options, evidence),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), waited)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(NodeError::Failure { code, .. }) if code == RECEIPT_COMMIT_TIMEOUT
+        ));
+        drop(guard);
+        tokio::time::resume();
+        // A log entry can win with a different owner or a different result.
+        // Coordinates under the same key cannot prove the staged outcome.
+        let stamped = Some(Committed {
+            revision: 6,
+            position: 17,
+        });
+        for (fingerprint, value, stamp, accepted) in [
+            ([8; 32], b"null".as_slice(), stamped, false),
+            ([3; 32], b"true".as_slice(), stamped, false),
+            ([3; 32], b"null".as_slice(), stamped, true),
+            ([3; 32], b"null".as_slice(), None, true),
+        ] {
+            let row = Receipt {
+                fingerprint,
+                committed: stamp,
+                result: Some(flower_engine::retry::Outcome::Value(value.to_vec())),
+                ..expected.clone()
+            };
+            node.with_engine(move |engine| {
+                let tx = engine.store().begin_write().map_err(NodeError::engine)?;
+                let key = flower_engine::retry::unscoped_identity_key(b"unfinished");
+                tx.put_receipt(b"db", &key, &row.encode().map_err(NodeError::engine)?)
+                    .map_err(NodeError::engine)?;
+                tx.commit().map_err(NodeError::engine)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let reply = node
+                .done_response(
+                    b"db",
+                    &options,
+                    Decided::Unstamped(Ok(Value::Null), evidence),
+                )
+                .await;
+            if accepted {
+                let reply = reply.unwrap();
+                assert!(reply.duplicate);
+                assert_eq!(reply.position, stamp.map_or(0, |c| c.position));
+            } else {
+                assert!(
+                    matches!(reply, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")
+                );
+            }
+        }
+        let wrong_value = node
+            .with_engine(move |engine| {
+                Decided::replay(engine, b"db", &options, Ok(Value::Bool(true)), None)
+            })
+            .await;
+        assert!(
+            matches!(wrong_value, Err(NodeError::Failure { code, .. }) if code == "outcome_unavailable")
+        );
+        node.shutdown().await.unwrap();
+    }
 }

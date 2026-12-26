@@ -1,4 +1,4 @@
-import { createClient } from "@flower-local/browser";
+import { createClient, type OfflineView } from "@flower-local/browser";
 import type { Json, Mutations, Queries } from "./goblin-pizza.js";
 import type { Mutations as TaskMutations, Queries as TaskQueries } from "./provider.js";
 
@@ -25,14 +25,93 @@ export async function checkTypes(endpoint: string) {
   // @ts-expect-error The tip is a number.
   app.prepareMutation("pizza.tip", { shop: ["a", "b"], amount: "1" });
 
+  const watch = app.watch("pizza.shop", ["tenant-1", "store-0"], {
+    onSnapshot({ value, revision, reset }) {
+      const current: [number, bigint, boolean] = [value.tips, revision, reset];
+      void current;
+    },
+  });
+  watch.cancel();
+  // @ts-expect-error Only public query aliases can be watched.
+  app.watch("pizza.tip", { shop: ["a", "b"], amount: 1 }, { onSnapshot() {} });
+  // @ts-expect-error The watched query requires its own argument shape.
+  app.watch("pizza.shop", "a", { onSnapshot() {} });
   const alias = Math.random() > 0.5 ? "pizza.world" : "pizza.shop";
+  // @ts-expect-error The same dynamic alias must also be narrowed before subscribing.
+  app.watch(alias, {}, { onSnapshot() {} });
+  // @ts-expect-error Offline watches require arguments valid for every possible query alias.
+  app.watchOffline(alias, {}, { scope: { account: "a" }, version: "1", onState() {} });
+  const provider = createClient<TaskQueries, TaskMutations>({
+    endpoint,
+    db: "sdk",
+    module: "provider",
+  });
+  provider.watch(
+    "get_task",
+    { id: "one" },
+    {
+      // @ts-expect-error This observer cannot handle a missing task.
+      onSnapshot: (s: { value: { owner: string } }) => console.log(s.value.owner),
+    },
+  );
+  provider.watchOffline(
+    "get_task",
+    { id: "one" },
+    {
+      scope: { account: "account-a" },
+      version: "1",
+      // @ts-expect-error The cached or confirmed value may be null.
+      onState: (state: OfflineView<NonNullable<TaskQueries["get_task"]["result"]>>) => void state,
+    },
+  );
   // @ts-expect-error A possibly selected shop method cannot receive world arguments.
   await app.query(alias, {});
   const tips = await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 });
   if (tips.ok) {
     const ordering: [bigint, bigint] = [tips.revision, tips.position];
     void ordering;
+    app.prepareMutation(
+      "pizza.tip",
+      { shop: ["a", "b"], amount: 1 },
+      { expectedRevision: tips.revision },
+    );
+    // @ts-expect-error Revision preconditions require an exact bigint.
+    app.prepareMutation("pizza.tip", { shop: ["a", "b"], amount: 1 }, { expectedRevision: 1 });
+    if (tips.readToken) {
+      await app.query("pizza.world", {}, { atLeast: tips.readToken });
+      // @ts-expect-error Causal read bounds apply only to queries.
+      await app.mutate("pizza.tip", { shop: ["a", "b"], amount: 1 }, { atLeast: tips.readToken });
+    }
+    // @ts-expect-error A revision alone does not identify a database history.
+    await app.query("pizza.world", {}, { atLeast: tips.revision });
   }
+
+  const offline = app.watchOffline("pizza.shop", ["tenant-1", "store-0"], {
+    scope: { account: "account-a", organization: "org-1" },
+    version: "shop-v1",
+    onState(state) {
+      if (state.kind === "empty") {
+        // @ts-expect-error An empty state has no snapshot.
+        state.snapshot;
+        return;
+      }
+      const result: Queries["pizza.shop"]["result"] = state.snapshot.value;
+      const counters: [bigint, bigint | undefined] = [state.snapshot.revision, state.snapshot.id];
+      const confirmedAt: number = state.confirmedAt;
+      void [result, counters, confirmedAt];
+    },
+  });
+  offline.cancel();
+  // @ts-expect-error Offline views require an explicit contract version.
+  app.watchOffline("pizza.world", {}, { scope: { account: "a" }, onState() {} });
+  // @ts-expect-error The scope needs a stable account identifier.
+  await app.invalidateOfflineScope({ organization: "o" });
+  app.watchOffline(
+    // @ts-expect-error Only query aliases can opt in to offline storage.
+    "pizza.tip",
+    { shop: ["a", "b"], amount: 1 },
+    { scope: { account: "a" }, version: "1", onState() {} },
+  );
 
   const tasks = createClient<TaskQueries, TaskMutations>({ endpoint, db: "test", module: "tasks" });
   const outcome = await tasks.mutate("put_task", {
@@ -89,6 +168,15 @@ export function checkClosedArguments(endpoint: string, anyValue: Json) {
   app.query("nested", { entries: [42] });
   // @ts-expect-error An empty Rust enum emitted as never is uncallable.
   app.query("unavailable", null);
+  app.watch(choice, { common: {} }, { onSnapshot() {} });
+  const offline = { scope: { account: "shop" }, version: "1", onState() {} };
+  app.watchOffline(choice, { common: { tag: "x" } }, offline);
+  // @ts-expect-error The same candidate restrictions apply to persistent views.
+  app.watchOffline(choice, { common: { left: true } }, offline);
+  // @ts-expect-error Arrays are not empty JSON objects.
+  app.watch("empty", [], { onSnapshot() {} });
+  // @ts-expect-error The selected watch might reject the left-only nested key.
+  app.watch(choice, { common: { left: true } }, { onSnapshot() {} });
 }
 
 // A library can re-export an uninstantiated client factory using its own contracts.

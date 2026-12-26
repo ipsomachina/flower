@@ -7,6 +7,31 @@ use flower_engine::runtime::HostCall;
 use flower_sdk::abi::{HostOp, decode_envelope};
 use flower_sdk::{Failure, Value};
 
+/// Keep the nested Cargo build off the workspace target lock. Each
+/// test binary shares the resulting bytes across its concurrent tests.
+pub fn build_guest(package: &str) -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = root.join("target/wasm-guest");
+    let status = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--quiet",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-p",
+            package,
+        ])
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", &target)
+        .status()
+        .unwrap();
+    assert!(status.success(), "guest build failed for {package}");
+    let file = format!("{}.wasm", package.replace('-', "_"));
+    std::fs::read(target.join("wasm32-unknown-unknown/debug").join(file)).unwrap()
+}
+
 pub fn s(text: &str) -> Value {
     Value::String(text.to_string())
 }

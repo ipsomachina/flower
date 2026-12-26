@@ -497,6 +497,19 @@ struct Journal {
 }
 
 impl Journal {
+    /// Remove a database's changes from both retention bounds. A new
+    /// chain can reuse its revisions, so discard the old eviction order too.
+    fn break_chain(&mut self, db: &[u8]) {
+        self.epoch += 1;
+        if let Some(old) = self.chains.remove(db)
+            && !old.changes.is_empty()
+        {
+            let dropped: usize = old.changes.iter().map(|(_, changes)| changes.keys()).sum();
+            self.keys -= dropped;
+            self.order.retain(|(name, _)| name != db);
+        }
+    }
+
     /// A fresh chain at `revision`.
     fn chain(&mut self, revision: u64) -> Chain {
         self.next_chain += 1;
@@ -554,13 +567,10 @@ impl ChangeJournal {
             .is_some_and(|chain| chain.last.checked_add(1) == Some(revision));
         if !continues {
             if journal.chains.contains_key(&db) {
-                journal.epoch += 1;
+                journal.break_chain(&db);
             }
             let chain = journal.chain(revision.saturating_sub(1));
-            if let Some(old) = journal.chains.insert(db.clone(), chain) {
-                let dropped: usize = old.changes.iter().map(|(_, changes)| changes.keys()).sum();
-                journal.keys = journal.keys.saturating_sub(dropped);
-            }
+            journal.chains.insert(db.clone(), chain);
         }
         journal.keys += changes.keys();
         journal.order.push_back((db.clone(), revision));
@@ -568,6 +578,13 @@ impl ChangeJournal {
         chain.last = revision;
         chain.changes.push_back((revision, changes));
         journal.trim();
+    }
+
+    /// A replacement may reuse revisions for different rows. Fence snapshots
+    /// taken before the replacement even when no reader had anchored this
+    /// database yet. Existing anchors in other databases remain valid.
+    pub(crate) fn forget(&self, db: &[u8]) {
+        self.lock().break_chain(db);
     }
 
     /// Forget every chain: the store was replaced wholesale.
@@ -857,6 +874,17 @@ mod tests {
         let stale = journal.mark();
         journal.record(3, changes(&[]));
         assert!(journal.anchor(b"db", stale, 3).is_none());
+    }
+
+    #[test]
+    fn forgetting_a_database_releases_its_journal_budget() {
+        let journal = ChangeJournal::default();
+        journal.record(5, changes(&[(1, b"x")]));
+        journal.record(1, Arc::new(ChangeSet::none(b"other")));
+        journal.forget(b"db");
+        let inner = journal.lock();
+        assert_eq!(inner.keys, 0);
+        assert_eq!(inner.order, [(b"other".to_vec(), 1)]);
     }
 
     #[test]

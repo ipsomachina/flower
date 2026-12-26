@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# Supersede older PR checks. Keep manual runs, reruns and releases independent.
+concurrency:
+  group: flower-ci-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 env:
   RUST_VERSION: 1.99.1
   CARGO_TERM_COLOR: always
@@ -64,6 +69,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --features flower-client/replica,flower-client/conformance -- -D warnings
+      - name: JSON contracts with isolated and downstream serde_json features
+        run: |
+          # A workspace build would also enable flower-bench's float_roundtrip.
+          cargo test --locked -p flower-offline
+          cargo test --locked -p flower-protocol --test contracts
+          cargo test --locked -p flower-protocol --features serde_json/arbitrary_precision,serde_json/raw_value --test contracts
       - name: Workspace tests (including process faults and S3)
         run: |
           # Each integration test starts its own runtimes and Raft cluster.

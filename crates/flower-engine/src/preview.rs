@@ -11,7 +11,8 @@
 //! overlay is bounded; an intent that would overflow it ends the prefix
 //! without applying. Acknowledged intents stay previewed until their
 //! receipt arrives in the sync stream, so committed effects never
-//! flicker out between submission and sync.
+//! flicker out between submission and sync. If the receipt arrives
+//! first, stop at that intent while waiting for authorization.
 //!
 //! Preview is evaluation-only: no receipts, no sync advance, no external
 //! effects, device-local budgets. Sync-down discards the overlay and
@@ -20,7 +21,7 @@
 use crate::descriptors::DefKind;
 use crate::error::HostResult;
 use crate::host::{Env, Host};
-use crate::intent::Intent;
+use crate::intent::{Intent, split_alias};
 use crate::runtime::CallKind;
 use crate::session::{CallerKind, Invocation, Staged};
 use crate::storage::ReadTxn;
@@ -84,6 +85,9 @@ pub fn preview_intents(
     {
         let mut host = Host::new(read, &mut session, env);
         for intent in intents {
+            if intent.awaiting_authorization(read)? {
+                break;
+            }
             let Some((module, name)) = split_alias(&intent.alias) else {
                 break;
             };
@@ -122,13 +126,4 @@ pub fn preview_intents(
     }
     let overlay = std::mem::take(&mut session.staged);
     Ok(Preview { previewed, overlay })
-}
-
-/// Split a `module/name` alias.
-fn split_alias(alias: &str) -> Option<(&str, &str)> {
-    let (module, name) = alias.split_once('/')?;
-    if module.is_empty() || name.is_empty() {
-        return None;
-    }
-    Some((module, name))
 }

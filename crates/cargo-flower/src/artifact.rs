@@ -272,8 +272,7 @@ pub fn embedded_manifest(name: &str, wasm: &[u8]) -> Result<serde_json::Value, S
     let manifest = backend
         .manifest(name)
         .map_err(|failure| format!("{}: {}", failure.failure.code, failure.failure.message))?;
-    let bytes = flower_engine::json::render(&manifest).map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    flower_protocol::json::to_json(&manifest)
 }
 
 /// Validate a manifest as a deployment would: the descriptor contract
@@ -514,7 +513,8 @@ pub fn read_manifest(path: &Path) -> Result<serde_json::Value, String> {
     if bytes.starts_with(b"\0asm") {
         return embedded_manifest("module", &bytes);
     }
-    serde_json::from_slice(&bytes).map_err(|error| format!("parsing {}: {error}", path.display()))
+    flower_protocol::json::parse_json(&bytes)
+        .map_err(|error| format!("parsing {}: {error}", path.display()))
 }
 
 #[cfg(test)]
@@ -522,6 +522,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Cursor;
+
+    #[test]
+    fn manifest_files_keep_literal_json_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.manifest.json");
+        let manifest = json!({
+            "collections": [{"access": {"read": {"value": [
+                {"$serde_json::private::RawValue": "null"},
+                {"$serde_json::private::Number": "42"},
+                2.5
+            ]}}}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(read_manifest(&path).unwrap(), manifest);
+    }
 
     #[test]
     fn workspace_discovery_requires_one_cdylib() {

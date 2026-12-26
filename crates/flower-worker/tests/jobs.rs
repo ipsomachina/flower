@@ -520,6 +520,7 @@ async fn a_purging_queue_is_waited_out() {
             message: "queue `jobs` is being purged with module `old`".to_string(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: None,
         },
     );

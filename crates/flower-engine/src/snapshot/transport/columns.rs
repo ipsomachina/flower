@@ -3,7 +3,11 @@
 //! tokens for non-integers, and use an opaque value column for heterogeneous
 //! collections. No inference is allowed to change a stored byte.
 
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    sync::Arc,
+};
 
 use crate::{
     snapshot::write_row,
@@ -21,6 +25,7 @@ use parquet::{
     },
     schema::types::{ColumnPath, Type},
 };
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::invalid;
@@ -37,79 +42,80 @@ enum Values {
     Integers(Vec<i64>),
 }
 
-fn integer(token: &str) -> Option<i64> {
-    let n: i64 = token.parse().ok()?;
-    (n.to_string() == token).then_some(n)
+impl Values {
+    // A JSON integer that fits i64 has a unique spelling except for -0.
+    // Keep integers unboxed until the first token that needs raw bytes.
+    fn push(&mut self, token: &str) {
+        if let Self::Integers(numbers) = self {
+            if token != "-0"
+                && let Ok(n) = token.parse()
+            {
+                numbers.push(n);
+                return;
+            }
+            let mut raw = Vec::with_capacity(numbers.capacity());
+            raw.extend(
+                numbers
+                    .iter()
+                    .map(|n| ByteArray::from(n.to_string().into_bytes())),
+            );
+            *self = Self::Bytes(raw);
+        }
+        if let Self::Bytes(raw) = self {
+            raw.push(ByteArray::from(token.as_bytes().to_vec()));
+        }
+    }
 }
 
 fn typed(rows: &[Row]) -> Option<Vec<(String, Values)>> {
-    let mut names: Vec<String> = Vec::new();
-    let mut columns: Vec<Vec<ByteArray>> = Vec::new();
+    let mut columns = Vec::new();
     for (_, packed) in rows {
         let json = unpack_value(packed).ok()?;
-        let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(&json).ok()?;
-        if fields.is_empty() || fields.len() > MAX_FIELDS {
-            return None;
-        }
-        if names.is_empty() {
-            names = fields
-                .keys()
-                .map(serde_json::to_string)
-                .collect::<Result<_, _>>()
-                .ok()?;
-            columns.resize_with(names.len(), || Vec::with_capacity(rows.len()));
-        }
-        if fields.len() != names.len() {
-            return None;
-        }
-        let mut exact = vec![b'{'];
-        for (i, (field, token)) in fields.iter().enumerate() {
-            if serde_json::to_string(field).ok()? != names[i] {
+        if columns.is_empty() {
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(&json).ok()?;
+            if fields.is_empty() || fields.len() > MAX_FIELDS {
                 return None;
             }
-            append(&mut exact, &names[i], token.get().as_bytes());
-            columns[i].push(ByteArray::from(token.get().as_bytes().to_vec()));
+            for field in fields.keys() {
+                columns.push((
+                    serde_json::to_string(field).ok()?,
+                    Values::Integers(Vec::with_capacity(rows.len())),
+                ));
+            }
         }
-        exact.push(b'}');
-        if exact != json || pack_value(&exact) != *packed {
+
+        // Match the exact bytes the decoder will emit. Only the values
+        // need parsing after the first row. Any difference in field order,
+        // spelling, whitespace or LZ4 representation requires packed rows.
+        let mut rest = json.strip_prefix(b"{")?;
+        for (i, (name, values)) in columns.iter_mut().enumerate() {
+            if i != 0 {
+                rest = rest.strip_prefix(b",")?;
+            }
+            rest = rest.strip_prefix(name.as_bytes())?.strip_prefix(b":")?;
+            let token = <&RawValue>::deserialize(&mut serde_json::Deserializer::from_slice(rest))
+                .ok()?
+                .get();
+            rest = rest.strip_prefix(token.as_bytes())?;
+            values.push(token);
+        }
+        if rest != b"}" || pack_value(&json) != *packed {
             return None;
         }
     }
-    Some(
-        names
-            .into_iter()
-            .zip(columns)
-            .map(|(name, values)| {
-                let numbers: Option<Vec<_>> = values
-                    .iter()
-                    .map(|value| integer(value.as_utf8().ok()?))
-                    .collect();
-                (
-                    name,
-                    numbers
-                        .map(Values::Integers)
-                        .unwrap_or(Values::Bytes(values)),
-                )
-            })
-            .collect(),
-    )
-}
-
-fn append(json: &mut Vec<u8>, name: &str, token: &[u8]) {
-    if json.len() > 1 {
-        json.push(b',');
-    }
-    json.extend_from_slice(name.as_bytes());
-    json.push(b':');
-    json.extend_from_slice(token);
+    Some(columns)
 }
 
 pub(super) fn encode(rows: Vec<Row>) -> io::Result<Vec<u8>> {
     let fields = typed(&rows);
-    let (keys, packed): (Vec<_>, Vec<_>) = rows
-        .into_iter()
-        .map(|(key, value)| (ByteArray::from(key), ByteArray::from(value)))
-        .unzip();
+    let mut keys = Vec::with_capacity(rows.len());
+    let mut packed = Vec::with_capacity(if fields.is_none() { rows.len() } else { 0 });
+    for (key, value) in rows {
+        keys.push(ByteArray::from(key));
+        if fields.is_none() {
+            packed.push(ByteArray::from(value));
+        }
+    }
     let mut columns = vec![(KEY.to_string(), Values::Bytes(keys))];
     match fields {
         Some(fields) => columns.extend(fields),
@@ -233,8 +239,10 @@ pub(super) fn decode(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
         serde_json::from_str::<String>(name).map_err(invalid)?;
     }
     let mut budget = BYTES;
+    let mut json = Vec::new();
     for (i, key) in keys.iter().enumerate() {
-        let mut json = vec![b'{'];
+        json.clear();
+        json.push(b'{');
         for (name, values) in &columns {
             let token_len = match values {
                 Values::Bytes(values) => values[i].len(),
@@ -243,11 +251,14 @@ pub(super) fn decode(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
             if json.len() + name.len() + token_len > budget {
                 return Err(invalid("oversized decoded batch"));
             }
+            if json.len() > 1 {
+                json.push(b',');
+            }
+            json.extend_from_slice(name.as_bytes());
+            json.push(b':');
             match values {
-                Values::Bytes(values) => append(&mut json, name, values[i].data()),
-                Values::Integers(values) => {
-                    append(&mut json, name, values[i].to_string().as_bytes())
-                }
+                Values::Bytes(values) => json.extend_from_slice(values[i].data()),
+                Values::Integers(values) => write!(json, "{}", values[i])?,
             }
         }
         json.push(b'}');
@@ -299,6 +310,41 @@ mod tests {
                 Encoding::DELTA_BYTE_ARRAY
             };
             assert!(column.encodings().any(|e| e == expected));
+        }
+    }
+
+    #[test]
+    fn integer_columns_can_switch_to_exact_tokens_late_in_the_batch() {
+        let encoded = round_trip(&[
+            br#"{"a\"b":-9223372036854775808,"n":1,"v":17}"#,
+            br#"{"a\"b":9223372036854775807,"n":2,"v":-15}"#,
+            br#"{"a\"b":0,"n":-0,"v":9223372036854775808}"#,
+            br#"{"a\"b":1,"n":1.0,"v":{"a":[false,null]}}"#,
+        ]);
+        let file = SerializedFileReader::new(Bytes::from(encoded)).unwrap();
+        let columns = file.metadata().row_group(0).columns();
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[1].column_type(), Physical::INT64);
+        assert_eq!(columns[2].column_type(), Physical::BYTE_ARRAY);
+        assert_eq!(columns[3].column_type(), Physical::BYTE_ARRAY);
+    }
+
+    #[test]
+    fn schema_mismatches_use_packed_rows_even_after_a_typed_prefix() {
+        for other in [
+            br#"{"b":2,"a":1}"#.as_slice(),
+            br#"{"a":1,"b":2,"b":2}"#,
+            br#"{"a":1,"b": 2}"#,
+            br#"{"a":1,"b":2} "#,
+            br#"{"a":1,"\u0062":2}"#,
+            br#"{"a":1}"#,
+            br#"{"a":1,"b":2,"c":3}"#,
+        ] {
+            let encoded = round_trip(&[br#"{"a":1,"b":2}"#, other]);
+            let file = SerializedFileReader::new(Bytes::from(encoded)).unwrap();
+            let group = file.metadata().row_group(0);
+            assert_eq!(group.num_columns(), 2);
+            assert_eq!(group.column(1).column_descr().name(), PACKED);
         }
     }
 

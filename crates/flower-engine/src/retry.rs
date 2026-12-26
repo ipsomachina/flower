@@ -212,6 +212,28 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    /// Content proof of the receipt as prepared, and its separately assigned commit stamp.
+    /// The digest binds the encoded outcome, ownership/intent fingerprint and retention fields.
+    pub fn replay_evidence(mut self) -> Result<([u8; HASH_LEN], Option<Committed>)> {
+        use sha2::{Digest, Sha256};
+        let stamp = self.committed.take();
+        Ok((Sha256::digest(self.encode()?).into(), stamp))
+    }
+
+    /// The original decoded value or business failure. A released receipt has no outcome.
+    pub fn decoded_outcome(&self) -> Result<Option<crate::error::HostResult<flower_sdk::Value>>> {
+        use crate::json::parse_value;
+        Ok(match self.result.as_ref() {
+            None => None,
+            Some(Outcome::Value(json)) => Some(Ok(parse_value(json)?)),
+            Some(Outcome::Failure(data)) => {
+                let mut failure = flower_sdk::fail(data.code.clone(), data.message.clone());
+                failure.details = data.details.as_deref().map(parse_value).transpose()?;
+                Some(Err(failure))
+            }
+        })
+    }
+
     /// Encode the receipt value: result blob (or the released tag),
     /// fingerprint, floor, expiry, then, once stamped, the committed
     /// trailer (tag, revision, position).

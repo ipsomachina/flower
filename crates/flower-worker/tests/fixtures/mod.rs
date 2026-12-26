@@ -8,8 +8,8 @@ use flower_cluster::node::Node;
 use flower_cluster::wasm::WasmFactory;
 use flower_engine::runtime::wasm::WasmBackend;
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn root() -> std::path::PathBuf {
@@ -21,8 +21,20 @@ fn root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// Keep the build and read together. A concurrent cargo invocation can
+/// replace the artifact after the first command returns.
+fn example_wasm(package: &'static str) -> Arc<Vec<u8>> {
+    static GUESTS: Mutex<BTreeMap<&str, Arc<Vec<u8>>>> = Mutex::new(BTreeMap::new());
+    GUESTS
+        .lock()
+        .unwrap()
+        .entry(package)
+        .or_insert_with(|| Arc::new(build_example(package)))
+        .clone()
+}
+
 /// Build the example for wasm32 in release and return its bytes.
-fn example_wasm(package: &str) -> Vec<u8> {
+fn build_example(package: &str) -> Vec<u8> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let target = root().join("target").join("wasm-guest");
     let status = std::process::Command::new(cargo)

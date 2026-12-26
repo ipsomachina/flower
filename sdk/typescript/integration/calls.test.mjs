@@ -5,6 +5,27 @@ import { text } from "node:stream/consumers";
 import test from "node:test";
 import { createClient } from "@flower-local/browser";
 
+test("a stale database revision prevents both immediate and prepared writes", async () => {
+  const app = createClient({
+    endpoint: process.env.FLOWER_ENDPOINT,
+    db: "sdk",
+    module: "pizza",
+    credentials: () => ({ bearer: process.env.FLOWER_TEST_BEARER }),
+  });
+  const shop = ["garden", "store-0"];
+  const before = await app.query("pizza.shop", shop);
+  assert.equal(before.ok, true);
+  const options = { expectedRevision: 18446744073709551615n };
+  const args = { shop, amount: 1 };
+  const prepared = app.prepareMutation("pizza.tip", args, options);
+  for (const result of [await prepared.send(), await app.mutate("pizza.tip", args, options)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "stale_revision");
+  }
+  const after = await app.query("pizza.shop", shop);
+  assert.equal(after.value.tips, before.value.tips);
+});
+
 test("losing a committed tip and replaying its receipt pays the kitchen once", {
   timeout: 20_000,
 }, async (t) => {
@@ -81,11 +102,20 @@ test("losing a committed tip and replaying its receipt pays the kitchen once", {
     assert.equal(replay.readToken.revision, replay.revision.toString());
     assert.equal(replay.readToken.position, "0");
     assert.deepEqual(replay.readToken, wire.read_token);
+    const current = await observer.query("pizza.shop", shop, { atLeast: replay.readToken });
+    assert.equal(current.ok, true);
+    assert.equal(current.value.tips, before + 7);
+    const stale = await observer.query("pizza.shop", shop, {
+      atLeast: { ...replay.readToken, revision: "18446744073709551615" },
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.error.status, 503);
   } else {
     assert.equal(replay.readToken, wire.read_token);
   }
   assert.equal(deliveries.length, 2);
-  assert.equal(deliveries[0], deliveries[1]);
+  // The envelopes contain a bearer token. Keep failure diagnostics credential-free.
+  assert.ok(deliveries[0] === deliveries[1], "replay changed the request envelope");
   assert.equal(JSON.parse(deliveries[0]).idempotency_key, intent.idempotencyKey);
   assert.equal(await tips(), before + 7);
 });

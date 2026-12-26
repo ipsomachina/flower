@@ -174,18 +174,23 @@ impl Hosts {
             .unwrap();
     }
 
-    /// The leader of the group that owns `db`, by a fresh catalog. A
-    /// healed partition may still be electing the root's next leader.
+    /// Read a fresh route once the root can prove quorum after a partition.
     pub async fn owner(&self, db: &str) -> Arc<Node> {
-        for _ in 0..600 {
-            match self.any().fresh_route(db).await {
-                Ok(route) => return self.leader_of(&route.unwrap().group.name).await,
-                Err(NodeError::Forward { .. }) => {}
-                Err(error) => panic!("could not route {db}: {error}"),
+        let group = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match self.any().fresh_route(db).await {
+                    Ok(route) => break route.unwrap().group.name,
+                    Err(NodeError::Forward { .. }) => {}
+                    Err(NodeError::Failure { code, .. })
+                        if code == flower_cluster::read::QUORUM => {}
+                    Err(error) => panic!("could not route {db}: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("the root never became ready to route {db}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the root never became ready to route {db}"));
+        self.leader_of(&group).await
     }
 
     /// Crash node `id`: its host shuts down at once, its files stay.

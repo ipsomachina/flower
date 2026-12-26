@@ -315,6 +315,92 @@ fn a_collection_re_added_without_new_indexes_survives_collection() {
 }
 
 #[test]
+fn upgrade_checks_indexes_before_and_after_activation_and_removal() {
+    let (mut engine, path) = setup("upgrade");
+    let check = |engine: &Engine| {
+        flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db")
+    };
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1; 32],
+            b"v1",
+            &cells_manifest(false),
+            Box::new(versioned_runtime("v1")),
+        )
+        .unwrap();
+    // Length-prefixed keys put "z" before "aa" even though it sorts later.
+    let number = 1.0000000000000007;
+    seed_cells(
+        &mut engine,
+        &[("z", number), ("aa", number), ("bb", number)],
+    );
+    engine
+        .deploy_staged(b"db", "app", [2; 32], b"v2", &cells_manifest(true))
+        .unwrap();
+    check(&engine).unwrap();
+    engine.staging_drain(b"db", "app", 1).unwrap();
+    check(&engine).unwrap();
+    let index = engine
+        .store()
+        .begin_read()
+        .unwrap()
+        .intern_id(b"db", &qualify_index("app", "cells", "by_v").into_bytes())
+        .unwrap()
+        .unwrap();
+    let change = |engine: &Engine, primary: &str, value: &[u8], insert: bool| {
+        let write = engine.store().begin_write().unwrap();
+        if insert {
+            write
+                .put_index_entry(b"db", index, &[value], k(primary).as_bytes())
+                .unwrap();
+        } else {
+            assert!(
+                write
+                    .delete_index_entry(b"db", index, &[value], k(primary).as_bytes())
+                    .unwrap()
+            );
+        }
+        write.commit().unwrap();
+    };
+    let exact = b"1.0000000000000007";
+    let rounded = b"1.0000000000000009";
+    change(&engine, "z", exact, false);
+    assert!(check(&engine).is_err());
+    change(&engine, "z", exact, true);
+    // Dual writes beyond the cursor are optional, but must be accurate.
+    change(&engine, "aa", rounded, true);
+    assert!(check(&engine).is_err());
+    change(&engine, "aa", rounded, false);
+    change(&engine, "aa", exact, true);
+    check(&engine).unwrap();
+    engine.staging_drain(b"db", "app", 10).unwrap();
+    engine
+        .activate(b"db", "app", Box::new(versioned_runtime("v2")))
+        .unwrap();
+    check(&engine).unwrap();
+    change(&engine, "z", rounded, true);
+    assert!(check(&engine).is_err()); // Correct key plus an extra stale one.
+    change(&engine, "z", exact, false);
+    assert!(
+        check(&engine)
+            .unwrap_err()
+            .to_string()
+            .contains("app.cells.by_v")
+    );
+    engine.remove_module(b"db", "app", false).unwrap().unwrap();
+    // A missing entry alone is enough. An upgrade cannot infer its cause.
+    change(&engine, "z", rounded, false);
+    let message = check(&engine).unwrap_err().to_string();
+    assert!(
+        message
+            .contains("index `app.cells.by_v` in database `db` does not match the stored records")
+    );
+    teardown(engine, path);
+}
+
+#[test]
 fn instant_deploy_backfills_added_index() {
     let (mut engine, path) = setup("backfill");
     engine
@@ -883,16 +969,6 @@ fn activate_requires_ready() {
 #[test]
 fn staging_rejects_changed_index_fields() {
     let (mut engine, path) = setup("fields");
-    engine
-        .deploy(
-            b"db",
-            "app",
-            [1u8; 32],
-            b"v1",
-            &cells_manifest(true),
-            Box::new(versioned_runtime("v1")),
-        )
-        .unwrap();
     let mut narrower = cells_manifest(true);
     let Value::Object(map) = &mut narrower else {
         panic!("manifest is not an object");
@@ -911,6 +987,21 @@ fn staging_rejects_changed_index_fields() {
         panic!("index is not an object");
     };
     first.insert("fields".to_string(), arr(vec![s("v"), s("v")]));
+    // Prepare before the conflicting declaration exists.
+    let stage = engine
+        .prepare_stage(b"db", "app", [2; 32], b"v2", &narrower)
+        .unwrap()
+        .unwrap();
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1u8; 32],
+            b"v1",
+            &cells_manifest(true),
+            Box::new(versioned_runtime("v1")),
+        )
+        .unwrap();
     let failure = engine
         .deploy_staged(b"db", "app", [2u8; 32], b"v2", &narrower)
         .unwrap_err();
@@ -918,6 +1009,21 @@ fn staging_rejects_changed_index_fields() {
         failure.message.contains("changed its fields"),
         "{failure:?}"
     );
+    // Applying a replicated staging must refuse the command cleanly too,
+    // including after a removal that kept this index for redeployment.
+    for removed in [false, true] {
+        if removed {
+            engine.remove_module(b"db", "app", false).unwrap().unwrap();
+        }
+        let failure = apply_steps(&engine, std::slice::from_ref(&stage))
+            .remove(0)
+            .unwrap_err();
+        assert!(
+            failure.message.contains("changed its fields"),
+            "{failure:?}"
+        );
+        assert!(staging_row(&engine, "app").is_none());
+    }
     teardown(engine, path);
 }
 
@@ -1188,6 +1294,66 @@ fn phase(engine: &Engine) -> Option<flower_engine::staging::StagingPhase> {
 }
 
 #[test]
+fn staged_backfills_and_dual_writes_index_literal_json_fields() {
+    use flower_engine::{engine::PrepareOutcome, staging::StagingCommand};
+    let (mut engine, path) = setup("literal-json");
+    let notes = |indexes| {
+        manifest(
+            vec![collection(
+                "notes",
+                str_schema(),
+                object_schema(vec![field("metadata", json_schema(), false)]),
+                indexes,
+            )],
+            vec![definition("note", "mutation")],
+        )
+    };
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1; 32],
+            b"v1",
+            &notes(vec![]),
+            Box::new(readded_runtime()),
+        )
+        .unwrap();
+    let put = |engine: &mut Engine, key: &str, field: Value, position| {
+        let metadata = obj(vec![("$serde_json::private::RawValue", field)]);
+        let args = arr(vec![s(key), obj(vec![("metadata", metadata)])]);
+        let PrepareOutcome::Patch(prepared) = engine
+            .prepare_mutation(b"db", "app", "note", &args, &default_mutation())
+            .unwrap()
+        else {
+            panic!("expected a patch");
+        };
+        // The row is the only place the marker appears in the patch.
+        assert_eq!(prepared.outcome, Ok(Value::Null));
+        let applied = engine.apply_patch(&prepared.patch, position).unwrap();
+        assert_eq!(applied.result, Ok(Value::Null));
+    };
+    // Older builds could silently skip this entry as null.
+    put(&mut engine, "old", s("null"), 1);
+    let target = notes(vec![index("by_metadata", vec!["metadata"])]);
+    let stage = engine
+        .prepare_stage(b"db", "app", [2; 32], b"v2", &target)
+        .unwrap()
+        .unwrap();
+    apply_steps(&engine, &[stage])[0].as_ref().unwrap();
+    // The same old decoder could fail applying this dual write.
+    put(&mut engine, "new", n(42.0), 2);
+    assert_eq!(index_entry_count(&engine, "app", "notes", "by_metadata"), 1);
+    let advance = StagingCommand::Advance {
+        module: "app".into(),
+        identity: [2; 32],
+        records: 10,
+    };
+    apply_steps(&engine, &[advance])[0].as_ref().unwrap();
+    assert_eq!(index_entry_count(&engine, "app", "notes", "by_metadata"), 2);
+    teardown(engine, path);
+}
+
+#[test]
 fn replicated_staging_builds_alike_on_every_member() {
     use flower_engine::staging::{StagingCommand, StagingPhase};
     let (mut leader, leader_path, mut follower, follower_path) = two_members("replicated");
@@ -1276,11 +1442,97 @@ fn replicated_staging_builds_alike_on_every_member() {
 }
 
 #[test]
-fn a_cancelled_replicated_staging_is_collected_alike() {
+fn cancelling_a_redeployment_preserves_the_removed_modules_indexes() {
+    check_cancel_redeployment(false, true);
+}
+
+#[test]
+fn cancelling_a_wire_10_redeployment_preserves_indexes_through_collection() {
+    check_cancel_redeployment(true, true);
+}
+
+#[test]
+fn cancelling_a_wire_10_redeployment_preserves_indexes_before_collection() {
+    check_cancel_redeployment(true, false);
+}
+
+fn check_cancel_redeployment(legacy: bool, collect: bool) {
+    use flower_engine::staging::StagingCommand;
+    let (mut engine, path) = setup(&format!("keep-removed-index-{legacy}-{collect}"));
+    let manifest = cells_manifest(true);
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [1; 32],
+            b"v1",
+            &manifest,
+            Box::new(versioned_runtime("v1")),
+        )
+        .unwrap();
+    seed_cells(&mut engine, &[("saved", 4.0)]);
+    engine.remove_module(b"db", "app", false).unwrap().unwrap();
+    let stage = engine
+        .prepare_stage(b"db", "app", [2; 32], b"v2", &manifest)
+        .unwrap()
+        .unwrap();
+    let mut steps = Vec::new();
+    if legacy {
+        // Wire 10 ignored the removed module's declarations when planning
+        // a replicated backfill. Recreate that persisted plan.
+        let removed = flower_engine::purge::removed_key("app");
+        let write = engine.store().begin_write().unwrap();
+        write.delete_meta(b"db", &removed).unwrap();
+        write.commit().unwrap();
+        apply_steps(&engine, &[stage])[0].as_ref().unwrap();
+        let write = engine.store().begin_write().unwrap();
+        write.set_meta(b"db", &removed, &[1; 32]).unwrap();
+        write.commit().unwrap();
+        assert_eq!(
+            engine
+                .staging_status(b"db", "app")
+                .unwrap()
+                .unwrap()
+                .planned,
+            1
+        );
+        flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db")
+            .unwrap();
+    } else {
+        steps.push(stage);
+    }
+    steps.push(StagingCommand::Cancel {
+        module: "app".into(),
+        identity: [2; 32],
+    });
+    if collect {
+        steps.push(StagingCommand::Collect {
+            module: "app".into(),
+            keys: 10,
+        });
+    }
+    for result in apply_steps(&engine, &steps) {
+        result.unwrap();
+    }
+    flower_engine::staging::check_indexes(&engine.store().begin_read().unwrap(), b"db").unwrap();
+    engine
+        .deploy(
+            b"db",
+            "app",
+            [3; 32],
+            b"v3",
+            &manifest,
+            Box::new(versioned_runtime("v3")),
+        )
+        .unwrap();
+    assert_eq!(row_keys(&probe(&engine, vec!["4"])), ["saved"]);
+    teardown(engine, path);
+}
+
+fn cancel_partial_backfill(leader: &Engine, follower: &Engine) {
     use flower_engine::staging::{StagingCommand, StagingPhase};
-    let (leader, leader_path, follower, follower_path) = two_members("replicated-cancel");
     let stage = leader
-        .prepare_stage(b"db", "app", [2u8; 32], b"v2", &cells_manifest(true))
+        .prepare_stage(b"db", "app", [2u8; 32], b"wasm", &cells_manifest(true))
         .unwrap()
         .unwrap();
     let advance = StagingCommand::Advance {
@@ -1292,7 +1544,7 @@ fn a_cancelled_replicated_staging_is_collected_alike() {
         module: "app".to_string(),
         identity: [2u8; 32],
     };
-    for member in [&leader, &follower] {
+    for member in [leader, follower] {
         for outcome in apply_steps(member, &[stage.clone(), advance.clone(), cancel.clone()]) {
             outcome.unwrap();
         }
@@ -1300,7 +1552,38 @@ fn a_cancelled_replicated_staging_is_collected_alike() {
         assert_eq!(phase(member), Some(StagingPhase::Gc));
     }
     // Cancelling twice refuses: nothing is staged for that target.
-    assert!(apply_steps(&leader, std::slice::from_ref(&cancel))[0].is_err());
+    assert!(apply_steps(leader, std::slice::from_ref(&cancel))[0].is_err());
+}
+
+#[test]
+fn applying_the_cancelled_target_rebuilds_its_partial_backfill() {
+    let (mut leader, leader_path, mut follower, follower_path) = two_members("replicated-retry");
+    cancel_partial_backfill(&leader, &follower);
+    // A one-call deployment restages locally. The follower has only
+    // the cancelled target's partial index and pending collection.
+    let target = cells_manifest(true);
+    let activation = stage_on(&mut leader, "app", [2; 32], &target);
+    follower
+        .apply_activation(
+            b"db",
+            "app",
+            b"wasm",
+            &target,
+            &activation,
+            Box::new(versioned_runtime("v2")),
+        )
+        .unwrap();
+    assert_eq!(row_keys(&probe(&follower, vec!["2"])), ["t2"]);
+    assert!(staging_row(&follower, "app").is_none());
+    teardown(leader, leader_path);
+    teardown(follower, follower_path);
+}
+
+#[test]
+fn a_cancelled_replicated_staging_is_collected_alike() {
+    use flower_engine::staging::StagingCommand;
+    let (leader, leader_path, follower, follower_path) = two_members("replicated-cancel");
+    cancel_partial_backfill(&leader, &follower);
     let collect = StagingCommand::Collect {
         module: "app".to_string(),
         keys: 1,

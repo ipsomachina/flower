@@ -62,6 +62,27 @@ fn query_reply(db: &str, revision: u64, value: &str) -> MockReply {
 }
 
 #[tokio::test]
+async fn a_zero_attempt_timeout_keeps_unsent_commands_pending() {
+    let mock = MockTransport::scripted([MockReply::ok(json!("done"))]);
+    let scope = mock.client().database("db").module("app");
+    let command = prepare(&scope);
+    let outbox = CommandOutbox::new(Arc::new(MemoryCommandStore::default()));
+    let handle = outbox.enqueue(&scope, &PUT, &command).await.unwrap();
+    let options = CommandOptions::new().timeout(Duration::ZERO);
+    let error = handle.execute(&options).await.unwrap_err();
+    assert!(matches!(error, OutboxError::Command(ref error)
+        if error.execution == Execution::NotStarted && error.source.source().is_timeout()));
+    assert!(mock.requests().is_empty());
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Pending
+    );
+    let result = handle.execute(&CommandOptions::new()).await.unwrap();
+    assert_eq!(result.value, "done");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn durable_unknown_delivery_recovers_the_exact_command_and_caches_the_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("commands.journal");
@@ -115,13 +136,191 @@ async fn durable_unknown_delivery_recovers_the_exact_command_and_caches_the_rece
     assert_eq!(requests[0].json(), requests[1].json());
 }
 
-struct FailingStore {
+#[tokio::test]
+async fn journal_wrappers_do_not_reduce_the_depth_of_a_durable_command() {
+    use flower_sdk::Value;
+    const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
+    // The prepared command, journal and call envelope all wrap the value.
+    let leaf = Value::String(r#"quoted \" [[[[[[[[[[[ {"#.into());
+    let args = (0..flower_sdk::value::MAX_VALUE_DEPTH).fold(leaf, |v, _| Value::Array(vec![v]));
+    let json = flower_protocol::json::to_json(&args).unwrap();
+    let mock = MockTransport::scripted([MockReply::ok(json.clone())]);
+    let scope = mock.client().database("db").module("app");
+    let command = scope
+        .prepare_with_identity(
+            &ECHO,
+            &args,
+            &RetryIdentity {
+                incarnation: 9,
+                epoch: 2,
+                min_epoch: 1,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    open().enqueue(&scope, &ECHO, &command).await.unwrap();
+    for _ in 0..2 {
+        let handle = open()
+            .resume(&scope, &ECHO, command.request_id())
+            .await
+            .unwrap();
+        let outcome = handle.execute(&CommandOptions::new()).await.unwrap();
+        assert_eq!(outcome.value, args);
+    }
+    assert_eq!(mock.requests().len(), 1);
+    assert_eq!(mock.requests()[0].json()["args"], json);
+}
+
+#[test]
+fn legacy_commands_and_transaction_steps_restore_deep_arguments() {
+    use flower_sdk::Value;
+    const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
+    let args =
+        (0..flower_sdk::value::MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    let scope = MockTransport::scripted([])
+        .client()
+        .database("db")
+        .module("app");
+    let legacy = json!({
+        "version": 1, "database": "db", "module": "app", "method": "echo",
+        "args": flower_protocol::json::to_json(&args).unwrap(),
+        "request_id": prepare(&scope).request_id(),
+    });
+    let command = scope
+        .migrate_legacy(&ECHO, &serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(command).unwrap()["args"],
+        legacy["args"]
+    );
+
+    let original = TypedTransaction::new()
+        .step("db", "app", &ECHO, &args)
+        .unwrap();
+    let template = TypedTransaction::new()
+        .step("db", "app", &ECHO, &Value::Null)
+        .unwrap();
+    let bytes = serde_json::to_vec(&original).unwrap();
+    let restored = template.restore(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn null_problem_details_cannot_invalidate_the_outbox_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let mock = MockTransport::scripted([MockReply::json(
+        502,
+        &json!({"ok":false, "code":"gateway", "message":"lost reply", "details":null}),
+    )]);
+    let scope = mock.client().database("db").module("app");
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    let handle = open()
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap_err();
+    let records = open().records().await.unwrap();
+    assert_eq!(records[0].status, CommandStatus::Unknown);
+    let failure = records[0].failure.as_ref().unwrap();
+    let problem = failure.source.problem().unwrap();
+    assert_eq!(problem.code, "gateway");
+    assert_eq!(problem.details, Some(serde_json::Value::Null));
+}
+
+#[tokio::test]
+async fn unreadable_reconciliation_evidence_does_not_break_journal_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let mock = MockTransport::scripted([MockReply::failure("epoch_retired", "expired", None)]);
+    let scope = mock.client().database("db").module("app");
+    let command = prepare(&scope);
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    let handle = open().enqueue(&scope, &PUT, &command).await.unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap_err();
+    let before = std::fs::read(&path).unwrap();
+    let deep = (0..=flower_sdk::value::MAX_VALUE_DEPTH).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    });
+    let mut invalid = vec![deep];
+    // With serde_json/arbitrary_precision, reconciliation can supply an
+    // integer whose exact value the journal's guest JSON decoder cannot keep.
+    let wide = "18446744073709551617";
+    let value = serde_json::from_str(wide).unwrap();
+    if value != flower_protocol::json::parse_json(wide.as_bytes()).unwrap() {
+        invalid.push(value);
+    }
+    for value in invalid {
+        let result = CommandResult {
+            value,
+            revision: Revision(7),
+            position: LogPosition(12),
+            duplicate: true,
+            request_id: command.request_id().into(),
+            read_token: None,
+        };
+        assert!(matches!(
+            handle
+                .resolve(Resolution::Succeeded(Box::new(result)), "lookup")
+                .await,
+            Err(OutboxError::Store(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let records = open().records().await.unwrap();
+        assert_eq!(records[0].status, CommandStatus::Unresolved);
+    }
+}
+
+#[tokio::test]
+async fn durable_commands_preserve_literal_json_in_arguments_and_results() {
+    use flower_sdk::Value;
+    const ECHO: MutationOp<Value, Value> = MutationOp::new("echo");
+    let json = json!({"nested": [{"$serde_json::private::RawValue": "42"}]});
+    let args = flower_protocol::json::from_json(&json).unwrap();
+    let mock = MockTransport::scripted([MockReply::ok(json.clone())]);
+    let scope = mock.client().database("db").module("app");
+    let legacy = json!({
+        "version": 1, "database": "db", "module": "app", "method": "echo",
+        "args": json, "request_id": prepare(&scope).request_id(),
+        "expected_revision": 7,
+    });
+    let command = scope
+        .migrate_legacy(&ECHO, &serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    assert_eq!(serde_json::to_value(&command).unwrap()["args"], json);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let open = || CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+    open().enqueue(&scope, &ECHO, &command).await.unwrap();
+    for _ in 0..2 {
+        let handle = open()
+            .resume(&scope, &ECHO, command.request_id())
+            .await
+            .unwrap();
+        let outcome = handle.execute(&CommandOptions::new()).await.unwrap();
+        assert_eq!(outcome.request_id, legacy["request_id"]);
+        assert_eq!(outcome.value, args);
+    }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = flower_protocol::json::parse_json(&requests[0].body).unwrap();
+    assert_eq!(sent["args"], json);
+    assert_eq!(sent["idempotency_key"], legacy["request_id"]);
+    assert_eq!(sent["expected_revision"], 7);
+}
+
+struct TestStore {
     inner: MemoryCommandStore,
     status: CommandStatus,
     armed: AtomicBool,
+    yield_after_write: bool,
 }
 #[async_trait::async_trait]
-impl CommandStore for FailingStore {
+impl CommandStore for TestStore {
     async fn get(&self, id: &str) -> Result<Option<CommandRecord>, StoreError> {
         self.inner.get(id).await
     }
@@ -137,6 +336,11 @@ impl CommandStore for FailingStore {
         record: CommandRecord,
     ) -> Result<bool, StoreError> {
         if record.status == self.status && self.armed.swap(false, Ordering::SeqCst) {
+            if self.yield_after_write {
+                let changed = self.inner.compare_exchange(expected, record).await?;
+                tokio::task::yield_now().await;
+                return Ok(changed);
+            }
             return Err(StoreError::message("simulated durable write failure"));
         }
         self.inner.compare_exchange(expected, record).await
@@ -149,10 +353,11 @@ async fn a_failed_pre_send_persist_never_submits_and_a_failed_receipt_persist_is
             MockTransport::scripted([MockReply::ok(json!("done")), MockReply::ok(json!("done"))]);
         let scope = mock.client().database("db").module("app");
         let command = prepare(&scope);
-        let store = Arc::new(FailingStore {
+        let store = Arc::new(TestStore {
             inner: MemoryCommandStore::default(),
             status,
             armed: AtomicBool::new(true),
+            yield_after_write: false,
         });
         let outbox = CommandOutbox::new(store);
         let handle = outbox.enqueue(&scope, &PUT, &command).await.unwrap();
@@ -185,6 +390,327 @@ async fn a_failed_pre_send_persist_never_submits_and_a_failed_receipt_persist_is
         for request in mock.requests() {
             assert_eq!(request.json()["idempotency_key"], command.request_id());
         }
+    }
+}
+
+#[tokio::test]
+async fn recorded_guest_refusals_survive_a_native_outbox_reopen() {
+    for code in ["wrong_history", "identity_conflict", "queue_purging"] {
+        for replay in [false, true] {
+            let mut body = json!({
+                "ok": false, "code": code, "message": "guest refused",
+                "details": {"source": "guest"}, "revision": 8, "position": 11,
+                "duplicate": replay
+            });
+            // The first refusal is certified explicitly. Older servers can
+            // also prove it by replaying the recorded outcome for this key.
+            if !replay {
+                body["receipt_recorded"] = true.into();
+            }
+            let mock = MockTransport::scripted([MockReply::json(422, &body)]);
+            let scope = mock.client().database("db").module("app");
+            let command = prepare(&scope);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("commands.journal");
+            let outbox = CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+            let handle = outbox.enqueue(&scope, &PUT, &command).await.unwrap();
+            handle.execute(&CommandOptions::new()).await.unwrap_err();
+            drop(handle);
+            drop(outbox);
+            let outbox = CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()));
+            let handle = outbox
+                .resume(&scope, &PUT, command.request_id())
+                .await
+                .unwrap();
+            let record = handle.status().await.unwrap();
+            assert_eq!(record.status, CommandStatus::Rejected, "{code}");
+            let failure = record.failure.unwrap();
+            assert_eq!(failure.execution, Execution::Decided);
+            assert!(!failure.source.is_transient());
+            assert!(matches!(failure.source, FlowerError::Business {
+                receipt_recorded: true, revision: Some(8), position: Some(11),
+                details: Some(details), ..
+            } if details == json!({"source": "guest"})));
+            handle.execute(&CommandOptions::new()).await.unwrap_err();
+            assert_eq!(mock.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_identity_conflict_on_retry_leaves_the_original_delivery_unresolved() {
+    let mock = MockTransport::scripted([
+        MockReply::hang(),
+        MockReply::failure("identity_conflict", "different principal", None),
+    ]);
+    let scope = mock.client().database("db").module("app");
+    let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    handle
+        .execute(&CommandOptions::new().timeout(Duration::from_millis(5)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Unknown
+    );
+    handle
+        .retry_uncertain(&CommandOptions::new())
+        .await
+        .unwrap_err();
+    let record = handle.status().await.unwrap();
+    assert_eq!(record.status, CommandStatus::Unresolved);
+    assert_eq!(record.failure.unwrap().execution, Execution::Unknown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unrecorded_refusal_cannot_decide_an_uncertain_outbox_delivery() {
+    for automatic in [false, true] {
+        for status in [200, 422, 403] {
+            let mock = MockTransport::scripted([
+                MockReply::error(502, "bad_gateway", "lost reply"),
+                MockReply::error(status, "deadline_exceeded", "authorization timed out"),
+                MockReply::error(502, "bad_gateway", "lost reply"),
+                MockReply::json(
+                    422,
+                    &json!({
+                        "ok": false, "code": "deadline_exceeded", "message": "guest refused",
+                        "revision": 8, "position": 11, "receipt_recorded": true
+                    }),
+                ),
+            ]);
+            let scope = mock.client().database("db").module("app");
+            let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+                .enqueue(&scope, &PUT, &prepare(&scope))
+                .await
+                .unwrap();
+            let options = CommandOptions::new();
+            let error = if automatic {
+                handle
+                    .execute(&CommandOptions::retrying())
+                    .await
+                    .unwrap_err()
+            } else {
+                handle.execute(&options).await.unwrap_err();
+                handle.retry_uncertain(&options).await.unwrap_err()
+            };
+            assert!(
+                matches!(error, OutboxError::Command(error) if error.execution == Execution::Unknown)
+            );
+            let record = handle.status().await.unwrap();
+            assert_eq!(record.status, CommandStatus::Unknown);
+            let failure = record.failure.unwrap();
+            assert_eq!(failure.execution, Execution::Unknown);
+            assert_eq!(failure.source.code(), Some("deadline_exceeded"));
+            assert_eq!(failure.source.is_auth(), status == 403);
+            if automatic {
+                assert!(matches!(
+                    failure.source,
+                    FlowerError::RetryFailed {
+                        attempts: 2,
+                        execution: Execution::Unknown,
+                        ..
+                    }
+                ));
+            }
+            handle.execute(&options).await.unwrap_err();
+            assert_eq!(mock.requests().len(), 2);
+
+            // A recorded refusal settles even a second lost attempt.
+            handle
+                .retry_uncertain(&CommandOptions::retrying())
+                .await
+                .unwrap_err();
+            let record = handle.status().await.unwrap();
+            assert_eq!(record.status, CommandStatus::Rejected);
+            assert_eq!(record.failure.unwrap().execution, Execution::Decided);
+            let requests = mock.requests();
+            assert_eq!(requests.len(), 4);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.body == requests[0].body)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_uncertified_history_refusal_does_not_decide_a_native_outbox_command() {
+    let mock = MockTransport::scripted([MockReply::json(
+        422,
+        &json!({
+            "ok": false, "code": "wrong_history", "message": "history changed",
+            "revision": 8, "position": 11, "duplicate": false
+        }),
+    )]);
+    let scope = mock.client().database("db").module("app");
+    let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap_err();
+    let record = handle.status().await.unwrap();
+    assert_eq!(record.status, CommandStatus::Unresolved);
+    assert_eq!(record.failure.unwrap().execution, Execution::Unknown);
+}
+
+#[tokio::test]
+async fn partial_replay_receipts_cannot_reject_an_outbox_command() {
+    for fields in [
+        json!({"duplicate": true, "position": 11}),
+        json!({"duplicate": true}),
+        json!({"duplicate": true, "revision": 3}),
+    ] {
+        let mut body = json!({"ok": false, "code": "declined", "message": "refused"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mock = MockTransport::scripted([MockReply::json(422, &body)]);
+        let scope = mock.client().database("db").module("app");
+        let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+            .enqueue(&scope, &PUT, &prepare(&scope))
+            .await
+            .unwrap();
+        handle.execute(&CommandOptions::new()).await.unwrap_err();
+        let record = handle.status().await.unwrap();
+        assert_eq!(record.status, CommandStatus::Unknown, "{body}");
+        assert!(matches!(
+            record.failure.unwrap().source,
+            FlowerError::Decode(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn contradictory_proof_cannot_decide_a_native_mutation() {
+    for (status, code, origin, explicit) in [
+        (422, "wrong_history", "admission", false),
+        (422, "wrong_history", "admission", true),
+        (200, "overloaded", "admission", false),
+        (200, "queue_purging", "host", false),
+        (422, "queue_purging", "host", false),
+    ] {
+        let mut body = json!({
+            "ok": false, "code": code, "message": "refused", "revision": 3,
+            "position": 11, "duplicate": !explicit,
+            "problem": {"status": status, "code": code, "message": "refused",
+                        "origin": origin, "execution": "not_started", "retryable": false}
+        });
+        if explicit {
+            body["receipt_recorded"] = true.into();
+        }
+        let mock = MockTransport::scripted([MockReply::json(status, &body)]);
+        let scope = mock.client().database("db").module("app");
+        let error = scope
+            .execute(&prepare(&scope), &CommandOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.execution, Execution::Unknown, "{status} {code}");
+        assert!(matches!(error.source.source(), FlowerError::Decode(_)));
+    }
+}
+
+#[tokio::test]
+async fn contradictory_refusal_tokens_cannot_settle_an_outbox_command() {
+    let refusal = |db: &str, revision: u64, position: u64, duplicate: bool| {
+        let mut observed = token(db, revision);
+        observed.position = LogPosition(position);
+        MockReply::json(
+            422,
+            &json!({
+                "ok": false, "code": "declined", "message": "refused",
+                "receipt_recorded": true, "revision": 3, "position": 6,
+                "duplicate": duplicate, "read_token": observed,
+            }),
+        )
+    };
+    let mock = MockTransport::scripted([
+        refusal("other", 3, 6, false),
+        refusal("db", 2, 6, true),
+        refusal("db", 3, 0, false),
+        refusal("db", 3, 5, true),
+        refusal("db", 3, 0, true).with_header(
+            flower_protocol::TOKEN_HEADER,
+            &token("db", 3).encode().unwrap(),
+        ),
+        refusal("db", 3, 0, true),
+    ]);
+    let scope = mock.client().database("db").module("app");
+    let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        let error = handle
+            .retry_uncertain(&CommandOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OutboxError::Command(error)
+            if error.execution == Execution::Unknown && matches!(error.source.source(), FlowerError::Decode(_))));
+        assert_eq!(
+            handle.status().await.unwrap().status,
+            CommandStatus::Unknown
+        );
+    }
+    // A replayed refusal can omit the position fence after a move.
+    handle
+        .retry_uncertain(&CommandOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Rejected
+    );
+}
+
+#[tokio::test]
+async fn native_queries_reject_mutation_receipt_markers() {
+    for (status, body) in [
+        (
+            200,
+            json!({"ok": true, "value": "ok", "receipt_recorded": true}),
+        ),
+        (
+            422,
+            json!({"ok": false, "code": "wrong_history", "message": "refused",
+            "duplicate": true, "revision": 3, "position": 11, "receipt_recorded": true}),
+        ),
+    ] {
+        let mock = MockTransport::scripted([MockReply::json(status, &body)]);
+        let error = mock
+            .client()
+            .query_value("db", "app", "get", &json!({}), &RequestOptions::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, FlowerError::Decode(_)));
+    }
+}
+
+#[tokio::test]
+async fn older_peers_can_report_a_replayed_guest_refusal_using_a_reserved_status() {
+    for (status, code, origin) in [
+        (413, "transaction_too_large", "protocol"),
+        (422, "overloaded", "admission"),
+    ] {
+        let body = json!({
+            "ok": false, "code": code, "message": "guest refused", "revision": 7, "position": 0,
+            "duplicate": true, "details": "original refusal",
+            "problem": {"status": status, "code": code, "message": "guest refused",
+                        "origin": origin, "execution": "not_started", "retryable": false}
+        });
+        let mock = MockTransport::scripted([MockReply::json(status, &body)]);
+        let scope = mock.client().database("db").module("app");
+        let error = scope
+            .execute(&prepare(&scope), &CommandOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.execution, Execution::Decided);
+        assert!(matches!(error.source.source(), FlowerError::Business {
+            receipt_recorded: true, details: Some(details), ..
+        } if details == "original refusal"));
     }
 }
 
@@ -402,6 +928,241 @@ async fn journal_repairs_torn_tails_but_refuses_complete_corruption_and_serializ
 }
 
 #[tokio::test]
+async fn causal_sessions_only_observe_tokens_consistent_with_the_mutation_receipt() {
+    let reply = |db: &str, revision: u64, position: u64, duplicate: bool| {
+        let mut observed = token(db, revision);
+        observed.position = LogPosition(position);
+        MockReply::json(
+            200,
+            &json!({
+                "ok": true, "value": "done", "revision": 3, "position": 6,
+                "duplicate": duplicate, "read_token": observed,
+            }),
+        )
+    };
+    let header_only = |revision| {
+        MockReply::json(
+            200,
+            &json!({"ok":true,"value":"done","revision":4,"position":8}),
+        )
+        .with_header(
+            flower_protocol::TOKEN_HEADER,
+            &token("db", revision).encode().unwrap(),
+        )
+    };
+    let mock = MockTransport::scripted([
+        reply("db", 2, 6, false),
+        reply("db", 3, 0, false),
+        reply("db", 3, 5, true),
+        reply("other", 3, 6, false),
+        reply("db", 3, 6, false).with_header(
+            flower_protocol::TOKEN_HEADER,
+            &token("other", 3).encode().unwrap(),
+        ),
+        header_only(2),
+        reply("db", 3, 0, true),
+        header_only(4),
+    ]);
+    let session = mock.client().causal_session();
+    let scope = session.database("db").module("app");
+    let command = prepare(&scope);
+    for _ in 0..6 {
+        let error = scope
+            .execute(&command, &CommandOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(session.token("db").await, None);
+    }
+    let result = scope
+        .execute(&command, &CommandOptions::new())
+        .await
+        .unwrap();
+    assert!(result.duplicate);
+    assert_eq!(result.position, LogPosition(6));
+    assert_eq!(session.token("db").await.unwrap().position, LogPosition(0));
+    scope
+        .execute(&prepare(&scope), &CommandOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(session.token("db").await, Some(token("db", 4)));
+}
+
+#[tokio::test]
+async fn a_missing_session_token_preserves_the_live_outbox_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.journal");
+    let mock = MockTransport::scripted([MockReply::json(
+        200,
+        &json!({"ok":true,"value":"done","revision":3,"position":6}),
+    )]);
+    let session = mock.client().causal_session();
+    session.observe(token("db", 2)).await.unwrap();
+    let scope = session.database("db").module("app");
+    let command = prepare(&scope);
+    let handle = CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()))
+        .enqueue(&scope, &PUT, &command)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            handle.execute(&CommandOptions::new()).await,
+            Err(OutboxError::Command(error)) if error.execution == Execution::Decided
+                && matches!(error.source.source(), FlowerError::Unsupported(_))
+        ));
+        assert_eq!(
+            handle.status().await.unwrap().status,
+            CommandStatus::Succeeded
+        );
+        assert_eq!(session.token("db").await, Some(token("db", 2)));
+    }
+    let scope = mock.client().database("db").module("app");
+    let stored = CommandOutbox::new(Arc::new(FileCommandStore::open(&path).unwrap()))
+        .resume(&scope, &PUT, command.request_id())
+        .await
+        .unwrap();
+    let result = stored.execute(&CommandOptions::new()).await.unwrap();
+    assert_eq!(result.value, "done");
+    assert_eq!(result.revision, Revision(3));
+    assert_eq!(result.position, LogPosition(6));
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn resuming_an_outbox_success_imports_the_receipt_into_the_new_causal_session() {
+    let committed = token("db", 3);
+    let mock = MockTransport::scripted([
+        MockReply::json(
+            200,
+            &json!({"ok":true,"value":"done","revision":3,"position":6,"read_token":committed}),
+        ),
+        query_reply("db", 4, "after").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &committed.encode().unwrap(),
+        ),
+    ]);
+    let scope = mock.client().database("db").module("app");
+    let command = prepare(&scope);
+    let outbox = CommandOutbox::new(Arc::new(MemoryCommandStore::default()));
+    outbox
+        .enqueue(&scope, &PUT, &command)
+        .await
+        .unwrap()
+        .execute(&CommandOptions::new())
+        .await
+        .unwrap();
+
+    let session = mock.client().causal_session();
+    let scope = session.database("db").module("app");
+    let handle = outbox
+        .resume(&scope, &PUT, command.request_id())
+        .await
+        .unwrap();
+    handle.execute(&CommandOptions::new()).await.unwrap();
+    scope
+        .query(&GET, &Args { key: "one".into() })
+        .await
+        .unwrap();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].header(flower_protocol::AT_LEAST_HEADER),
+        Some(committed.encode().unwrap().as_str())
+    );
+    handle
+        .retry_uncertain(&CommandOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(session.token("db").await, Some(token("db", 4)));
+    session.reset("db").await;
+    let mut other = token("db", 1);
+    other.incarnation = Incarnation(10);
+    session.observe(other.clone()).await.unwrap();
+    assert!(matches!(
+        handle.execute(&CommandOptions::new()).await,
+        Err(OutboxError::Command(error)) if error.execution == Execution::Decided
+            && matches!(error.source.source(), FlowerError::Unsupported(_))
+    ));
+    assert_eq!(session.token("db").await, Some(other));
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Succeeded
+    );
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_concurrent_resolution_is_observed_before_returning_its_success() {
+    let mock = MockTransport::scripted([MockReply::error(502, "gateway", "lost reply")]);
+    let session = mock.client().causal_session();
+    let scope = session.database("db").module("app");
+    let outbox = CommandOutbox::new(Arc::new(TestStore {
+        inner: MemoryCommandStore::default(),
+        status: CommandStatus::Unknown,
+        armed: AtomicBool::new(true),
+        yield_after_write: true,
+    }));
+    let handle = outbox
+        .enqueue(&scope, &PUT, &prepare(&scope))
+        .await
+        .unwrap();
+    let options = CommandOptions::new();
+    let mut delivery = std::pin::pin!(handle.execute(&options));
+    assert!(futures_util::poll!(&mut delivery).is_pending());
+    assert_eq!(
+        handle.status().await.unwrap().status,
+        CommandStatus::Unknown
+    );
+    let result = CommandResult {
+        value: json!("found"),
+        revision: Revision(3),
+        position: LogPosition(6),
+        duplicate: false,
+        request_id: handle.request_id().to_owned(),
+        read_token: Some(token("db", 3)),
+    };
+    handle
+        .resolve(Resolution::Succeeded(Box::new(result)), "business lookup")
+        .await
+        .unwrap();
+    assert_eq!(delivery.await.unwrap().value, "found");
+    assert_eq!(session.token("db").await, Some(token("db", 3)));
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cached_evidence_without_a_matching_token_cannot_weaken_a_causal_session() {
+    for read_token in [None, Some(token("db", 2)), Some(token("other", 3))] {
+        let mock = MockTransport::scripted([MockReply::failure("epoch_retired", "expired", None)]);
+        let session = mock.client().causal_session();
+        let scope = session.database("db").module("app");
+        let handle = CommandOutbox::new(Arc::new(MemoryCommandStore::default()))
+            .enqueue(&scope, &PUT, &prepare(&scope))
+            .await
+            .unwrap();
+        handle.execute(&CommandOptions::new()).await.unwrap_err();
+        let result = CommandResult {
+            value: json!("found"),
+            revision: Revision(3),
+            position: LogPosition(6),
+            duplicate: false,
+            request_id: handle.request_id().to_owned(),
+            read_token,
+        };
+        handle
+            .resolve(Resolution::Succeeded(Box::new(result)), "business lookup")
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle.execute(&CommandOptions::new()).await,
+            Err(OutboxError::Command(error)) if error.execution == Execution::Decided
+        ));
+        assert_eq!(session.token("db").await, None);
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn causal_sessions_join_commit_tokens_and_keep_databases_separate() {
     let committed = token("db", 3);
     let write = MockReply::json(
@@ -410,7 +1171,10 @@ async fn causal_sessions_join_commit_tokens_and_keep_databases_separate() {
     );
     let mock = MockTransport::scripted([
         write,
-        query_reply("db", 4, "after"),
+        query_reply("db", 4, "after").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &token("db", 3).encode().unwrap(),
+        ),
         query_reply("other", 1, "separate"),
     ]);
     let session = mock.client().causal_session();
@@ -450,7 +1214,10 @@ async fn causal_sessions_join_commit_tokens_and_keep_databases_separate() {
 async fn causal_sessions_refuse_missing_bounds_and_incomparable_histories_without_resetting() {
     let mock = MockTransport::scripted([
         MockReply::ok(json!("unsupported")),
-        query_reply("db", 2, "too old"),
+        query_reply("db", 2, "too old").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &token("db", 7).encode().unwrap(),
+        ),
     ]);
     let session = mock.client().causal_session();
     let scope = session.database("db").module("app");
@@ -516,7 +1283,10 @@ async fn causal_locking_is_per_database_and_honors_cancellation_and_deadlines() 
             &token("db", 10).encode().unwrap(),
         ),
         query_reply("other", 1, "independent"),
-        query_reply("db", 11, "second"),
+        query_reply("db", 11, "second").with_header(
+            flower_protocol::AT_LEAST_HEADER,
+            &token("db", 10).encode().unwrap(),
+        ),
     ]);
     let session = mock.client().causal_session();
     let first = session.database("db").module("app");

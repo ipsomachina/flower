@@ -74,6 +74,7 @@ pub mod listener;
 mod protocol;
 pub mod queue;
 pub mod retention;
+mod sync_body;
 pub mod telemetry;
 pub mod timer;
 pub mod watch;

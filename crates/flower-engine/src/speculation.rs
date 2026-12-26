@@ -48,7 +48,7 @@ use crate::engine::{
 };
 use crate::error::{HostResult, Result};
 use crate::patch::{decode_patch, encode_patch};
-use crate::retry::UnscopedDedup;
+use crate::retry::{Receipt, UnscopedDedup};
 use crate::storage::keys::{DEP_DERIVED, Reader};
 use crate::storage::{Overlay, ReadSet, ReadTxn, SnapshotTable, Write};
 
@@ -60,6 +60,12 @@ pub const CONFLICTS_KEPT: usize = 4;
 /// writer's engine on its staged state, or a [`Speculator`] on a
 /// snapshot of it.
 pub trait PrepareMutation {
+    /// The receipt on the same preparation snapshot when an authorized replay
+    /// has no committed stamp. Custom preparers can decline to attest it.
+    fn replay_receipt(&self, _db: &[u8], _options: &MutationOptions) -> Result<Option<Receipt>> {
+        Ok(None)
+    }
+
     /// Evaluate a mutation without committing it, as
     /// [`Engine::prepare_mutation`].
     fn prepare_mutation(
@@ -73,6 +79,11 @@ pub trait PrepareMutation {
 }
 
 impl PrepareMutation for Engine {
+    fn replay_receipt(&self, db: &[u8], options: &MutationOptions) -> Result<Option<Receipt>> {
+        let read = self.snapshot()?;
+        Engine::read_call_receipt(&read, db, options)
+    }
+
     fn prepare_mutation(
         &mut self,
         db: &[u8],
@@ -131,6 +142,17 @@ impl Speculator {
 }
 
 impl PrepareMutation for Speculator {
+    fn replay_receipt(&self, db: &[u8], options: &MutationOptions) -> Result<Option<Receipt>> {
+        // The staged transaction holds the writer lock, so this overlay sees the
+        // same committed receipts as the preceding authorization check.
+        let read = self
+            .speculation
+            .shared
+            .store
+            .begin_overlay(self.speculation.overlay.clone(), None)?;
+        Engine::read_call_receipt(&read, db, options)
+    }
+
     fn prepare_mutation(
         &mut self,
         db: &[u8],

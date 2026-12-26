@@ -120,9 +120,13 @@ pub fn record_key_class(
 
 /// Decode the trailing key bytes of a record key below `prefix_len`.
 pub fn decode_record_suffix(full: &[u8], prefix_len: usize) -> Result<Vec<u8>> {
+    Ok(record_suffix(full, prefix_len)?.to_vec())
+}
+
+pub(super) fn record_suffix(full: &[u8], prefix_len: usize) -> Result<&[u8]> {
     let mut reader = Reader::new(full);
     reader.skip(prefix_len)?;
-    reader.sized()
+    reader.sized_slice()
 }
 
 /// `index_entries`: database, index ID, length-prefixed index components,
@@ -545,8 +549,12 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn sized(&mut self) -> Result<Vec<u8>> {
+        Ok(self.sized_slice()?.to_vec())
+    }
+
+    fn sized_slice(&mut self) -> Result<&'a [u8]> {
         let len = self.u32()? as usize;
-        Ok(self.take(len)?.to_vec())
+        self.take(len)
     }
 
     pub(crate) fn bytes(&mut self, len: usize) -> Result<Vec<u8>> {

@@ -278,8 +278,7 @@ impl Host {
         request: MemberRequest,
         once: bool,
     ) -> Result<MemberResponse, NodeError> {
-        let deadline = Instant::now()
-            + crate::deadline::remaining().map_or(SEND_BUDGET, |left| left.min(SEND_BUDGET));
+        let deadline = crate::deadline::bounded(SEND_BUDGET);
         let catalog = if group.is_root() {
             None
         } else {
@@ -300,6 +299,9 @@ impl Host {
         let mut tried = BTreeSet::new();
         loop {
             if Instant::now() >= deadline {
+                if once && crate::deadline::remaining() == Some(Duration::ZERO) {
+                    return Err(crate::peer::forward_expired());
+                }
                 return Err(NodeError::coded(
                     GROUP_UNREACHABLE,
                     format!("no leader of group {group} answered: {last}"),
@@ -324,7 +326,8 @@ impl Host {
                 // dials.
                 tried.clear();
                 rounds += 1;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let retry = Instant::now() + Duration::from_millis(50);
+                tokio::time::sleep_until(retry.min(deadline)).await;
                 continue;
             };
             tried.insert(target);
@@ -351,6 +354,10 @@ impl Host {
                     .await
             };
             match &outcome {
+                // A local slot or dial timed out before the request went
+                // out. This tells us nothing about the member's health.
+                Err(MemberError::Failed { code, .. })
+                    if code == flower_engine::runtime::wasm::CALLER_DEADLINE_EXCEEDED => {}
                 Ok(_) | Err(MemberError::NotLeader { .. } | MemberError::Failed { .. }) => {
                     self.answered(target, true);
                 }

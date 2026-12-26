@@ -34,6 +34,40 @@ async fn host(id: u64, dir: &std::path::Path, transport: Transport) -> Host {
     .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn leader_selection_preserves_a_forwarded_sync_deadline() {
+    use flower_cluster::node::NodeError;
+    use flower_cluster::peer::{ForwardedRequest, MemberRequest};
+    use tokio::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(1, dir.path(), Transport::InProcess(Registry::new())).await;
+    let request = ForwardedRequest {
+        method: "GET".into(),
+        path: "/v1/sync?since=0".into(),
+        headers: vec![(flower_cluster::deadline::TIMEOUT_HEADER.into(), "10".into())],
+        body: String::new(),
+    };
+    // No candidate can lead east. Waiting a whole election retry interval
+    // would exceed this request's budget.
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let answer = flower_cluster::deadline::scoped(
+        Some(deadline),
+        host.send(&east(), MemberRequest::Forward(request.clone()), true),
+    )
+    .await;
+    assert!(Instant::now() <= deadline + Duration::from_millis(1));
+    assert!(
+        matches!(answer, Err(NodeError::Failure { code, .. }) if code == "caller_deadline_exceeded")
+    );
+    let answer =
+        flower_cluster::deadline::scoped(Some(Instant::now()), host.root().forward(request)).await;
+    assert!(
+        matches!(answer, Err(NodeError::Failure { code, .. }) if code == "caller_deadline_exceeded")
+    );
+    host.shutdown().await.unwrap();
+}
+
 /// Wait until `node`'s group has a leader, and return it.
 async fn leader_of(nodes: &[Arc<Node>]) -> u64 {
     for _ in 0..200 {

@@ -18,15 +18,15 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 
-use crate::client::{Envelope, FlowerClient, QueryResult, status_error};
+use crate::client::{FlowerClient, QueryResult, before_timeout, decode_result, open_stream};
 use crate::error::FlowerError;
-use crate::retry::{Retry, backoff};
-use crate::transport::{ByteStream, Credentials};
+use crate::retry::{Retry, reconnect_delay};
+use crate::transport::{ByteStream, Credentials, Refusal, StreamResponse, next_chunk};
 
 /// Bound on one buffered SSE event (field lines plus data) in bytes.
 /// Larger events are discarded and surface as one decode error.
@@ -57,7 +57,9 @@ pub struct SubscribeOptions {
     /// event restarts the budget and the backoff. Defaults to `None`.
     pub max_reconnects: Option<u32>,
     /// Reconnect when no bytes (events, heartbeats or comments)
-    /// arrive within this long. Defaults to 45 s.
+    /// arrive within this long. Dropping a pending `next()` leaves the
+    /// timer running. If it expires before the next poll, the subscription
+    /// discards that connection and any buffered bytes. Defaults to 45 s.
     pub stall_timeout: Duration,
     /// Suppress revisions older than the newest seen. Equal revisions
     /// still deliver. Defaults to false.
@@ -114,15 +116,17 @@ fn watch_token(
     database: &str,
     history: &flower_protocol::WatchHistory,
     revision: u64,
-) -> flower_protocol::ReadToken {
-    flower_protocol::ReadToken {
+) -> Option<flower_protocol::ReadToken> {
+    let token = flower_protocol::ReadToken {
         version: flower_protocol::VERSION,
         database: database.into(),
         group: history.group.clone(),
         incarnation: history.incarnation,
         revision: flower_protocol::Revision(revision),
         position: flower_protocol::LogPosition(0),
-    }
+    };
+    token.validate_header().ok()?;
+    Some(token)
 }
 
 /// Whether a failure may clear on reconnect.
@@ -146,21 +150,6 @@ fn watch_body(
     .map_err(|error| FlowerError::Decode(error.to_string()))
 }
 
-/// Map a non-200 connect status with its drained body. Overload
-/// statuses keep their status code so reconnects treat them as
-/// transient.
-fn connect_error(status: u16, body: &[u8]) -> FlowerError {
-    if status == 503
-        && let Ok(envelope) = serde_json::from_slice::<Envelope>(body)
-        && envelope.code.as_deref() == Some("forward")
-    {
-        return FlowerError::Forward {
-            leader: envelope.leader,
-        };
-    }
-    status_error(status, body)
-}
-
 /// Incremental parser for the WHATWG `text/event-stream` format.
 ///
 /// Lines end in CRLF, LF or a lone CR, including a CRLF split across
@@ -178,9 +167,10 @@ fn connect_error(status: u16, body: &[u8]) -> FlowerError {
 struct SseParser {
     /// Maximum buffered bytes per event.
     limit: usize,
-    history: Option<flower_protocol::WatchHistory>,
     /// The current line, without its terminator.
     line: Vec<u8>,
+    /// Only the first line can start with the stream's UTF-8 byte order mark.
+    first_line: bool,
     /// Whether the current line had any bytes, buffered or not.
     line_seen: bool,
     /// The previous line ended in CR: a leading LF completes CRLF.
@@ -202,6 +192,7 @@ enum Wire {
     Value {
         reset: bool,
         revision: u64,
+        history: Option<flower_protocol::WatchHistory>,
         /// Its identity, for patches; servers without deltas send none.
         id: Option<u64>,
         value: serde_json::Value,
@@ -221,8 +212,8 @@ impl SseParser {
     fn new(limit: usize) -> Self {
         SseParser {
             limit,
-            history: None,
             line: Vec::new(),
+            first_line: true,
             line_seen: false,
             after_cr: false,
             kind: Vec::new(),
@@ -292,6 +283,11 @@ impl SseParser {
     /// Process one complete line.
     fn end_line(&mut self) {
         let line = std::mem::take(&mut self.line);
+        let line = if std::mem::take(&mut self.first_line) {
+            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)
+        } else {
+            &line[..]
+        };
         if !std::mem::take(&mut self.line_seen) {
             self.dispatch();
             return;
@@ -304,7 +300,7 @@ impl SseParser {
                 let value = &line[colon + 1..];
                 (&line[..colon], value.strip_prefix(b" ").unwrap_or(value))
             }
-            None => (line.as_slice(), &[][..]),
+            None => (line, &[][..]),
         };
         match field {
             b"event" => self.kind = value.to_vec(),
@@ -335,28 +331,6 @@ impl SseParser {
             return;
         }
         data.pop();
-        if matches!(kind.as_slice(), b"snapshot" | b"reset") {
-            let history = serde_json::from_slice::<serde_json::Value>(&data)
-                .ok()
-                .and_then(|v| v.get("history").cloned())
-                .filter(|v| !v.is_null());
-            if let Some(history) = history {
-                match serde_json::from_value::<flower_protocol::WatchHistory>(history) {
-                    Ok(history) => {
-                        if let Err(error) = history.validate() {
-                            self.ready.push_back(Err(FlowerError::Decode(error)));
-                            return;
-                        }
-                        self.history = Some(history);
-                    }
-                    Err(error) => {
-                        self.ready
-                            .push_back(Err(FlowerError::Decode(error.to_string())));
-                        return;
-                    }
-                }
-            }
-        }
         let event = match kind.as_slice() {
             b"error" => Err(stream_error(&data)),
             b"snapshot" => decode_value(&data, false),
@@ -370,7 +344,7 @@ impl SseParser {
 }
 
 fn stream_error(data: &[u8]) -> FlowerError {
-    let mut json = match serde_json::from_slice::<serde_json::Value>(data) {
+    let mut json = match flower_protocol::json::parse_wire_json(data) {
         Ok(serde_json::Value::Object(fields)) => serde_json::Value::Object(fields),
         _ => return FlowerError::Decode("invalid watch error envelope".into()),
     };
@@ -390,7 +364,7 @@ fn stream_error(data: &[u8]) -> FlowerError {
 
 /// Parse an event's JSON payload object.
 fn payload(data: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, FlowerError> {
-    match serde_json::from_slice(data) {
+    match flower_protocol::json::parse_wire_json(data) {
         Ok(serde_json::Value::Object(fields)) => Ok(fields),
         Ok(_) => Err(FlowerError::Decode(
             "watch event is not an object".to_string(),
@@ -413,13 +387,29 @@ fn number(
 /// Decode a `snapshot` or `reset` event's JSON data.
 fn decode_value(data: &[u8], reset: bool) -> Result<Wire, FlowerError> {
     let mut fields = payload(data)?;
+    let history = fields
+        .remove("history")
+        .filter(|value| !value.is_null())
+        .map(serde_json::from_value::<flower_protocol::WatchHistory>)
+        .transpose()
+        .map_err(|error| FlowerError::Decode(error.to_string()))?;
+    if let Some(history) = &history {
+        history.validate().map_err(FlowerError::Decode)?;
+    }
+    let value = fields
+        .remove("value")
+        .ok_or_else(|| FlowerError::Decode("watch event has no value".to_string()))?;
+    if !flower_protocol::json::fits_depth(&value, 0) {
+        return Err(FlowerError::Decode(
+            "watch value exceeds depth bound".into(),
+        ));
+    }
     Ok(Wire::Value {
         reset,
+        history,
         revision: number(&fields, "revision")?,
         id: fields.get("id").and_then(serde_json::Value::as_u64),
-        value: fields
-            .remove("value")
-            .ok_or_else(|| FlowerError::Decode("watch event has no value".to_string()))?,
+        value,
     })
 }
 
@@ -457,18 +447,22 @@ fn apply_patch(
             .get("path")
             .and_then(serde_json::Value::as_str)
             .ok_or("operation has no path")?;
-        let replacement = operation.get("value");
+        let replacement = operation.get("value").filter(|_| op != "remove");
         if !matches!(op, "add" | "remove" | "replace") {
             return Err(format!("unsupported operation `{op}`"));
         }
         if op != "remove" && replacement.is_none() {
             return Err(format!("`{op}` has no value"));
         }
+        // A replacement counts the containers at its destination. Escaped
+        // slashes in a JSON Pointer segment are written as "~1".
+        if let Some(replacement) = replacement
+            && !flower_protocol::json::fits_depth(replacement, path.matches('/').count())
+        {
+            return Err("watch patch exceeds depth bound".into());
+        }
         if path.is_empty() {
-            match (op, replacement) {
-                (_, Some(replacement)) => *value = replacement.clone(),
-                _ => return Err("cannot remove the whole value".to_string()),
-            }
+            *value = replacement.ok_or("cannot remove the whole value")?.clone();
             continue;
         }
         let (parent, last) = path
@@ -528,7 +522,13 @@ enum Frame {
     Activity,
 }
 
-/// What reopening a watch connection needs.
+/// A caller can drop next() while waiting for headers. Keep the HTTP
+/// attempt and its original timeout across polls, including during resync.
+struct Connecting {
+    started: tokio::time::Instant,
+    headers: futures_util::future::BoxFuture<'static, Result<StreamResponse, FlowerError>>,
+}
+
 struct Reopen {
     client: FlowerClient,
     db: String,
@@ -536,15 +536,96 @@ struct Reopen {
     name: String,
     args: serde_json::Value,
     options: WatchOptions,
+    connecting: Option<Connecting>,
+    // A dropped poll releases a refusal body but must keep the status and delay.
+    interrupted: Option<Refusal>,
+}
+
+impl Reopen {
+    fn new(
+        client: &FlowerClient,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &serde_json::Value,
+        options: &WatchOptions,
+    ) -> Self {
+        Self {
+            client: client.clone(),
+            db: db.to_string(),
+            module: module.to_string(),
+            name: name.to_string(),
+            args: args.clone(),
+            options: options.clone(),
+            connecting: None,
+            interrupted: None,
+        }
+    }
+
+    async fn open(&mut self, deltas: bool) -> Result<ByteStream, FlowerError> {
+        let timeout = self.options.timeout.unwrap_or(self.client.timeout);
+        let remaining = self.connecting.as_ref().map_or(timeout, |request| {
+            timeout.saturating_sub(request.started.elapsed())
+        });
+        let headers = async {
+            if self.connecting.is_none() {
+                let body = watch_body(&self.db, &self.module, &self.name, &self.args, deltas)?;
+                let transport = self.client.transport.clone();
+                let credentials = self
+                    .options
+                    .credentials
+                    .as_ref()
+                    .or(self.client.credentials.as_ref())
+                    .cloned();
+                self.connecting = Some(Connecting {
+                    started: tokio::time::Instant::now(),
+                    headers: Box::pin(async move {
+                        transport
+                            .post_stream("/v1/watch", &body, credentials.as_ref())
+                            .await
+                    }),
+                });
+            }
+            let request = self.connecting.as_mut().expect("pending watch request");
+            let result = (&mut request.headers).await;
+            self.connecting = None;
+            result
+        };
+        let request = open_stream(
+            headers,
+            remaining,
+            Some(MAX_EVENT_BYTES),
+            &mut self.interrupted,
+        );
+        let result = if let Some(cancel) = &self.options.cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(FlowerError::Cancelled),
+                response = request => response,
+            }
+        } else {
+            request.await
+        };
+        self.connecting = None;
+        result
+    }
+}
+
+enum Connection {
+    Open(ByteStream),
+    Resync,
+    Finished,
 }
 
 /// A raw watch: one logical watch yielding whole values. Patches apply
 /// to the value it holds; a gap reopens the connection once for a fresh
 /// snapshot, yielded as [`WatchEvent::Reset`].
 pub struct DeltaStream {
-    stream: ByteStream,
+    connection: Connection,
     parser: SseParser,
-    finished: bool,
+    /// History of the last delivered value. A chunk can buffer several
+    /// snapshots and patches, each belonging to its own base.
+    history: Option<flower_protocol::WatchHistory>,
     /// The value the stream holds and the identity the server gave it.
     current: Option<(Option<u64>, serde_json::Value)>,
     /// How to reconnect after a gap; `None` cannot.
@@ -561,7 +642,7 @@ impl std::fmt::Debug for DeltaStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeltaStream")
             .field("buffered", &self.parser.buffered())
-            .field("finished", &self.finished)
+            .field("finished", &matches!(self.connection, Connection::Finished))
             .field("deltas", &self.deltas)
             .field("gaps", &self.gaps)
             .finish()
@@ -572,9 +653,9 @@ impl DeltaStream {
     /// Parse a connected body stream.
     fn new(stream: ByteStream, reopen: Option<Reopen>, deltas: bool) -> Self {
         DeltaStream {
-            stream,
+            connection: Connection::Open(stream),
             parser: SseParser::new(MAX_EVENT_BYTES),
-            finished: false,
+            history: None,
             current: None,
             reopen,
             deltas,
@@ -583,18 +664,34 @@ impl DeltaStream {
         }
     }
 
+    fn disconnect(&mut self, next: Connection) {
+        self.connection = next;
+        self.current = None;
+        self.history = None;
+        self.parser = SseParser::new(MAX_EVENT_BYTES);
+    }
+
+    fn finish(&mut self) {
+        self.reopen = None;
+        self.disconnect(Connection::Finished);
+    }
+
     /// Poll the next event: `None` is a clean EOF.
     pub async fn next_event(&mut self) -> Option<Result<WatchEvent, FlowerError>> {
         loop {
-            if self.finished && self.parser.ready.is_empty() {
+            if matches!(self.connection, Connection::Finished) {
                 return None;
             }
             let cancel = self.reopen.as_ref().and_then(|r| r.options.cancel.clone());
             let next = if let Some(cancel) = cancel {
-                tokio::select! {biased;()=cancel.cancelled()=>{
-                    self.finished=true;self.current=None;self.parser.ready.clear();self.stream=Box::pin(futures_util::stream::empty());
-                    return Some(Err(FlowerError::Cancelled));
-                },next=self.next_frame()=>next}
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        self.finish();
+                        return Some(Err(FlowerError::Cancelled));
+                    }
+                    next = self.next_frame() => next,
+                }
             } else {
                 self.next_frame().await
             };
@@ -605,41 +702,59 @@ impl DeltaStream {
     }
 
     /// Poll one step: a buffered event, else the next chunk read.
-    /// Cancel-safe while reading: a dropped poll loses no bytes. A
-    /// resync dropped mid-reconnect keeps the old connection without a
-    /// value, so its next patch resyncs again.
+    /// Cancel-safe while reading and reconnecting. Record the gap before
+    /// awaiting a new stream so a dropped poll cannot reuse the old one.
     async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
+            // After repeated gaps we explicitly request snapshots only.
+            // Another patch would otherwise reopen the same broken stream forever.
+            if !self.deltas && matches!(wire, Ok(Wire::Patch { .. })) {
+                self.finish();
+                return Some(Frame::Event(Err(FlowerError::Decode(
+                    "unexpected patch on a snapshot-only watch".into(),
+                ))));
+            }
             return match self.absorb(wire) {
                 Ok(event) => Some(Frame::Event(Ok(event))),
                 Err(Gap::Event(error)) => {
                     if !matches!(error, FlowerError::Decode(_)) {
-                        self.finished = true;
-                        self.current = None;
-                        self.parser.ready.clear();
-                        self.stream = Box::pin(futures_util::stream::empty());
+                        self.finish();
                     }
                     Some(Frame::Event(Err(error)))
                 }
-                Err(Gap::Resync(reason)) => match self.resync(&reason).await {
-                    Ok(()) => Some(Frame::Activity),
-                    Err(error) => {
-                        self.finished = true;
-                        Some(Frame::Event(Err(error)))
+                Err(Gap::Resync(reason)) => {
+                    if self.reopen.is_none() {
+                        self.finish();
+                        return Some(Frame::Event(Err(FlowerError::Decode(format!(
+                            "{reason}; reconnect to resync"
+                        )))));
                     }
-                },
+                    self.gaps += 1;
+                    self.disconnect(Connection::Resync);
+                    Some(Frame::Activity)
+                }
             };
         }
-        if self.finished {
-            return None;
-        }
-        match self.stream.next().await {
+        let stream = match &mut self.connection {
+            Connection::Finished => return None,
+            Connection::Resync => {
+                return Some(match self.resync().await {
+                    Ok(()) => Frame::Activity,
+                    Err(error) => {
+                        self.finish();
+                        Frame::Event(Err(error))
+                    }
+                });
+            }
+            Connection::Open(stream) => stream,
+        };
+        match next_chunk(stream).await {
             None => {
-                self.finished = true;
+                self.finish();
                 None
             }
             Some(Err(error)) => {
-                self.finished = true;
+                self.finish();
                 Some(Frame::Event(Err(error)))
             }
             Some(Ok(chunk)) => {
@@ -662,11 +777,13 @@ impl DeltaStream {
             Ok(Wire::Value {
                 reset,
                 revision,
+                history,
                 id,
                 value,
             }) => {
+                self.history = history;
                 self.current = Some((id, value.clone()));
-                let reset = reset || std::mem::take(&mut self.resynced);
+                let reset = std::mem::take(&mut self.resynced) || reset;
                 Ok(if reset {
                     WatchEvent::Reset { revision, value }
                 } else {
@@ -708,28 +825,14 @@ impl DeltaStream {
 
     /// Reconnect for a fresh snapshot after a gap, without deltas once
     /// [`MAX_GAPS`] gaps came in a row.
-    async fn resync(&mut self, reason: &str) -> Result<(), FlowerError> {
-        let Some(reopen) = &self.reopen else {
-            return Err(FlowerError::Decode(format!(
-                "{reason}; reconnect to resync"
-            )));
-        };
-        self.gaps += 1;
+    async fn resync(&mut self) -> Result<(), FlowerError> {
+        let reopen = self
+            .reopen
+            .as_mut()
+            .expect("resync requires a watch request");
         let deltas = self.deltas && self.gaps < MAX_GAPS;
-        let stream = reopen
-            .client
-            .open_watch(
-                &reopen.db,
-                &reopen.module,
-                &reopen.name,
-                &reopen.args,
-                &reopen.options,
-                deltas,
-            )
-            .await?;
-        self.stream = stream;
-        self.parser = SseParser::new(MAX_EVENT_BYTES);
-        self.finished = false;
+        let stream = reopen.open(deltas).await?;
+        self.connection = Connection::Open(stream);
         self.deltas = deltas;
         self.resynced = true;
         Ok(())
@@ -750,25 +853,23 @@ pub struct ValueWatch<T> {
     marker: PhantomData<T>,
 }
 
-impl<T: DeserializeOwned> ValueWatch<T> {
+impl<T: DeserializeOwned + 'static> ValueWatch<T> {
     /// Poll the next decoded value: `None` is a clean EOF.
     pub async fn next(&mut self) -> Option<Result<QueryResult<T>, FlowerError>> {
         match self.deltas.next_event().await? {
             Ok(WatchEvent::Snapshot { value, revision })
-            | Ok(WatchEvent::Reset { value, revision }) => Some(
-                serde_json::from_value(value)
-                    .map(|value| QueryResult {
-                        value,
-                        staleness: Some(crate::Staleness::Unknown),
-                        read_token: self.deltas.parser.history.as_ref().and_then(|history| {
-                            self.deltas
-                                .reopen
-                                .as_ref()
-                                .map(|reopen| watch_token(&reopen.db, history, revision))
-                        }),
-                    })
-                    .map_err(|error| FlowerError::Decode(error.to_string())),
-            ),
+            | Ok(WatchEvent::Reset { value, revision }) => {
+                Some(decode_result(value).map(|value| QueryResult {
+                    value,
+                    staleness: Some(crate::Staleness::Unknown),
+                    read_token: self.deltas.history.as_ref().and_then(|history| {
+                        self.deltas
+                            .reopen
+                            .as_ref()
+                            .and_then(|reopen| watch_token(&reopen.db, history, revision))
+                    }),
+                }))
+            }
             Err(error) => Some(Err(error)),
         }
     }
@@ -776,22 +877,20 @@ impl<T: DeserializeOwned> ValueWatch<T> {
 
 /// A reconnecting typed subscription.
 pub struct Subscription<T> {
-    client: FlowerClient,
-    db: String,
-    module: String,
-    name: String,
-    args: serde_json::Value,
+    request: Reopen,
     options: SubscribeOptions,
     deltas: Option<DeltaStream>,
     max_revision: Option<u64>,
     history: Option<flower_protocol::WatchHistory>,
     fresh: bool,
     reconnects: u32,
+    backoff: Option<Pin<Box<tokio::time::Sleep>>>,
+    waiting_since: Option<tokio::time::Instant>,
     done: bool,
     marker: PhantomData<T>,
 }
 
-impl<T: DeserializeOwned> Subscription<T> {
+impl<T: DeserializeOwned + 'static> Subscription<T> {
     /// Adapt the pull API to a standard futures stream. Dropping it releases its connection.
     pub fn into_stream(self) -> impl futures_util::Stream<Item = Result<Update<T>, FlowerError>> {
         futures_util::stream::unfold(self, |mut subscription| async move {
@@ -814,10 +913,23 @@ impl<T: DeserializeOwned> Subscription<T> {
             {
                 self.done = true;
                 self.deltas = None;
+                self.request.connecting = None;
+                self.backoff = None;
                 return Some(Err(FlowerError::Cancelled));
             }
-            if self.done {
-                return None;
+            // Keep the timer across dropped next() futures. A select!
+            // loop must not shorten or restart the peer's Retry-After.
+            if let Some(wait) = &mut self.backoff {
+                if let Some(cancel) = &self.options.watch.cancel {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => continue,
+                        () = wait => {}
+                    }
+                } else {
+                    wait.await;
+                }
+                self.backoff = None;
             }
             if self.deltas.is_none() {
                 match self.connect().await {
@@ -835,8 +947,7 @@ impl<T: DeserializeOwned> Subscription<T> {
                                 reason: crate::error::RetryStop::Attempts,
                             }));
                         }
-                        self.sleep_backoff_hint(error.problem().and_then(|p| p.retry_after_ms))
-                            .await;
+                        self.schedule_backoff(error.problem().and_then(|p| p.retry_after_ms));
                         continue;
                     }
                     Err(error) => {
@@ -849,39 +960,58 @@ impl<T: DeserializeOwned> Subscription<T> {
             // The stall timer restarts on every frame: any bytes,
             // heartbeat comments included, prove the connection lives.
             let frame = {
-                let next = tokio::time::timeout(self.options.stall_timeout, deltas.next_frame());
+                let next = async {
+                    if matches!(deltas.connection, Connection::Resync) {
+                        // Opening a replacement stream has its own connect
+                        // timeout, just like the initial connection.
+                        Ok(deltas.next_frame().await)
+                    } else {
+                        // Dropping next() in a select! loop is not stream activity.
+                        let left = if let Some(start) = self.waiting_since {
+                            self.options.stall_timeout.saturating_sub(start.elapsed())
+                        } else {
+                            self.waiting_since = Some(tokio::time::Instant::now());
+                            self.options.stall_timeout
+                        };
+                        before_timeout(left, deltas.next_frame()).await
+                    }
+                };
                 if let Some(cancel) = &self.options.watch.cancel {
                     tokio::select! {biased;()=cancel.cancelled()=>{self.done=true;self.deltas=None;return Some(Err(FlowerError::Cancelled));},frame=next=>frame}
                 } else {
                     next.await
                 }
             };
+            self.waiting_since = None;
             let frame = match frame {
                 Ok(frame) => frame,
-                Err(_) => {
+                Err(error) => {
                     self.deltas = None;
                     if !self.spend_reconnect() {
                         self.done = true;
                         return Some(Err(FlowerError::RetryFailed {
-                            last: Box::new(FlowerError::Timeout),
+                            last: Box::new(error),
                             attempts: self.reconnects,
                             reason: crate::error::RetryStop::Attempts,
                             execution: flower_protocol::Execution::Unknown,
                         }));
                     }
-                    self.sleep_backoff().await;
+                    self.schedule_backoff(None);
                     continue;
                 }
             };
             let event = match frame {
                 Some(Frame::Activity) => continue,
                 None => {
-                    // Clean EOF (a lagged drop or server close):
-                    // reconnect immediately for a fresh snapshot.
+                    // Recover immediately after a previously live stream
+                    // closes. Back off if it ended before a usable snapshot.
                     self.deltas = None;
                     if !self.spend_reconnect() {
                         self.done = true;
                         return None;
+                    }
+                    if self.fresh {
+                        self.schedule_backoff(None);
                     }
                     continue;
                 }
@@ -896,65 +1026,70 @@ impl<T: DeserializeOwned> Subscription<T> {
                             reason: crate::error::RetryStop::Attempts,
                         }));
                     }
-                    self.sleep_backoff_hint(error.problem().and_then(|p| p.retry_after_ms))
-                        .await;
+                    self.schedule_backoff(error.problem().and_then(|p| p.retry_after_ms));
                     continue;
                 }
-                // One corrupt frame must not kill the subscription.
+                // A corrupt frame can be skipped on a live connection. A
+                // rejected replacement stream has no next frame to read.
                 Some(Frame::Event(Err(error))) => {
-                    if !matches!(error, FlowerError::Decode(_)) {
+                    if !matches!(error, FlowerError::Decode(_))
+                        || matches!(deltas.connection, Connection::Finished)
+                    {
                         self.done = true;
                     }
                     return Some(Err(error));
                 }
                 Some(Frame::Event(Ok(event))) => event,
             };
-            // A connection that delivers data is healthy: the
-            // reconnect budget and backoff start over.
-            self.reconnects = 0;
             let (revision, value, reset) = match event {
-                WatchEvent::Snapshot { revision, value } => (revision, value, self.fresh),
+                WatchEvent::Snapshot { revision, value } => (revision, value, false),
                 WatchEvent::Reset { revision, value } => (revision, value, true),
             };
-            let history = self.deltas.as_ref().and_then(|d| d.parser.history.clone());
+            let history = self.deltas.as_ref().and_then(|d| d.history.clone());
             let changed = self.history != history;
-            if changed || (self.fresh && history.is_none()) {
-                self.max_revision = None;
-            }
-            self.history = history.clone();
-            let reset = reset || changed;
-            self.fresh = false;
-            if self.options.monotonic && self.max_revision.is_some_and(|max| revision < max) {
+            // DeltaStream can reconnect after a patch gap without going
+            // through connect(). Its reset also starts a new comparison
+            // when neither side identified the history.
+            self.fresh |= reset || changed;
+            // Compare against the last delivered value. A frame that
+            // fails to decode can neither advance nor erase that bound.
+            let comparable = !changed && (history.is_some() || !self.fresh);
+            if self.options.monotonic
+                && comparable
+                && self.max_revision.is_some_and(|max| revision < max)
+            {
                 continue;
             }
-            self.max_revision = Some(self.max_revision.map_or(revision, |max| max.max(revision)));
-            return Some(
-                serde_json::from_value(value)
-                    .map(|value| Update {
-                        revision,
-                        value,
-                        reset,
-                        read_token: history
-                            .as_ref()
-                            .map(|history| watch_token(&self.db, history, revision)),
-                        history,
-                    })
-                    .map_err(|error| FlowerError::Decode(error.to_string())),
-            );
+            return Some(decode_result(value).map(|value| {
+                self.history = history.clone();
+                self.max_revision = Some(revision);
+                self.reconnects = 0;
+                Update {
+                    revision,
+                    value,
+                    reset: std::mem::take(&mut self.fresh),
+                    read_token: history
+                        .as_ref()
+                        .and_then(|history| watch_token(&self.request.db, history, revision)),
+                    history,
+                }
+            }));
         }
     }
 
     /// Open one watch connection.
-    async fn connect(&self) -> Result<DeltaStream, FlowerError> {
-        self.client
-            .watch_deltas(
-                &self.db,
-                &self.module,
-                &self.name,
-                &self.args,
-                &self.options.watch,
-            )
-            .await
+    async fn connect(&mut self) -> Result<DeltaStream, FlowerError> {
+        let stream = self.request.open(true).await?;
+        let request = &self.request;
+        let reopen = Reopen::new(
+            &request.client,
+            &request.db,
+            &request.module,
+            &request.name,
+            &request.args,
+            &request.options,
+        );
+        Ok(DeltaStream::new(stream, Some(reopen), true))
     }
 
     /// Spend one reconnect, if budgeted.
@@ -973,18 +1108,10 @@ impl<T: DeserializeOwned> Subscription<T> {
         true
     }
 
-    /// Sleep the reconnect backoff for the spent attempt.
-    async fn sleep_backoff(&self) {
-        self.sleep_backoff_hint(None).await;
-    }
-    async fn sleep_backoff_hint(&self, hint: Option<u64>) {
+    fn schedule_backoff(&mut self, hint: Option<u64>) {
         let policy = self.options.retry.policy().unwrap_or_default();
-        let sleep = backoff(&policy, self.reconnects.saturating_sub(1), hint);
-        if let Some(cancel) = &self.options.watch.cancel {
-            tokio::select! {()=cancel.cancelled()=>{},()=sleep=>{}}
-        } else {
-            sleep.await;
-        }
+        let delay = reconnect_delay(&policy, self.reconnects.saturating_sub(1), hint);
+        self.backoff = (!delay.is_zero()).then(|| Box::pin(tokio::time::sleep(delay)));
     }
 }
 
@@ -1001,65 +1128,15 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<DeltaStream, FlowerError> {
-        let stream = self
-            .open_watch(db, module, name, args, options, true)
-            .await?;
-        let reopen = Reopen {
-            client: self.clone(),
-            db: db.to_string(),
-            module: module.to_string(),
-            name: name.to_string(),
-            args: args.clone(),
-            options: options.clone(),
-        };
-        Ok(DeltaStream::new(stream, Some(reopen), true))
-    }
-
-    /// Open one watch connection's body, asking for deltas when
-    /// `deltas`.
-    async fn open_watch(
-        &self,
-        db: &str,
-        module: &str,
-        name: &str,
-        args: &serde_json::Value,
-        options: &WatchOptions,
-        deltas: bool,
-    ) -> Result<ByteStream, FlowerError> {
-        let body = watch_body(db, module, name, args, deltas)?;
-        let timeout = options.timeout.unwrap_or(self.timeout);
-        let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
-        let request = tokio::time::timeout(
-            timeout,
-            self.transport.post_stream("/v1/watch", &body, credentials),
-        );
-        let response = if let Some(cancel) = &options.cancel {
-            tokio::select! {biased;()=cancel.cancelled()=>return Err(FlowerError::Cancelled),response=request=>response}
-        } else {
-            request.await
-        };
-        let response = response.map_err(|_| FlowerError::Timeout)??;
-        if response.status != 200 {
-            let mut body = Vec::new();
-            let mut stream = response.body;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                body.extend_from_slice(&chunk);
-            }
-            let error = connect_error(response.status, &body);
-            return Err(match error {
-                FlowerError::Http(mut p) => {
-                    p.retry_after_ms = response.retry_after_ms.or(p.retry_after_ms);
-                    FlowerError::Http(p)
-                }
-                other => other,
-            });
-        }
-        Ok(response.body)
+        let mut request = Reopen::new(self, db, module, name, args, options);
+        let stream = request.open(true).await?;
+        Ok(DeltaStream::new(stream, Some(request), true))
     }
 
     /// Open one typed watch: yields decoded values until it ends.
-    pub async fn watch<T: DeserializeOwned>(
+    /// Each result uses the same [literal JSON field handling](Self::query)
+    /// as a unary query.
+    pub async fn watch<T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -1075,7 +1152,9 @@ impl FlowerClient {
 
     /// Open a reconnecting typed subscription. Connections open
     /// lazily on the first `next`.
-    pub fn subscribe<T: DeserializeOwned>(
+    /// Each result uses the same [literal JSON field handling](Self::query)
+    /// as a unary query.
+    pub fn subscribe<T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -1084,17 +1163,15 @@ impl FlowerClient {
         options: &SubscribeOptions,
     ) -> Subscription<T> {
         Subscription {
-            client: self.clone(),
-            db: db.to_string(),
-            module: module.to_string(),
-            name: name.to_string(),
-            args: args.clone(),
+            request: Reopen::new(self, db, module, name, args, &options.watch),
             options: options.clone(),
             deltas: None,
             max_revision: None,
             history: None,
             fresh: true,
             reconnects: 0,
+            backoff: None,
+            waiting_since: None,
             done: false,
             marker: PhantomData,
         }
@@ -1111,7 +1188,7 @@ impl FlowerClient {
         options: &SubscribeOptions,
     ) -> Result<Update<T>, FlowerError>
     where
-        T: DeserializeOwned,
+        T: DeserializeOwned + 'static,
         F: FnMut(&T) -> bool,
     {
         let mut subscription = self.subscribe(db, module, name, args, options);
@@ -1168,6 +1245,8 @@ fn truthy(value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flower_sdk::value::MAX_VALUE_DEPTH;
+    use serde_json::json;
 
     /// Feed chunks and collect every dispatched event.
     fn parse(limit: usize, chunks: &[&[u8]]) -> Vec<Result<Wire, FlowerError>> {
@@ -1204,6 +1283,94 @@ mod tests {
     }
 
     #[test]
+    fn only_a_leading_utf8_bom_is_ignored_even_across_chunks() {
+        let events = parse(
+            1024,
+            &[
+                b"\xef",
+                b"\xbb",
+                b"\xbfevent: snapshot\ndata: {\"revision\":1,\"value\":1}\n\n",
+                b"\xef\xbb\xbfevent: snapshot\ndata: {\"revision\":2,\"value\":2}\n\n",
+            ],
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(revision(&events[0]), 1);
+    }
+
+    #[test]
+    fn watch_values_and_failure_details_keep_literal_field_names() {
+        let snapshot = br#"{"revision":7,"value":{"$serde_json::private::RawValue":"null"}}"#;
+        let Wire::Value { value, .. } = decode_value(snapshot, false).unwrap() else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(value["$serde_json::private::RawValue"], "null");
+        let error =
+            br#"{"code":"refusal","message":"no","details":{"$serde_json::private::RawValue":42}}"#;
+        let FlowerError::Http(problem) = stream_error(error) else {
+            panic!("expected a watch failure");
+        };
+        assert_eq!(
+            problem.details.unwrap()["$serde_json::private::RawValue"],
+            42
+        );
+    }
+
+    fn nested(depth: usize, leaf: u64) -> serde_json::Value {
+        (0..depth).fold(json!(leaf), |value, _| {
+            serde_json::Value::Array(vec![value])
+        })
+    }
+
+    #[test]
+    fn terminal_watch_errors_retain_deep_problem_details() {
+        let details = nested(MAX_VALUE_DEPTH, 7);
+        let error = json!({"problem": {
+            "status": 422, "code": "refusal", "message": "no", "origin": "application",
+            "execution": "decided", "retryable": false, "details": details,
+        }});
+        let FlowerError::Http(problem) = stream_error(&serde_json::to_vec(&error).unwrap()) else {
+            panic!("expected a terminal watch failure");
+        };
+        assert_eq!(problem.details.unwrap(), details);
+    }
+
+    #[tokio::test]
+    async fn watch_framing_keeps_the_full_guest_depth_for_snapshots_and_patches() {
+        let first = nested(MAX_VALUE_DEPTH, 1);
+        let next = nested(MAX_VALUE_DEPTH, 2);
+        let snapshot = json!({"revision": 1, "id": 1, "value": first});
+        let patch = json!({
+            "revision": 2, "id": 2, "base": 1,
+            "patch": [{"op": "replace", "path": "", "value": next}],
+        });
+        let mut stream = canned(&format!(
+            "event: snapshot\ndata: {snapshot}\n\nevent: patch\ndata: {patch}\n\n"
+        ));
+        for expected in [first, next] {
+            let WatchEvent::Snapshot { value, .. } = stream.next_event().await.unwrap().unwrap()
+            else {
+                panic!("expected a snapshot");
+            };
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn watch_envelope_space_cannot_extend_the_application_value() {
+        let snapshot = json!({"revision": 1, "value": nested(MAX_VALUE_DEPTH + 1, 1)});
+        assert!(matches!(
+            decode_value(&serde_json::to_vec(&snapshot).unwrap(), false),
+            Err(FlowerError::Decode(_))
+        ));
+        // A replacement may fit by itself but exceed the limit at its destination.
+        let mut value = json!({});
+        for (levels, valid) in [(MAX_VALUE_DEPTH - 1, true), (MAX_VALUE_DEPTH, false)] {
+            let operation = json!({"op": "add", "path": "/a~1b", "value": nested(levels, 2)});
+            assert_eq!(apply_patch(&mut value, &[operation]).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn patches_apply_rfc_6902_operations() {
         let mut value = serde_json::json!({"a/b": {"~": 1}, "list": [1, 2, 3], "gone": true});
         let operations = serde_json::json!([
@@ -1229,6 +1396,7 @@ mod tests {
         for bad in [
             serde_json::json!({"op": "move", "from": "/a", "path": "/b"}),
             serde_json::json!({"op": "remove", "path": "/missing"}),
+            serde_json::json!({"op": "remove", "path": "", "value": 1}),
             serde_json::json!({"op": "replace", "path": "/missing", "value": 1}),
             serde_json::json!({"op": "add", "path": "/list/9", "value": 1}),
             serde_json::json!({"op": "add", "path": "/nowhere/x", "value": 1}),
@@ -1330,7 +1498,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0],
-            Ok(Wire::Value { reset: true, revision: 6, id: None, value })
+            Ok(Wire::Value { reset: true, revision: 6, id: None, value, .. })
                 if *value == serde_json::json!([1])
         ));
         // Comment-only blocks and data-less events dispatch nothing.

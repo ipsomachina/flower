@@ -21,12 +21,13 @@ mod fields;
 pub mod keys;
 pub mod overlay;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use redb::{ReadOnlyTable, ReadableDatabase, ReadableTable, Table, TableDefinition, TableHandle};
 
+use crate::certificate::ChangeJournal;
 use crate::error::{Error, Result};
 use codec::{
     DerivedOutcome, decode_code, decode_edge_list, decode_outcome, decode_u64, encode_code,
@@ -134,15 +135,34 @@ impl DurableHook {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
+    fn check_write(self: &Arc<Self>) -> Result<()> {
+        if WRITE_CALLBACKS.with_borrow(|active| active.iter().any(|hook| Arc::ptr_eq(hook, self))) {
+            return Err(Error::storage("nested write inside a writer callback"));
+        }
+        Ok(())
+    }
+
+    fn with_callback<T>(self: &Arc<Self>, callback: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WRITE_CALLBACKS.with_borrow_mut(|active| active.pop());
+            }
+        }
+        WRITE_CALLBACKS.with_borrow_mut(|active| active.push(self.clone()));
+        let _restore = Restore;
+        callback()
+    }
+
     /// Run the hook, if one is set: before a durable commit.
-    pub(crate) fn run(&self) -> Result<()> {
+    pub(crate) fn run(self: &Arc<Self>) -> Result<()> {
         let hook = self
             .0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         match hook {
-            Some(hook) => hook(),
+            Some(hook) => self.with_callback(|| hook()),
             None => Ok(()),
         }
     }
@@ -151,6 +171,12 @@ impl DurableHook {
 thread_local! {
     /// Set while [`deferring`] runs on this thread.
     static DEFERRING: Cell<bool> = const { Cell::new(false) };
+
+    // A staged callback or durability hook owns the only writer. A reader
+    // called from it may try to save a derived cache. Reject that nested
+    // write rather than waiting on our own thread. The hook identifies
+    // the store across its reader and writer handles.
+    static WRITE_CALLBACKS: RefCell<Vec<Arc<DurableHook>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run `work` with every write transaction this thread begins on a group
@@ -338,9 +364,10 @@ impl GroupStore {
 
     /// Run `hook` before every later durable commit of this file, the
     /// compactor's steps included; a failing hook fails the commit, which
-    /// changes nothing. A member makes its Raft log durable there, so no
-    /// applied entry is durable here before it is in the log (see
-    /// [`deferring`]).
+    /// changes nothing. The hook runs with the writer held, so opening
+    /// another writer on this store from the hook fails. A member makes
+    /// its Raft log durable there, so no applied entry is durable here
+    /// before it is in the log (see [`deferring`]).
     pub fn set_before_durable(&self, hook: BeforeDurable) {
         self.hook.set(hook);
     }
@@ -349,12 +376,11 @@ impl GroupStore {
     /// [`GroupStore::set_before_durable`] hook: every commit before it,
     /// deferred ones included, is then durable. Blocking: it fsyncs.
     pub fn flush(&self) -> Result<()> {
+        self.hook.check_write()?;
+        // A deferred apply must not slip in between the hook and this commit.
+        let txn = self.db.begin_write().map_err(storage)?;
         self.hook.run()?;
-        self.db
-            .begin_write()
-            .map_err(storage)?
-            .commit()
-            .map_err(storage)
+        txn.commit().map_err(storage)
     }
 
     /// The file's online compactor, sharing its handle so compaction
@@ -375,6 +401,7 @@ impl GroupStore {
         &self,
         contract: &str,
     ) -> Result<std::result::Result<(), Option<String>>> {
+        self.hook.check_write()?;
         let txn = self.db.begin_write().map_err(storage)?;
         let claimed = {
             let mut table = txn.open_table(STORE).map_err(storage)?;
@@ -401,6 +428,8 @@ impl GroupStore {
                 }
             }
         };
+        // Even a comparison-only commit makes prior deferred writes durable.
+        self.hook.run()?;
         txn.commit().map_err(storage)?;
         Ok(claimed)
     }
@@ -452,8 +481,10 @@ impl GroupStore {
 
     /// Begin a write transaction: commit or abort on drop.
     pub fn begin_write(&self) -> Result<WriteTxn> {
+        self.hook.check_write()?;
         Ok(WriteTxn {
             field_ids: self.field_ids,
+            journal: JournalGuard::default(),
             txn: self.db.begin_write().map_err(storage)?,
             scratch: false,
             deferred: DEFERRING.with(Cell::get),
@@ -525,6 +556,20 @@ fn scan_prefix<T: Rows>(
     reverse: bool,
     decode: impl Fn(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    scan_prefix_map(table, scope, lower, upper, limit, reverse, |key, value| {
+        Ok((decode(key)?, value.to_vec()))
+    })
+}
+
+fn scan_prefix_map<T: Rows>(
+    table: &T,
+    scope: &[u8],
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+    limit: Option<usize>,
+    reverse: bool,
+    mut decode: impl FnMut(&[u8], &[u8]) -> Result<Row>,
+) -> Result<Vec<Row>> {
     if let Some(lower) = lower
         && !lower.starts_with(scope)
     {
@@ -557,7 +602,7 @@ fn scan_prefix<T: Rows>(
         if !key.starts_with(scope) {
             return Ok(false);
         }
-        rows.push((decode(key)?, value.to_vec()));
+        rows.push(decode(key, value)?);
         Ok(rows.len() < take)
     })?;
     Ok(rows)
@@ -574,13 +619,21 @@ fn scan_records_in<T: Rows>(
     reverse: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let prefix = record_prefix(db, collection)?;
-    let rows = scan_prefix(table, &prefix, lower, upper, limit, reverse, |key| {
-        decode_record_suffix(key, prefix.len())
-    })?;
     let mut decoder = fields::Decoder::for_scan(fields, db);
-    rows.into_iter()
-        .map(|(key, packed)| Ok((key, decoder.unpack(&packed)?)))
-        .collect()
+    scan_prefix_map(
+        table,
+        &prefix,
+        lower,
+        upper,
+        limit,
+        reverse,
+        |key, packed| {
+            Ok((
+                decode_record_suffix(key, prefix.len())?,
+                decoder.unpack(packed)?,
+            ))
+        },
+    )
 }
 
 /// One derived outcome by definition and arguments.
@@ -880,6 +933,65 @@ impl ReadTxn {
         ))
     }
 
+    /// Stream one collection in key order without retaining a page of
+    /// decoded values. Validate the same key suffixes as scan_records.
+    pub(crate) fn visit_records(
+        &self,
+        db: &[u8],
+        collection: u32,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let prefix = record_prefix(db, collection)?;
+        let end = prefix_end(&prefix);
+        let mut decoder = fields::Decoder::for_scan(self, db);
+        with_table!(self, SnapshotTable::Records, |table| {
+            table.walk(&prefix, end.as_deref(), false, &mut |key, packed| {
+                let primary = keys::record_suffix(key, prefix.len())?;
+                visit(primary, &decoder.unpack(packed)?)?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Verify a complete index or a backfill through an inclusive cursor.
+    /// Dual writes may also have indexed rows beyond the cursor. Count every
+    /// matching key, even there, so an extra obsolete key cannot go unnoticed.
+    pub(crate) fn index_matches(
+        &self,
+        db: &[u8],
+        collection: u32,
+        index: u32,
+        through: Option<&[u8]>,
+        components: impl Fn(&[u8]) -> Result<Option<Vec<Vec<u8>>>>,
+    ) -> Result<bool> {
+        let prefix = index_prefix(db, index, &[])?;
+        let end = prefix_end(&prefix);
+        with_table!(self, SnapshotTable::IndexEntries, |entries| {
+            let mut matched = 0u64;
+            let mut missing = false;
+            self.visit_records(db, collection, |primary, json| {
+                if let Some(parts) = components(json)? {
+                    let refs: Vec<_> = parts.iter().map(Vec::as_slice).collect();
+                    let key = encode_index_key(db, index, &refs, primary)?;
+                    if entries.get(&key)?.is_some() {
+                        matched += 1;
+                    } else if through.is_none_or(|cursor| {
+                        !cursor.is_empty() && keys::component_cmp(primary, cursor).is_le()
+                    }) {
+                        missing = true;
+                    }
+                }
+                Ok(())
+            })?;
+            let mut actual = 0u64;
+            entries.walk(&prefix, end.as_deref(), false, &mut |_, _| {
+                actual += 1;
+                Ok(actual <= matched)
+            })?;
+            Ok(!missing && actual == matched)
+        })
+    }
+
     /// SQL scan: enforce candidate and decoded byte ceilings before copying
     /// or decompressing a row. `None` means exhaustion, with no partial page.
     pub(crate) fn scan_records_bounded(
@@ -1166,15 +1278,59 @@ impl ReadTxn {
 
     /// Read one code artifact: Wasm bytes plus validated manifest.
     pub fn get_code(&self, db: &[u8], hash: &[u8; HASH_LEN]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.with_code(db, hash, |wasm, manifest| {
+            (wasm.to_vec(), manifest.to_vec())
+        })
+    }
+
+    /// Use a deployed artifact while its row is pinned. In particular,
+    /// reloading a module need not copy the full Wasm bundle.
+    pub fn with_code<T>(
+        &self,
+        db: &[u8],
+        hash: &[u8; HASH_LEN],
+        load: impl FnOnce(&[u8], &[u8]) -> T,
+    ) -> Result<Option<T>> {
         let key = encode_code_key(db, hash)?;
-        with_table!(
-            self,
-            SnapshotTable::Code,
-            |table| match get_bytes(&table, &key)? {
-                None => Ok(None),
-                Some(bytes) => Ok(Some(decode_code(&bytes)?)),
-            }
-        )
+        self.with_row(SnapshotTable::Code, &key, |row| {
+            let (wasm, manifest) = codec::code_slices(row)?;
+            Ok(load(wasm, manifest))
+        })?
+        .transpose()
+    }
+
+    fn with_row<T>(
+        &self,
+        table: SnapshotTable,
+        key: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        if let Source::Snapshot(txn) = &self.source
+            && self.reads.is_none()
+        {
+            let rows = txn.open_table(table.def()).map_err(storage)?;
+            return Ok(rows
+                .get(key)
+                .map_err(storage)?
+                .map(|guard| read(guard.value())));
+        }
+        // Staged, overlay and recording reads retain their usual semantics.
+        let bytes = with_table!(self, table, |rows| get_bytes(&rows, key))?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        if let Source::Staged(write) = &self.source {
+            return Ok(Some(write.with_callback(|| read(&bytes))));
+        }
+        Ok(Some(read(&bytes)))
+    }
+
+    /// Read a metadata value without copying it out of a pinned snapshot.
+    pub fn with_meta<T>(
+        &self,
+        db: &[u8],
+        name: &[u8],
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        self.with_row(SnapshotTable::Meta, &encode_meta_key(db, name)?, read)
     }
 
     /// Read a raw `meta` value.
@@ -1193,7 +1349,32 @@ impl ReadTxn {
 
     /// Count without decoding record fields or building an owned range.
     pub(crate) fn count_db_rows(&self, table: SnapshotTable, db: &[u8]) -> Result<u32> {
+        use redb::ReadableTableMetadata;
+
         let start = encode_db(db)?;
+        // All keys for a database form one contiguous interval. If both
+        // ends lie in it, redb's stored length is the exact prefix count.
+        // Never bypass overlay rows or a speculative read certificate.
+        if let Source::Snapshot(txn) = &self.source
+            && self.reads.is_none()
+        {
+            let rows = txn.open_table(table.def()).map_err(storage)?;
+            let len = rows.len().map_err(storage)?;
+            if len == 0 {
+                return Ok(0);
+            }
+            if rows
+                .first()
+                .map_err(storage)?
+                .is_some_and(|(k, _)| k.value().starts_with(&start))
+                && rows
+                    .last()
+                    .map_err(storage)?
+                    .is_some_and(|(k, _)| k.value().starts_with(&start))
+            {
+                return u32::try_from(len).map_err(|_| Error::corrupt("count too long"));
+            }
+        }
         let end = prefix_end(&start);
         let mut count = 0u32;
         with_table!(self, table, |handle| {
@@ -1431,27 +1612,36 @@ fn scan_with_key_prefix<T: Rows>(
     Ok(rows)
 }
 
-/// Raw `(name, value)` meta pairs whose name starts with `prefix`.
-/// Names are length-prefixed in keys, so this walks the database's
-/// whole `meta` range, which holds only well-known names, code
-/// identities and staging rows.
+// Prefix scans must see exactly the same names as point reads. A trailing
+// byte would otherwise let a second physical key impersonate a meta row.
+fn meta_name(key: &[u8]) -> Result<&[u8]> {
+    let mut reader = Reader::new(key);
+    let db_len = reader.u32()? as usize;
+    reader.skip(db_len)?;
+    let len = reader.u32()? as usize;
+    if reader.remaining() != len {
+        return Err(Error::corrupt("invalid metadata key length"));
+    }
+    Ok(&key[reader.pos()..])
+}
+
+/// Names are length-prefixed in keys. Walk the database's whole meta
+/// range, copying only the names and values that match the prefix.
 fn scan_meta_prefix_in<T: Rows>(
     table: &T,
     db: &[u8],
     prefix: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let scope = encode_db(db)?;
-    let rows = scan_prefix(table, &scope, None, None, None, false, |key| {
-        Ok(key.to_vec())
-    })?;
+    let end = prefix_end(&scope);
     let mut matched = Vec::new();
-    for (key, value) in rows {
-        let mut reader = Reader::new(&key[scope.len()..]);
-        let name = reader.sized()?;
+    table.walk(&scope, end.as_deref(), false, &mut |key, value| {
+        let name = meta_name(key)?;
         if name.starts_with(prefix) {
-            matched.push((name, value));
+            matched.push((name.to_vec(), value.to_vec()));
         }
-    }
+        Ok(true)
+    })?;
     Ok(matched)
 }
 
@@ -1514,9 +1704,24 @@ fn decode_u32(bytes: &[u8]) -> Result<u32> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// Applied patches publish changes before the revision is visible. If
+/// their transaction aborts, a later write can reuse that revision.
+#[derive(Default)]
+struct JournalGuard(OnceLock<Arc<ChangeJournal>>);
+
+impl Drop for JournalGuard {
+    fn drop(&mut self) {
+        if let Some(journal) = self.0.take() {
+            journal.reset();
+        }
+    }
+}
+
 /// Write transaction over the group file: commit or abort on drop.
 pub struct WriteTxn {
     field_ids: bool,
+    // Drop the guard before releasing the writer on an abandoned batch.
+    journal: JournalGuard,
     txn: redb::WriteTransaction,
     /// Begun by [`GroupStore::begin_scratch`]: never commits.
     scratch: bool,
@@ -1529,7 +1734,7 @@ pub struct WriteTxn {
     history_index: std::sync::atomic::AtomicU64,
     /// Every row put or deleted, in order, once [`StagedWrite::log_writes`]
     /// asked for it.
-    log: Mutex<Option<Vec<Write>>>,
+    log: Mutex<Option<Arc<Vec<Write>>>>,
 }
 
 /// A write transaction that [`ReadTxn`] views can share before it
@@ -1562,9 +1767,7 @@ impl StagedWrite {
     /// overlays and validation (see [`overlay`]).
     pub fn log_writes(&self) {
         let mut log = self.txn.log.lock().unwrap_or_else(PoisonError::into_inner);
-        if log.is_none() {
-            *log = Some(Vec::new());
-        }
+        log.get_or_insert_with(Default::default);
     }
 
     /// How many rows the log holds: a mark for [`StagedWrite::logged`].
@@ -1574,14 +1777,22 @@ impl StagedWrite {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map_or(0, Vec::len)
+            .map_or(0, |rows| rows.len())
     }
 
-    /// Run `check` on the rows logged since `mark`, in order.
+    /// Run `check` on the rows logged since `mark`, in order. Writes
+    /// staged by the callback appear only in subsequent log snapshots.
     pub fn logged<T>(&self, mark: usize, check: impl FnOnce(&[Write]) -> T) -> T {
-        let log = self.txn.log.lock().unwrap_or_else(PoisonError::into_inner);
-        let rows = log.as_deref().unwrap_or_default();
-        check(rows.get(mark..).unwrap_or_default())
+        // Release the mutex before calling out. Read-only certificate
+        // checks share the log without copying any keys.
+        let log = self
+            .txn
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let rows = log.as_ref().and_then(|rows| rows.get(mark..));
+        self.txn.with_callback(|| check(rows.unwrap_or_default()))
     }
 
     /// Bring `overlay` up to the transaction's current state for the
@@ -1624,6 +1835,17 @@ impl StagedWrite {
 }
 
 impl WriteTxn {
+    /// Run application code while this transaction owns the only writer.
+    /// A nested read can still use the committed snapshot. Its best-effort
+    /// cache writes must not wait on this same transaction.
+    pub(crate) fn with_callback<T>(&self, callback: impl FnOnce() -> T) -> T {
+        self.hook.with_callback(callback)
+    }
+
+    pub(crate) fn track_journal(&self, journal: &Arc<ChangeJournal>) {
+        self.journal.0.get_or_init(|| journal.clone());
+    }
+
     fn table(
         &self,
         def: TableDefinition<&'static [u8], &'static [u8]>,
@@ -1636,7 +1858,7 @@ impl WriteTxn {
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(log) = log.as_mut() {
             match SnapshotTable::named(table.name()) {
-                Some(which) => log.push((which, key.to_vec())),
+                Some(which) => Arc::make_mut(log).push((which, key.to_vec())),
                 // Every table is one of the ten: a write to any other
                 // would be invisible to overlays, so none may be made.
                 None => unreachable!("a write to an unknown table"),
@@ -1684,6 +1906,7 @@ impl WriteTxn {
             self.hook.run()?;
         }
         self.txn.commit().map_err(storage)?;
+        self.journal.0.take();
         Ok(())
     }
 
@@ -2153,6 +2376,21 @@ impl WriteTxn {
         }
     }
 
+    /// Read just the manifest during index collection without copying the Wasm bundle.
+    pub(crate) fn code_manifest(
+        &self,
+        db: &[u8],
+        hash: &[u8; HASH_LEN],
+    ) -> Result<Option<Vec<u8>>> {
+        let table = self.table(CODE)?;
+        let key = encode_code_key(db, hash)?;
+        let Some(row) = ReadableTable::get(&table, key.as_slice()).map_err(storage)? else {
+            return Ok(None);
+        };
+        let (_, manifest) = codec::code_slices(row.value())?;
+        Ok(Some(manifest.to_vec()))
+    }
+
     /// Store one code artifact.
     pub fn put_code(
         &self,
@@ -2230,11 +2468,19 @@ impl WriteTxn {
     /// Raw put below one table, for snapshot installs. Keys are full
     /// table keys, values verbatim.
     pub fn put_db_raw(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<()> {
+        if table == SnapshotTable::Meta {
+            meta_name(key)?;
+        }
+        // Even a legacy file can contain a dictionary from an earlier
+        // migration. Its IDs can never describe another file's rows.
+        if table == SnapshotTable::Records && value.starts_with(fields::TAG) {
+            return Err(Error::corrupt("local field IDs in portable record"));
+        }
         let mut handle = self.table(table.def())?;
         if self.field_ids && table == SnapshotTable::Records {
             let db = Reader::new(key).sized()?;
-            let packed = self.pack_record(&db, &unpack_value(value)?)?;
-            return self.put_row(&mut handle, key, &packed);
+            let packed = self.compact_portable(&db, value)?;
+            return self.put_row(&mut handle, key, packed.as_deref().unwrap_or(value));
         }
         self.put_row(&mut handle, key, value)
     }
@@ -2286,6 +2532,147 @@ mod tests {
         let mut dir = std::env::temp_dir();
         dir.push(format!("flower-engine-test-{name}-{}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn metadata_scans_and_imports_reject_trailing_key_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("meta.redb")).unwrap();
+        let write = store.begin_write().unwrap();
+        let mut key = encode_meta_key(b"db", b"code/app").unwrap();
+        key.push(0);
+        assert!(write.put_db_raw(SnapshotTable::Meta, &key, b"x").is_err());
+        // Also reject malformed rows already present in an older file.
+        table_put(&mut write.table(META).unwrap(), &key, b"x").unwrap();
+        assert!(write.scan_meta_prefix(b"db", b"code/").is_err());
+    }
+
+    fn check_writer_callback(test: impl FnOnce(GroupStore) + Send + 'static) {
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            test(GroupStore::create(dir.path().join("callback.redb")).unwrap());
+            done.send(()).unwrap();
+        });
+        answer
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+    }
+
+    #[test]
+    fn durable_hooks_cannot_start_a_second_writer_for_the_same_store() {
+        check_writer_callback(|store| {
+            let store = Arc::new(store);
+            let weak = Arc::downgrade(&store);
+            store.set_before_durable(Arc::new(move || {
+                let store = weak.upgrade().unwrap();
+                assert!(matches!(store.begin_write(), Err(Error::Storage(_))));
+                assert!(matches!(store.flush(), Err(Error::Storage(_))));
+                Ok(())
+            }));
+            store.flush().unwrap();
+            store.begin_write().unwrap().commit().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_failed_durability_hook_rolls_back_the_contract_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("claim.redb")).unwrap();
+        store.set_before_durable(Arc::new(|| Err(Error::Io("log flush failed".into()))));
+        assert!(matches!(store.claim_contract("first"), Err(Error::Io(_))));
+        store.set_before_durable(Arc::new(|| Ok(())));
+        store.claim_contract("second").unwrap().unwrap();
+    }
+
+    #[test]
+    fn logged_callbacks_can_inspect_and_extend_the_same_staged_write() {
+        check_writer_callback(|store| {
+            let staged = store.begin_staged().unwrap();
+            staged.log_writes();
+            staged.write().set_meta(b"a", b"first", b"one").unwrap();
+            staged.logged(0, |before| {
+                let mark = staged.log_mark();
+                assert_eq!(mark, 1);
+                assert!(matches!(store.begin_write(), Err(Error::Storage(_))));
+                staged.write().set_meta(b"a", b"second", b"two").unwrap();
+                assert_eq!(before.len(), 1);
+                staged.logged(mark, |after| {
+                    assert_eq!(after.len(), 1);
+                    assert_ne!(before, after);
+                });
+            });
+            assert_eq!(staged.log_mark(), 2);
+            staged.commit().unwrap();
+            store.begin_write().unwrap().commit().unwrap();
+        });
+    }
+
+    #[test]
+    fn staged_metadata_callbacks_can_read_the_same_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("staged.redb")).unwrap();
+        let staged = store.begin_staged().unwrap();
+        staged.write().set_meta(b"a", b"key", b"value").unwrap();
+        let read = staged.read();
+        let nested = read
+            .with_meta(b"a", b"key", |value| {
+                assert_eq!(value, b"value");
+                assert!(matches!(store.begin_write(), Err(Error::Storage(_))));
+                assert!(matches!(store.flush(), Err(Error::Storage(_))));
+                assert!(matches!(
+                    store.claim_contract("contract"),
+                    Err(Error::Storage(_))
+                ));
+                assert!(matches!(
+                    store.compactor().unwrap().step(&Default::default()),
+                    Err(Error::Storage(_))
+                ));
+                read.meta(b"a", b"key").unwrap()
+            })
+            .unwrap();
+        assert_eq!(nested.flatten().as_deref(), Some(b"value".as_slice()));
+        drop(read);
+        staged.commit().unwrap();
+        store.begin_write().unwrap().commit().unwrap();
+    }
+
+    #[test]
+    fn snapshot_counts_respect_db_bounds_pinned_reads_and_recorded_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("counts.redb")).unwrap();
+        let table = SnapshotTable::Receipts;
+        let write = store.begin_write().unwrap();
+        for id in 0..100u8 {
+            write.put_receipt(b"a", &[id], b"value").unwrap();
+        }
+        write.commit().unwrap();
+        let pinned = store.begin_read().unwrap();
+        let recorded = store
+            .begin_read()
+            .unwrap()
+            .recording_into(Some(Arc::default()));
+        assert_eq!(recorded.count_db_rows(table, b"a").unwrap(), 100);
+        assert!(
+            recorded
+                .observed()
+                .unwrap()
+                .touched_by(table, &encode_receipt_key(b"a", b"future").unwrap())
+        );
+
+        let staged = store.begin_staged().unwrap();
+        staged.write().put_receipt(b"a", b"next", b"value").unwrap();
+        staged
+            .write()
+            .put_receipt(b"ab", b"next", b"value")
+            .unwrap();
+        assert_eq!(staged.read().count_db_rows(table, b"a").unwrap(), 101);
+        staged.commit().unwrap();
+        assert_eq!(pinned.count_db_rows(table, b"a").unwrap(), 100);
+        assert_eq!(pinned.count_db_rows(table, b"ab").unwrap(), 0);
+        let current = store.begin_read().unwrap();
+        assert_eq!(current.count_db_rows(table, b"a").unwrap(), 101);
+        assert_eq!(current.count_db_rows(table, b"ab").unwrap(), 1);
     }
 
     /// An in-memory file counting its syncs.

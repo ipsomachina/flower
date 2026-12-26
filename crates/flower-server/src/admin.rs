@@ -40,6 +40,7 @@ use flower_engine::engine::{ModuleSummary, StagingStatus};
 use flower_engine::hex::encode as encode_hex;
 
 use crate::api::{ApiError, AppState, CallResponse, decode_bundle, response_from};
+use crate::telemetry::TimedJson;
 
 /// Records an `advance` builds when the request names no bound.
 const DEFAULT_ADVANCE_RECORDS: usize = 4096;
@@ -191,6 +192,17 @@ async fn post_modules(
     }
 }
 
+// Read the manifest directly, before Serde buffers the tagged operation.
+// Its access rules can contain literal objects indistinguishable from
+// buffered arbitrary-precision numbers.
+#[derive(serde::Deserialize)]
+struct DeploymentBody {
+    #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
+    manifest: Option<serde_json::Value>,
+    #[serde(flatten)]
+    step: DeploymentRequest,
+}
+
 /// One staged-deployment step.
 #[derive(serde::Deserialize, Clone, Debug)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -205,8 +217,6 @@ enum DeploymentRequest {
         identity: Option<String>,
         /// Wasm bundle, standard base64.
         wasm_b64: String,
-        /// Module manifest as JSON.
-        manifest: serde_json::Value,
     },
     /// Build more of the backfill.
     Advance {
@@ -264,17 +274,20 @@ fn staged_json(staged: &StagedDeployment) -> serde_json::Value {
 /// Drive a staged deployment one step.
 async fn post_deployments(
     State(state): State<AppState>,
-    Json(body): Json<DeploymentRequest>,
+    TimedJson(body): TimedJson<DeploymentBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let node = &state.node;
-    let staged = match body {
+    let staged = match body.step {
         DeploymentRequest::Stage {
             db,
             module,
             identity,
             wasm_b64,
-            manifest,
         } => {
+            let manifest = body.manifest.ok_or_else(|| ApiError::Failure {
+                code: flower_sdk::error::codes::MISSING_FIELD.to_string(),
+                message: "stage requires a manifest".to_string(),
+            })?;
             let (wasm, manifest, identity) =
                 decode_bundle(&wasm_b64, &manifest, identity.as_deref())?;
             node.stage_deployment(db.as_bytes(), &module, identity, &wasm, &manifest)

@@ -278,12 +278,19 @@ impl Node {
         let (encoded, revision, served) = self
             .query_read_encoded(db, module, name, args, options, read)
             .await?;
-        let token = self.read_token(db, revision, 0).await?;
+        let mut token = self.read_token(db, revision, 0).await?;
         if before.as_ref().map(|t| t.incarnation) != token.as_ref().map(|t| t.incarnation) {
             return Err(NodeError::coded(
                 STALE_REPLICA,
                 "database history changed during query; retry on current state",
             ));
+        }
+        // The query proved this position before evaluating. Positions from a
+        // previous group have no ordering in this group's log.
+        if let (Some(observed), Some(bound)) = (&mut token, &read.at_least)
+            && observed.group == bound.group
+        {
+            observed.position = bound.position;
         }
         Ok((encoded, token, served))
     }
@@ -331,6 +338,13 @@ impl Node {
         let group = self.group().to_string();
         self.with_reader(move |reader| {
             let read = reader.store().begin_read().map_err(NodeError::engine)?;
+            // A former owner has dropped the database's rows. Let the
+            // dispatcher reroute before comparing the token to local history.
+            if let Some(refusal) =
+                flower_engine::placement::read_refusal(&read, &db).map_err(NodeError::engine)?
+            {
+                return Err(NodeError::failure(refusal));
+            }
             let history =
                 flower_engine::placement::History::read(&read, &db).map_err(NodeError::engine)?;
             if !history.holds(token.incarnation.0) {
@@ -674,9 +688,7 @@ impl Node {
     pub async fn forward(&self, request: ForwardedRequest) -> Result<ForwardedResponse, NodeError> {
         self.reads.forwarded();
         // Within the client's own deadline, when it set one.
-        let budget =
-            crate::deadline::remaining().map_or(FORWARD_BUDGET, |left| left.min(FORWARD_BUDGET));
-        let deadline = Instant::now() + budget;
+        let deadline = crate::deadline::bounded(FORWARD_BUDGET);
         let peers = self.reads.peers();
         let mut changes = self.raft.metrics();
         let probe_timeout = self.raft.config().rpc_timeout();
@@ -688,7 +700,10 @@ impl Node {
                 let node = leader.and_then(|leader| membership.get_node(&leader).cloned());
                 (leader, node, membership.voter_ids().next().is_none())
             };
-            if alone || Instant::now() >= deadline {
+            if alone || tokio::time::Instant::now() >= deadline {
+                if crate::deadline::remaining() == Some(Duration::ZERO) {
+                    return Err(crate::peer::forward_expired());
+                }
                 return Err(NodeError::Forward { leader });
             }
             let silent = leader != Some(self.id) && !self.reads.hears_leader(Instant::now());
@@ -707,7 +722,8 @@ impl Node {
                     // answers is alive and only unheard (a one-way
                     // partition).
                     let reachable = if silent {
-                        let probe = peers.info(leader, &node.addr, probe_timeout);
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let probe = peers.info(leader, &node.addr, probe_timeout.min(left));
                         let elected =
                             changes.wait_for(|metrics| metrics.current_leader != Some(leader));
                         tokio::select! {
@@ -763,13 +779,19 @@ impl Node {
                         ),
                     });
                 }
+                Err(MemberError::Failed { code, message })
+                    if code == flower_engine::runtime::wasm::CALLER_DEADLINE_EXCEEDED =>
+                {
+                    return Err(NodeError::Failure { code, message });
+                }
                 Err(MemberError::Failed { code, message }) => {
                     tracing::debug!(%code, %message, "the leader cannot serve forwarded requests");
                     return Err(NodeError::Forward { leader });
                 }
             }
             // A changed leader wakes at once; otherwise pause briefly.
-            let pause = FORWARD_RETRY.min(deadline.saturating_duration_since(Instant::now()));
+            let pause =
+                FORWARD_RETRY.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             if let Ok(Err(_)) = tokio::time::timeout(pause, changes.changed()).await {
                 return Err(NodeError::Fatal("Raft stopped".to_string()));
             }

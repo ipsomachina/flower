@@ -9,7 +9,7 @@ use fixtures::{
 };
 
 use flower_engine::engine::{
-    ApplyOutcome, CallOptions, Engine, MutationOptions, PrepareOutcome, RetryIdentity,
+    ApplyOutcome, CallOptions, Engine, MultiStep, MutationOptions, PrepareOutcome, RetryIdentity,
 };
 use flower_engine::intent::IntentStatus;
 use flower_engine::preview::default_preview_options;
@@ -41,6 +41,8 @@ fn cells_manifest() -> Value {
             arr(vec![
                 definition("put", "mutation"),
                 definition("fail", "mutation"),
+                definition("echo", "mutation"),
+                definition("fail_with_details", "mutation"),
                 definition("get", "query"),
             ]),
         ),
@@ -111,6 +113,10 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                 Ok(s("put-ok"))
             }
             (CallKind::Mutation, "fail") => Err(fail("BOOM", "it broke")),
+            (CallKind::Mutation, "echo") => Ok(args.clone()),
+            (CallKind::Mutation, "fail_with_details") => {
+                Err(flower_sdk::fail_with("BOOM", "it broke", args.clone()))
+            }
             (CallKind::Query, "get") => {
                 let Value::Object(map) = args else {
                     return Err(fail("TYPE_MISMATCH", "get takes an object"));
@@ -183,6 +189,59 @@ fn unwrap_patch(outcome: PrepareOutcome) -> flower_engine::lane::PreparedPatch {
 }
 
 #[test]
+fn replicated_results_and_receipts_preserve_literal_field_names() {
+    let (mut engine, path) = setup("literal-result");
+    let marker = "$serde_json::private::RawValue";
+    let args = arr(vec![
+        obj(vec![(marker, n(42.0))]),
+        obj(vec![(marker, s("null"))]),
+    ]);
+    for (position, method, expected) in [
+        (1, "echo", Ok(args.clone())),
+        (
+            2,
+            "fail_with_details",
+            Err(flower_sdk::fail_with("BOOM", "it broke", args.clone())),
+        ),
+    ] {
+        let options = retry_options(method.as_bytes(), 3);
+        let prepare = |engine: &mut Engine| {
+            engine
+                .prepare_mutation(b"db", "app", method, &args, &options)
+                .unwrap()
+        };
+        let patch = unwrap_patch(prepare(&mut engine));
+        assert_eq!(
+            engine.apply_patch(&patch.patch, position).unwrap().result,
+            expected
+        );
+        let PrepareOutcome::Replayed(result, _) = prepare(&mut engine) else {
+            panic!("expected receipt replay");
+        };
+        assert_eq!(result, expected);
+    }
+    let steps = [MultiStep {
+        db: b"db".to_vec(),
+        module: "app".into(),
+        method: "echo".into(),
+        args: args.clone(),
+    }];
+    let prepared = unwrap_patch(
+        engine
+            .prepare_transaction_multi(&steps, &default_mutation())
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .apply_multi_patch(&prepared.patch, 3)
+            .unwrap()
+            .results,
+        vec![Ok(args)]
+    );
+    teardown(engine, path);
+}
+
+#[test]
 fn prepare_apply_round_trip() {
     let (mut engine, path) = setup("roundtrip");
     // Prepare commits nothing: the row is invisible until apply.
@@ -241,16 +300,30 @@ fn prepare_failure_replicates_receipt() {
     assert_eq!(failure.code, "BOOM");
     // Failure patches persist only their receipt, without a revision bump.
     let ApplyOutcome {
-        result, revision, ..
+        result,
+        revision,
+        receipt_recorded,
+        ..
     } = engine.apply_patch(&prepared.patch, 1).unwrap();
+    assert!(receipt_recorded);
     assert_eq!(result.unwrap_err().code, "BOOM");
     assert_eq!(revision, 0);
     assert_eq!(applied(&engine, b"db"), 1);
     // Retries replay the failure instead of re-executing: no patch.
-    let failure = engine
+    let replay = engine
         .prepare_mutation(b"db", "app", "fail", &Value::Null, &options)
-        .unwrap_err();
+        .unwrap();
+    let PrepareOutcome::Replayed(Err(failure), committed) = replay else {
+        panic!("expected the original committed refusal, got {replay:?}");
+    };
     assert_eq!(failure.code, "BOOM");
+    assert_eq!(
+        committed,
+        Some(flower_engine::retry::Committed {
+            revision: 0,
+            position: 1
+        })
+    );
     // Success receipts replay as values without proposing either.
     let options = retry_options(b"intent-2", 9);
     let prepared = unwrap_patch(
@@ -530,6 +603,35 @@ fn preview_reads_own_intents() {
 }
 
 #[test]
+fn preview_resolves_the_full_module_name() {
+    let (mut engine, path) = setup("preview-module");
+    engine
+        .deploy(
+            b"db",
+            "team/app",
+            [2u8; 32],
+            b"v2",
+            &cells_manifest(),
+            Box::new(cells_runtime()),
+        )
+        .unwrap();
+    engine
+        .enqueue_intent(
+            b"db",
+            &flower_engine::intent::method_alias("team/app", "put"),
+            &put_args("t1", 1.0),
+            b"id-1",
+            &[7u8; 32],
+            None,
+            10,
+        )
+        .unwrap();
+    let preview = engine.preview(b"db", &default_preview_options()).unwrap();
+    assert_eq!(preview.previewed, vec![b"id-1".to_vec()]);
+    teardown(engine, path);
+}
+
+#[test]
 fn preview_bound_ends_prefix() {
     let (mut engine, path) = setup("preview-bound");
     engine
@@ -598,4 +700,155 @@ fn snapshot_serves_after_install() {
     engine.apply_patch(&prepared.patch, next).unwrap();
     assert_eq!(read_cell(&engine, "t2"), n(2.0));
     teardown(engine, other);
+}
+
+#[test]
+fn scoped_receipts_bind_subject_and_tenant_through_admission_and_apply() {
+    let (mut engine, path) = setup("scoped-owner");
+    let options = |subject: &str, tenant: &str, token: &str| {
+        let mut options = retry_options(&[17; 32], 11);
+        options.call.principal = Some(
+            flower_sdk::Principal::new(subject.into(), Some(tenant.into()), Some(s(token)))
+                .unwrap(),
+        );
+        options.call.credentials = Some(s(token));
+        options
+    };
+    let args = put_args("parcel", 1.0);
+    let alice = options("driver-a", "one", "first");
+    let karim = options("driver-b", "one", "other");
+    let prepare = |engine: &mut Engine, options: &MutationOptions| {
+        engine
+            .prepare_mutation(b"db", "app", "put", &args, options)
+            .unwrap()
+    };
+    // Two proposals can miss the same receipt before either has committed.
+    let first = unwrap_patch(prepare(&mut engine, &alice));
+    let competing = unwrap_patch(prepare(&mut engine, &karim));
+    let original = engine.apply_patch(&first.patch, 1).unwrap();
+    assert!(original.result.is_ok());
+    let refused = engine.apply_patch(&competing.patch, 2).unwrap();
+    assert_eq!(refused.result.unwrap_err().code, "identity_conflict");
+    assert!(!refused.duplicate);
+    assert_eq!(refused.revision, original.revision);
+    for other in [&karim, &options("driver-a", "two", "other-tenant")] {
+        assert!(
+            matches!(prepare(&mut engine, other), PrepareOutcome::Done(Err(f)) if f.code == "identity_conflict")
+        );
+    }
+    assert!(matches!(
+        prepare(&mut engine, &options("driver-a", "one", "renewed")),
+        PrepareOutcome::Replayed(Ok(_), Some(committed)) if committed.position == 1
+    ));
+    teardown(engine, path);
+}
+
+#[test]
+fn legacy_content_only_f1_receipts_require_business_proof() {
+    let (mut engine, path) = setup("legacy-scoped-owner");
+    let options = retry_options(&[18; 32], 12);
+    let args = put_args("parcel", 1.0);
+    let first = unwrap_patch(
+        engine
+            .prepare_mutation(b"db", "app", "put", &args, &options)
+            .unwrap(),
+    );
+    // A committed log position proves where the receipt was stored, not who owns it.
+    let mut patch = flower_engine::patch::decode_patch(&first.patch).unwrap();
+    let stored = &mut patch.receipts[0].1;
+    let mut receipt = flower_engine::retry::Receipt::decode(stored).unwrap();
+    receipt.fingerprint = options.retry.as_ref().unwrap().fingerprint;
+    *stored = receipt.encode().unwrap();
+    let original = engine
+        .apply_patch(&flower_engine::patch::encode_patch(&patch).unwrap(), 1)
+        .unwrap();
+    assert!(original.result.is_ok());
+    assert!(matches!(
+        engine.prepare_mutation(b"db", "app", "put", &args, &options).unwrap(),
+        PrepareOutcome::Done(Err(failure)) if failure.code == "outcome_unavailable"
+    ));
+    assert_eq!(applied(&engine, b"db"), 1);
+    teardown(engine, path);
+}
+
+#[test]
+fn unscoped_cache_only_replays_the_outcome_in_the_current_receipt() {
+    let (mut engine, path) = setup("unscoped-cache");
+    let key = b"parcel";
+    let options = |subject: &str| MutationOptions {
+        idempotency_key: Some(key.to_vec()),
+        call: CallOptions {
+            principal: Some(flower_sdk::Principal::new(subject.into(), None, None).unwrap()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let alice = options("alice");
+    let karim = options("karim");
+    let args = put_args("parcel", 1.0);
+    let prepare = |engine: &mut Engine, name: &str, options: &MutationOptions| {
+        engine
+            .prepare_mutation(b"db", "app", name, &args, options)
+            .unwrap()
+    };
+
+    let first = unwrap_patch(prepare(&mut engine, "put", &alice));
+    let competing = unwrap_patch(prepare(&mut engine, "fail", &karim));
+    let committed = engine.apply_patch(&first.patch, 1).unwrap();
+    let losing = engine.apply_patch(&competing.patch, 2).unwrap();
+    assert_eq!(
+        losing.result.as_ref().unwrap_err().code,
+        "identity_conflict"
+    );
+
+    // The cluster delivers cache callbacks after apply. The second caller's
+    // refusal wrote no receipt of its own.
+    engine.cache_idempotency(b"db", key, &committed.result, u64::MAX);
+    engine.cache_idempotency(b"db", key, &losing.result, u64::MAX);
+    assert!(matches!(prepare(&mut engine, "put", &alice),
+        PrepareOutcome::Replayed(Ok(value), Some(stamp)) if value == s("put-ok") && stamp.position == 1
+    ));
+    assert!(matches!(prepare(&mut engine, "put", &karim),
+        PrepareOutcome::Done(Err(failure)) if failure.code == "identity_conflict"
+    ));
+
+    // Collection in the replicated table does not evict this member's cache.
+    let collect = |engine: &Engine| {
+        let write = engine.store().begin_write().unwrap();
+        assert!(
+            write
+                .delete_receipt(b"db", &flower_engine::retry::unscoped_identity_key(key))
+                .unwrap()
+        );
+        write.commit().unwrap();
+    };
+    collect(&engine);
+    let next = unwrap_patch(prepare(&mut engine, "fail", &alice));
+    assert_eq!(
+        engine
+            .apply_patch(&next.patch, 3)
+            .unwrap()
+            .result
+            .unwrap_err()
+            .code,
+        "BOOM"
+    );
+    // A follower's apply need never populate its local cache. Old memory
+    // cannot acquire the replacement's stamp even when the owner is the same.
+    assert!(matches!(prepare(&mut engine, "put", &alice),
+        PrepareOutcome::Replayed(Err(failure), Some(stamp)) if failure.code == "BOOM" && stamp.position == 3
+    ));
+    collect(&engine);
+    let new_owner = unwrap_patch(prepare(&mut engine, "put", &karim));
+    assert!(
+        engine
+            .apply_patch(&new_owner.patch, 4)
+            .unwrap()
+            .result
+            .is_ok()
+    );
+    assert!(matches!(prepare(&mut engine, "put", &karim),
+        PrepareOutcome::Replayed(Ok(_), Some(stamp)) if stamp.position == 4
+    ));
+    teardown(engine, path);
 }

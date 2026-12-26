@@ -1,5 +1,18 @@
 <h1>Quickstart</h1>
-<p class="lede">Build a to-do module in Rust, serve it on a one-node cluster, and call it over HTTP. Every command and output on this page was run against the current Flower code.</p>
+<p class="lede">Try a shared task list in two browser tabs, record a delivery offline or build a task module in Rust and call it over HTTP.</p>
+
+<h2 id="compose-demo">Try the tasks demo</h2>
+
+<p>On Linux or macOS, <code>nix develop</code> provides the build tools and demo dependencies. For manual setup, follow the <a href="#prerequisites">prerequisites</a> and install <a href="https://github.com/F1bonacc1/process-compose">Process Compose</a>, Caddy 2.11 or newer, Bash and Node.js 24 with npm. <a href="#install">Install the Flower CLI</a>, then from the root of the checkout, build the demo in a new directory and start it.</p>
+
+<pre><code class="language-bash">npm ci --prefix sdk/typescript
+bash scripts/build-tasks-demo.sh ../flower-tasks-demo
+cd ../flower-tasks-demo
+process-compose up --no-server</code></pre>
+
+<p>Open <code>http://127.0.0.1:8080</code> in two tabs. When both say <strong>Live</strong>, add a task in one tab and check it off in the other. Press Ctrl-C to stop. Tasks persist when you restart from the same directory.</p>
+<p>For offline delivery, follow <strong>Tournées et livraisons hors ligne</strong> and select Alice. Wait for the confirmed route and the offline-ready message. Set that tab offline in developer tools, mark the parcel delivered and reload. The saved route and pending delivery reappear. In <strong>Filtrer les colis</strong>, try <code>OLIS</code> and then <code>COLIS-0</code>. The <a href="guides/browser-client.html#local-queries">local Wasm model</a> finds the pending parcel only for the second prefix.</p>
+<p>Open <code>/dispatch.html</code> in an online window, assign the parcel to Karim, then reconnect Alice. Flower rejects her pending delivery. Select Karim to finish it.</p>
 
 <h2 id="prerequisites">Prerequisites</h2>
 
@@ -13,15 +26,16 @@
 
 <p>From the root of the Flower checkout:</p>
 
-<pre><code class="language-bash">cargo install --path crates/cargo-flower</code></pre>
+<pre><code class="language-bash">cargo install --locked --path crates/cargo-flower</code></pre>
 
 <p>This installs the <code>cargo-flower</code> binary, which Cargo runs as <code>cargo flower</code>. The same binary builds guests, deploys them, calls them and serves cluster nodes. A release build takes a few minutes the first time: it compiles the whole server, including the Wasm compiler.</p>
 
 <h2 id="write-a-module">2. Write a module</h2>
 
-<p>Create a library crate next to your Flower checkout:</p>
+<p>From the checkout root, move up one directory and create a library crate next to Flower. The dependency path below assumes your checkout is named <code>flower</code>.</p>
 
-<pre><code class="language-bash">cargo new --lib tasks
+<pre><code class="language-bash">cd ..
+cargo new --lib tasks
 cd tasks</code></pre>
 
 <p>A guest is a <code>cdylib</code> that depends on <code>flower-sdk</code> and nothing else. Building it as an <code>rlib</code> too lets tests and Rust clients link its types:</p>
@@ -61,8 +75,8 @@ flower-sdk = { path = "../flower/crates/flower-sdk" }</code></pre>
 
 <pre><code class="language-bash">cargo flower build</code></pre>
 
-<pre><code class="language-console">built tasks wasm=.flower/tasks.wasm manifest=.flower/tasks.manifest.json sha256=f3eca4e1f4e308ced6fd1684a06156c19a6664e6364c58cd8c168bd590d2fee8
-collections=1 queries=1 mutations=2 derived=0 transactions=0 triggers=0 http=3</code></pre>
+<pre><code class="language-console">built tasks wasm=.flower/tasks.wasm manifest=.flower/tasks.manifest.json sha256=1e8c556a627eb7a995b8be261ff27bdf9b0e5a0e510bb68b8d373dd832b463dd
+collections=1 queries=1 mutations=2 derived=0 transactions=0 triggers=0 http=3 sql_plans=0 sql_endpoints=0</code></pre>
 
 <p><code>build</code> compiles the crate for <code>wasm32-unknown-unknown</code> in release mode, then loads the result through the same Wasm backend the server uses and checks its imports, exports and manifest. Nothing is written unless that inspection passes. The manifest — collections, schemas, methods and the names callable over HTTP (<code>aliases</code>) — is embedded in the module; the <code>.manifest.json</code> copy is for you to read and diff.</p>
 
@@ -99,7 +113,7 @@ listening http=127.0.0.1:8080</code></pre>
 
 <h2 id="call">6. Call it</h2>
 
-<p>Mutations go to <code>POST /v1/mutate</code>; the body names the database, module, method and arguments:</p>
+<p>Send mutations to <code>POST /v1/mutate</code>. The examples below omit read tokens and structured error metadata for brevity.</p>
 
 <pre><code class="language-bash">curl -s http://127.0.0.1:8080/v1/mutate -H 'content-type: application/json' \
   -d '{"db":"demo","module":"tasks","name":"add_task","args":{"id":"milk","title":"Buy milk"},"idempotency_key":"add-milk"}'</code></pre>
@@ -118,10 +132,15 @@ listening http=127.0.0.1:8080</code></pre>
 
 <p>A method's own failure answers 422, with <code>"ok":false</code> and your code and message. Nothing it wrote was kept and the revision did not move; the log entry at position 5 records only the failed outcome. See <a href="concepts/retries.html">Retries and receipts</a> for how long Flower remembers keys.</p>
 
-<p>Add a second task the same way, with <code>{"id":"bread","title":"Bake bread"}</code>. Queries go to <code>POST /v1/query</code>:</p>
+<p>Use a fresh request ID for the second task. Reusing <code>add-milk</code> would return the first task again.</p>
+
+<pre><code class="language-bash">curl -s http://127.0.0.1:8080/v1/mutate -H 'content-type: application/json' \
+  -d '{"db":"demo","module":"tasks","name":"add_task","args":{"id":"bread","title":"Bake bread"},"idempotency_key":"add-bread"}'</code></pre>
+
+<p>Query the open tasks with <code>POST /v1/query</code>. Set <code>page_size</code> to 1 to read one task at a time. The query follows the index cursor and returns both tasks in one response.</p>
 
 <pre><code class="language-bash">curl -si http://127.0.0.1:8080/v1/query -H 'content-type: application/json' \
-  -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{}}'</code></pre>
+  -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{"page_size":1}}'</code></pre>
 
 <pre><code class="language-http">HTTP/1.1 200 OK
 content-type: application/json
@@ -147,21 +166,21 @@ revision=3 position=7 duplicate=false</code></pre>
 <pre><code class="language-bash">curl -sN http://127.0.0.1:8080/v1/watch -H 'content-type: application/json' \
   -d '{"db":"demo","module":"tasks","name":"open_tasks","args":{}}'</code></pre>
 
-<p>Leave it running and, in another terminal, add a task and complete one. Each change that alters the query's result produces a new snapshot:</p>
+<p>Leave it running and, in another terminal, add a task and complete one. Each change that alters the query's result produces a new snapshot. The examples omit the database history.</p>
 
 <pre><code class="language-sse">event: snapshot
 data: {"revision":3,"id":1,"value":[{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":4,"id":3,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
+data: {"revision":4,"id":2,"value":[{"id":"eggs","title":"Buy eggs"},{"id":"bread","title":"Bake bread"}]}
 
 event: snapshot
-data: {"revision":5,"id":4,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
+data: {"revision":5,"id":3,"value":[{"id":"eggs","title":"Buy eggs"}]}</code></pre>
 
 <p>Add <code>"deltas":true</code> to the body to receive JSON Patch events instead, whenever a patch is smaller than the value:</p>
 
 <pre><code class="language-sse">event: patch
-data: {"revision":4,"id":3,"base":2,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>
+data: {"revision":4,"id":2,"base":1,"patch":[{"op":"add","path":"/0","value":{"id":"eggs","title":"Buy eggs"}}]}</code></pre>
 
 <p>The engine knows which index range <code>open_tasks</code> read, so writes that cannot change its result never wake the watch. See <a href="concepts/watches.html">Watches</a>.</p>
 

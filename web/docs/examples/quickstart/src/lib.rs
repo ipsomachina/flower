@@ -54,16 +54,33 @@ pub fn complete_task(ctx: &mut MutationCtx<'_, '_>, id: String) -> Result<Task> 
 }
 
 #[query(http)]
-pub fn open_tasks(ctx: &mut QueryCtx<'_, '_>) -> Result<Vec<OpenTask>> {
-    let page = Tasks::BY_DONE.prefix((false,)).page(ctx, 100)?;
-    Ok(page
-        .rows
-        .into_iter()
-        .map(|row| OpenTask {
+pub fn open_tasks(ctx: &mut QueryCtx<'_, '_>, page_size: Option<u32>) -> Result<Vec<OpenTask>> {
+    const MAX_SCAN_LIMIT: u32 = 10_000;
+    let limit = page_size.unwrap_or(MAX_SCAN_LIMIT);
+    if !(1..=MAX_SCAN_LIMIT).contains(&limit) {
+        return Err(fail(
+            "INVALID_ARGUMENT",
+            "page_size must be between 1 and 10000",
+        ));
+    }
+
+    let mut tasks = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut range = Tasks::BY_DONE.prefix((false,));
+        if let Some(after) = &cursor {
+            range = range.after(after);
+        }
+        let page = range.page(ctx, limit)?;
+        tasks.extend(page.rows.into_iter().map(|row| OpenTask {
             id: row.key,
             title: row.value.title,
-        })
-        .collect())
+        }));
+        cursor = page.cursor;
+        if cursor.is_none() {
+            return Ok(tasks);
+        }
+    }
 }
 
 pub static APP: App = App::new(&[&Tasks, &ADD_TASK, &COMPLETE_TASK, &OPEN_TASKS]);

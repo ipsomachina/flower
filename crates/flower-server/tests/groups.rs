@@ -491,6 +491,79 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
             value["groups"]["east"]["prepared"] == serde_json::json!([])
         })
         .await;
+    // Node 1 must forward this read to east, then carry its bound across the move.
+    for group in ["east", "root"] {
+        let leader = cluster
+            .hosts
+            .iter()
+            .filter_map(|host| host.group(group))
+            .find(|node| node.status().leader == Some(node.id()))
+            .unwrap();
+        assert_ne!(leader.establish_incarnation().await.unwrap(), 0);
+    }
+    let key = serde_json::json!({"key": "\"causal\""});
+    let (_, receipt) = post_ok(
+        &http,
+        format!("{one}/v1/mutate"),
+        serde_json::json!({"db": "acme", "module": "app", "name": "incr", "args": key}),
+    )
+    .await;
+    let bound: flower_protocol::ReadToken =
+        serde_json::from_value(receipt["read_token"].clone()).unwrap();
+    assert!(bound.position.0 > 0);
+    let encoded = bound.encode().unwrap();
+    let query = serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": key});
+    let read = async || {
+        // A bound that cannot be carried as text must fail just as it
+        // would at the owner, never turn into an unconstrained read.
+        for header in [
+            flower_protocol::AT_LEAST_HEADER,
+            flower_server::forward::MAX_STALENESS,
+        ] {
+            let invalid = http
+                .post(format!("{one}/v1/query"))
+                .bearer_auth("secret")
+                .header(
+                    header,
+                    reqwest::header::HeaderValue::from_bytes(b"\x80").unwrap(),
+                )
+                .json(&query)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(invalid.status(), 400, "{header}");
+        }
+        let reply = http
+            .post(format!("{one}/v1/query"))
+            .bearer_auth("secret")
+            .header(flower_protocol::AT_LEAST_HEADER, &encoded)
+            .json(&query)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(reply.headers()["x-flower-protocol-version"], "1");
+        assert_eq!(
+            reply.headers()[flower_protocol::AT_LEAST_HEADER],
+            encoded.as_str()
+        );
+        let observed = flower_protocol::ReadToken::decode(
+            reply.headers()[flower_protocol::TOKEN_HEADER]
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(observed.revision >= bound.revision);
+        assert_eq!(
+            reply.json::<serde_json::Value>().await.unwrap()["value"].as_f64(),
+            Some(1.0)
+        );
+        observed
+    };
+    let same_group = read().await;
+    assert_eq!(same_group.group, bound.group);
+    assert!(same_group.position >= bound.position);
     // A move to the root: each phase arrives, then the cutover's epoch.
     post_ok(
         &http,
@@ -522,6 +595,39 @@ async fn the_root_stream_carries_every_group_partition_and_transaction() {
     assert_eq!(
         partition(&moved, "acme").unwrap()["movement"],
         serde_json::Value::Null
+    );
+    let destination = read().await;
+    assert_eq!(destination.group, "root");
+    assert_ne!(destination.incarnation, bound.incarnation);
+    assert_eq!(destination.position.0, 0);
+    // A dispatcher with an old route has to learn about the move even
+    // when the read token comes from the new group.
+    for token in [&destination, &bound] {
+        let response = http
+            .post(format!("{one}/v1/query?group=east"))
+            .header(flower_protocol::AT_LEAST_HEADER, token.encode().unwrap())
+            .json(&query)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["code"], "partition_moved");
+        assert_eq!(body["problem"]["retryable"], true);
+    }
+    // A client still routed to the previous owner needs to retry the
+    // watch. The move has already unloaded the old owner's aliases.
+    let old = http
+        .post(format!("{one}/v1/watch?group=east"))
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 503);
+    assert_eq!(
+        old.json::<serde_json::Value>().await.unwrap()["code"],
+        "partition_moved"
     );
     // Quiet now: streams on every process cost no group a read proof or
     // a forward.
@@ -623,13 +729,33 @@ async fn every_process_routes_a_partition_to_its_group() {
             .unwrap();
         assert_eq!(leader, east_leader);
     }
-    let (_, read) = post_ok(
-        &http,
-        format!("{one}/v1/query"),
-        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}}),
-    )
-    .await;
+    let query =
+        serde_json::json!({"db": "acme", "module": "app", "name": "get", "args": {"key": "\"a\""}});
+    let (_, read) = post_ok(&http, format!("{one}/v1/query"), query.clone()).await;
     assert_eq!(read["value"].as_f64(), Some(3.0));
+    // A single peer reply cannot carry a live stream. The non-member
+    // must answer promptly and tell the client where to open its watch.
+    let remote = tokio::time::timeout(
+        Duration::from_secs(5),
+        post(&http, format!("{one}/v1/watch"), query.clone()),
+    )
+    .await
+    .expect("a forwarded watch waited for the stream to end");
+    assert_eq!(remote.status(), 503);
+    assert_eq!(remote.headers()[GROUP_HEADER], "east");
+    let leader = remote.headers()[LEADER_URL].to_str().unwrap().to_string();
+    assert!(cluster.bases[1..].contains(&leader));
+    let error = remote.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(error["code"], "unavailable");
+    assert_eq!(error["problem"]["retryable"], false);
+    let mut watch = post(&http, format!("{leader}/v1/watch"), query).await;
+    assert_eq!(watch.status(), 200);
+    assert!(
+        fixtures::read_dispatch(&mut watch)
+            .await
+            .contains("event: snapshot")
+    );
+    drop(watch);
     // An unplaced database stays in the root, as before.
     post_ok(
         &http,
@@ -738,6 +864,24 @@ async fn every_process_routes_a_partition_to_its_group() {
     assert!(deployed(&east), "{east}");
     let root = get_sync(&http, format!("{one}/v1/sync?since=0&limit=100")).await;
     assert!(!deployed(&root), "{root}");
+    // The dispatcher handles these errors before reaching a group router.
+    for (group, timeout, status, code) in [
+        ("east", "0", 503, "caller_deadline_exceeded"),
+        ("unknown", "1000", 404, "unknown_group"),
+        ("unknown", "bad", 400, "bad_request"),
+    ] {
+        let response = http
+            .get(format!("{one}/v1/sync?since=0&group={group}"))
+            .bearer_auth("secret")
+            .header("x-flower-timeout-ms", timeout)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["x-flower-protocol-version"], "1");
+        let error: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(error["problem"]["code"], code);
+    }
     cluster.stop().await;
 }
 

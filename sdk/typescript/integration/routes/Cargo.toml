@@ -1,0 +1,17 @@
+[package]
+name = "sdk-test-routes"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+flower-route-model = { path = "../route-model", features = ["server"] }
+flower-sdk = { path = "../../../../crates/flower-sdk" }
+
+[lints]
+workspace = true

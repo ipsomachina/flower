@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use flower_client::client::{FlowerClient, RequestOptions};
 use flower_client::error::FlowerError;
-use flower_client::transport::{HttpTransport, Protocol, TransportOptions};
+use flower_client::transport::{HttpTransport, Protocol, Transport, TransportOptions};
 use flower_client::watch::WatchOptions;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -92,7 +92,27 @@ async fn handle(
         timeout_ms,
     });
     let _ = request.into_body().collect().await;
-    if path == "/v1/watch" {
+    let mut response = Response::builder();
+    if path.starts_with("/future/") {
+        response = response.header("x-flower-protocol-version", "2");
+    }
+    if path.starts_with("/refused/")
+        || path.starts_with("/future/refused/")
+        || path.starts_with("/future/stalled/")
+    {
+        let body = StreamBody::new(futures_util::stream::pending::<
+            Result<Frame<Bytes>, Infallible>,
+        >());
+        let response = match path.as_str() {
+            "/future/stalled/v1/mutate" => response.status(200),
+            "/refused/v1/status" => response.status(404),
+            "/refused/v1/mutate" => response.status(413),
+            "/refused/no-hint/v1/status" => response.status(429),
+            _ => response.status(429).header("retry-after", "5"),
+        };
+        return Ok(response.body(BodyExt::boxed(body)).unwrap());
+    }
+    if path == "/v1/watch" || path == "/future/v1/watch" {
         let first =
             format!("event: snapshot\ndata: {{\"revision\":1,\"value\":\"{version:?}\"}}\n\n");
         let stream = futures_util::stream::once(async move {
@@ -100,8 +120,8 @@ async fn handle(
         })
         .chain(futures_util::stream::pending());
         let body = BodyExt::boxed(StreamBody::new(stream));
-        return Ok(Response::builder()
-            .header("content-type", "text/event-stream")
+        return Ok(response
+            .header("content-type", "Text/Event-Stream; charset=utf-8")
             .body(body)
             .unwrap());
     }
@@ -111,7 +131,7 @@ async fn handle(
         "id": 1, "state": "Leader", "leader": 1, "term": 1,
         "last_log": null, "last_applied": null,
     });
-    Ok(Response::builder()
+    Ok(response
         .header("content-type", "application/json")
         .body(BodyExt::boxed(Full::new(Bytes::from(body.to_string()))))
         .unwrap())
@@ -324,6 +344,153 @@ async fn connection_pools_take_calls_in_turn() {
     assert!(
         HttpTransport::with_options(&server.base, TransportOptions::new().connections(0)).is_err()
     );
+}
+
+#[tokio::test]
+async fn both_streaming_and_buffered_sync_reject_a_newer_protocol() {
+    use flower_client::testing::{MockReply, MockTransport};
+
+    let server = serve(None).await;
+    let http =
+        HttpTransport::new(format!("{}/future", server.base), Duration::from_secs(2)).unwrap();
+    let buffered = MockTransport::scripted([
+        MockReply::ok(serde_json::json!({})).with_header("x-flower-protocol-version", "2")
+    ]);
+    for transport in [&http as &dyn Transport, buffered.as_ref()] {
+        assert!(matches!(
+            transport
+                .get_stream_with_headers("/v1/sync", None, &[])
+                .await,
+            Err(FlowerError::Decode(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_success_cannot_hide_an_incompatible_protocol_or_trigger_redelivery() {
+    let server = serve(None).await;
+    let client = client(
+        &format!("{}/future/stalled", server.base),
+        TransportOptions::new(),
+    );
+    let options = flower_client::MutationOptions {
+        base: RequestOptions::new()
+            .timeout(Duration::from_secs(1))
+            .retry(flower_client::RetryPolicy::default().attempts(2)),
+        ..Default::default()
+    };
+    let error = client
+        .mutate_value("db", "app", "set", &serde_json::Value::Null, &options)
+        .await
+        .unwrap_err();
+    assert_eq!(server.seen().len(), 1);
+    assert!(matches!(error, FlowerError::Decode(_)));
+    assert_eq!(error.execution(), flower_client::Execution::Unknown);
+}
+
+#[tokio::test]
+async fn stalled_unary_refusals_cannot_bypass_retry_limits() {
+    let server = serve(None).await;
+    let no_hint = client(
+        &format!("{}/refused/no-hint", server.base),
+        TransportOptions::new(),
+    );
+    let future = client(
+        &format!("{}/future/refused", server.base),
+        TransportOptions::new(),
+    );
+    let client = client(&format!("{}/refused", server.base), TransportOptions::new());
+    let options = RequestOptions::default()
+        .timeout(Duration::from_secs(1))
+        .deadline(Instant::now() + Duration::from_secs(4))
+        .retry(flower_client::RetryPolicy::default().attempts(2));
+    let mutation = flower_client::MutationOptions {
+        base: options.clone(),
+        ..Default::default()
+    };
+    let overload = options.clone().retry(
+        flower_client::RetryPolicy::default()
+            .attempts(1)
+            .overload_budget(Duration::ZERO),
+    );
+    let (query, status, write, incompatible, limited) = tokio::join!(
+        client.query_value("db", "app", "get", &serde_json::Value::Null, &options),
+        client.status(&options),
+        client.mutate_value("db", "app", "set", &serde_json::Value::Null, &mutation),
+        future.status(&options),
+        no_hint.status(&overload),
+    );
+    let query_error = query.unwrap_err();
+    let status_error = status.unwrap_err();
+    assert_eq!(server.seen().len(), 5);
+    assert_eq!(no_hint.overloads(), 1);
+    assert!(matches!(
+        limited,
+        Err(FlowerError::RetryFailed {
+            reason: flower_client::error::RetryStop::OverloadBudget,
+            ..
+        })
+    ));
+    let problem = query_error.problem().unwrap();
+    assert_eq!(problem.status, 429);
+    assert_eq!(problem.retry_after_ms, Some(5000));
+    assert_eq!(status_error.problem().unwrap().status, 404);
+    assert!(!status_error.is_transient());
+    let write_error = write.unwrap_err();
+    assert_eq!(write_error.problem().unwrap().status, 413);
+    assert_eq!(write_error.execution(), flower_client::Execution::Unknown);
+    assert!(matches!(incompatible, Err(FlowerError::Decode(_))));
+}
+
+#[cfg(feature = "replica")]
+#[tokio::test]
+async fn stalled_sync_refusals_keep_the_status_and_retry_delay() {
+    let server = serve(None).await;
+    let transport =
+        HttpTransport::new(format!("{}/refused", server.base), Duration::from_secs(2)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = flower_engine::GroupStore::create(dir.path().join("device.redb")).unwrap();
+    let client = flower_client::SyncClient::new(
+        Arc::new(transport),
+        None,
+        Arc::new(tokio::sync::Mutex::new(flower_engine::engine::Engine::new(
+            store,
+        ))),
+        Arc::new(|_, _, _| unreachable!()),
+    )
+    .with_timeout(Duration::from_secs(1));
+    let error = client.sync_once(32).await.unwrap_err();
+    let problem = error.problem().unwrap();
+    assert_eq!(problem.status, 429);
+    assert_eq!(problem.retry_after_ms, Some(5000));
+    assert_eq!(client.position().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn watches_reject_non_stream_and_incompatible_replies_before_reading_events() {
+    let server = serve(None).await;
+    for prefix in ["json", "future"] {
+        let client = client(
+            &format!("{}/{prefix}", server.base),
+            TransportOptions::new(),
+        );
+        let mut subscription = client.subscribe::<String>(
+            "db",
+            "app",
+            "get",
+            &serde_json::json!({}),
+            &flower_client::watch::SubscribeOptions {
+                max_reconnects: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(subscription.next().await, Some(Err(FlowerError::Decode(_)))),
+            "{prefix}"
+        );
+        assert!(subscription.next().await.is_none());
+    }
+    assert_eq!(server.seen().len(), 2);
 }
 
 #[tokio::test]

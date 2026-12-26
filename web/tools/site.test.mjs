@@ -53,7 +53,7 @@ test("the built site preserves public paths and excludes development sources", (
   const root = fileURLToPath(new URL("../_site/", import.meta.url));
   const files = readdirSync(root, { recursive: true }).map(path => path.replaceAll("\\", "/"));
   expect(files.filter(path => path.endsWith(".html")).sort()).toEqual(
-    ["index.html", ...PAGES.map(page => `docs/${page.path}`)].sort(),
+    ["index.html", "data-flow/index.html", ...PAGES.map(page => `docs/${page.path}`)].sort(),
   );
   for (const path of ["LICENSE", "fonts/OFL.txt", "docs/assets/search-index.js", "docs/assets/protocol/v1.schema.json"]) {
     expect(files).toContain(path);
@@ -64,4 +64,19 @@ test("the built site preserves public paths and excludes development sources", (
   expect(quickstart).toContain('aria-current="page"');
   expect(quickstart).not.toMatch(/data-include="[^"]+"><\/code>/);
   expect(readFileSync(join(root, "LICENSE"), "utf8")).toBe(readFileSync(new URL("../../LICENSE", import.meta.url), "utf8"));
+});
+
+test("the interactive guide ships local scripts, artwork and licensed fonts", () => {
+  const guide = new URL("../_site/data-flow/", import.meta.url);
+  const html = readFileSync(new URL("index.html", guide), "utf8");
+  expect(html).not.toMatch(/<style>|<script>|data:[^"]*;base64,/);
+  expect(html).toContain('href="assets/flower.svg"');
+  expect(html).toContain('href="assets/guide.css"');
+  expect(html).toContain('href="../docs/quickstart.html#compose-demo"');
+  const css = readFileSync(new URL("assets/guide.css", guide), "utf8");
+  for (const font of ["dm-sans.woff2", "instrument-serif-italic.woff2"]) {
+    expect(css).toContain(font);
+    expect(readFileSync(new URL("assets/" + font, guide)).toString("ascii", 0, 4)).toBe("wOF2");
+  }
+  expect(readFileSync(new URL("assets/OFL.txt", guide), "utf8")).toContain("SIL OPEN FONT LICENSE");
 });

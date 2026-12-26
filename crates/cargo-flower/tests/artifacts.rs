@@ -380,6 +380,20 @@ async fn deploy_binds_slots_to_deployed_modules() {
         serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(declared["imports"][0]["module"], "$tasks");
     assert!(declared.get("bindings").is_none(), "{declared}");
+    // Generate the browser contract from the artifact before choosing a provider.
+    let contract = dir.path().join("consumer.ts");
+    let output = cli(&[
+        "contract",
+        "typescript",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        contract.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let types = std::fs::read_to_string(contract).unwrap();
+    assert!(types.contains("\"assign\": { args:"), "{types}");
+    assert!(types.contains("\"show\": { args:"), "{types}");
     let (_child, endpoint) = serve(dir.path()).await;
     let deploy = |module: &str, wasm: &str, binds: &[&str]| {
         let mut argv = vec![
@@ -487,13 +501,24 @@ async fn deploy_binds_slots_to_deployed_modules() {
         "assigned"
     );
     assert_eq!(call_in(&endpoint, "planner", "assign", task, true), "done");
-    let shown = call_in(
+    // Local argument checks use the same artifact after deployment.
+    let shown = value(&cli(&[
+        "call",
+        "--endpoint",
         &endpoint,
+        "--db",
+        "db",
+        "--module",
         "planner",
+        "--name",
         "show",
-        serde_json::json!({"id": "t1"}),
-        false,
-    );
+        "--args",
+        r#"{"id":"t1"}"#,
+        "--contract",
+        manifest.to_str().unwrap(),
+        "--token",
+        "secret",
+    ]));
     assert_eq!(shown["done"], true);
     assert_eq!(shown["owner"], "ada");
     assert_eq!(

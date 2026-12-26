@@ -196,3 +196,11 @@ pub async fn stored_objects(store: &dyn ObjectStore) -> Vec<(String, Vec<u8>)> {
     }
     out
 }
+
+/// A restore target in its own directory: restore removes a sibling
+/// `raft.redb`, which must not be the live driver's log.
+pub fn restore_target(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let dir = dir.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("group.redb")
+}

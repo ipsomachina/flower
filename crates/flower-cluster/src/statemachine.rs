@@ -51,13 +51,16 @@ use flower_engine::batch::{Applied, BatchItem, Head, STALE_BATCH};
 use flower_engine::engine::{Activation, ApplyOutcome, Engine, MultiApplyOutcome};
 use flower_engine::json::{parse_value, render};
 use flower_engine::placement::PlacementEffect;
+pub use flower_engine::replication::CLUSTER_DB;
+pub(crate) use flower_engine::replication::registered;
+use flower_engine::replication::{self, GROUP_EXPIRY_CLOCK, registered_in};
 use flower_engine::runtime::Runtime;
-use flower_engine::snapshot::{Snapshot as DbSnapshot, SnapshotMeta, apply_snapshot_from};
+use flower_engine::snapshot::{Snapshot as DbSnapshot, SnapshotMeta, apply_group_snapshot_in};
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
 use flower_engine::storage::{GroupStore, ReadTxn, StagedWrite, WriteTxn, meta};
 use flower_sdk::abi::encode_err;
 use flower_sdk::{Failure, Value, fail};
-use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+use openraft::storage::{RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{
     BasicNode, EntryPayload, LogId, Membership, OptionalSend, Snapshot,
     SnapshotMeta as RaftSnapshotMeta, StorageError, StorageIOError, StoredMembership,
@@ -73,9 +76,6 @@ use crate::snapshot_file::{
     read_header,
 };
 use crate::snapshot_policy::{Accounting, entry_bytes};
-use crate::sync::SyncDbMeta;
-#[cfg(test)]
-use crate::sync::SyncDbSnapshot;
 use crate::telemetry::{
     self, SnapshotOutcome, SnapshotPhase, SnapshotWork, StorageBatch, StorageOperation,
     StorageStage,
@@ -84,20 +84,12 @@ use crate::types::{
     ClusterWrite, CommitNotice, NodeId, ResponseOutcome, TypeConfig, WriteResponse,
 };
 
-/// The group coordination database: applied position, membership and
-/// the replicated database registry.
-pub const CLUSTER_DB: &[u8] = b"$cluster";
-
 /// Meta row holding the last group applied log ID as JSON.
 const GROUP_APPLIED: &[u8] = b"group_applied";
 /// Meta row holding the last applied membership as JSON.
 const GROUP_MEMBERSHIP: &[u8] = b"group_membership";
-/// Meta row holding the expiry clock: the largest applied proposal
-/// stamp, as a `u64`.
-const GROUP_EXPIRY_CLOCK: &[u8] = b"group_expiry_clock";
-/// Meta-name prefix registering a replicated database:
-/// `group_db\x00<db>` with a one-byte marker value.
-pub(crate) const GROUP_DB_PREFIX: &[u8] = b"group_db\x00";
+/// A restore rebuilt this group from a base taken after the sync v2 upgrade.
+const RESTORED_SYNC_V2: &[u8] = b"restored_sync_v2";
 /// I/O buffer for reading and writing images: not a size limit.
 const IMAGE_BUFFER: usize = 256 * 1024;
 
@@ -290,7 +282,7 @@ impl StateMachine {
         match flower_crypto::catalog::apply_change(current.as_deref(), change) {
             Ok(applied) => {
                 if let Some(catalog) = &applied.catalog {
-                    register_in(write, db)?;
+                    replication::register(write, db)?;
                     write.set_meta(db, KEY_CATALOG, catalog)?;
                 }
                 Ok(Ok(applied.response))
@@ -321,6 +313,82 @@ impl StateMachine {
     /// The snapshot accounting this machine reports into.
     pub fn snapshot_accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
+    }
+
+    /// Establish a snapshot boundary before any wire 11 replay, including
+    /// Raft startup and newly joining followers. Old staging entries can
+    /// build different indexes when replayed with the new JSON decoder.
+    pub(crate) async fn upgrade_sync(&mut self) -> Result<(), StorageError<NodeId>> {
+        let logs = self.logs.clone();
+        let pending = blocking(&self.engine, move |engine| {
+            if !logs.needs_sync_upgrade()? {
+                return Ok(None);
+            }
+            let applied = Self::group_applied(engine).map_err(fail_read)?;
+            let position = applied.map(|id| id.index);
+            if logs.last_log_index()? > position || logs.committed()? > applied {
+                return Err(poison(
+                    "unapplied wire 10 log entries. Let all members catch up on wire 10 \
+                     before upgrading"
+                        .into(),
+                ));
+            }
+            // Even a fully purged group may contain keys computed by the old
+            // decoder. Check before publishing any image or marking the upgrade.
+            let read = engine.store().begin_read().map_err(fail_map_read)?;
+            // Restore starts with a fresh Raft file. Its sealed base tells us
+            // whether a partial import came from an upgraded member. An import
+            // can hold records without their indexes until the last page.
+            let restored_v2 = applied.is_none()
+                && read
+                    .meta_u64(CLUSTER_DB, RESTORED_SYNC_V2)
+                    .map_err(fail_map_read)?
+                    == 1;
+            let dbs = registered(&read).map_err(fail_map_read)?;
+            for db in &dbs {
+                if matches!(
+                    flower_engine::placement::read(&read, db).map_err(fail_map_read)?,
+                    Some(flower_engine::placement::Placement::Importing { .. })
+                ) {
+                    if restored_v2 {
+                        continue;
+                    }
+                    return Err(poison(format!(
+                        "finish importing database `{}` on wire 10 before upgrading",
+                        String::from_utf8_lossy(db)
+                    )));
+                }
+                flower_engine::staging::check_indexes(&read, db).map_err(fail_map_read)?;
+            }
+            flower_engine::txn::check_prepared_indexes(engine.store()).map_err(fail_map_read)?;
+            if applied.is_none()
+                && (!dbs.is_empty() || Self::expiry_clock_in(&read).map_err(fail_read)? != 0)
+            {
+                // This flag must survive a restart between creating the log
+                // and publishing the first image at a positive position.
+                logs.mark_restored_base()?;
+            }
+            if applied.is_none() || logs.last_purged()? == applied {
+                logs.finish_sync_upgrade()?;
+                return Ok(None);
+            }
+            Ok(applied)
+        })
+        .await?;
+        let Some(applied) = pending else {
+            return Ok(());
+        };
+        // The builder publishes durably before purge. A crash before the
+        // final mark repeats the build or observes the completed purge.
+        let snapshot = self.get_snapshot_builder().await.build_snapshot().await?;
+        if snapshot.meta.last_log_id != Some(applied) {
+            return Err(poison(
+                "upgrade snapshot does not match applied position".into(),
+            ));
+        }
+        self.logs.purge(applied).await?;
+        let logs = self.logs.clone();
+        blocking(&self.engine, move |_| Ok(logs.finish_sync_upgrade()?)).await
     }
 
     /// The published applied incarnation. Raft reads the applied state
@@ -644,8 +712,7 @@ impl StateMachine {
     ) -> Result<Vec<Applied>, Failure> {
         let applied = engine.commit_batch(staged, items, position, clock)?;
         for item in &applied {
-            flower_engine::replication::register_applied(staged.write(), item)
-                .map_err(Failure::from)?;
+            replication::register_applied(staged.write(), item).map_err(Failure::from)?;
         }
         Ok(applied)
     }
@@ -712,15 +779,10 @@ impl StateMachine {
             outcome.revision,
             checked.records(outcome.revision),
         )];
-        if let Some(rejected) = &checked.rejected {
-            let response = WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                outcome.revision,
-                id.index,
-            );
-            return Ok((response, changes));
-        }
-        Ok((response_from(outcome, id.index)?, changes))
+        Ok((
+            response_from(outcome, checked.rejected.as_ref(), id.index)?,
+            changes,
+        ))
     }
 
     /// Apply a multi-database entry: check every participant, then
@@ -755,24 +817,17 @@ impl StateMachine {
             .zip(checked.records(&outcome.revisions))
             .map(|((db, revision), records)| (db, revision, records))
             .collect();
-        if let Some(rejected) = &checked.rejected {
-            let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-            let mut response = WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                revision,
-                id.index,
-            );
-            response.revisions = outcome.revisions;
-            return Ok((response, changes));
-        }
-        Ok((response_multi_from(outcome, id.index)?, changes))
+        Ok((
+            response_multi_from(outcome, checked.rejected.as_ref(), id.index)?,
+            changes,
+        ))
     }
 
     /// Apply a deployment entry: activate the staged bundle unless the
     /// active identity already matches, then record the group
-    /// position. The identity skip makes redelivery safe: activation
-    /// commits atomically, so a matching identity means its effects
-    /// are fully present.
+    /// position. Activation commits atomically, so a matching identity
+    /// proves its durable effects are present even if recovery still
+    /// needs to load the runtime.
     fn apply_deploy(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
@@ -826,6 +881,12 @@ impl StateMachine {
             // member alike: one of this code has nothing left to bring,
             // and one of other code is superseded.
             engine.cancel_open_staging(db, module).map_err(fail_write)?;
+            // A crash after the first activation can leave its code durable
+            // before the registry commit below. Startup then skipped this
+            // database, so recover its runtime without minting another era.
+            if !engine.is_deployed(db, module) {
+                Self::reload_db(engine, runtimes, db)?;
+            }
         } else {
             let (manifest, runtime) = build_runtime(runtimes, db, module, wasm, manifest)?;
             let activation = Activation {
@@ -909,8 +970,7 @@ impl StateMachine {
         let write = engine.store().begin_write().map_err(fail_map)?;
         Head::Entry(id.index).record(&write).map_err(fail_map)?;
         advance_expiry_clock(&write, proposed_ms)?;
-        let applied =
-            flower_engine::replication::establish(&write, incarnation).map_err(fail_map)?;
+        let applied = replication::establish(&write, incarnation).map_err(fail_map)?;
         record_applied(&write, id)?;
         write.commit().map_err(fail_map)?;
         // Hex text: canonical JSON numbers cannot carry every u64.
@@ -978,18 +1038,6 @@ impl StateMachine {
         Ok(())
     }
 
-    /// Install a snapshot file held in memory (see
-    /// [`StateMachine::install_image`]).
-    #[cfg(test)]
-    fn install_file(
-        engine: &mut Engine,
-        runtimes: &Arc<dyn RuntimeFactory>,
-        bytes: &[u8],
-    ) -> Result<(), StorageError<NodeId>> {
-        let header = read_header(bytes).map_err(read_err)?;
-        engine.exclusive(|engine| Self::install_views(engine, runtimes, &header, || Ok(bytes)))
-    }
-
     /// Install an image into the engine: the snapshot replaces the whole
     /// group state. Registered databases the snapshot lacks are wiped
     /// first, then every database view installs as it streams from the
@@ -1007,21 +1055,28 @@ impl StateMachine {
         path: &Path,
         header: &FileHeader,
     ) -> Result<(), StorageError<NodeId>> {
-        let open = || Ok(BufReader::with_capacity(IMAGE_BUFFER, File::open(path)?));
-        engine.exclusive(|engine| Self::install_views(engine, runtimes, header, open))
+        let image = BufReader::with_capacity(IMAGE_BUFFER, File::open(path).map_err(read_err)?);
+        engine.exclusive(|engine| Self::install_views(engine, runtimes, header, image))
     }
 
     /// The install's body, inside the fence: wipe what the header's
     /// database list lacks, stream every view in, then record the group
     /// position, membership and registry.
-    fn install_views<R: Read>(
+    fn install_views(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
         header: &FileHeader,
-        open: impl FnOnce() -> std::io::Result<R>,
+        image: impl Read,
     ) -> Result<(), StorageError<NodeId>> {
         let read = engine.store().begin_read().map_err(fail_map_read)?;
         let local = registered(&read).map_err(fail_map_read)?;
+        // A reset database position needs coverage from the group. Equality
+        // is possible when resuming an install that already wrote $cluster.
+        let applied = read_applied(&read)?.map_or(0, |id| id.index);
+        let coverage = header
+            .applied
+            .filter(|id| id.index >= applied)
+            .map_or(0, |id| id.index);
         drop(read);
         for db in &local {
             if header.dbs.iter().any(|meta| &meta.db == db) {
@@ -1032,13 +1087,13 @@ impl StateMachine {
             write.commit().map_err(fail_map)?;
             engine.forget_database(db);
         }
-        let streamed = for_each_payload(open().map_err(read_err)?, header, |meta, payload| {
-            Self::install_view(engine, runtimes, meta, payload)
+        let streamed = for_each_payload(image, header, |meta, payload| {
+            Self::install_view(engine, runtimes, meta, payload, coverage)
         });
         match streamed {
             Ok(()) => {}
             Err(ViewsError::Install(error)) => return Err(error),
-            Err(ViewsError::Decode(error)) => return Err(ser_read(error)),
+            Err(ViewsError::Decode(error)) => return Err(read_err(error)),
         }
         let write = engine.store().begin_write().map_err(fail_map)?;
         if let Some(applied) = &header.applied {
@@ -1059,22 +1114,19 @@ impl StateMachine {
     fn install_view(
         engine: &mut Engine,
         runtimes: &Arc<dyn RuntimeFactory>,
-        meta: &SyncDbMeta,
+        meta: &SnapshotMeta,
         payload: &mut dyn Read,
+        coverage: u64,
     ) -> Result<(), StorageError<NodeId>> {
-        let fenced = SnapshotMeta {
-            db: meta.db.clone(),
-            revision: meta.revision,
-            applied_log: meta.applied_log,
-            incarnation: meta.incarnation,
-        };
-        apply_snapshot_from(engine.store(), &fenced, payload).map_err(fail_map)?;
+        let write = engine.store().begin_write().map_err(fail_map)?;
+        apply_group_snapshot_in(&write, meta, payload, coverage).map_err(fail_map)?;
+        write.commit().map_err(fail_map)?;
         // Modules the old rows deployed must not outlive them.
-        engine.forget_database(&fenced.db);
-        if fenced.db.as_slice() != CLUSTER_DB {
-            engine.set_replicated(&fenced.db);
+        engine.forget_database(&meta.db);
+        if meta.db.as_slice() != CLUSTER_DB {
+            engine.set_replicated(&meta.db);
         }
-        Self::reload_db(engine, runtimes, &fenced.db)
+        Self::reload_db(engine, runtimes, &meta.db)
     }
 
     /// Finish a snapshot install a crash interrupted, before Raft
@@ -1125,14 +1177,7 @@ impl StateMachine {
     /// before it. Restore seeds the clock and PITR replay advances it
     /// entry by entry through here, exactly as live applies do.
     pub fn advance_expiry_clock(write: &WriteTxn, proposed_ms: u64) -> Result<u64, Failure> {
-        let clock = write
-            .meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK)
-            .map_err(Failure::from)?
-            .max(proposed_ms);
-        write
-            .set_meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK, clock)
-            .map_err(Failure::from)?;
-        Ok(clock)
+        replication::advance_expiry_clock(write, proposed_ms).map_err(Failure::from)
     }
 
     /// Read the group's history incarnation, zero until a leader's
@@ -1145,6 +1190,14 @@ impl StateMachine {
     /// [`Self::incarnation`] from a caller's pinned read.
     pub fn incarnation_in(read: &ReadTxn) -> Result<u64, Failure> {
         read.meta_u64(CLUSTER_DB, meta::HISTORY_INCARNATION)
+            .map_err(Failure::from)
+    }
+
+    /// Record the sync v2 provenance of a backup before opening its
+    /// restored group with a new Raft log.
+    pub fn mark_restored_sync_v2(write: &WriteTxn) -> Result<(), Failure> {
+        write
+            .set_meta_u64(CLUSTER_DB, RESTORED_SYNC_V2, 1)
             .map_err(Failure::from)
     }
 
@@ -1218,7 +1271,7 @@ impl StateMachine {
     /// live applies register through entries.
     pub fn register_database(store: &GroupStore, db: &[u8]) -> Result<(), Failure> {
         let write = store.begin_write().map_err(Failure::from)?;
-        register_in(&write, db).map_err(Failure::from)?;
+        replication::register(&write, db).map_err(Failure::from)?;
         write.commit().map_err(Failure::from)?;
         Ok(())
     }
@@ -1326,27 +1379,6 @@ pub(crate) fn group_reading(read: &ReadTxn) -> Result<GroupReading, Failure> {
     })
 }
 
-/// Databases registered as replicated, in registry order.
-pub(crate) fn registered(read: &ReadTxn) -> flower_engine::error::Result<Vec<Vec<u8>>> {
-    Ok(registry_dbs(
-        read.scan_meta_prefix(CLUSTER_DB, GROUP_DB_PREFIX)?,
-    ))
-}
-
-/// Databases registered as replicated inside an open transaction.
-fn registered_in(write: &WriteTxn) -> flower_engine::error::Result<Vec<Vec<u8>>> {
-    Ok(registry_dbs(
-        write.scan_meta_prefix(CLUSTER_DB, GROUP_DB_PREFIX)?,
-    ))
-}
-
-/// Database names from registry rows.
-fn registry_dbs(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Vec<u8>> {
-    rows.into_iter()
-        .map(|(name, _)| name[GROUP_DB_PREFIX.len()..].to_vec())
-        .collect()
-}
-
 /// Read the group applied log ID, if any.
 fn read_applied(read: &ReadTxn) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
     match read
@@ -1377,19 +1409,36 @@ fn read_membership(
 }
 
 /// Map an applied patch outcome to its client response.
-fn response_from(outcome: ApplyOutcome, index: u64) -> Result<WriteResponse, StorageError<NodeId>> {
+fn response_from(
+    outcome: ApplyOutcome,
+    checked_rejection: Option<&Failure>,
+    index: u64,
+) -> Result<WriteResponse, StorageError<NodeId>> {
     let ApplyOutcome {
         result,
         revision,
         replayed_position,
         duplicate,
+        receipt_recorded,
     } = outcome;
     // A duplicate answers where its original committed.
-    let position = replayed_position.unwrap_or(index);
+    let position = if duplicate {
+        replayed_position.unwrap_or(0)
+    } else {
+        index
+    };
     let mut response = match result {
         Ok(value) => {
             let bytes = render(&value).map_err(fail_map)?;
             WriteResponse::value(bytes, revision, position)
+        }
+        // A live receipt takes precedence over a stale precondition found at check.
+        Err(failure) if !duplicate && !receipt_recorded && checked_rejection == Some(&failure) => {
+            WriteResponse::error(
+                format!("{}: {}", failure.code, failure.message),
+                revision,
+                position,
+            )
         }
         Err(failure) => {
             let bytes = render(&encode_err(&failure)).map_err(fail_map)?;
@@ -1397,6 +1446,7 @@ fn response_from(outcome: ApplyOutcome, index: u64) -> Result<WriteResponse, Sto
         }
     };
     response.duplicate = duplicate;
+    response.receipt_recorded = receipt_recorded;
     Ok(response)
 }
 
@@ -1412,27 +1462,12 @@ pub(crate) fn is_stale_batch(response: &WriteResponse) -> bool {
 /// have answered.
 fn item_response(item: Applied, index: u64) -> Result<WriteResponse, StorageError<NodeId>> {
     match item {
-        Applied::Patch { checked, outcome } => match &checked.rejected {
-            Some(rejected) => Ok(WriteResponse::error(
-                format!("{}: {}", rejected.code, rejected.message),
-                outcome.revision,
-                index,
-            )),
-            None => response_from(outcome, index),
-        },
-        Applied::Multi { checked, outcome } => match &checked.rejected {
-            Some(rejected) => {
-                let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-                let mut response = WriteResponse::error(
-                    format!("{}: {}", rejected.code, rejected.message),
-                    revision,
-                    index,
-                );
-                response.revisions = outcome.revisions;
-                Ok(response)
-            }
-            None => response_multi_from(outcome, index),
-        },
+        Applied::Patch { checked, outcome } => {
+            response_from(outcome, checked.rejected.as_ref(), index)
+        }
+        Applied::Multi { checked, outcome } => {
+            response_multi_from(outcome, checked.rejected.as_ref(), index)
+        }
         Applied::Retention {
             result, revision, ..
         }
@@ -1476,14 +1511,26 @@ fn item_response(item: Applied, index: u64) -> Result<WriteResponse, StorageErro
 /// the full per-participant revision list.
 fn response_multi_from(
     outcome: MultiApplyOutcome,
+    checked_rejection: Option<&Failure>,
     index: u64,
 ) -> Result<WriteResponse, StorageError<NodeId>> {
     let revision = outcome.revisions.first().map(|(_, rev)| *rev).unwrap_or(0);
-    let index = outcome.replayed_position.unwrap_or(index);
+    let index = if outcome.duplicate {
+        outcome.replayed_position.unwrap_or(0)
+    } else {
+        index
+    };
     let mut response = match outcome.combined() {
         Ok(value) => {
             let bytes = render(&value).map_err(fail_map)?;
             WriteResponse::value(bytes, revision, index)
+        }
+        Err(failure) if !outcome.duplicate && checked_rejection == Some(&failure) => {
+            WriteResponse::error(
+                format!("{}: {}", failure.code, failure.message),
+                revision,
+                index,
+            )
         }
         Err(failure) => {
             let bytes = render(&encode_err(&failure)).map_err(fail_map)?;
@@ -1517,17 +1564,9 @@ fn record_membership(
 }
 
 /// Register a database in the replicated set inside an open apply
-/// transaction (see [`register_in`]).
+/// transaction (see [`replication::register`]).
 fn register_db(write: &WriteTxn, db: &[u8]) -> Result<(), StorageError<NodeId>> {
-    register_in(write, db).map_err(fail_map)
-}
-
-/// Register a database in the replicated set inside an open
-/// transaction and label it with the group incarnation, so a database
-/// registered after the incarnation applied joins the same history.
-/// Idempotent; the label is rewritten only when it differs.
-fn register_in(write: &WriteTxn, db: &[u8]) -> flower_engine::error::Result<()> {
-    flower_engine::replication::register(write, db)
+    replication::register(write, db).map_err(fail_map)
 }
 
 /// Wrap an engine failure on the read path.
@@ -1833,30 +1872,23 @@ impl StateMachine {
         snapshot: Box<SnapshotFile>,
     ) -> Result<(), StorageError<NodeId>> {
         let received = snapshot.close().await.map_err(write_err)?;
-        let (logs, recorded) = (self.logs.clone(), meta.clone());
-        let id = meta.snapshot_id.clone();
+        let (logs, id) = (self.logs.clone(), meta.snapshot_id.clone());
         let checked = tokio::task::spawn_blocking(move || {
-            let part = logs.adopt_image(&received).map_err(write_err)?;
-            match read_image_header(&part, &id) {
-                Ok(header) => Ok((part, header)),
-                Err(error) => {
-                    let _ = std::fs::remove_file(&part);
-                    Err(error)
-                }
-            }
+            let part = logs.adopt_image(received).map_err(write_err)?;
+            let header = read_image_header(&part, &id)?;
+            Ok::<_, StorageError<NodeId>>((part, header))
         })
         .await
         .map_err(|error| poison(error.to_string()))?;
         let (part, header) = checked?;
         if header.applied != meta.last_log_id || header.membership != meta.last_membership {
-            let _ = std::fs::remove_file(&part);
             return Err(poison(format!(
                 "snapshot {} holds a different position or membership than its metadata",
                 meta.snapshot_id
             )));
         }
         // Durable first: a crash from here on re-installs on restart.
-        let image = self.logs.begin_install_image(&recorded, &part)?;
+        let image = self.logs.begin_install_image(meta, &part)?;
         let runtimes = self.runtimes.clone();
         let (incarnation, catalogs, key_change) = blocking(&self.engine, move |engine| {
             // The image may carry other key catalogs: a key change is in
@@ -1890,16 +1922,14 @@ impl StateMachine {
     }
 }
 
-/// Read and check a sealed image's header from its file, the whole file
-/// and its checksum against the one snapshot `id` names, when it names
-/// one (snapshots built before images were checksummed don't).
+/// Check the whole sealed image against the checksum in its snapshot ID.
 fn read_image_header(path: &Path, id: &str) -> Result<FileHeader, StorageError<NodeId>> {
+    let expected = Checksum::named_in(id)
+        .ok_or_else(|| poison(format!("snapshot {id} has no valid checksum")))?;
     let file = File::open(path).map_err(read_err)?;
     let mut reader = Checksummed::new(BufReader::with_capacity(IMAGE_BUFFER, file));
     let header = read_header(&mut reader).map_err(read_err)?;
-    if let Some(expected) = Checksum::named_in(id)
-        && expected != reader.checksum()
-    {
+    if expected != reader.checksum() {
         return Err(poison(format!(
             "snapshot {id} doesn't match its checksum: corrupt in transit or at rest"
         )));
@@ -1966,7 +1996,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                         .map(|db| DbSnapshot::new(&read, db))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(fail_map_read)?;
-                    let mut writer = BinaryWriter::begin(out, &part, applied, &membership, &views)
+                    let mut writer = BinaryWriter::begin(out, applied, &membership, &views)
                         .map_err(write_err)?;
                     for snapshot in &views {
                         writer.snapshot(snapshot).map_err(write_err)?;
@@ -1984,13 +2014,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                 })();
                 drop(read);
                 trace.stage(StorageStage::Write);
-                let checksum = match written {
-                    Ok(checksum) => checksum,
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&part);
-                        return Err(error);
-                    }
-                };
+                let checksum = written?;
                 // The ID carries the image's checksum to whoever receives it.
                 let snapshot_id = checksum.id(&match &applied {
                     Some(id) => format!("{}-{}", id.leader_id.term, id.index),
@@ -2007,10 +2031,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
                 // purged log.
                 {
                     let engine = engine.blocking_lock();
-                    if let Err(error) = durability.flush(engine.store()) {
-                        let _ = std::fs::remove_file(&part);
-                        return Err(fail_map(error));
-                    }
+                    durability.flush(engine.store()).map_err(fail_map)?;
                 }
                 let mut current = logs.publish_image(&meta, &part)?;
                 trace.stage(StorageStage::Commit);
@@ -2050,10 +2071,8 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::{SYNC_SNAPSHOT_VERSION, SyncSnapshotFile};
     use flower_engine::engine::CallOptions;
     use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
-    use flower_engine::snapshot::encode_snapshot;
 
     /// Tests here install snapshots of databases without modules.
     struct NoRuntimes;
@@ -2075,12 +2094,74 @@ mod tests {
     }
 
     #[test]
+    fn replay_after_first_activation_recovers_the_unregistered_runtime() {
+        struct Factory;
+        impl RuntimeFactory for Factory {
+            fn build(
+                &self,
+                _: &[u8],
+                _: &str,
+                _: &[u8],
+                _: &Value,
+            ) -> Result<Box<dyn Runtime>, String> {
+                Ok(Box::new(ClosureRuntime::new(
+                    |_: CallKind, _: &str, _: &str, _: &Value, _: &mut dyn HostCall| {
+                        Ok(Value::Number(1.0))
+                    },
+                )))
+            }
+        }
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(Factory);
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = br#"{"collections":[],"definitions":[{"name":"version","kind":"query","args":{"type":"json"}}],"triggers":[]}"#;
+        let (value, runtime) = build_runtime(&runtimes, b"db", "app", b"wasm", manifest).unwrap();
+        // Stop after activation commits, before apply_deploy registers the database.
+        engine(&dir, "group")
+            .deploy(b"db", "app", [7; 32], b"wasm", &value, runtime)
+            .unwrap();
+        let mut reopened = Engine::new(GroupStore::open(dir.path().join("group")).unwrap());
+        StateMachine::recover(&mut reopened, &runtimes).unwrap();
+        assert!(!reopened.is_deployed(b"db", "app"));
+        let id = LogId::new(openraft::CommittedLeaderId::new(1, 1), 1);
+        StateMachine::apply_deploy(
+            &mut reopened,
+            &runtimes,
+            &id,
+            1,
+            Deployment {
+                db: b"db",
+                module: "app",
+                wasm: b"wasm",
+                manifest,
+                identity: &[7; 32],
+                bindings: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .invoke_query(
+                    b"db",
+                    "app",
+                    "version",
+                    &Value::Null,
+                    &CallOptions::default()
+                )
+                .unwrap(),
+            Value::Number(1.0)
+        );
+        let read = reopened.store().begin_read().unwrap();
+        assert_eq!(read.meta_u64(b"db", meta::CODE_ERAS).unwrap(), 1);
+        assert_eq!(registered(&read).unwrap(), [b"db".to_vec()]);
+    }
+
+    #[test]
     fn recovery_waits_for_a_partial_import_to_activate_before_loading_its_code() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine(&dir, "partial-import");
         let runtime: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
         let write = engine.store().begin_write().unwrap();
-        register_in(&write, b"db").unwrap();
+        replication::register(&write, b"db").unwrap();
         write
             .set_meta(b"db", &code_identity_key("app"), &[7; 32])
             .unwrap();
@@ -2131,32 +2212,29 @@ mod tests {
         read.get_record(db, 1, b"\"k\"").unwrap()
     }
 
-    #[test]
-    fn install_removes_databases_the_snapshot_lacks() {
+    #[tokio::test]
+    async fn install_removes_databases_the_snapshot_lacks() {
         let dir = tempfile::tempdir().unwrap();
         // The snapshot's history only ever created `a`.
         let source = engine(&dir, "source");
         put(&source, b"a", br#"{"v":"snapshot"}"#);
-        let mut dbs = Vec::new();
-        for db in [b"a".as_slice(), CLUSTER_DB] {
-            let (meta, payload) = encode_snapshot(source.store(), db).unwrap();
-            dbs.push(SyncDbSnapshot {
-                meta: SyncDbMeta {
-                    db: meta.db,
-                    revision: meta.revision,
-                    applied_log: meta.applied_log,
-                    incarnation: meta.incarnation,
-                },
-                payload,
-            });
-        }
-        let file = serde_json::to_vec(&SyncSnapshotFile {
-            version: SYNC_SNAPSHOT_VERSION,
-            applied: None,
-            membership: StoredMembership::default(),
-            dbs,
-        })
-        .unwrap();
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
+        let logs = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+        let (commits, _) = tokio::sync::broadcast::channel(8);
+        let mut machine = StateMachine::new(
+            Arc::new(AsyncMutex::new(source)),
+            logs,
+            runtimes.clone(),
+            commits,
+        );
+        let snapshot = machine
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let path = snapshot.snapshot.path();
+        let header = read_image_header(path, &snapshot.meta.snapshot_id).unwrap();
         // This member also holds `b`, with a deployed module serving it.
         let mut target = engine(&dir, "target");
         put(&target, b"a", br#"{"v":"local"}"#);
@@ -2174,8 +2252,7 @@ mod tests {
             .deploy(b"b", "app", [7; 32], b"wasm", &manifest, Box::new(runtime))
             .unwrap();
         target.set_replicated(b"b");
-        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
-        StateMachine::install_file(&mut target, &runtimes, &file).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(
             record(&target, b"a").as_deref(),
             Some(br#"{"v":"snapshot"}"#.as_slice())
@@ -2194,8 +2271,69 @@ mod tests {
         );
         assert!(query.is_err(), "b's module still serves: {query:?}");
         // Reinstalling, as a crash-interrupted install resumes, is a no-op.
-        StateMachine::install_file(&mut target, &runtimes, &file).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(record(&target, b"b"), None);
+    }
+
+    #[tokio::test]
+    async fn a_follower_can_install_a_snapshot_after_a_missed_discard() {
+        use flower_engine::placement::{self, Placement, PlacementCommand};
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(&dir, "source");
+        let mut target = engine(&dir, "target");
+        let db = b"a";
+        for member in [&source, &target] {
+            put(member, db, b"1");
+            let write = member.store().begin_write().unwrap();
+            replication::establish(&write, 11).unwrap();
+            let create = PlacementCommand::Create {
+                epoch: 1,
+                op: "create".into(),
+            };
+            placement::apply(&write, db, &create, 1).unwrap().0.unwrap();
+            write.set_meta_u64(db, meta::APPLIED_LOG, 2).unwrap();
+            write.commit().unwrap();
+            applied_at(member, 2);
+        }
+        let write = source.store().begin_write().unwrap();
+        let discard = PlacementCommand::Discard {
+            epoch: 1,
+            op: "discard".into(),
+        };
+        placement::apply(&write, db, &discard, 3)
+            .unwrap()
+            .0
+            .unwrap();
+        replication::register(&write, db).unwrap();
+        write.commit().unwrap();
+        applied_at(&source, 3);
+
+        let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
+        let mut machine = StateMachine::new(
+            Arc::new(AsyncMutex::new(source)),
+            LogStore::open(&dir.path().join("raft.redb")).unwrap(),
+            runtimes.clone(),
+            tokio::sync::broadcast::channel(8).0,
+        );
+        let snapshot = machine
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let path = snapshot.snapshot.path();
+        let header = read_image_header(path, &snapshot.meta.snapshot_id).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
+        assert_eq!(record(&target, db), None);
+        assert_eq!(
+            StateMachine::group_applied(&target).unwrap(),
+            header.applied
+        );
+        let read = target.store().begin_read().unwrap();
+        assert!(matches!(
+            placement::read(&read, db).unwrap(),
+            Some(Placement::Retired { .. })
+        ));
     }
 
     fn applied_at(engine: &Engine, index: u64) {
@@ -2279,15 +2417,13 @@ mod tests {
             applied_at(&engine, 6);
         }
         release.send(()).unwrap();
-        let mut snapshot = build.await.unwrap().unwrap();
+        let snapshot = build.await.unwrap().unwrap();
         assert_eq!(snapshot.meta.last_log_id.map(|id| id.index), Some(5));
-        let mut bytes = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut snapshot.snapshot, &mut bytes)
-            .await
-            .unwrap();
+        let path = snapshot.snapshot.path();
+        let header = read_image_header(path, &snapshot.meta.snapshot_id).unwrap();
         let mut target = engine(&dir, "target");
         let runtimes: Arc<dyn RuntimeFactory> = Arc::new(NoRuntimes);
-        StateMachine::install_file(&mut target, &runtimes, &bytes).unwrap();
+        StateMachine::install_image(&mut target, &runtimes, path, &header).unwrap();
         assert_eq!(
             record(&target, b"b").as_deref(),
             Some(br#"{"v":"before"}"#.as_slice())
@@ -2427,12 +2563,19 @@ mod tests {
                 .all(|item| matches!(item.outcome, ResponseOutcome::Value(_))),
             "{applied:?}"
         );
+        let BatchItem::Patch { db, patch } = scoped_patch(b"a", "new", "2", 1) else {
+            unreachable!();
+        };
+        let mut guarded = flower_engine::patch::decode_patch(&patch).unwrap();
+        guarded.expected_revision = Some(0);
+        let patch = flower_engine::patch::encode_patch(&guarded).unwrap();
+        let item = BatchItem::Patch {
+            db: db.clone(),
+            patch: patch.clone(),
+        };
         let writes = batch_entry(
             2,
-            vec![
-                scoped_patch(b"a", "old", "1", 0),
-                scoped_patch(b"a", "new", "2", 1),
-            ],
+            vec![scoped_patch(b"a", "old", "1", 0), item.clone()],
             Head::Batch { writer: 7, seq: 1 },
             2,
         );
@@ -2462,6 +2605,31 @@ mod tests {
         ));
         assert_eq!(value_at(&engine, b"a", "old"), None);
         assert_eq!(value_at(&engine, b"a", "new").as_deref(), Some("2"));
+        assert!(!applied.items[0].receipt_recorded);
+        assert!(applied.items[1].receipt_recorded);
+
+        // Both Raft encodings must replay the receipt even after the precondition changes.
+        let direct = openraft::Entry {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 3),
+            payload: EntryPayload::Normal(ClusterWrite::Patch {
+                db,
+                patch,
+                proposed_ms: 103,
+            }),
+        };
+        let direct = StateMachine::apply_entry(&mut engine, &runtimes, &direct)
+            .unwrap()
+            .0;
+        let batch = batch_entry(4, vec![item], Head::Entry(3), 3);
+        let batch = StateMachine::apply_entry(&mut engine, &runtimes, &batch)
+            .unwrap()
+            .0;
+        for replay in [&direct, &batch.items[0]] {
+            assert!(replay.duplicate, "{replay:?}");
+            assert_eq!(replay.position, applied.items[1].position);
+            assert_eq!(replay.revision, applied.items[1].revision);
+            assert_eq!(replay.outcome, applied.items[1].outcome);
+        }
     }
 
     fn value_at(engine: &Engine, db: &[u8], key: &str) -> Option<String> {

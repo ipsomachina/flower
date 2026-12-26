@@ -1,0 +1,26 @@
+[package]
+name = "flower-route-model"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+server = ["dep:flower-sdk"]
+browser = ["dep:flower-offline", "dep:serde"]
+
+[dependencies]
+flower-sdk = { path = "../../../../crates/flower-sdk", optional = true }
+flower-offline = { path = "../../../../crates/flower-offline", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+flower-offline = { path = "../../../../crates/flower-offline" }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

@@ -396,8 +396,7 @@ pub(crate) async fn http_stage<T, E>(
     result
 }
 
-/// A call's JSON body, its extraction timed as the `json_extract` HTTP
-/// stage; parsing, limits and rejections are axum's.
+/// A call's JSON body, its extraction timed as the `json_extract` HTTP stage.
 pub(crate) struct TimedJson<T>(pub T);
 
 impl<S, T> axum::extract::FromRequest<S> for TimedJson<T>
@@ -408,12 +407,34 @@ where
     type Rejection = axum::response::Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        http_stage(
-            "json_extract",
-            axum::Json::<T>::from_request(request, state),
-        )
+        use axum::extract::rejection::{JsonRejection, MissingJsonContentType};
+
+        http_stage("json_extract", async {
+            // Match axum's JSON media types and body limits, keeping the
+            // bytes available if the envelope hits serde_json's depth limit.
+            let json = request
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|header| header.to_str().ok()?.parse::<mime::Mime>().ok())
+                .is_some_and(|ty| {
+                    ty.type_() == mime::APPLICATION
+                        && (ty.subtype() == mime::JSON || ty.suffix() == Some(mime::JSON))
+                });
+            if !json {
+                return Err(MissingJsonContentType::default().into());
+            }
+            let bytes = axum::body::Bytes::from_request(request, state).await?;
+            match axum::Json::<T>::from_bytes(&bytes) {
+                Ok(axum::Json(value)) => Ok(TimedJson(value)),
+                Err(error @ JsonRejection::JsonSyntaxError(_)) => {
+                    flower_protocol::json::decode_record(&bytes)
+                        .map(TimedJson)
+                        .map_err(|_| error)
+                }
+                Err(error) => Err(error),
+            }
+        })
         .await
-        .map(|axum::Json(value)| TimedJson(value))
         .map_err(json_rejection)
     }
 }

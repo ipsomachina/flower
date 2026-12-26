@@ -36,6 +36,52 @@ fn claim(id: &str, payload: serde_json::Value) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn queue_items_claims_and_timers_keep_literal_json_keys() {
+    let payload = json!({"$serde_json::private::RawValue": 42});
+    let result = json!([{"$serde_json::private::RawValue": "null"}]);
+    let mock = MockTransport::scripted([
+        MockReply::json(
+            200,
+            &json!({"ok": true, "items": [claim("job", payload.clone())]}),
+        ),
+        MockReply::json(
+            200,
+            &json!({"ok": true, "item": {
+                "id": "job", "payload": payload, "state": "completed", "result": result,
+                "attempts": 1, "max_attempts": 2, "enqueued_ms": 1, "due_ms": 1
+            }}),
+        ),
+        MockReply::json(
+            200,
+            &json!({"ok": true, "item": {
+                "id": "timer", "handler": "app", "args": payload, "state": "pending",
+                "attempts": 0, "max_attempts": 2, "due_ms": 1
+            }}),
+        ),
+    ]);
+    let client = mock.client();
+    let options = RequestOptions::new();
+    let claims = client
+        .poll_queue("db", "jobs", None, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(claims[0].payload, payload);
+    let item = client
+        .get_queue_item("db", "jobs", "job", &options)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.payload, payload);
+    assert_eq!(item.result, result);
+    let timer = client
+        .get_timer("db", "timer", &options)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(timer.args, payload);
+}
+
+#[tokio::test]
 async fn mixed_claim_batches_preserve_every_lease_and_the_bad_payload() {
     let mock = MockTransport::scripted([
         MockReply::json(

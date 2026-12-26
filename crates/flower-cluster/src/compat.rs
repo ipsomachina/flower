@@ -23,12 +23,26 @@
 //! across a bump, a member starts over from a backup restored into a
 //! fresh directory.
 
+use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::sync::SYNC_SNAPSHOT_VERSION;
+
+/// Select the local record and log representation. Raft images always use Zstandard.
+pub(crate) fn compact_storage() -> io::Result<bool> {
+    match std::env::var("FLOWER_STORAGE_FORMAT") {
+        Ok(value) if value == "legacy" => Ok(false),
+        Ok(value) if value == "compact" => Ok(true),
+        Err(std::env::VarError::NotPresent) => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FLOWER_STORAGE_FORMAT must be compact or legacy",
+        )),
+    }
+}
 
 /// What a member must share with every other member of its group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,9 +143,12 @@ pub fn compatibility() -> &'static Compatibility {
         // resize and preferred-leader catalog control requests.
         // 8: the guest runtime package version is diagnostic. Peers still
         // compare the state machine, including deployment validation.
-        // 9: binary snapshot frames. Readers still accept legacy images.
+        // 9: binary snapshot frames.
         // 10: compressed CBOR data appends with a decoded size budget.
-        raft_wire: 10,
+        // 11: exclude peers that can fail to apply literal JSON results
+        // or build different indexes from the same rows. Require checksummed
+        // FLRSNP03 snapshots, the wire 10 default.
+        raft_wire: 11,
         // 2: `ClusterWrite::Batch` entries, and every data entry records
         // the group head batches check (`flower_engine::batch`);
         // `ClusterWrite::Keys` catalog entries; manifests with exports,
@@ -281,9 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn literal_json_requires_new_peers_but_reopens_state_17_stores() {
+        let current = compatibility();
+        assert_eq!(current.contract(), "wire11-state17-snapshot1-value4");
+        let previous = Compatibility {
+            raft_wire: 10,
+            ..current.clone()
+        };
+        assert!(!current.compatible_with(&previous));
+        assert_eq!(current.stored(), previous.stored());
+    }
+
+    #[test]
     fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
         let current = compatibility();
-        assert_eq!(current.state_machine, 17);
         for older in [12, 13, 14, 15, 16] {
             let previous = Compatibility {
                 state_machine: older,
@@ -292,7 +320,6 @@ mod tests {
             assert!(!current.compatible_with(&previous));
             assert_ne!(current.stored(), previous.stored());
         }
-        assert_eq!((current.raft_wire, current.value_format), (10, 4));
     }
 
     #[test]

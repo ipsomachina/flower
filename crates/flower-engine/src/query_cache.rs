@@ -118,9 +118,7 @@ impl Encoded {
     /// [`RENDER_FAILED`], as the HTTP API answers one.
     pub fn render(value: &Value) -> Result<Self, Failure> {
         let failed = |message: String| fail(RENDER_FAILED, message);
-        let canonical = render(value).map_err(|error| failed(Failure::from(error).message))?;
-        let json: serde_json::Value =
-            serde_json::from_slice(&canonical).map_err(|error| failed(error.to_string()))?;
+        let json = flower_protocol::json::to_json(value).map_err(failed)?;
         serde_json::to_vec(&json)
             .map(|bytes| Encoded(bytes.into()))
             .map_err(|error| failed(error.to_string()))

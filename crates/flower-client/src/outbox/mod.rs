@@ -35,12 +35,30 @@ pub struct CommandRecord {
     pub version: u32,
     pub generation: u64,
     pub attempts: u64,
+    #[serde(deserialize_with = "flower_protocol::json::literal_object")]
     pub command: serde_json::Value,
     pub status: CommandStatus,
+    #[serde(default, deserialize_with = "stored_outcome")]
     pub outcome: Option<CommandResult<serde_json::Value>>,
     pub failure: Option<StoredFailure>,
     pub evidence: Option<String>,
 }
+
+// The generic CommandResult is also used for typed values. Only the journal
+// stores its payload as literal application JSON.
+fn stored_outcome<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<CommandResult<serde_json::Value>>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct Literal(
+        #[serde(deserialize_with = "flower_protocol::json::literal_value")] serde_json::Value,
+    );
+
+    let outcome: Option<CommandResult<Literal>> = serde::Deserialize::deserialize(d)?;
+    Ok(outcome.map(|result| result.map(|value| value.0)))
+}
+
 impl CommandRecord {
     pub fn request_id(&self) -> Result<&str, StoreError> {
         self.command["request_id"]
@@ -146,7 +164,7 @@ impl CommandOutbox {
             version: 1,
             generation: 0,
             attempts: 0,
-            command: serde_json::from_slice(&bytes).map_err(StoreError::from)?,
+            command: serde_json::to_value(&command).map_err(StoreError::from)?,
             status: CommandStatus::Pending,
             outcome: None,
             failure: None,
@@ -302,6 +320,37 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
     ) -> Result<CommandResult<T>, OutboxError<E>> {
         self.deliver(options, true).await
     }
+    async fn cached(
+        &self,
+        record: &CommandRecord,
+        options: &CommandOptions,
+    ) -> Result<CommandResult<T>, OutboxError<E>> {
+        if let (Some(session), Some(result)) = (&self.scope.session, &record.outcome) {
+            // This session may be seeing a receipt saved by another process
+            // or supplied as reconciliation evidence. Check its coordinates
+            // just as for a live mutation before importing the token.
+            let decided = |error| local_error(self.request_id(), Execution::Decided, error);
+            if let Some(token) = &result.read_token
+                && (token.revision != result.revision
+                    || (token.position != result.position
+                        && !(result.duplicate && token.position.0 == 0)))
+            {
+                return Err(decided(FlowerError::Decode(
+                    "read token disagrees with stored mutation receipt".into(),
+                )));
+            }
+            let db = self.command.database();
+            let state = session.state(db);
+            let mut held = crate::session::acquire(&state, &options.0)
+                .await
+                .map_err(decided)?;
+            // A cached result supplies no new proof of a history change.
+            crate::session::observe(&mut held, db, result.read_token.as_ref(), false)
+                .map_err(decided)?;
+        }
+        self.decode_record(record)
+    }
+
     async fn deliver(
         &self,
         options: &CommandOptions,
@@ -310,7 +359,7 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
         let mut record = self.status().await?;
         match record.status {
             CommandStatus::Succeeded | CommandStatus::Rejected => {
-                return self.decode_record(&record);
+                return self.cached(&record, options).await;
             }
             CommandStatus::Unresolved => return Err(OutboxError::Unresolved),
             CommandStatus::Sending if !recover => return Err(OutboxError::Busy),
@@ -336,22 +385,31 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
             return Err(OutboxError::Conflict);
         }
         let result = self.scope.execute_raw(&self.command, options).await;
-        match result {
-            Ok(result) => {
+        let observed = match result {
+            Ok(delivery) => {
                 sent.status = CommandStatus::Succeeded;
-                sent.outcome = Some(result);
+                sent.outcome = Some(delivery.result);
                 sent.failure = None;
+                delivery.observed
             }
             Err(error) => {
                 let source = error.source.source().clone();
-                sent.status = if source
-                    .code()
-                    .is_some_and(flower_protocol::unresolved_outcome)
+                // A refusal before receipt lookup only speaks for this retry.
+                let execution = if prior_uncertainty
+                    && (error.execution == Execution::NotStarted || source.unrecorded_refusal())
+                {
+                    Execution::Unknown
+                } else {
+                    error.execution
+                };
+                sent.status = if execution == Execution::Unknown
+                    && source
+                        .code()
+                        .is_some_and(flower_protocol::unresolved_outcome)
                 {
                     CommandStatus::Unresolved
                 } else {
-                    match error.execution {
-                        Execution::NotStarted if prior_uncertainty => CommandStatus::Unknown,
+                    match execution {
                         Execution::NotStarted => CommandStatus::Pending,
                         Execution::Unknown => CommandStatus::Unknown,
                         Execution::Decided if crate::typed::call_failure(&source).is_some() => {
@@ -360,18 +418,21 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
                         Execution::Decided => CommandStatus::Unresolved,
                     }
                 };
-                sent.failure = Some(StoredFailure {
-                    execution: if prior_uncertainty && error.execution == Execution::NotStarted {
-                        Execution::Unknown
-                    } else {
-                        error.execution
-                    },
-                    source,
-                });
+                sent.failure = Some(StoredFailure { execution, source });
+                Ok(())
             }
-        }
+        };
         self.transition(generation + 1, sent).await?;
-        self.decode_record(&self.status().await?)
+        let current = self.status().await?;
+        // Report a session error only after the live success is durable.
+        // Another caller can resolve an uncertain delivery between the
+        // second CAS and this read.
+        if current.generation == generation + 2 {
+            observed.map_err(|error| local_error(self.request_id(), Execution::Decided, error))?;
+            self.decode_record(&current)
+        } else {
+            self.cached(&current, options).await
+        }
     }
     fn decode_record(&self, record: &CommandRecord) -> Result<CommandResult<T>, OutboxError<E>> {
         if let Some(result) = &record.outcome {

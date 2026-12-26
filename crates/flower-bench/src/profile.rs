@@ -1528,6 +1528,7 @@ Total number in stack (recursive counted multiple times):\n";
         assert!(profile.passed(), "{profile:?}");
         assert!(profile.rounds > 10, "{profile:?}");
         let summary = profile.summary.unwrap();
+        assert_eq!(summary.classification, "cpu-counter");
         assert!(summary.total > 0);
         // The spinning interpreter is on CPU in most samples.
         assert!(summary.active > 0, "{summary:?}");

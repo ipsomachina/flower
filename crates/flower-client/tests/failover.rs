@@ -378,7 +378,7 @@ async fn failover_once(config: Arc<openraft::Config>, fault: Fault) -> Failover 
         .filter(|index| index % 3 != leader)
         .map(|index| format!("w{index}"))
         .collect();
-    let failover = measure(killed, &survivors, &old, appended, &acks, &reachable).await;
+    let failover = measure(killed, &survivors, &old, appended, &acks, reachable).await;
     stop.store(true, Ordering::Relaxed);
     for writer in writers {
         writer.abort();
@@ -388,7 +388,7 @@ async fn failover_once(config: Arc<openraft::Config>, fault: Fault) -> Failover 
 
 /// Watch `survivors` and `acks` from `killed` until a survivor leads in
 /// a later term than `old`, has applied the first entry of its term,
-/// and a client, then each of `writers`, has had a write acknowledged
+/// and a client, then each of the waiting writers, has had a write acknowledged
 /// past `appended`, the old leader's last log index.
 async fn measure(
     killed: Instant,
@@ -396,7 +396,7 @@ async fn measure(
     old: &openraft::RaftMetrics<u64, BasicNode>,
     appended: u64,
     acks: &Acks,
-    writers: &BTreeSet<String>,
+    mut waiting: BTreeSet<String>,
 ) -> Failover {
     let deadline = killed + Duration::from_secs(20);
     let mut elected = None;
@@ -404,6 +404,7 @@ async fn measure(
     let mut acknowledged = None;
     let mut first = None;
     let mut every = None;
+    let mut seen = 0;
     while acknowledged.is_none() || committed.is_none() || every.is_none() {
         assert!(
             Instant::now() < deadline,
@@ -422,31 +423,21 @@ async fn measure(
                 }
             }
         }
-        if acknowledged.is_none() {
-            acknowledged = acks
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(at, position, _, _)| *at > killed && *position > appended)
-                .map(|(at, _, _, _)| at.duration_since(killed))
-                .min();
-        }
         if every.is_none() {
+            // Writers timestamp each ack under this lock, in append order.
+            // Only scan new entries so the probe doesn't hold up other writers.
             let acks = acks.lock().unwrap();
-            let firsts: Vec<Duration> = writers
-                .iter()
-                .filter_map(|writer| {
-                    acks.iter()
-                        .filter(|(at, position, name, _)| {
-                            *at > killed && *position > appended && name == writer
-                        })
-                        .map(|(at, _, _, _)| at.duration_since(killed))
-                        .min()
-                })
-                .collect();
-            if firsts.len() == writers.len() {
-                every = firsts.into_iter().max();
+            for (at, position, name, _) in &acks[seen..] {
+                if *at > killed && *position > appended {
+                    let elapsed = at.duration_since(killed);
+                    acknowledged.get_or_insert(elapsed);
+                    if waiting.remove(name) && waiting.is_empty() {
+                        every = Some(elapsed);
+                        break;
+                    }
+                }
             }
+            seen = acks.len();
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -851,7 +842,7 @@ async fn group_failover_once(fault: Fault) -> Failover {
         .filter(|index| index % 4 != (leader - 1) as usize)
         .map(|index| format!("w{index}"))
         .collect();
-    let failover = measure(killed, &survivors, &old, appended, &acks, &reachable).await;
+    let failover = measure(killed, &survivors, &old, appended, &acks, reachable).await;
     stop.store(true, Ordering::Relaxed);
     for writer in writers {
         writer.abort();

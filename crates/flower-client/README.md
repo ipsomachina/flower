@@ -18,6 +18,13 @@ and cancellation carry into the stream. Causal bounds, staleness, deadlines and
 retry overrides are refused before opening a stream; configure reconnects through
 the existing subscription API. Session-bound streams remain unsupported.
 
+The Serde result type for `query`, `mutate`, `watch`, `subscribe` and `wait_until`
+must implement `DeserializeOwned + 'static`. A `serde_json::Value` result
+preserves every field name, including names used internally by Serde JSON.
+For a `serde_json::Value` field inside your own result struct, add
+`#[serde(deserialize_with = "flower_protocol::json::literal_value")]`
+to preserve those names when your struct is deserialized.
+
 `client.database("demo").module("tasks")` binds the address once. Use
 `QueryOp<Args, Result, Error>` and `MutationOp<Args, Result, Error>` from the
 shared contract crate. `#[interface]` generates these as associated constants
@@ -63,6 +70,10 @@ options to retry-identity discovery. Low-level APIs retain `RequestOptions`;
 `CommandOptions::try_from(legacy)` refuses query constraints rather than dropping
 them. The original request ID and revision precondition remain in the command.
 
+Prepared commands and typed transactions report `Execution::NotStarted` if
+delivery starts with a cancelled token, an expired deadline or a zero attempt
+timeout. A timeout after dispatch can still leave the outcome unknown.
+
 New snapshots use command format 2 and structural fingerprints of the argument,
 result and declared-error schemas. `module.restore(&op, bytes)` checks the entire
 current contract and decodes the stored arguments before allowing delivery.
@@ -95,8 +106,12 @@ States are `Pending`, `Sending`, `Succeeded`, `Rejected`, `Unknown` and
 `Unresolved`. An abandoned `Sending` state has no known outcome. `execute` never
 automatically replays `Sending` or `Unknown`; `retry_uncertain` is the explicit
 choice to resend the same command under its original ID. Earlier uncertainty
-survives a later cancellation or authorization refusal. Retired epochs and lost
-history become `Unresolved` and cannot be retried through the outbox. `resolve`
+survives a later cancellation or authorization refusal. If an automatic retry
+is refused before the server can check the original receipt, the client reports
+`RetryStop::Refused` with `Execution::Unknown`. A recorded guest refusal can
+still settle the command, even when it uses the same error code as the hook.
+Retired epochs and lost history become `Unresolved` and cannot be retried
+through the outbox. `resolve`
 requires nonempty evidence establishing the business outcome, and performs no
 network mutation. Establish a decided outcome before asserting rejection; the
 absence of a business row while an earlier delivery can still run is not proof.
@@ -130,10 +145,18 @@ server's unscoped receipt retention and are not history fences.
 
 ## Consistency and protocol capabilities
 
-`client.protocol(options).await?.require(&["read_tokens"])` checks optional peer
-capabilities. `RequestOptions::at_least(token)` requires a query to include the
+Before using `at_least` or a causal session, check
+`client.protocol(options).await?.require(&["read_tokens", "causal_read_ack"])`.
+Wire 10 servers issue read tokens but do not echo the validated bound. During
+a client-first upgrade, wait for every serving endpoint to advertise
+`causal_read_ack` before enabling bounded queries. A missing acknowledgment
+returns `FlowerError::Unsupported`.
+
+`RequestOptions::at_least(token)` requires a query to include the
 committed database state in the token. The server proves a fresh read and checks
-the token's history and counters; wrong history is an explicit refusal. Tokens
+the token's history and counters. It echoes the validated bound in the response's
+`x-flower-at-least` header. Clients require both that acknowledgment and a read
+token meeting the requested revision and same-group position. Tokens
 encode full-width counters as decimal strings and carry their database, group
 and history. Missing freshness metadata means unknown staleness.
 
@@ -142,6 +165,9 @@ and history. Missing freshness metadata means unknown staleness.
 methods. Successful unary reads and writes retain tokens per database; later
 reads automatically require those observations. Clones share state, operations
 against one database serialize, and different databases remain independent.
+When an outbox handle returns a cached success, the session imports the saved
+token. A missing token or incompatible history leaves the command successful
+in the outbox and returns a session error with `Execution::Decided`.
 Cancellation and deadlines also bound time spent waiting for the session lock.
 Missing token support is an error, and a history mismatch never silently resets
 the session. Explicit `observe(token)` imports a commit or watch token;
@@ -151,7 +177,7 @@ context after reconciliation. Tokens are in memory unless the application stores
 them. Session-bound watches and subscriptions are refused; use a separate stream
 and explicitly observe its tokens instead of assuming an unproved causal bound.
 
-`ProtocolRequirements::requiring([Capability::ReadTokens, ...])` and
+`ProtocolRequirements::requiring([Capability::ReadTokens, Capability::CausalReadAck])` and
 `client.negotiate` report missing capabilities, unknown extensions and version
 compatibility as structured data. `inspect_protocol` can inspect a newer peer
 without accepting its wire format. Widening a requested version range does not
@@ -173,6 +199,12 @@ constraints. Use `TransportOptions::direct()` for direct Flower connections or
 `TransportOptions::proxy()` for HTTP/1.1 over plain HTTP through a proxy. TLS uses
 ALPN in either preset.
 
+When a peer sends `x-flower-protocol-version`, the client requires a single
+supported version. `inspect_protocol` can read a newer discovery document if
+its version agrees with the header. Custom streaming transports must check
+the version before returning the stream. A successful watch also requires
+`Content-Type: text/event-stream`.
+
 Successful calls must contain a value, including explicit JSON null where
 appropriate. Writes must contain ordering metadata, and transactions must have
 one result and revision per participant. Missing fields are protocol errors.
@@ -191,6 +223,10 @@ Execution also checks result/error contracts. Format-one snapshots require
 reconciliation or explicit migration with their original contract; never prepare
 a replacement identity to recover uncertain work. These local checks do not
 change the server's transaction receipt-retention guarantees.
+
+If a transaction reply goes missing and a retry is refused before the server
+looks up the request ID, execution remains `Unknown`. Keep the original ID
+for recovery. A replayed coordinator decision settles the transaction.
 
 Scoped `watch` and `subscribe` accept query descriptors. Subscriptions deliver
 values, revisions, history identity, reset markers and read tokens. Reconnects
@@ -248,16 +284,54 @@ disconnecting. A synced database can also supply its replicated identity.
 repeated enqueueing of that identity returns the same handle. Reusing an identity
 for different work is refused. `intent(handle)` reports its lifecycle.
 
-Retired epochs, lost history, and legacy unscoped intents become `Unresolved`.
-They block later submissions and the preview prefix until the application calls
-`resolve` with evidence of commitment or failure. They are not automatically
-pruned or assigned new identities. Acknowledged effects remain previewed until
-their receipts arrive through sync-down.
+New intents preserve slashes in both module and method names. Use
+`flower_engine::intent::split_alias` to read the target of an intent.
+Older rows still split at the first slash. If you previously queued work
+for a module containing a slash, check the stored target before resuming
+delivery. The old alias alone cannot identify the original boundary.
 
-Sync batches require `version`, `since`, ordered entries, covered position and
-incarnation. The shared protocol validator checks coverage even for empty
-batches and snapshots. Upgrade the server before a new replica client; old
-responses without the required metadata are refused explicitly.
+Only one `submit_pending` run at a time sends requests from a device engine.
+An overlapping call returns the pending count without sending another request.
+The summary's `still_pending` counts all queued, submitted and unresolved
+intents at the end of the run, including changes outside the selected batch.
+Dropping the active run releases the device for a retry.
+
+Retired epochs, lost history and legacy unscoped intents become `Unresolved`.
+The same applies when Flower returns `identity_conflict`, `retry_session_forbidden`
+or `outcome_unavailable` without recording the outcome, unless sync already
+settled the intent. If a matching session receipt arrives while a retry is
+in flight, the queue counts the synced outcome even if the retry is refused.
+If another caller already pruned the outcome, the refusal leaves both
+`submitted` and `failed_business` unchanged.
+A retry under a different principal cannot establish what happened to the
+original delivery. After a lost reply, a permanent application refusal
+without a receipt leaves the intent `Unresolved` unless a synced receipt is
+waiting for authorization. This includes `stale_revision` when the server
+has advanced past the command's expected revision. Temporary admission
+failures and hook timeouts remain eligible for another submission.
+Unresolved intents block later submissions and the
+preview prefix until the application calls `resolve` with evidence of
+commitment or failure. They are never automatically pruned or assigned new
+identities.
+
+The device saves the revision and position of an acknowledged write. Its
+preview ends when sync delivers the receipt or a snapshot of the same history
+covers the write, even if the server has already collected the receipt.
+When a database moves, the replica checks receipts and acknowledged revisions
+as it activates the imported database.
+Older acknowledgements without saved coordinates still need the receipt.
+If a standalone receipt arrives first, preview stops at that intent and the
+device remembers the arrival even after receipt collection. Retry a lost reply
+with the original identity and credentials so the server can authorize the outcome.
+If authorization times out before the server can look up the receipt, the
+intent stays pending and continues to block later submissions.
+
+Pause sync during the coordinated upgrade to wire 11. Upgrade clients before
+resuming sync. They accept version 1 snapshots and empty ranges, but return
+`FlowerError::Unsupported` for version 1 writes without advancing the device.
+After the restart, pull from the saved position. A device behind the upgrade
+receives a snapshot before resuming incremental sync. Wire 11 servers emit
+version 2 batches so older clients reject them before applying any changes.
 
 For new contracts, `Nullable<T>` means a required member that may be null;
 `Omittable<T>` means an absent or present member. Combine them when both states

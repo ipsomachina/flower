@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
+/// Device sync has its own apply contract. Version 2 requires literal JSON
+/// keys and round-tripping floats, including in patch results and indexes.
+pub const SYNC_VERSION: u32 = 2;
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -15,16 +18,20 @@ pub const CAPABILITIES: &[&str] = &[
     "scoped_commands",
     "watch_history",
     "sync_since",
+    "causal_read_ack",
 ];
 pub const ACK_LIMIT: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
+    /// The peer issues read tokens. Bounded queries also need `CausalReadAck`.
     ReadTokens,
     ScopedCommands,
     WatchHistory,
     SyncSince,
+    /// Successful queries echo the exact validated `x-flower-at-least` bound.
+    CausalReadAck,
 }
 impl Capability {
     pub const fn as_str(self) -> &'static str {
@@ -33,6 +40,7 @@ impl Capability {
             Self::ScopedCommands => "scoped_commands",
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
+            Self::CausalReadAck => "causal_read_ack",
         }
     }
     pub const ALL: &'static [Self] = &[
@@ -40,6 +48,7 @@ impl Capability {
         Self::ScopedCommands,
         Self::WatchHistory,
         Self::SyncSince,
+        Self::CausalReadAck,
     ];
 }
 
@@ -59,11 +68,13 @@ pub fn unresolved_outcome(code: &str) -> bool {
         code,
         "wrong_history"
             | "epoch_retired"
+            | "identity_conflict"
             | "receipt_released"
             | "already_acknowledged"
             | "retry_session_closed"
             | "retry_session_unknown"
             | "retry_session_mismatch"
+            | "retry_session_forbidden"
             | "outcome_unavailable"
     )
 }
@@ -74,7 +85,7 @@ pub struct CallEnvelope {
     pub ok: bool,
     #[serde(
         default,
-        deserialize_with = "present_value",
+        deserialize_with = "json::present_value",
         skip_serializing_if = "Option::is_none"
     )]
     pub value: Option<Value>,
@@ -86,7 +97,11 @@ pub struct CallEnvelope {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "json::optional_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisions: Option<std::collections::BTreeMap<String, u64>>,
@@ -94,13 +109,24 @@ pub struct CallEnvelope {
     pub positions: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default)]
     pub duplicate: bool,
+    /// A failed mutation's own outcome was durably recorded. Absent on older peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt_recorded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_token: Option<ReadToken>,
 }
-fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
-}
 impl CallEnvelope {
+    /// Decode a response without counting the envelope against the depth
+    /// of its value or refusal details. Those are the only recursive fields
+    /// and both use the bounded literal JSON decoder.
+    pub fn decode(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut input = serde_json::Deserializer::from_slice(bytes);
+        input.disable_recursion_limit();
+        let call = Self::deserialize(&mut input)?;
+        input.end()?;
+        Ok(call)
+    }
+
     pub fn validate(&self, write: bool) -> Result<(), String> {
         if self.ok && self.value.is_none() {
             return Err("successful call has no value".into());
@@ -110,6 +136,11 @@ impl CallEnvelope {
         }
         if write && (self.revision.is_none() || self.position.is_none()) {
             return Err("write outcome has no ordering metadata".into());
+        }
+        if self.receipt_recorded
+            && (!write || self.ok || (self.position == Some(0) && !self.duplicate))
+        {
+            return Err("invalid recorded refusal".into());
         }
         if let Some(token) = &self.read_token {
             token.validate()?;
@@ -143,16 +174,35 @@ pub struct ReadToken {
 }
 
 impl ReadToken {
+    const MAX_HEADER_LEN: usize = 8192;
+    // Three JSON bytes fill four characters of the base64url header.
+    const MAX_JSON_LEN: usize = Self::MAX_HEADER_LEN / 4 * 3;
+
+    /// Can this token be sent as a causal bound? A valid receipt may
+    /// contain a token whose serialized form is too long for the header.
+    pub fn validate_header(&self) -> Result<(), String> {
+        // Avoid serializing ordinary tokens on every write and watch event.
+        // Field names, punctuation and full-width counters fit in 256 bytes.
+        // A byte in either name takes at most six bytes after JSON escaping.
+        if self.database.len() + self.group.len() <= (Self::MAX_JSON_LEN - 256) / 6 {
+            self.validate()
+        } else {
+            self.encode().map(drop)
+        }
+    }
+
     pub fn encode(&self) -> Result<String, String> {
         use base64::Engine;
         self.validate()?;
-        serde_json::to_vec(self)
-            .map(|bytes| base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(bytes))
-            .map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        if bytes.len() > Self::MAX_JSON_LEN {
+            return Err("read token too large".into());
+        }
+        Ok(base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(bytes))
     }
     pub fn decode(text: &str) -> Result<Self, String> {
         use base64::Engine;
-        if text.len() > 8192 {
+        if text.len() > Self::MAX_HEADER_LEN {
             return Err("read token too large".into());
         }
         let bytes = base64::prelude::BASE64_URL_SAFE_NO_PAD
@@ -201,7 +251,13 @@ pub struct Problem {
     pub origin: Origin,
     pub execution: Execution,
     pub retryable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // from_body preserves explicit null. Dropping that field on reload
+    // would change the checksum of a persisted HTTP failure.
+    #[serde(
+        default,
+        deserialize_with = "json::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub details: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
@@ -230,7 +286,7 @@ impl Problem {
     }
     /// Conservative semantics for older peers that do not send extensions.
     pub fn from_body(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> Self {
-        let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let json: Value = json::parse_wire_json(body).unwrap_or(Value::Null);
         let decided = status == 422
             && json["ok"] == false
             && json["code"].is_string()
@@ -257,8 +313,11 @@ impl Problem {
                 _ => Execution::Unknown,
             },
             retryable: matches!(status, 429 | 502 | 503 | 504) && json["code"] != "unavailable",
-            details: json.get("details").cloned(),
-            retry_after_ms: retry_after_ms.or_else(|| json["retry_after_ms"].as_u64()),
+            details: json
+                .get("details")
+                .filter(|v| json::fits_depth(v, 0))
+                .cloned(),
+            retry_after_ms: None,
         };
         if let Some(value) = json.get("problem")
             && let Ok(explicit) = serde_json::from_value::<Self>(value.clone())
@@ -266,9 +325,16 @@ impl Problem {
             && explicit.status == status
         {
             problem = explicit;
-            problem.retry_after_ms = retry_after_ms.or(problem.retry_after_ms);
         }
-        if problem.code == "overloaded" {
+        // Mixed-version replies can contain both legacy and structured advice.
+        // Each delay, including the HTTP header, is a lower bound.
+        problem.retry_after_ms = problem
+            .retry_after_ms
+            .max(json["retry_after_ms"].as_u64())
+            .max(retry_after_ms);
+        // A query or watch can fail with a guest code of "overloaded".
+        // Those 422s have no mutation receipt to distinguish their origin.
+        if matches!(status, 429 | 503) && problem.code == "overloaded" {
             problem.origin = Origin::Admission;
             problem.execution = Execution::NotStarted;
         }
@@ -299,8 +365,15 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
+    /// Version 1 snapshots and empty ranges require no entry replay.
+    /// Replaying version 1 writes under the current JSON rules can build
+    /// different indexes from the same rows.
+    pub fn supported_version(&self) -> bool {
+        self.version == SYNC_VERSION || (self.version == 1 && self.entries.is_empty())
+    }
+
     pub fn validate(&self, position: u64) -> Result<(), String> {
-        if self.version != VERSION {
+        if !self.supported_version() {
             return Err(format!("unsupported sync version {}", self.version));
         }
         if self.since != position || self.current < self.since {

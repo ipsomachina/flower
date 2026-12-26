@@ -133,11 +133,18 @@ impl FlowerClient {
         &self,
         options: &RequestOptions,
     ) -> Result<ProtocolInfo, FlowerError> {
-        let bytes = self
-            .send(crate::client::Method::Get, "/v1/protocol", None, options)
+        let reply = self
+            .send_with(
+                crate::client::Method::Get,
+                "/v1/protocol",
+                None,
+                &[],
+                options,
+            )
             .await?;
         let info: flower_protocol::Discovery =
-            serde_json::from_slice(&bytes).map_err(|e| FlowerError::Decode(e.to_string()))?;
+            serde_json::from_slice(&reply.body).map_err(|e| FlowerError::Decode(e.to_string()))?;
+        crate::transport::check_protocol(&reply.headers, info.version)?;
         Ok(ProtocolInfo {
             version: info.version,
             capabilities: info.capabilities,
@@ -162,5 +169,93 @@ impl FlowerClient {
         let info = self.inspect_protocol(options).await?;
         info.require(&[])?;
         Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{MockReply, MockTransport};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn only_discovery_can_read_a_newer_protocol() {
+        const VERSION: &str = "x-flower-protocol-version";
+        let mock = MockTransport::scripted([
+            MockReply::json(200, &json!({"version":2, "capabilities":[]}))
+                .with_header(VERSION, "2"),
+            MockReply::ok(json!(1)).with_header(VERSION, "2"),
+            MockReply::ok(json!(2))
+                .with_header(VERSION, "1")
+                .with_header(VERSION, "2"),
+            MockReply::ok(json!(3)).with_header(VERSION, "1"),
+        ]);
+        let client = mock.client();
+        let options = RequestOptions::new();
+        assert_eq!(client.inspect_protocol(&options).await.unwrap().version, 2);
+        let error = client
+            .mutate_value("db", "app", "put", &json!({}), &Default::default())
+            .await
+            .unwrap_err();
+        // The request was already sent, so a failed decode cannot rule out a commit.
+        assert_eq!(error.execution(), crate::Execution::Unknown);
+        assert!(!error.is_transient());
+        assert!(
+            client
+                .query_value("db", "app", "get", &json!({}), &options)
+                .await
+                .is_err()
+        );
+        let result = client
+            .query_value("db", "app", "get", &json!({}), &options)
+            .await
+            .unwrap();
+        assert_eq!(result.value, 3);
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_a_version_header_that_disagrees_with_the_body() {
+        let mock = MockTransport::scripted([MockReply::json(
+            200,
+            &json!({"version":1, "capabilities":[]}),
+        )
+        .with_header("X-Flower-Protocol-Version", "2")]);
+        assert!(matches!(
+            mock.client().inspect_protocol(&RequestOptions::new()).await,
+            Err(FlowerError::Decode(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn causal_reads_require_bound_acknowledgment_even_on_peers_with_read_tokens() {
+        // Wire 10 and wire 11 both serve HTTP protocol version 1.
+        let client = MockTransport::scripted([
+            MockReply::json(
+                200,
+                &json!({
+                    "version": 1,
+                    "capabilities": ["read_tokens", "scoped_commands", "watch_history", "sync_since"]
+                }),
+            ),
+            MockReply::json(
+                200,
+                &json!({
+                    "version": flower_protocol::VERSION,
+                    "capabilities": flower_protocol::CAPABILITIES
+                }),
+            ),
+        ])
+        .client();
+        let requirements =
+            ProtocolRequirements::requiring([Capability::ReadTokens, Capability::CausalReadAck]);
+        let options = RequestOptions::new();
+        let Err(NegotiationError::Incompatible(report)) =
+            client.negotiate(&requirements, &options).await
+        else {
+            panic!("wire 10 cannot acknowledge a causal bound");
+        };
+        assert_eq!(report.missing, [Capability::CausalReadAck]);
+        let peer = client.negotiate(&requirements, &options).await.unwrap();
+        peer.require(&["read_tokens", "causal_read_ack"]).unwrap();
     }
 }

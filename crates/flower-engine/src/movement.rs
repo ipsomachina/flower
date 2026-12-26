@@ -20,7 +20,7 @@
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
-use crate::storage::keys::{encode_db, encode_meta_key};
+use crate::storage::keys::{Reader, encode_db, encode_meta_key};
 use crate::storage::{ReadTxn, Row, SnapshotTable, WriteTxn, meta};
 
 /// Row cap on each input window of a difference scan.
@@ -155,15 +155,25 @@ impl Builder {
         }
     }
 
-    fn push(&mut self, table: SnapshotTable, key: &[u8], value: Option<&[u8]>) -> bool {
-        let size = key.len().saturating_add(value.map_or(0, <[u8]>::len));
+    // Exports borrow from redb. The merge already owns its windows and
+    // can move keys and values directly into the page.
+    fn push<T: AsRef<[u8]> + Into<Vec<u8>>>(
+        &mut self,
+        table: SnapshotTable,
+        key: T,
+        value: Option<T>,
+    ) -> bool {
+        let size = key
+            .as_ref()
+            .len()
+            .saturating_add(value.as_ref().map_or(0, |v| v.as_ref().len()));
         if !self.changes.is_empty() && size > self.remaining {
             return false;
         }
         self.changes.push(RowChange {
             table,
-            key: key.to_vec(),
-            value: value.map(<[u8]>::to_vec),
+            key: key.into(),
+            value: value.map(Into::into),
         });
         self.remaining = self.remaining.saturating_sub(size);
         self.remaining > 0
@@ -215,29 +225,42 @@ pub fn export_page(
     Ok(page.finish(false))
 }
 
-/// Each side of the merge has its own byte and row budget. A stopped
-/// walk proves coverage only through its last key, even with few rows.
+/// Keep each side's unread rows until consumed. With many large deletes
+/// one window can advance repeatedly before the other moves at all.
+struct Window {
+    rows: std::iter::Peekable<std::vec::IntoIter<Row>>,
+    after: Option<Vec<u8>>,
+}
+
 fn window(
     read: &ReadTxn,
     table: SnapshotTable,
     db: &[u8],
     after: Option<&[u8]>,
     max_bytes: usize,
-) -> Result<(Vec<Row>, Option<Vec<u8>>)> {
-    let mut rows = Vec::new();
+) -> Result<Window> {
+    let mut rows: Vec<Row> = Vec::new();
     let mut remaining = max_bytes;
     let mut bound = None;
     read.walk_db_raw_from(table, db, after, |key, value| {
-        remaining = remaining
-            .saturating_sub(key.len())
-            .saturating_sub(value.len());
+        let size = key.len().saturating_add(value.len());
+        if size > remaining
+            && let Some((last, _)) = rows.last()
+        {
+            bound = Some(last.clone());
+            return Ok(false);
+        }
+        remaining = remaining.saturating_sub(size);
         rows.push((key.to_vec(), value.to_vec()));
         if remaining == 0 || rows.len() == PAGE_ROWS {
             bound = Some(key.to_vec());
         }
         Ok(bound.is_none())
     })?;
-    Ok((rows, bound))
+    Ok(Window {
+        rows: rows.into_iter().peekable(),
+        after: bound,
+    })
 }
 
 /// A page of differences from `base` to `current`, subject to the same
@@ -256,43 +279,37 @@ pub fn diff_page(
         .iter()
         .skip(cursor.map_or(0, |c| c.table))
     {
+        let mut now = window(current, table, db, after.as_deref(), max_bytes)?;
+        let mut then = window(base, table, db, after.as_deref(), max_bytes)?;
         loop {
-            let (now, now_bound) = window(current, table, db, after.as_deref(), max_bytes)?;
-            let (then, then_bound) = window(base, table, db, after.as_deref(), max_bytes)?;
-            // Never infer a deletion past the shorter window's coverage.
-            let bound = now_bound.into_iter().chain(then_bound).min();
-            let within = |(key, _): &&Row| bound.as_ref().is_none_or(|end| key <= end);
-            let mut now = now.iter().take_while(within).peekable();
-            let mut then = then.iter().take_while(within).peekable();
-            while now.peek().is_some() || then.peek().is_some() {
-                let (key, value) = match (now.peek().copied(), then.peek().copied()) {
-                    (Some((key, value)), Some((old_key, old))) if key == old_key => {
-                        now.next();
-                        then.next();
-                        if value == old {
-                            continue;
-                        }
-                        (key, Some(value.as_slice()))
-                    }
-                    (Some((key, value)), other) if other.is_none_or(|(old, _)| key < old) => {
-                        now.next();
-                        (key, Some(value.as_slice()))
-                    }
-                    (_, Some((key, _))) => {
-                        then.next();
-                        (key, None)
-                    }
-                    _ => unreachable!("one of the windows has a row"),
-                };
-                if moves_with_database(&stay, table, key) && !page.push(table, key, value) {
-                    return Ok(page.finish(true));
+            // Compare only after both sides have a head or are exhausted.
+            for (input, read) in [(&mut now, current), (&mut then, base)] {
+                if input.rows.peek().is_none()
+                    && let Some(key) = input.after.take()
+                {
+                    *input = window(read, table, db, Some(&key), max_bytes)?;
                 }
             }
-            after = bound;
-            if after.is_none() {
+            let (key, value) = if let Some((key, value)) = now
+                .rows
+                .next_if(|(key, _)| then.rows.peek().is_none_or(|(old, _)| key <= old))
+            {
+                if let Some((_, old)) = then.rows.next_if(|(old, _)| *old == key)
+                    && old == value
+                {
+                    continue;
+                }
+                (key, Some(value))
+            } else if let Some((key, _)) = then.rows.next() {
+                (key, None)
+            } else {
                 break;
+            };
+            if moves_with_database(&stay, table, &key) && !page.push(table, key, value) {
+                return Ok(page.finish(true));
             }
         }
+        after = None;
     }
     Ok(page.finish(false))
 }
@@ -318,28 +335,19 @@ pub fn encode_changes(changes: &[RowChange]) -> Vec<u8> {
 
 /// Decode what [`encode_changes`] wrote.
 pub fn decode_changes(packed: &[u8]) -> Result<Vec<RowChange>> {
-    let corrupt = || Error::corrupt("truncated import page".to_string());
-    let raw = lz4_flex::decompress_size_prepended(packed)
+    // Validate the expansion bound before allocating and the exact size
+    // after decoding, as for individual LZ4 records.
+    let raw = crate::storage::codec::unpack_value(packed)
         .map_err(|error| Error::corrupt(format!("import page does not unpack: {error}")))?;
     let mut changes = Vec::new();
-    let mut at = 0usize;
-    let take = |at: &mut usize, len: usize| -> Result<&[u8]> {
-        let bytes = raw.get(*at..*at + len).ok_or_else(corrupt)?;
-        *at += len;
-        Ok(bytes)
-    };
-    while at < raw.len() {
-        let table = SnapshotTable::from_tag(take(&mut at, 1)?[0])?;
-        let len = u32::from_be_bytes(take(&mut at, 4)?.try_into().expect("4 bytes")) as usize;
-        let key = take(&mut at, len)?.to_vec();
-        let value = match take(&mut at, 1)?[0] {
+    let mut reader = Reader::new(&raw);
+    while reader.remaining() != 0 {
+        let table = SnapshotTable::from_tag(reader.byte()?)?;
+        let key = reader.sized()?;
+        let value = match reader.byte()? {
             0 => None,
-            1 => {
-                let len =
-                    u32::from_be_bytes(take(&mut at, 4)?.try_into().expect("4 bytes")) as usize;
-                Some(take(&mut at, len)?.to_vec())
-            }
-            _ => return Err(corrupt()),
+            1 => Some(reader.sized()?),
+            _ => return Err(Error::corrupt("invalid import row tag")),
         };
         changes.push(RowChange { table, key, value });
     }
@@ -416,6 +424,46 @@ mod tests {
         let write = store.begin_write().unwrap();
         write.put_record(db, collection, key, value).unwrap();
         write.commit().unwrap();
+    }
+
+    #[test]
+    fn corrupt_import_lengths_are_rejected() {
+        let mut packed = encode_changes(&[RowChange {
+            table: SnapshotTable::Receipts,
+            key: b"key".to_vec(),
+            value: Some(b"receipt".to_vec()),
+        }]);
+        packed[0] += 1;
+        assert!(decode_changes(&packed).is_err());
+        packed[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_changes(&packed).is_err());
+
+        let mut raw = vec![SnapshotTable::Receipts.tag()];
+        raw.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_changes(&lz4_flex::compress_prepend_size(&raw)).is_err());
+    }
+
+    #[test]
+    fn a_large_row_starts_its_own_input_window() {
+        let source = test_store("move-window");
+        let db = b"db";
+        let write = source.store.begin_write().unwrap();
+        write.put_receipt(db, b"a", b"tiny").unwrap();
+        write.put_receipt(db, b"b", &[1; 4096]).unwrap();
+        write.put_receipt(db, b"c", b"tiny").unwrap();
+        write.commit().unwrap();
+        let read = source.store.begin_read().unwrap();
+        let next = |after| window(&read, SnapshotTable::Receipts, db, after, 64).unwrap();
+        let mut first = next(None);
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.after.as_ref(), Some(&first.rows.peek().unwrap().0));
+        let mut big = next(first.after.as_deref());
+        assert_eq!(big.rows.len(), 1);
+        assert_eq!(big.rows.peek().unwrap().1.len(), 4096);
+        assert_eq!(big.after.as_ref(), Some(&big.rows.peek().unwrap().0));
+        let last = next(big.after.as_deref());
+        assert_eq!(last.rows.len(), 1);
+        assert!(last.after.is_none());
     }
 
     #[test]

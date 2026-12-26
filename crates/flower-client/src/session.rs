@@ -111,23 +111,24 @@ pub(crate) fn observe(
             "peer returned a read token for another database".into(),
         ));
     }
+    let mut next = token.clone();
     if let Some(previous) = held {
         if previous.group == token.group && previous.incarnation == token.incarnation {
-            previous.revision = previous.revision.max(token.revision);
-            previous.position = previous.position.max(token.position);
-            return Ok(());
-        }
-        if !proof {
+            next.revision = previous.revision.max(token.revision);
+            next.position = previous.position.max(token.position);
+        } else if !proof {
             return Err(FlowerError::Unsupported(
                 "causal session history changed; reconcile before resetting the context".into(),
             ));
-        }
-        // A bound query or scoped write proves carried history across a move.
-        // A duplicate's old result need not advance a newer observed revision.
-        if token.revision < previous.revision {
+        } else if token.revision < previous.revision {
+            // A bound query or scoped write proves carried history across a move.
+            // A duplicate's old result need not advance a newer observed revision.
             return Ok(());
         }
     }
-    *held = Some(token.clone());
+    // Joining counters can exceed the header limit even if both input
+    // tokens fit. Keep the previous bound intact when that happens.
+    next.validate_header().map_err(FlowerError::Decode)?;
+    *held = Some(next);
     Ok(())
 }

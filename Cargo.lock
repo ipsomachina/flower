@@ -494,6 +494,7 @@ dependencies = [
  "flower-crypto",
  "flower-engine",
  "flower-openraft",
+ "flower-protocol",
  "flower-sdk",
  "flower-server",
  "hyper-util",
@@ -1343,6 +1344,7 @@ dependencies = [
  "flower-crypto",
  "flower-engine",
  "flower-openraft",
+ "flower-redb",
  "flower-sdk",
  "futures",
  "hyper",
@@ -1402,6 +1404,7 @@ dependencies = [
  "flower-server",
  "futures-util",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "rcgen",
@@ -1476,6 +1479,7 @@ version = "0.0.20261105"
 dependencies = [
  "bytes",
  "ciborium",
+ "ciborium-ll",
  "flower-crypto",
  "flower-protocol",
  "flower-redb",
@@ -1506,6 +1510,14 @@ name = "flower-guest-test"
 version = "0.1.0"
 dependencies = [
  "flower-sdk",
+]
+
+[[package]]
+name = "flower-offline"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1548,6 +1560,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flower-route-model"
+version = "0.1.0"
+dependencies = [
+ "flower-offline",
+ "flower-sdk",
+ "serde",
+]
+
+[[package]]
 name = "flower-sdk"
 version = "0.0.20261105"
 dependencies = [
@@ -1582,6 +1603,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mime",
  "object_store",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -3849,6 +3871,14 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sdk-test-routes"
+version = "0.1.0"
+dependencies = [
+ "flower-route-model",
+ "flower-sdk",
+]
 
 [[package]]
 name = "sec1"

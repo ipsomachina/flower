@@ -49,7 +49,6 @@ pub fn unpack_value(packed: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Validate a record's expansion size without allocating its decoded payload.
-/// Validate the LZ4 length without allocating a row.
 pub fn unpacked_size(packed: &[u8]) -> Result<usize> {
     let (size, payload) = lz4_flex::block::uncompressed_size(packed)
         .map_err(|error| Error::corrupt(format!("record lz4 payload rejected: {error}")))?;
@@ -279,6 +278,11 @@ pub fn encode_code(wasm: &[u8], manifest: &[u8]) -> Result<Vec<u8>> {
 
 /// Decode a code artifact into Wasm bytes and manifest.
 pub fn decode_code(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (wasm, manifest) = code_slices(bytes)?;
+    Ok((wasm.to_vec(), manifest.to_vec()))
+}
+
+pub(super) fn code_slices(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
     let mut pos = 0;
     let take = |pos: &mut usize, len: usize| -> Result<&[u8]> {
         let end = pos
@@ -291,10 +295,10 @@ pub fn decode_code(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     };
     let raw = take(&mut pos, 4)?;
     let wasm_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    let wasm = take(&mut pos, wasm_len)?.to_vec();
+    let wasm = take(&mut pos, wasm_len)?;
     let raw = take(&mut pos, 4)?;
     let manifest_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    let manifest = take(&mut pos, manifest_len)?.to_vec();
+    let manifest = take(&mut pos, manifest_len)?;
     if pos != bytes.len() {
         return Err(Error::corrupt("trailing code bytes"));
     }

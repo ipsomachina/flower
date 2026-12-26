@@ -48,6 +48,7 @@ use crate::host::{FUEL_CALL, Host, OpError, OpResult};
 use crate::json::{parse_value, render};
 use crate::runtime::{CallKind, HostCall, Runtime};
 use crate::session::{CallerKind, StagedOp, Timing};
+use crate::staging::outcome_identity;
 use crate::storage::WriteTxn;
 use crate::storage::codec::{
     DerivedOutcome, OutcomeBody, OutcomeTime, decode_outcome, encode_outcome,
@@ -166,10 +167,10 @@ impl Host<'_> {
         if versioned {
             let lineage = self.code_at(&crate::staging::aggregate_lineage_key(module, name))?;
             if lineage != [0u8; crate::storage::keys::HASH_LEN] {
-                return Ok(lineage);
+                return Ok(outcome_identity(lineage));
             }
         }
-        self.active_code(module)
+        self.active_code(module).map(outcome_identity)
     }
 
     /// Serve a cached outcome: values decode, error markers replay as the

@@ -893,6 +893,50 @@ async fn watch_unknown_definition_fails_clean() {
 }
 
 #[tokio::test]
+async fn queue_and_timer_envelopes_preserve_the_guest_depth_limit() {
+    let server = Restartable::start().await;
+    let client = admin_client(&server.base);
+    let options = RequestOptions::default();
+    let now = now_ms();
+    let payload = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+        .fold(s("leaf"), |value, _| Value::Array(vec![value]));
+    let expected = flower_protocol::json::to_json(&payload).unwrap();
+    {
+        let engine = server.node.engine().lock().await;
+        engine.enqueue(b"db", "jobs", &payload, 0, 5, now).unwrap();
+        engine
+            .schedule_timer(b"db", "t1", "app", "fire", &payload, u64::MAX, 1, now)
+            .unwrap();
+    }
+
+    let claims = client
+        .poll_queue("db", "jobs", Some(1), Some(60_000), &options)
+        .await
+        .unwrap();
+    let claim = &claims[0];
+    assert_eq!(claim.payload, expected);
+    let complete = |result| {
+        client.complete_queue_with("db", "jobs", &claim.id, &claim.token, result, &options)
+    };
+    let too_deep = serde_json::Value::Array(vec![expected.clone()]);
+    let error = complete(&too_deep).await.unwrap_err();
+    assert_eq!(error.problem().unwrap().status, 400);
+    complete(&expected).await.unwrap();
+    let item = client
+        .get_queue_item("db", "jobs", &claim.id, &options)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.payload, expected);
+    assert_eq!(item.result, expected);
+    let timers = client
+        .list_timers("db", None, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(timers[0].args, expected);
+}
+
+#[tokio::test]
 async fn work_queue_roundtrip_via_client() {
     let server = Restartable::start().await;
     let client = admin_client(&server.base);
@@ -1433,6 +1477,107 @@ async fn device_get(engine: &Arc<tokio::sync::Mutex<Engine>>, key: &str) -> Valu
 }
 
 #[tokio::test]
+async fn sync_reopens_an_activation_committed_before_its_first_position() {
+    use flower_client::sync::WireWrite;
+    use flower_engine::{engine::Activation, storage::meta};
+    let (dir, served) = serve_node(true).await;
+    seed_rows(&admin_client(&served.base), &[]).await;
+    let batch = pull_batch(&served.base, 0).await;
+    let deploy = batch
+        .entries
+        .iter()
+        .find(|e| matches!(e.write, WireWrite::Deploy { .. }))
+        .unwrap();
+    let WireWrite::Deploy {
+        db,
+        module,
+        wasm,
+        manifest,
+        identity,
+        bindings,
+        ..
+    } = &deploy.write
+    else {
+        unreachable!()
+    };
+    let path = dir.path().join("activated.redb");
+    let era = {
+        let mut engine = Engine::new(GroupStore::create(&path).unwrap());
+        let value = flower_engine::json::parse_value(manifest).unwrap();
+        let runtime = device_builder()(module, wasm, &value).unwrap();
+        engine
+            .apply_activation(
+                db,
+                module,
+                wasm,
+                &value,
+                &Activation {
+                    identity: *identity,
+                    bindings: bindings.clone(),
+                },
+                runtime,
+            )
+            .unwrap();
+        engine
+            .store()
+            .begin_read()
+            .unwrap()
+            .meta_u64(db, meta::CODE_ERAS)
+            .unwrap()
+    };
+    let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(
+        GroupStore::open(path).unwrap(),
+    )));
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.apply_batch(&batch).await.unwrap();
+    assert_eq!(device_get(&engine, "a").await, Value::Null);
+    let read = engine.lock().await.store().begin_read().unwrap();
+    assert_eq!(read.meta_u64(db, meta::CODE_ERAS).unwrap(), era);
+}
+
+#[tokio::test]
+async fn sync_reactivating_the_current_module_closes_device_staging() {
+    use flower_engine::staging::StagingPhase;
+
+    let (dir, served) = serve_node(true).await;
+    let manifest = flower_protocol::json::from_json(&manifest()).unwrap();
+    let node = &served.node;
+    node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [1; 32], b"{}", &manifest)
+        .await
+        .unwrap();
+    let engine = device_engine(dir.path(), "device.redb");
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    node.stage_deployment(b"db", "app", [1; 32], b"{}", &manifest)
+        .await
+        .unwrap();
+    let mut steps = 0;
+    while !node
+        .advance_deployment(b"db", "app", 100)
+        .await
+        .unwrap()
+        .status
+        .unwrap()
+        .ready
+    {
+        steps += 1;
+        assert!(steps < 10, "staging never became ready");
+    }
+    sync.sync_catch_up(64).await.unwrap();
+    let staged = engine.lock().await.staging_status(b"db", "app").unwrap();
+    assert!(staged.unwrap().ready);
+
+    let activation = node.activate_deployment(b"db", "app").await.unwrap();
+    let progress = sync.sync_catch_up(64).await.unwrap();
+    assert!(progress.current >= activation.position);
+    let server = node.reader().staging_status(b"db", "app").unwrap();
+    let device = engine.lock().await.staging_status(b"db", "app").unwrap();
+    assert!(server.is_none_or(|s| s.phase == StagingPhase::Gc));
+    assert_eq!(device, server);
+}
+
+#[tokio::test]
 async fn sync_resumes_after_mid_batch_failure() {
     use flower_client::sync::WireWrite;
     let (dir, served) = serve_node(true).await;
@@ -1643,6 +1788,52 @@ async fn acknowledged_intent_previews_until_receipt_syncs() {
             .previewed
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn replica_intents_distinguish_recorded_refusals_from_a_new_history() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_engine::intent::IntentStatus;
+    let mut body = serde_json::json!({
+        "ok": false, "code": "wrong_history", "message": "refused",
+        "revision": 3, "position": 11, "duplicate": false
+    });
+    let restored = MockReply::json(422, &body);
+    body["receipt_recorded"] = true.into();
+    let transport = MockTransport::scripted([MockReply::json(422, &body), restored]);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = device_engine(dir.path(), "queue.redb");
+    let queue = IntentQueue::new(transport.client(), engine.clone());
+    queue
+        .bind_identity(
+            b"db",
+            &flower_client::RetryIdentity {
+                incarnation: 9,
+                epoch: 0,
+                min_epoch: 0,
+                epoch_ms: None,
+                initialized: true,
+            },
+        )
+        .await
+        .unwrap();
+    for key in ["recorded", "old-history"] {
+        queue
+            .enqueue(
+                b"db",
+                "app",
+                "put",
+                &obj(vec![("key", s(key)), ("title", s(key))]),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let summary = queue.submit_pending(2).await.unwrap();
+    assert_eq!(summary.failed_business, 1);
+    let records = engine.lock().await.list_intents(None).unwrap();
+    assert!(matches!(records[0].status, IntentStatus::Failed { .. }));
+    assert!(matches!(records[1].status, IntentStatus::Unresolved { .. }));
 }
 
 #[tokio::test]
@@ -2029,7 +2220,7 @@ async fn sync_reads_receipt_expiry_at_the_server_clock() {
         .map(|(offset, write)| serde_json::json!({"index": offset + 1, "write": write}))
         .collect();
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": entries,
@@ -2069,7 +2260,7 @@ async fn sync_moves_the_head_past_key_changes() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2153,7 +2344,7 @@ async fn sync_drops_derived_values_that_resolved_a_key() {
         proposed_ms: 5_000,
     };
     let batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [{"index": 1, "write": keys}],
@@ -2316,6 +2507,267 @@ async fn scoped_request_ids_and_retry_sessions_over_http() {
     assert_eq!(business_code(refused), "retry_session_closed");
 }
 
+async fn submit_first_intent_as_alice(served: &Served, engine: &tokio::sync::Mutex<Engine>) {
+    use flower_engine::intent::IntentStatus;
+
+    let first = engine.lock().await.list_intents(None).unwrap().remove(0);
+    engine
+        .lock()
+        .await
+        .mark_intent(&first.identity, IntentStatus::Submitted)
+        .unwrap();
+    // The gateway submitted this command for Alice. The device lost that
+    // reply and no longer has Alice's credentials when it reconnects.
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/mutate", served.base))
+        .bearer_auth("secret")
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "db": "db", "module": "app", "name": "put",
+                "idempotency_key": std::str::from_utf8(&first.identity).unwrap(),
+                "args": flower_protocol::json::to_json(&first.args).unwrap(),
+                "principal": {"subject": "alice"}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+}
+
+async fn assert_retry_stays_unresolved(
+    queue: &IntentQueue,
+    engine: &tokio::sync::Mutex<Engine>,
+    code: &str,
+) {
+    use flower_engine::intent::IntentStatus;
+
+    let result = queue.submit_pending(2).await.unwrap();
+    assert_eq!(
+        (
+            result.submitted,
+            result.failed_business,
+            result.still_pending
+        ),
+        (0, 0, 2)
+    );
+    let intents = engine.lock().await.list_intents(None).unwrap();
+    assert!(matches!(&intents[0].status,
+        IntentStatus::Unresolved { failure } if failure.code == code
+    ));
+    assert_eq!(intents[1].status, IntentStatus::Queued);
+    assert_eq!(queue.prune_finished(0).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn new_intents_use_the_latest_retry_epoch_even_when_sync_lags() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let options = RequestOptions::new();
+    let old = client.retry_identity("db", &options).await.unwrap();
+    let sync = sync_client(&served.base, engine, device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+
+    for (round, keys) in [["one", "two"], ["three", "four"]].into_iter().enumerate() {
+        let epoch = old.epoch + round as u64;
+        let advance = serde_json::json!({
+            "operation": "advance", "from_epoch": epoch,
+            "current_epoch": epoch + 1, "min_epoch": epoch + 1,
+        });
+        client
+            .control_retention("db", advance, &options)
+            .await
+            .unwrap();
+        if round == 0 {
+            // The leader probe has caught up before the replica.
+            assert_eq!(
+                queue.initialize("db", &options).await.unwrap().epoch,
+                epoch + 1
+            );
+        } else {
+            // Now the replica has caught up before the next probe.
+            sync.sync_catch_up(64).await.unwrap();
+        }
+        for key in keys {
+            let args = obj(vec![("key", s(&k(key))), ("title", s(key))]);
+            queue
+                .enqueue(b"db", "app", "put", &args, None)
+                .await
+                .unwrap();
+            // A late reply to an earlier probe must not roll the queue back.
+            queue.bind_identity(b"db", &old).await.unwrap();
+        }
+        let summary = queue.submit_pending(2).await.unwrap();
+        assert_eq!(summary.submitted, 2, "{summary:?}");
+        sync.sync_catch_up(64).await.unwrap();
+        assert_eq!(queue.prune_finished(0).await.unwrap(), 2);
+    }
+}
+
+#[tokio::test]
+async fn retry_under_another_principal_does_not_decide_a_lost_reply() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
+    for _ in 0..2 {
+        queue
+            .enqueue(b"db", "app", "put", &args, None)
+            .await
+            .unwrap();
+    }
+    submit_first_intent_as_alice(&served, &engine).await;
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        device_get(&engine, "once").await,
+        obj(vec![("title", s("first"))])
+    );
+    assert_retry_stays_unresolved(&queue, &engine, "identity_conflict").await;
+}
+
+#[tokio::test]
+async fn forbidden_session_retry_before_sync_does_not_decide_a_lost_reply() {
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
+    let alice = CallOptions {
+        principal: Some(flower_sdk::Principal::new("alice".to_string(), None, None).unwrap()),
+        ..CallOptions::default()
+    };
+    let id = [7; 16];
+    served
+        .node
+        .open_retry_session(b"db", "app", id, &alice)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = client
+        .retry_identity("db", &RequestOptions::default())
+        .await
+        .unwrap();
+    let key = flower_protocol::session_request_id(identity.incarnation, identity.epoch, &id, 1);
+    let fingerprint =
+        flower_engine::retention::request_fingerprint("app", "put", &args, None).unwrap();
+    // Insert the persisted session request directly. IntentQueue::enqueue
+    // mints a fresh standalone identity for each new request.
+    engine
+        .lock()
+        .await
+        .enqueue_intent(
+            b"db",
+            "app/put",
+            &args,
+            key.as_bytes(),
+            &fingerprint,
+            None,
+            2,
+        )
+        .unwrap();
+    queue
+        .enqueue(b"db", "app", "put", &args, None)
+        .await
+        .unwrap();
+    submit_first_intent_as_alice(&served, &engine).await;
+
+    // Retry before sync can deliver Alice's receipt.
+    assert_retry_stays_unresolved(&queue, &engine, "retry_session_forbidden").await;
+}
+
+#[tokio::test]
+async fn delayed_acknowledgement_survives_receipt_collection_during_sync() {
+    use flower_client::testing::{MockReply, MockTransport};
+    use flower_engine::intent::IntentStatus;
+    use flower_sdk::MutationOp;
+
+    let (dir, served) = serve_node(true).await;
+    let client = admin_client(&served.base);
+    seed_rows(&client, &[]).await;
+    let engine = device_engine(dir.path(), "device.redb");
+    let queue = IntentQueue::new(client.clone(), engine.clone());
+    initialize_queue(&served, &client, &queue).await;
+    let options = RequestOptions::new();
+    let identity = client.retry_identity("db", &options).await.unwrap();
+    let scope = client.database("db").module("app");
+    let op: MutationOp<Value, Value> = MutationOp::new("put");
+    let args = obj(vec![("key", s(&k("once"))), ("title", s("first"))]);
+    let command = scope.prepare_with_identity(&op, &args, &identity).unwrap();
+    let handle = queue.enqueue_command(&command).await.unwrap();
+    let first = scope
+        .execute(&command, &CommandOptions::new())
+        .await
+        .unwrap();
+    // Hold the successful response open while the device catches up,
+    // including the retention step that collects the receipt.
+    let (reply, held) = MockReply::event_stream(&serde_json::json!({
+        "ok": true, "value": "put-ok", "revision": first.revision.0, "position": first.position.0
+    }).to_string());
+    let transport = MockTransport::scripted([reply]);
+    let delayed = IntentQueue::new(transport.client(), engine.clone());
+    let mut pending = std::pin::pin!(delayed.submit_pending(1));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let key = flower_engine::retention::parse_request_id(command.request_id())
+        .unwrap()
+        .unwrap()
+        .encode()
+        .unwrap();
+    let receipt_present = |e: &Engine| {
+        e.store()
+            .begin_read()
+            .unwrap()
+            .get_receipt(b"db", &key)
+            .unwrap()
+            .is_some()
+    };
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    assert!(receipt_present(&*engine.lock().await));
+    let advance = serde_json::json!({
+        "operation": "advance", "from_epoch": identity.epoch,
+        "current_epoch": identity.epoch + 1, "min_epoch": identity.epoch + 1
+    });
+    client
+        .control_retention("db", advance, &options)
+        .await
+        .unwrap();
+    client
+        .control_retention(
+            "db",
+            serde_json::json!({"operation":"collect", "limit":50}),
+            &options,
+        )
+        .await
+        .unwrap();
+    sync.sync_catch_up(64).await.unwrap();
+    assert!(!receipt_present(&*engine.lock().await));
+    assert_eq!(
+        queue.intent(&handle).await.unwrap().unwrap().status,
+        IntentStatus::Submitted
+    );
+    drop(held);
+    assert_eq!(pending.await.unwrap().submitted, 1);
+    assert_eq!(
+        queue.intent(&handle).await.unwrap().unwrap().status,
+        IntentStatus::Committed {
+            revision: first.revision.0
+        }
+    );
+    assert_eq!(queue.prune_finished(0).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn persisted_offline_commands_replay_and_retired_history_requires_resolution() {
     use flower_client::Execution;
@@ -2338,10 +2790,45 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
     let handle = queue.enqueue_command(&command).await.unwrap();
     assert_eq!(queue.enqueue_command(&command).await.unwrap(), handle);
     // The first delivery committed, but its consumer lost the acknowledgement.
+    engine
+        .lock()
+        .await
+        .mark_intent(handle.identity(), IntentStatus::Submitted)
+        .unwrap();
     let first = scope
         .execute(&command, &CommandOptions::new())
         .await
         .unwrap();
+    let newer = scope
+        .prepare_with_identity(
+            &op,
+            &obj(vec![("key", s(&k("once"))), ("title", s("second"))]),
+            &identity,
+        )
+        .unwrap();
+    scope.execute(&newer, &CommandOptions::new()).await.unwrap();
+    // Seeing an owner-bound receipt cannot authorize the caller. Even if
+    // sync races ahead of the POST, retry under the original identity.
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        queue.intent(&handle).await.unwrap().unwrap().status,
+        IntentStatus::Submitted
+    );
+    // Reapplying the original put in preview would hide the newer write.
+    assert_eq!(
+        device_get(&engine, "once").await,
+        obj(vec![("title", s("second"))])
+    );
+    assert!(
+        engine
+            .lock()
+            .await
+            .preview(b"db", &flower_engine::preview::default_preview_options())
+            .unwrap()
+            .previewed
+            .is_empty()
+    );
     // A separate durable consumer recovers the same server receipt, without a new effect.
     let outbox = flower_client::CommandOutbox::new(Arc::new(
         flower_client::FileCommandStore::open(dir.path().join("outbox.journal")).unwrap(),
@@ -2363,6 +2850,13 @@ async fn persisted_offline_commands_replay_and_retired_history_requires_resoluti
         .unwrap();
     assert!(read.read_token.unwrap().revision >= first.revision);
     assert_eq!(queue.submit_pending(8).await.unwrap().submitted, 1);
+    sync.sync_catch_up(64).await.unwrap();
+    assert_eq!(
+        queue.intent(&handle).await.unwrap().unwrap().status,
+        IntentStatus::Committed {
+            revision: first.revision.0
+        }
+    );
     let replay = scope
         .execute(&command, &CommandOptions::new())
         .await
@@ -2778,6 +3272,25 @@ async fn device_installs_the_binary_http_snapshot_then_resumes_from_entries() {
     let installed = sync.sync_once(64).await.unwrap();
     assert!(installed.snapshot);
     assert_eq!(installed.current, upto);
+    // A second device loses its runtime builder after the rows commit.
+    // The compressed snapshot is no longer needed, even after reopening.
+    let interrupted = dir.path().join("interrupted.redb");
+    {
+        let device = device_engine(dir.path(), "interrupted.redb");
+        let failing = sync_client(
+            &served.base,
+            device.clone(),
+            Arc::new(|_, _, _| Err("runtime unavailable".into())),
+        );
+        assert!(matches!(
+            failing.sync_once(64).await,
+            Err(FlowerError::Engine(_))
+        ));
+        assert_eq!(failing.position().await.unwrap(), 0);
+        let read = device.lock().await.store().begin_read().unwrap();
+        let journal = read.meta(b"$sync", b"install").unwrap().unwrap();
+        assert!(journal.len() < broken.snapshot.as_ref().unwrap().bytes.len());
+    }
     assert_eq!(
         device_get(&engine, "a").await,
         obj(vec![("title", s("first"))])
@@ -2792,9 +3305,41 @@ async fn device_installs_the_binary_http_snapshot_then_resumes_from_entries() {
         )
         .await
         .unwrap();
+    // A clean reopen has a position but no reload marker or runtimes.
+    drop(sync);
+    drop(engine);
+    let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(
+        GroupStore::open(dir.path().join("snapshot.redb")).unwrap(),
+    )));
+    let sync = sync_client(&served.base, engine.clone(), device_builder());
     let delta = sync.sync_once(64).await.unwrap();
     assert!(!delta.snapshot);
     assert!(delta.current > upto);
+    assert_eq!(
+        engine
+            .lock()
+            .await
+            .invoke_mutation(b"db", "app", "put", &Value::Null, &Default::default())
+            .unwrap_err()
+            .code,
+        "replicated_db"
+    );
+    let reopened = Arc::new(tokio::sync::Mutex::new(Engine::new(
+        GroupStore::open(interrupted).unwrap(),
+    )));
+    let resumed = sync_client(&served.base, reopened.clone(), device_builder());
+    // Asking from zero would receive another snapshot instead of this delta.
+    assert_eq!(resumed.sync_once(64).await.unwrap(), delta);
+    assert_eq!(
+        resumed.incarnation().await.unwrap(),
+        sync.incarnation().await.unwrap()
+    );
+    assert_eq!(
+        device_get(&reopened, "c").await,
+        obj(vec![("title", s("later"))])
+    );
+    let read = reopened.lock().await.store().begin_read().unwrap();
+    assert!(read.meta(b"$sync", b"install").unwrap().is_none());
     assert_eq!(
         device_get(&engine, "c").await,
         obj(vec![("title", s("later"))])

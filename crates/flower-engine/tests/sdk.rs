@@ -1222,6 +1222,37 @@ fn aggregates_rebuild_where_the_reducer_cannot_invert() {
     assert_eq!(counter(&totals_app::TOP_BUILDS), built + 1);
 }
 
+#[test]
+fn a_wire_10_aggregate_rebuilds_before_taking_deltas() {
+    let mut fixture = Fixture::new("aggregate-old-decoder");
+    fixture.deploy("totals", &totals_app::APP).unwrap();
+    fixture
+        .mutate("totals", "order", order("o1", "north", 100.0))
+        .unwrap();
+    let total = |fixture: &Fixture| fixture.query("totals", "total", shop("north")).unwrap();
+    assert_eq!(total(&fixture), total_of(1.0, 100.0));
+    let builds = counter(&totals_app::BUILDS);
+
+    // Wire 10 stored the bare lineage. Keep the edges so the next
+    // insertion reaches the cached group before any query reads it.
+    let write = fixture.engine.store().begin_write().unwrap();
+    let id = write
+        .intern_id(b"db", b"totals\0shop_total")
+        .unwrap()
+        .unwrap();
+    let args = br#"{"group":["north"]}"#;
+    let mut old = write.get_derived(b"db", id, args).unwrap().unwrap();
+    old.code = flower_engine::staging::aggregate_lineage(1);
+    write.put_derived(b"db", id, args, &old).unwrap();
+    write.commit().unwrap();
+
+    fixture
+        .mutate("totals", "order", order("o2", "north", 50.0))
+        .unwrap();
+    assert_eq!(total(&fixture), total_of(2.0, 150.0));
+    assert_eq!(counter(&totals_app::BUILDS), builds + 1);
+}
+
 /// A versioned aggregate keeps its accumulators across a deployment
 /// that keeps its version, and goes on from them; a new version, or an
 /// aggregate without one, builds its groups again.

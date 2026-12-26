@@ -10,8 +10,10 @@
 //! reserved `$intents` collection keyed by big-endian sequence, the
 //! `$intents_by_identity` index maps stable identities to sequences, and
 //! the `$intent_seq`/`$intent_count` meta rows track the allocator and
-//! the bound. Statuses stay readable keyed by identity until the intent
-//! leaves the queue.
+//! the bound. Per-sequence meta rows remember a standalone receipt
+//! observed before its authorized reply or a reply still awaiting sync.
+//! Statuses stay readable keyed
+//! by identity until the intent leaves the queue.
 //!
 //! Lifecycle: `queued` → `submitted` → `acknowledged` → `committed`, with
 //! `failed` terminal from any live state and requeue back to `queued`
@@ -20,6 +22,7 @@
 //! client observes them.
 
 use flower_sdk::{Failure, Value, fail};
+use serde_json::Value as Json;
 
 use crate::error::{Error, HostResult, Result};
 use crate::retry::HASH_LEN;
@@ -42,7 +45,7 @@ pub enum IntentStatus {
     Queued,
     /// Submitted, awaiting acknowledgement.
     Submitted,
-    /// Acknowledged by the cloud, awaiting its receipt.
+    /// Acknowledged by the cloud, awaiting its effects on the replica.
     Acknowledged,
     /// Retry history is unavailable. Application evidence must resolve it; never re-key it.
     Unresolved { failure: Failure },
@@ -95,6 +98,29 @@ impl IntentStatus {
     }
 }
 
+/// Preserve the original `module/name` spelling whenever it is unambiguous.
+/// A leading slash was never a valid alias. Use it to introduce the module's
+/// byte length when the module itself contains a slash.
+pub fn method_alias(module: &str, name: &str) -> String {
+    if module.is_empty() || module.contains('/') {
+        format!("/{}/{module}/{name}", module.len())
+    } else {
+        format!("{module}/{name}")
+    }
+}
+
+/// Recover the exact module and method, including slashes in either component.
+pub fn split_alias(alias: &str) -> Option<(&str, &str)> {
+    let (module, name) = if let Some(framed) = alias.strip_prefix('/') {
+        let (len, target) = framed.split_once('/')?;
+        let (module, tail) = target.split_at_checked(len.parse().ok()?)?;
+        (module, tail.strip_prefix('/')?)
+    } else {
+        alias.split_once('/')?
+    };
+    (!module.is_empty() && !name.is_empty()).then_some((module, name))
+}
+
 /// A queued intent: a locally stored mutation for later submission.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Intent {
@@ -102,7 +128,7 @@ pub struct Intent {
     pub sequence: u64,
     /// Followed database identifier bytes.
     pub db: Vec<u8>,
-    /// Target method alias (`module/name`).
+    /// Target method alias. Use [`split_alias`] to read its components.
     pub alias: String,
     /// Canonical argument value.
     pub args: Value,
@@ -118,104 +144,169 @@ pub struct Intent {
     pub enqueued_ms: u64,
 }
 
-/// Encode an intent as canonical JSON. Sequences and revisions travel
-/// as JSON numbers, exact to 2^53 and far past any per-device counter.
+/// The point in the database's history reached by an authorized success.
+/// A snapshot can cover it after retention has removed the receipt.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct IntentAcknowledgement {
+    pub incarnation: u64,
+    pub revision: u64,
+    pub position: u64,
+}
+
+impl IntentAcknowledgement {
+    /// Does this view of the database already contain the authorized write?
+    pub fn covered(self, read: &crate::storage::ReadTxn, db: &[u8]) -> Result<bool> {
+        use crate::storage::meta;
+
+        // A replay can name the destination and position zero before
+        // this device has finished importing the rows at that revision.
+        if self.incarnation == 0
+            || (self.position == 0 && self.revision == 0)
+            || !crate::placement::modules_ready(read, db)?
+        {
+            return Ok(false);
+        }
+        let history = crate::placement::History::read(read, db)?;
+        // A move carries revisions forward but starts a different log.
+        Ok(history.holds(self.incarnation)
+            && read.meta_u64(db, meta::REVISION)? >= self.revision
+            && (history.incarnation != self.incarnation
+                || read.meta_u64(db, meta::APPLIED_LOG)? >= self.position))
+    }
+}
+
+impl Intent {
+    // Only the server can authorize a standalone replay. If sync got
+    // there first, remember the arrival separately from the result.
+    // Key by enqueue sequence so a reused request ID starts clean.
+    pub(crate) fn arrival_key(&self) -> Vec<u8> {
+        [b"arrival\0".as_slice(), &sequence_key(self.sequence)].concat()
+    }
+
+    pub(crate) fn acknowledgement_key(&self) -> Vec<u8> {
+        [b"ack\0".as_slice(), &sequence_key(self.sequence)].concat()
+    }
+
+    /// Read the position to check against a newly installed database.
+    /// Older acknowledged rows can only settle from a receipt.
+    pub fn acknowledgement(
+        &self,
+        read: &crate::storage::ReadTxn,
+    ) -> Result<Option<IntentAcknowledgement>> {
+        if self.status != IntentStatus::Acknowledged {
+            return Ok(None);
+        }
+        let Some(bytes) = read.meta(INTENT_DB, &self.acknowledgement_key())? else {
+            return Ok(None);
+        };
+        let ack: IntentAcknowledgement = serde_json::from_slice(&bytes)
+            .map_err(|error| Error::corrupt(format!("intent acknowledgement: {error}")))?;
+        Ok(Some(ack))
+    }
+
+    /// Return the original successful revision once this replica includes the write.
+    pub fn covered_revision(&self, read: &crate::storage::ReadTxn) -> Result<Option<u64>> {
+        let Some(ack) = self.acknowledgement(read)? else {
+            return Ok(None);
+        };
+        Ok(ack.covered(read, &self.db)?.then_some(ack.revision))
+    }
+
+    /// Sync has already seen this submission's effects. Keep retrying the
+    /// same ID for authorization, but stop previewing it and dependent work.
+    pub fn awaiting_authorization(&self, read: &crate::storage::ReadTxn) -> Result<bool> {
+        Ok(self.status == IntentStatus::Submitted
+            && self.identity.starts_with(b"f1:")
+            && read
+                .with_meta(INTENT_DB, &self.arrival_key(), |_| ())?
+                .is_some())
+    }
+}
+
+// The guest value model stores numbers as f64. Keep the existing encoding
+// for small counters, but never round a write precondition or sequence key.
+fn counter(value: u64) -> Value {
+    if value <= crate::json::MAX_SAFE_INTEGER as u64 {
+        Value::Number(value as f64)
+    } else {
+        Value::String(value.to_string())
+    }
+}
+
+fn decode_counter(value: &Json) -> Result<u64> {
+    let invalid = || Error::corrupt("invalid intent counter");
+    match value {
+        // Older intent logs used numbers for all counters.
+        Json::Number(n) => n
+            .as_u64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|n| *n >= 0.0 && *n <= u64::MAX as f64 && n.fract() == 0.0)
+                    .map(|n| n as u64)
+            })
+            .ok_or_else(invalid),
+        Json::String(text) if text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse().map_err(|_| invalid())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Encode an intent as canonical JSON. Full-width counters outside the
+/// safe integer range travel as decimal strings.
 pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     let mut map = std::collections::BTreeMap::new();
+    map.insert("sequence", counter(intent.sequence));
+    map.insert("db", Value::String(crate::hex::encode(&intent.db)));
+    map.insert("alias", Value::String(intent.alias.clone()));
+    map.insert("args", intent.args.clone());
     map.insert(
-        "sequence".to_string(),
-        Value::Number(intent.sequence as f64),
-    );
-    map.insert(
-        "db".to_string(),
-        Value::String(crate::hex::encode(&intent.db)),
-    );
-    map.insert("alias".to_string(), Value::String(intent.alias.clone()));
-    map.insert("args".to_string(), intent.args.clone());
-    map.insert(
-        "identity".to_string(),
+        "identity",
         Value::String(crate::hex::encode(&intent.identity)),
     );
     map.insert(
-        "fingerprint".to_string(),
+        "fingerprint",
         Value::String(crate::hex::encode(&intent.fingerprint)),
     );
     map.insert(
-        "expected_revision".to_string(),
-        match intent.expected_revision {
-            Some(revision) => Value::Number(revision as f64),
-            None => Value::Null,
-        },
+        "expected_revision",
+        intent.expected_revision.map_or(Value::Null, counter),
     );
-    map.insert("status".to_string(), encode_status(&intent.status)?);
-    map.insert(
-        "enqueued_ms".to_string(),
-        Value::Number(intent.enqueued_ms as f64),
-    );
-    crate::json::render(&Value::Object(map))
+    map.insert("status", encode_status(&intent.status)?);
+    map.insert("enqueued_ms", counter(intent.enqueued_ms));
+    crate::json::render_nested_record(map, &["status", "outcome"])
 }
 
 /// Decode an intent, rejecting malformed rows as corruption: the log is
 /// engine-written, so garbage means storage failure, not guest input.
 pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
-    let value = crate::json::parse_value(bytes)?;
-    let map = match value {
-        Value::Object(map) => map,
-        _ => return Err(Error::corrupt("intent is not an object".to_string())),
-    };
+    // The intent, status and outcome are storage metadata. Check args and
+    // receipt details against the guest limit separately after reading them.
+    let map = flower_protocol::json::parse_wire_json(bytes)
+        .map_err(|error| Error::corrupt(format!("invalid intent: {error}")))?;
     let get = |name: &str| {
         map.get(name)
-            .cloned()
             .ok_or_else(|| Error::corrupt(format!("intent has no `{name}`")))
     };
-    let sequence = match get("sequence")? {
-        Value::Number(sequence) => sequence as u64,
-        _ => {
-            return Err(Error::corrupt(
-                "intent sequence is not a number".to_string(),
-            ));
-        }
+    let text = |name: &str| {
+        get(name)?
+            .as_str()
+            .ok_or_else(|| Error::corrupt(format!("intent `{name}` is not text")))
     };
-    let db = match get("db")? {
-        Value::String(db) => hex_decode(&db)?,
-        _ => return Err(Error::corrupt("intent db is not text".to_string())),
-    };
-    let alias = match get("alias")? {
-        Value::String(alias) => alias,
-        _ => return Err(Error::corrupt("intent alias is not text".to_string())),
-    };
-    let args = get("args")?;
-    let identity = match get("identity")? {
-        Value::String(identity) => hex_decode(&identity)?,
-        _ => return Err(Error::corrupt("intent identity is not text".to_string())),
-    };
-    let fingerprint = match get("fingerprint")? {
-        Value::String(fingerprint) => {
-            let bytes = hex_decode(&fingerprint)?;
-            bytes.try_into().map_err(|_| {
-                Error::corrupt("intent fingerprint has the wrong length".to_string())
-            })?
-        }
-        _ => return Err(Error::corrupt("intent fingerprint is not text".to_string())),
-    };
+    let sequence = decode_counter(get("sequence")?)?;
+    let db = hex_decode(text("db")?)?;
+    let alias = text("alias")?.to_owned();
+    let args = intent_value(get("args")?)?;
+    let identity = hex_decode(text("identity")?)?;
+    let fingerprint = hex_decode(text("fingerprint")?)?
+        .try_into()
+        .map_err(|_| Error::corrupt("intent fingerprint has the wrong length"))?;
     let expected_revision = match get("expected_revision")? {
-        Value::Null => None,
-        Value::Number(revision) => Some(revision as u64),
-        _ => {
-            return Err(Error::corrupt(
-                "intent expected revision is not a number".to_string(),
-            ));
-        }
+        Json::Null => None,
+        revision => Some(decode_counter(revision)?),
     };
     let status = decode_status(get("status")?)?;
-    let enqueued_ms = match get("enqueued_ms")? {
-        Value::Number(ms) => ms as u64,
-        _ => {
-            return Err(Error::corrupt(
-                "intent timestamp is not a number".to_string(),
-            ));
-        }
-    };
+    let enqueued_ms = decode_counter(get("enqueued_ms")?)?;
     Ok(Intent {
         sequence,
         db,
@@ -238,7 +329,7 @@ fn encode_status(status: &IntentStatus) -> Result<Value> {
     );
     match status {
         IntentStatus::Committed { revision } => {
-            map.insert("revision".to_string(), Value::Number(*revision as f64));
+            map.insert("revision".to_string(), counter(*revision));
         }
         IntentStatus::Failed { failure } | IntentStatus::Unresolved { failure } => {
             map.insert(
@@ -251,41 +342,51 @@ fn encode_status(status: &IntentStatus) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
+fn intent_value(value: &Json) -> Result<Value> {
+    flower_protocol::json::from_json(value).map_err(Error::corrupt)
+}
+
 /// Decode a lifecycle status.
-fn decode_status(value: Value) -> Result<IntentStatus> {
-    let map = match value {
-        Value::Object(map) => map,
-        _ => return Err(Error::corrupt("intent status is not an object".to_string())),
-    };
-    let state = match map.get("state") {
-        Some(Value::String(state)) => state.as_str(),
-        _ => return Err(Error::corrupt("intent status has no state".to_string())),
-    };
+fn decode_status(value: &Json) -> Result<IntentStatus> {
+    let state = value
+        .get("state")
+        .and_then(Json::as_str)
+        .ok_or_else(|| Error::corrupt("intent status has no state"))?;
     match state {
         "queued" => Ok(IntentStatus::Queued),
         "submitted" => Ok(IntentStatus::Submitted),
         "acknowledged" => Ok(IntentStatus::Acknowledged),
-        "committed" => match map.get("revision") {
-            Some(Value::Number(revision)) => Ok(IntentStatus::Committed {
-                revision: *revision as u64,
-            }),
-            _ => Err(Error::corrupt(
-                "committed intent has no revision".to_string(),
-            )),
-        },
-        "failed" | "unresolved" => match map.get("outcome") {
-            Some(outcome) => {
-                let bytes = crate::json::render(outcome)?;
-                let failure = crate::patch::decode_failure(&bytes)?;
-                Ok(if state == "unresolved" {
-                    IntentStatus::Unresolved { failure }
-                } else {
-                    IntentStatus::Failed { failure }
-                })
-            }
-            None => Err(Error::corrupt("failed intent has no outcome".to_string())),
-        },
-        _ => Err(Error::corrupt("unknown intent state".to_string())),
+        "committed" => {
+            let revision = value
+                .get("revision")
+                .ok_or_else(|| Error::corrupt("committed intent has no revision"))?;
+            Ok(IntentStatus::Committed {
+                revision: decode_counter(revision)?,
+            })
+        }
+        "failed" | "unresolved" => {
+            let outcome = value
+                .get("outcome")
+                .ok_or_else(|| Error::corrupt("failed intent has no outcome"))?;
+            let text = |name: &str| {
+                outcome
+                    .get(name)
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| Error::corrupt(format!("failure result has no {name}")))
+            };
+            let mut failure = fail(text("code")?, text("message")?);
+            failure.details = outcome
+                .get("details")
+                .filter(|v| !v.is_null())
+                .map(intent_value)
+                .transpose()?;
+            Ok(if state == "unresolved" {
+                IntentStatus::Unresolved { failure }
+            } else {
+                IntentStatus::Failed { failure }
+            })
+        }
+        _ => Err(Error::corrupt("unknown intent state")),
     }
 }
 
@@ -382,6 +483,185 @@ mod tests {
             decode_intent(&encode_intent(&failed).unwrap()).unwrap(),
             failed
         );
+    }
+
+    #[test]
+    fn method_aliases_preserve_legacy_rows_and_validate_component_boundaries() {
+        assert_eq!(method_alias("app", "put/all"), "app/put/all");
+        assert_eq!(split_alias("app/put/all"), Some(("app", "put/all")));
+        assert_eq!(
+            split_alias(&method_alias("/é/", "/put")),
+            Some(("/é/", "/put"))
+        );
+        assert_eq!(split_alias(&method_alias("", "3/app/put")), None);
+        for invalid in [
+            "app/",
+            "/put",
+            "/1/é/app/put",
+            "/42/app/put",
+            "/1/app/put",
+            "/3/app/",
+        ] {
+            assert_eq!(split_alias(invalid), None);
+        }
+    }
+
+    #[test]
+    fn existing_intent_rows_keep_literal_guest_fields_and_canonical_bytes() {
+        let row = concat!(
+            r#"{"alias":"app/put","args":{"$serde_json::private::RawValue":"null","n":-0},"#,
+            r#""db":"6462","enqueued_ms":1700000000000,"expected_revision":null,"#,
+            r#""fingerprint":"0909090909090909090909090909090909090909090909090909090909090909","#,
+            r#""identity":"010203","sequence":7,"status":{"outcome":{"code":"BOOM","#,
+            r#""details":{"$serde_json::private::Number":"42"},"message":"it broke"},"state":"failed"}}"#,
+        );
+        let intent = decode_intent(row.as_bytes()).unwrap();
+        assert_eq!(encode_intent(&intent).unwrap(), row.as_bytes());
+        let missing = row.replace(r#""expected_revision":null,"#, "");
+        assert!(decode_intent(missing.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_guest_refusal_at_the_abi_depth_limit_settles_and_reopens() {
+        use flower_sdk::value::MAX_VALUE_DEPTH;
+
+        let mut failure = fail("rejected", "nested details");
+        failure.details =
+            Some((0..MAX_VALUE_DEPTH - 2).fold(Value::Null, |v, _| Value::Array(vec![v])));
+        flower_sdk::abi::encode_err(&failure).validate().unwrap();
+        assert_settles_and_reopens(failure);
+    }
+
+    #[test]
+    fn a_native_patch_refusal_at_the_depth_limit_settles_and_reopens() {
+        use flower_sdk::value::MAX_VALUE_DEPTH;
+
+        let mut failure = fail("rejected", "nested patch details");
+        failure.details =
+            Some((0..MAX_VALUE_DEPTH - 1).fold(Value::Null, |v, _| Value::Array(vec![v])));
+        let bytes = crate::patch::encode_failure(&failure).unwrap();
+        assert_settles_and_reopens(crate::patch::decode_failure(&bytes).unwrap());
+    }
+
+    #[test]
+    fn receipt_details_get_their_own_guest_depth_budget() {
+        use crate::retry::{FailureData, Outcome, Receipt};
+        use flower_sdk::value::MAX_VALUE_DEPTH;
+
+        // Receipt details arrive as a separately encoded application value.
+        let details = (0..MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        let receipt = Receipt {
+            result: Some(Outcome::Failure(FailureData {
+                code: "rejected".into(),
+                message: "nested receipt details".into(),
+                details: Some(crate::json::render(&details).unwrap()),
+            })),
+            fingerprint: [0; HASH_LEN],
+            floor: 1,
+            expires_at: 0,
+            committed: None,
+        };
+        let failure = receipt.decoded_outcome().unwrap().unwrap().unwrap_err();
+        assert_eq!(failure.details, Some(details));
+        assert_settles_and_reopens(failure);
+    }
+
+    fn assert_settles_and_reopens(failure: Failure) {
+        use crate::{GroupStore, engine::Engine};
+
+        let status = IntentStatus::Failed { failure };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.redb");
+        {
+            let mut engine = Engine::new(GroupStore::create(&path).unwrap());
+            engine
+                .enqueue_intent(
+                    b"db",
+                    "app/put",
+                    &Value::Null,
+                    b"f2:test",
+                    &[0; 32],
+                    None,
+                    1,
+                )
+                .unwrap();
+            engine
+                .mark_intent(b"f2:test", IntentStatus::Submitted)
+                .unwrap();
+            let staged = engine.store().begin_staged().unwrap();
+            Engine::settle_intent_in(&staged, b"f2:test", status.clone()).unwrap();
+            staged.commit().unwrap();
+        }
+        let engine = Engine::new(GroupStore::create(path).unwrap());
+        assert_eq!(
+            engine.get_intent(b"f2:test").unwrap().unwrap().status,
+            status
+        );
+    }
+
+    #[test]
+    fn intent_arguments_keep_the_guest_depth_limit() {
+        let mut intent = sample();
+        intent.args =
+            (0..flower_sdk::value::MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        let bytes = encode_intent(&intent).unwrap();
+        assert_eq!(decode_intent(&bytes).unwrap(), intent);
+        let too_deep = String::from_utf8(bytes).unwrap().replace("null", "[null]");
+        assert!(decode_intent(too_deep.as_bytes()).is_err());
+        intent.args = Value::Array(vec![intent.args]);
+        assert!(encode_intent(&intent).is_err());
+    }
+
+    #[test]
+    fn unresolved_failures_keep_the_guest_depth_limit() {
+        let mut intent = sample();
+        let details = (0..flower_sdk::value::MAX_VALUE_DEPTH)
+            .fold(Value::from("leaf"), |v, _| Value::Array(vec![v]));
+        let mut failure = fail("retry", "check receipt");
+        failure.details = Some(details.clone());
+        intent.status = IntentStatus::Unresolved {
+            failure: failure.clone(),
+        };
+        let bytes = encode_intent(&intent).unwrap();
+        assert_eq!(decode_intent(&bytes).unwrap(), intent);
+        let too_deep = String::from_utf8(bytes)
+            .unwrap()
+            .replace(r#""leaf""#, r#"["leaf"]"#);
+        assert!(decode_intent(too_deep.as_bytes()).is_err());
+        failure.details = Some(Value::Array(vec![details]));
+        intent.status = IntentStatus::Unresolved { failure };
+        assert!(encode_intent(&intent).is_err());
+    }
+
+    #[test]
+    fn intent_counters_preserve_full_width_revisions_and_sequences() {
+        let intent = Intent {
+            sequence: (1 << 53) + 1,
+            expected_revision: Some((1 << 53) + 3),
+            status: IntentStatus::Committed {
+                revision: u64::MAX - 1,
+            },
+            enqueued_ms: u64::MAX,
+            ..sample()
+        };
+        assert_eq!(
+            decode_intent(&encode_intent(&intent).unwrap()).unwrap(),
+            intent
+        );
+    }
+
+    #[test]
+    fn intent_counters_read_legacy_numbers_and_reject_invalid_values() {
+        let legacy = 1u64 << 53;
+        assert_eq!(decode_counter(&Json::from(legacy as f64)).unwrap(), legacy);
+        for invalid in [
+            Json::from(-1.0),
+            Json::from(1.5),
+            Json::String("+42".into()),
+            Json::String("18446744073709551616".into()),
+        ] {
+            assert!(decode_counter(&invalid).is_err());
+        }
     }
 
     #[test]

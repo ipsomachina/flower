@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::error::FlowerError;
 
@@ -72,9 +72,30 @@ pub struct TransportResponse {
     pub body: Vec<u8>,
 }
 
+/// The part of an HTTP refusal known before reading its body.
+#[derive(Clone, Copy, Debug)]
+pub struct Refusal {
+    /// HTTP status code.
+    pub status: u16,
+    /// Parsed `Retry-After` in milliseconds, if any.
+    pub retry_after_ms: Option<u64>,
+}
+
 /// A stream of body chunks.
 pub type ByteStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, FlowerError>> + Send>>;
+
+/// Empty chunks are neither progress nor EOF. Yield so the caller's timeout
+/// can fire even when a transport keeps returning them without blocking.
+pub(crate) async fn next_chunk(stream: &mut ByteStream) -> Option<Result<Vec<u8>, FlowerError>> {
+    use futures_util::StreamExt;
+    loop {
+        match stream.next().await {
+            Some(Ok(chunk)) if chunk.is_empty() => tokio::task::yield_now().await,
+            next => return next,
+        }
+    }
+}
 
 /// A streaming response: status and headers now, body chunks later.
 pub struct StreamResponse {
@@ -91,8 +112,48 @@ pub struct StreamResponse {
 /// where the answering member's time went.
 pub type Headers = Vec<(String, String)>;
 
+const VERSION_HEADER: &str = "x-flower-protocol-version";
+
+// Older endpoints can omit this header. An explicit version must be
+// unambiguous. A mutation may already have committed, so a mismatch is a
+// response decode failure (unknown execution), not a preflight refusal.
+fn check_version<'a>(
+    mut versions: impl Iterator<Item = &'a str>,
+    expected: u32,
+) -> Result<(), FlowerError> {
+    if let Some(version) = versions.next() {
+        if versions.next().is_some() {
+            return Err(FlowerError::Decode(format!(
+                "duplicate {VERSION_HEADER} header"
+            )));
+        }
+        if version != expected.to_string() {
+            return Err(FlowerError::Decode(format!(
+                "expected Flower protocol {expected}, received {version:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_protocol(headers: &Headers, expected: u32) -> Result<(), FlowerError> {
+    check_version(
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(VERSION_HEADER))
+            .map(|(_, value)| value.as_str()),
+        expected,
+    )
+}
+
+// Discovery checks the header against the peer's advertised version in
+// the body. Every other call requires the protocol this client implements.
+pub(crate) fn is_discovery_reply(path: &str, status: u16) -> bool {
+    path == "/v1/protocol" && status == 200
+}
+
 /// A client transport: POST and GET returning raw responses, plus
-/// streaming POST for watches.
+/// streaming POST for watches and streaming GET for sync.
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     /// POST JSON bytes to a path.
@@ -139,9 +200,51 @@ pub trait Transport: Send + Sync {
         Ok((self.get(path, credentials).await?, Headers::new()))
     }
 
+    /// One unary attempt, GET for no body and POST otherwise. Transports
+    /// that receive headers separately can report a non-200 status and its
+    /// Retry-After (milliseconds) after checking the protocol version and
+    /// before waiting for the body. The caller only uses this information
+    /// if reading the body is interrupted.
+    async fn unary_with_headers(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+        _refusal: &mut Option<Refusal>,
+    ) -> Result<(TransportResponse, Headers), FlowerError> {
+        match body {
+            Some(body) => {
+                self.post_with_headers(path, body, credentials, headers)
+                    .await
+            }
+            None => self.get_with_headers(path, credentials, headers).await,
+        }
+    }
+
+    /// GET with request headers, streaming the response to a replica.
+    /// Existing transports can return a single owned chunk. Preserve
+    /// the request headers, including the caller's timeout, either way.
+    /// Validate any advertised protocol version before returning the stream.
+    async fn get_stream_with_headers(
+        &self,
+        path: &str,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+    ) -> Result<StreamResponse, FlowerError> {
+        let (response, returned) = self.get_with_headers(path, credentials, headers).await?;
+        check_protocol(&returned, flower_protocol::VERSION)?;
+        Ok(StreamResponse {
+            status: response.status,
+            retry_after_ms: response.retry_after_ms,
+            body: Box::pin(futures_util::stream::iter([Ok(response.body)])),
+        })
+    }
+
     /// POST JSON bytes to a path and answer the response as a chunk
     /// stream (watches). Transport failures surface here; status mapping
-    /// is the caller's job, since bodies stream.
+    /// is the caller's job, since bodies stream. Check the protocol version
+    /// and successful response media type before handing off the body.
     async fn post_stream(
         &self,
         path: &str,
@@ -507,23 +610,16 @@ impl HttpTransport {
         &self.options
     }
 
-    /// Send a request and convert the response.
-    async fn convert(
+    async fn send_unary(
         &self,
-        response: Result<reqwest::Response, reqwest::Error>,
-    ) -> Result<TransportResponse, FlowerError> {
-        self.convert_with_headers(response)
-            .await
-            .map(|(response, _)| response)
-    }
-
-    /// [`HttpTransport::convert`], with the response's `x-flower-*`
-    /// headers.
-    async fn convert_with_headers(
-        &self,
-        response: Result<reqwest::Response, reqwest::Error>,
+        mut request: reqwest::RequestBuilder,
+        headers: &[(&'static str, String)],
+        attempt: Option<(&str, &mut Option<Refusal>)>,
     ) -> Result<(TransportResponse, Headers), FlowerError> {
-        let response = response.map_err(request_error)?;
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let response = request.send().await.map_err(request_error)?;
         let status = response.status().as_u16();
         let retry_after_ms = retry_after(response.headers());
         let headers = response
@@ -533,9 +629,27 @@ impl HttpTransport {
                 name.as_str().starts_with("x-flower-") || name.as_str() == "server-timing"
             })
             .filter_map(|(name, value)| {
-                Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+                let value = match value.to_str() {
+                    Ok(value) => value,
+                    Err(_) if name == VERSION_HEADER => "",
+                    Err(_) => return None,
+                };
+                Some((name.as_str().to_string(), value.to_string()))
             })
             .collect();
+        if let Some((path, refusal)) = attempt
+            && !is_discovery_reply(path, status)
+        {
+            // A stalled body must not turn a known protocol mismatch into
+            // a retryable timeout, even when the status was 200.
+            check_protocol(&headers, flower_protocol::VERSION)?;
+            if status != 200 {
+                *refusal = Some(Refusal {
+                    status,
+                    retry_after_ms,
+                });
+            }
+        }
         let body = response
             .bytes()
             .await
@@ -595,8 +709,10 @@ impl Transport for HttpTransport {
         body: &[u8],
         credentials: Option<&Credentials>,
     ) -> Result<TransportResponse, FlowerError> {
-        let request = self.post_request(path, body, credentials);
-        self.convert(request.send().await).await
+        Ok(self
+            .post_with_headers(path, body, credentials, &[])
+            .await?
+            .0)
     }
 
     async fn post_with_headers(
@@ -606,11 +722,8 @@ impl Transport for HttpTransport {
         credentials: Option<&Credentials>,
         headers: &[(&'static str, String)],
     ) -> Result<(TransportResponse, Headers), FlowerError> {
-        let mut request = self.post_request(path, body, credentials);
-        for (name, value) in headers {
-            request = request.header(*name, value);
-        }
-        self.convert_with_headers(request.send().await).await
+        let request = self.post_request(path, body, credentials);
+        self.send_unary(request, headers, None).await
     }
 
     async fn get(
@@ -618,8 +731,7 @@ impl Transport for HttpTransport {
         path: &str,
         credentials: Option<&Credentials>,
     ) -> Result<TransportResponse, FlowerError> {
-        let request = self.get_request(self.lanes.unary(), path, credentials);
-        self.convert(request.send().await).await
+        Ok(self.get_with_headers(path, credentials, &[]).await?.0)
     }
 
     async fn get_with_headers(
@@ -628,11 +740,37 @@ impl Transport for HttpTransport {
         credentials: Option<&Credentials>,
         headers: &[(&'static str, String)],
     ) -> Result<(TransportResponse, Headers), FlowerError> {
+        let request = self.get_request(self.lanes.unary(), path, credentials);
+        self.send_unary(request, headers, None).await
+    }
+
+    async fn unary_with_headers(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+        refusal: &mut Option<Refusal>,
+    ) -> Result<(TransportResponse, Headers), FlowerError> {
+        let request = match body {
+            Some(body) => self.post_request(path, body, credentials),
+            None => self.get_request(self.lanes.unary(), path, credentials),
+        };
+        self.send_unary(request, headers, Some((path, refusal)))
+            .await
+    }
+
+    async fn get_stream_with_headers(
+        &self,
+        path: &str,
+        credentials: Option<&Credentials>,
+        headers: &[(&'static str, String)],
+    ) -> Result<StreamResponse, FlowerError> {
         let mut request = self.get_request(self.lanes.unary(), path, credentials);
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        self.convert_with_headers(request.send().await).await
+        stream_response(request.send().await.map_err(request_error)?, None)
     }
 
     async fn post_stream(
@@ -641,7 +779,6 @@ impl Transport for HttpTransport {
         body: &[u8],
         credentials: Option<&Credentials>,
     ) -> Result<StreamResponse, FlowerError> {
-        use futures_util::StreamExt;
         let (pool, open) = self.lanes.watch()?;
         let mut request = pool
             .post(format!("{}{path}", self.base_url))
@@ -651,25 +788,48 @@ impl Transport for HttpTransport {
         if let Some(header) = credentials.and_then(|creds| creds.header()) {
             request = request.header("authorization", header);
         }
-        let response = request.send().await.map_err(request_error)?;
-        let status = response.status().as_u16();
-        let retry_after_ms = retry_after(response.headers());
-        let body = response
+        stream_response(request.send().await.map_err(request_error)?, Some(open))
+    }
+}
+
+fn stream_response(
+    response: reqwest::Response,
+    open: Option<OpenWatch>,
+) -> Result<StreamResponse, FlowerError> {
+    use futures_util::StreamExt;
+    let headers = response.headers();
+    check_version(
+        headers
+            .get_all(VERSION_HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default()),
+        flower_protocol::VERSION,
+    )?;
+    // A proxy can answer 200 with a landing page. Treating that as a
+    // clean SSE EOF would immediately reconnect to the same page forever.
+    if open.is_some() && response.status() == 200 {
+        let media_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        if !media_type.is_some_and(|ty| ty.trim().eq_ignore_ascii_case("text/event-stream")) {
+            return Err(FlowerError::Decode(
+                "watch requires a text/event-stream response".into(),
+            ));
+        }
+    }
+    Ok(StreamResponse {
+        status: response.status().as_u16(),
+        retry_after_ms: retry_after(response.headers()),
+        body: response
             .bytes_stream()
             .map(move |chunk| {
-                // The watch holds its place until its body is dropped.
+                // A watch holds its place until its body is dropped.
                 let _open = &open;
-                chunk
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|error| FlowerError::Transport(error.to_string()))
+                chunk.map(|bytes| bytes.to_vec()).map_err(request_error)
             })
-            .boxed();
-        Ok(StreamResponse {
-            status,
-            retry_after_ms,
-            body,
-        })
-    }
+            .boxed(),
+    })
 }
 
 /// Map a failed send: timeouts stay timeouts, everything else is a
@@ -735,11 +895,50 @@ fn roots(options: &TransportOptions) -> Result<Vec<reqwest::Certificate>, Flower
     Ok(roots)
 }
 
-/// Parse `Retry-After` seconds into milliseconds, if present.
+/// A gateway can express Retry-After as either delay seconds or an HTTP date.
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .map(|seconds| seconds.saturating_mul(1000))
+    let text = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    retry_after_ms(text, SystemTime::now())
+}
+
+fn retry_after_ms(text: &str, now: SystemTime) -> Option<u64> {
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(text.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000));
+    }
+    let deadline = httpdate::parse_http_date(text).ok()?;
+    let wait = deadline.duration_since(now).unwrap_or_default();
+    Some(
+        wait.as_nanos()
+            .div_ceil(1_000_000)
+            .try_into()
+            .unwrap_or(u64::MAX),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_preserves_the_full_wait_for_dates_and_seconds() {
+        let now = httpdate::parse_http_date("Tue, 01 Dec 2026 00:00:00 GMT").unwrap()
+            + Duration::from_nanos(1);
+        for date in [
+            "Tue, 01 Dec 2026 00:00:02 GMT",
+            "Tuesday, 01-Dec-26 00:00:02 GMT",
+            "Tue Dec  1 00:00:02 2026",
+        ] {
+            assert_eq!(retry_after_ms(date, now), Some(2000));
+            assert_eq!(retry_after_ms(date, now + Duration::from_secs(3)), Some(0));
+        }
+        assert_eq!(retry_after_ms("2", now), Some(2000));
+        assert_eq!(retry_after_ms("18446744073709551616", now), Some(u64::MAX));
+        for invalid in ["", "+1", "1.5", "tomorrow"] {
+            assert_eq!(retry_after_ms(invalid, now), None);
+        }
+    }
 }

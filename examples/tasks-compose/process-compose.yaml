@@ -1,0 +1,29 @@
+version: "0.5"
+
+processes:
+  flower:
+    command: exec bash native.sh serve
+    readiness_probe:
+      http_get:
+        host: 127.0.0.1
+        port: ${FLOWER_DEMO_SERVER_PORT:-18080}
+        path: /health/ready
+      period_seconds: 2
+      failure_threshold: 45
+    availability:
+      exit_on_end: true
+  deploy:
+    command: exec node provision.mjs
+    depends_on:
+      flower:
+        condition: process_healthy
+    availability:
+      exit_on_skipped: true
+      restart: exit_on_failure
+  web:
+    command: exec bash native.sh web
+    depends_on:
+      deploy:
+        condition: process_completed_successfully
+    availability:
+      exit_on_end: true

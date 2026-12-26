@@ -9,10 +9,11 @@ homepage.workspace = true
 description = "Single-node engine core for Flower: storage, execution and local evaluation"
 
 [features]
-snapshot-transport = ["dep:ciborium", "dep:bytes", "dep:parquet", "dep:zstd", "serde_json/raw_value"]
+snapshot-transport = ["dep:ciborium", "dep:ciborium-ll", "dep:bytes", "dep:parquet", "dep:zstd", "serde_json/raw_value"]
 
 [dependencies]
 ciborium = { version = "0.2", optional = true }
+ciborium-ll = { version = "0.2", optional = true }
 bytes = { version = "1", optional = true }
 parquet = { version = "60.2", default-features = false, features = ["zstd"], optional = true }
 zstd = { version = "0.14", optional = true }

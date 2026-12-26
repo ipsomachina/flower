@@ -187,12 +187,14 @@ pub enum HubMessage {
         message: String,
         /// A call's own failure's details, rendered as JSON.
         details: Option<String>,
+        /// Minimum delay before reconnecting after an admission refusal.
+        retry_after_ms: Option<u64>,
     },
 }
 
 impl HubMessage {
     /// The terminal message for a failed refresh.
-    fn from_error(error: &NodeError) -> Self {
+    pub(crate) fn from_error(error: &NodeError) -> Self {
         let (code, message) = match error {
             NodeError::Forward { leader } => (
                 "forward".to_string(),
@@ -202,31 +204,43 @@ impl HubMessage {
                 (code.clone(), message.clone())
             }
             NodeError::Fatal(message) => ("fatal".to_string(), message.clone()),
-            NodeError::Overloaded { message, .. } => ("overloaded".to_string(), message.clone()),
+            NodeError::Overloaded {
+                message,
+                retry_after_ms,
+            } => {
+                // Refresh admission can fail after HTTP 200 has already
+                // opened the stream. Carry the same advice in the SSE event.
+                return HubMessage::Error {
+                    status: 503,
+                    code: "overloaded".into(),
+                    message: message.clone(),
+                    details: None,
+                    retry_after_ms: Some(*retry_after_ms),
+                };
+            }
         };
-        let details = error
-            .call_failure()
+        let application = crate::api::application_failure(error);
+        let status = if matches!(error, NodeError::Forward { .. }) {
+            // The fence lost its leader. A guest failure named "forward"
+            // instead uses the application status below.
+            503
+        } else if application.is_some() {
+            422
+        } else {
+            crate::groups::placement_status(&code)
+                .map(|status| status.as_u16())
+                .unwrap_or_else(|| crate::api::status_of(&code))
+        };
+        let details = application
             .and_then(|failure| failure.details)
             .and_then(|details| render(&details).ok())
             .map(|json| String::from_utf8_lossy(&json).into_owned());
         HubMessage::Error {
-            status: match crate::api::status_of(&code) {
-                500 if matches!(error, NodeError::Call { .. }) => 422,
-                status => status,
-            },
+            status,
             code,
             message,
             details,
-        }
-    }
-
-    /// The terminal message for a subscriber access now refuses.
-    fn denied(failure: &Failure) -> Self {
-        HubMessage::Error {
-            status: 403,
-            code: failure.code.clone(),
-            message: failure.message.clone(),
-            details: None,
+            retry_after_ms: None,
         }
     }
 
@@ -237,6 +251,7 @@ impl HubMessage {
             code: SCOPE_CHANGED.to_string(),
             message: "the watch's principal changed; reconnect for a fresh snapshot".to_string(),
             details: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -254,10 +269,14 @@ fn principal_bytes(principal: Option<&Principal>) -> Result<Vec<u8>, NodeError> 
     if let Some(tenant) = &principal.tenant {
         fields.insert("tenant".to_string(), Value::String(tenant.clone()));
     }
+    let mut key = render(&Value::Object(fields)).map_err(engine_error)?;
+    // Claims have their own guest depth budget. A zero byte separates
+    // their canonical text from the identity as JSON always escapes it.
     if let Some(claims) = &principal.claims {
-        fields.insert("claims".to_string(), claims.clone());
+        key.push(0);
+        key.extend(render(claims).map_err(engine_error)?);
     }
-    render(&Value::Object(fields)).map_err(engine_error)
+    Ok(key)
 }
 
 /// A shareable query identity: subscribers share one evaluation only
@@ -677,8 +696,8 @@ fn delta(previous: &HubEvent, next: &[u8]) -> Option<Delta> {
     if previous.value == next {
         return None;
     }
-    let before: serde_json::Value = serde_json::from_slice(&previous.value).ok()?;
-    let after: serde_json::Value = serde_json::from_slice(next).ok()?;
+    let before = flower_protocol::json::parse_json(&previous.value).ok()?;
+    let after = flower_protocol::json::parse_json(next).ok()?;
     let operations = crate::json_patch::diff(&before, &after)?;
     let patch = serde_json::to_string(&operations).ok()?;
     (patch.len() < next.len()).then(|| Delta {
@@ -729,7 +748,9 @@ impl Round {
                 }
             };
             let verdict = match decision {
-                Err(failure) => Verdict::End(HubMessage::denied(&failure)),
+                // End only this subscriber, preserving the same distinction
+                // between denial and host failure as the initial snapshot.
+                Err(failure) => Verdict::End(HubMessage::from_error(&failed(failure))),
                 Ok((decision, _)) if decision.principal() != self.principal.as_ref() => {
                     Verdict::End(HubMessage::scope_changed())
                 }
@@ -740,26 +761,42 @@ impl Round {
             };
             verdicts.push((*id, verdict));
         }
-        let evaluation = match authorized.filter(|_| self.mode == Mode::Evaluate) {
-            None => None,
-            Some(authorized) => {
-                let options = CallOptions {
-                    timestamp_ms: Some(timestamp),
-                    ..options.clone()
-                };
-                let (value, certificate) = view
-                    .query_certified(db, &authorized, args, &options)
-                    .map_err(failed)?;
-                let value = render(&value).map_err(engine_error)?;
-                Some(Evaluation {
-                    delta: self
-                        .previous
-                        .as_deref()
-                        .and_then(|previous| delta(previous, &value)),
-                    value,
-                    evaluated_ms: timestamp,
-                    observed: Observed::on(&view, db, certificate, timestamp)?,
-                })
+        let evaluate = |authorized| -> Result<Evaluation, NodeError> {
+            let options = CallOptions {
+                timestamp_ms: Some(timestamp),
+                ..options.clone()
+            };
+            let (value, certificate) = view
+                .query_certified(db, &authorized, args, &options)
+                .map_err(NodeError::application)?;
+            let value = render(&value).map_err(engine_error)?;
+            Ok(Evaluation {
+                delta: self
+                    .previous
+                    .as_deref()
+                    .and_then(|previous| delta(previous, &value)),
+                value,
+                evaluated_ms: timestamp,
+                observed: Observed::on(&view, db, certificate, timestamp)?,
+            })
+        };
+        let evaluation = match authorized
+            .filter(|_| self.mode == Mode::Evaluate)
+            .map(evaluate)
+            .transpose()
+        {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                // Only subscribers still sharing this evaluation get its
+                // failure. Others need their own denial or scope change to
+                // invalidate the view they saved before the refresh.
+                let message = HubMessage::from_error(&error);
+                for (_, verdict) in &mut verdicts {
+                    if matches!(verdict, Verdict::Keep(_)) {
+                        *verdict = Verdict::End(message.clone());
+                    }
+                }
+                None
             }
         };
         Ok(Refreshed {
@@ -1249,13 +1286,18 @@ impl Hub {
             // A value the entry already holds keeps the entry's identity
             // for it, so the entry's next delta applies to this stream
             // too; the stream itself names the value by the `id` it got.
-            let held = match &entry.last {
-                Some(last) if last.value == event.value && behind => last.clone(),
-                Some(last) if last.value == event.value => Arc::new(HubEvent {
+            let same = entry.last.as_ref().filter(|last| last.value == event.value);
+            // This subscriber can see a commit before the pump handles its
+            // notice. Installing the new certificate below covers that commit,
+            // so queue a refresh for subscribers still holding the old value.
+            let changed = entry.last.is_some() && same.is_none();
+            let held = match same {
+                Some(last) if behind => last.clone(),
+                Some(last) => Arc::new(HubEvent {
                     id: last.id,
                     ..(*event).clone()
                 }),
-                _ => event.clone(),
+                None => event.clone(),
             };
             if !behind {
                 self.schedule(observed.due_ms(Some(self.poll)));
@@ -1275,7 +1317,7 @@ impl Hub {
                 trace: telemetry::current_context(),
                 _charge: charge,
             });
-            behind || missed
+            behind || missed || changed
         };
         if behind {
             self.catch_up(key);
@@ -1341,6 +1383,7 @@ impl Hub {
             code: "shutdown".to_string(),
             message: "server shutting down".to_string(),
             details: None,
+            retry_after_ms: None,
         };
         for (_, entry) in self.entries.lock().await.drain() {
             entry.fail(&stopped);
@@ -1685,6 +1728,47 @@ impl Hub {
 mod tests {
     use super::*;
 
+    #[test]
+    fn refresh_forward_uses_503_only_for_leader_routing() {
+        let cases = [
+            (NodeError::Forward { leader: None }, 503),
+            (
+                NodeError::application(flower_sdk::fail("forward", "application decision")),
+                422,
+            ),
+            (
+                NodeError::Failure {
+                    code: "forward".into(),
+                    message: "host failure".into(),
+                },
+                500,
+            ),
+        ];
+        for (error, expected) in cases {
+            let HubMessage::Error { status, code, .. } = HubMessage::from_error(&error) else {
+                panic!("refresh failure must end the stream");
+            };
+            assert_eq!(code, "forward");
+            assert_eq!(status, expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_reserved_host_statuses_from_evaluation() {
+        for (code, expected) in [
+            ("partition_moving", 503),
+            ("partition_moved", 503),
+            ("partition_retired", 410),
+            ("quorum", 503),
+        ] {
+            let error = NodeError::application(flower_sdk::fail(code, "read refused"));
+            let HubMessage::Error { status, .. } = HubMessage::from_error(&error) else {
+                panic!("a refused refresh must end the stream");
+            };
+            assert_eq!(status, expected, "{code}");
+        }
+    }
+
     fn event(revision: u64, value: &str) -> Arc<HubEvent> {
         event_with(revision, value, revision)
     }
@@ -1887,6 +1971,17 @@ mod tests {
                 base: 20,
                 patch: "[1]".into(),
             })
+        );
+    }
+
+    #[test]
+    fn delta_targets_literal_json_fields() {
+        let before = r#"{"metadata":{"$serde_json::private::RawValue":"null"},"title":"a long enough title to prefer a delta over a snapshot"}"#;
+        let after = before.replace("null", "42");
+        let delta = delta(&event_with(1, before, 5), after.as_bytes()).unwrap();
+        assert_eq!(
+            &*delta.patch,
+            r#"[{"op":"replace","path":"/metadata/$serde_json::private::RawValue","value":"42"}]"#
         );
     }
 

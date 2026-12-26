@@ -7,7 +7,7 @@
   <li>The group's leader periodically takes a <strong>base</strong> (a full snapshot) and continuously <strong>archives</strong> the log entries applied after it, in segments. A restore loads a base and replays archived entries.</li>
   <li>Every object is compressed (zstd) and sealed with AES-256-GCM under a backup key kept in a <strong>keystore</strong> file, itself sealed by a 32-byte <strong>key-encryption key</strong> (KEK) you provide. Object names are opaque.</li>
   <li>Every member runs the backup loop with the same configuration. Members hold log entries they would otherwise purge until the archive has them (the <strong>purge hold</strong>), so a new leader continues the same archive without starting over.</li>
-  <li>Retention is by time: every point of the last 30 days stays restorable (<code>--backup-retention-ms</code>); older bases are thinned to one per base interval, and segments no kept base needs are deleted.</li>
+  <li>Retention preserves the available restore points for the last 30 days (<code>--backup-retention-ms</code>). It thins older bases to one per base interval where the archive is continuous, keeps the first base after each gap and deletes segments no kept base needs.</li>
 </ul>
 
 <h2 id="configure">Configure continuous backup</h2>
@@ -60,7 +60,9 @@ backup_id=d004740955c0e17b282e95e7a5f9a94d manifest=flower-backup/v1/manifest/ac
 
 <h2 id="restore">Restore</h2>
 
-<p>Restore is offline: stop the member, restore into its directory, start it again with <code>--bootstrap</code>. To restore a whole cluster, stop <strong>every</strong> member, restore the same target on each, and start them together.</p>
+<p>Keep the member stopped throughout restore, then start it again with <code>--bootstrap</code>. To restore a whole cluster, stop <strong>every</strong> member, restore the same target on each, and start them together.</p>
+
+<p>Leave room in the member directory for the downloaded views and a replacement group file. Restore loads the modules and replays the archive there before replacing the old group and removing its Raft log. It refuses to replace files locked by a running member. If the machine stops during replacement, repeat the restore before starting the member.</p>
 
 <pre><code class="language-bash"># with FLOWER_BACKUP_URL, FLOWER_BACKUP_KEYSTORE and FLOWER_BACKUP_KEK_FILE set as above
 cargo flower backup restore --dir data                          # the newest state the backups hold
@@ -88,7 +90,7 @@ start the node with --bootstrap to serve the restored state</code></pre>
 
 <ul>
   <li>Scoped request IDs (<code>f1:</code>/<code>f2:</code>), retry sessions and queue claims minted in the old history are refused with <code>wrong_history</code>; plain idempotency keys replay from restored receipts.</li>
-  <li>Log positions restart; synced device replicas see <code>HistoryChanged</code> and must rebuild.</li>
+  <li>Log positions restart. Synced replicas see <code>HistoryChanged</code> and must rebuild. Each restored member takes a snapshot after bootstrap so new devices and members receive the restored data. While that snapshot is being built, a request to sync from position zero or add a new member may return HTTP 503. Retry after the indicated delay.</li>
   <li>Everything after the target is gone — including work your workers already did in the outside world. Fence the old deployment (it keeps running if you restored elsewhere), and reconcile external effects.</li>
   <li>Groups restore independently: a restore is not atomic across groups.</li>
 </ul>

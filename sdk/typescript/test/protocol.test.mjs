@@ -294,6 +294,78 @@ test("a decided refusal to replay a released receipt leaves the original action 
   assert.equal(error.position, 4n);
 });
 
+for (const code of ["identity_conflict", "retry_session_forbidden"]) {
+  test(`${code} leaves an earlier delivery unknown unless a receipt proves refusal`, () => {
+    const message = "different owner";
+    const conflict = { ok: false, code, message, revision: 3 };
+    const decode = (fields) =>
+      decodeCall(JSON.stringify({ ...conflict, ...fields }), http(422), true).error;
+    const problem = {
+      status: 422,
+      code,
+      message,
+      origin: "application",
+      execution: "decided",
+      retryable: false,
+    };
+    const refused = decode({ position: 0, problem });
+    assert.equal(refused.code, code);
+    assert.equal(refused.execution, "unknown");
+    assert.equal(refused.reportedExecution, "decided");
+    assert.equal(decode({ position: 0 }).execution, "unknown");
+    assert.equal(decode({ position: 7 }).execution, "unknown");
+    assert.equal(decode({ duplicate: true }).execution, "unknown");
+    assert.equal(decode({ position: 7, receipt_recorded: true }).execution, "decided");
+    assert.equal(decode({ position: 7, duplicate: true }).execution, "decided");
+  });
+}
+
+test("replayed guest refusals override legacy admission advice on direct writes", () => {
+  for (const [status, code, origin] of [
+    [422, "overloaded", "admission"],
+    [413, "transaction_too_large", "protocol"],
+    [422, "queue_purging"],
+  ]) {
+    const message = "guest declined";
+    const receipt = { ok: false, code, message, revision: 3, position: 0, duplicate: true };
+    const problem = { status, code, message, origin, execution: "not_started", retryable: false };
+    for (const body of origin ? [receipt, { ...receipt, problem }] : [receipt]) {
+      const { error } = decodeCall(JSON.stringify(body), http(status), true);
+      assert.equal(error.execution, "decided", code);
+      assert.equal(error.retryable, false);
+      assert.equal(error.kind, "business");
+      assert.equal(error.origin, "application");
+      assert.deepEqual(error.declared(code), { code, message });
+      if (body.problem) assert.equal(error.reportedExecution, "not_started");
+      const first = decodeCall(JSON.stringify({ ...body, duplicate: false }), http(status), true);
+      assert.equal(first.error.execution, "not_started");
+    }
+  }
+});
+
+test("a shorter problem hint cannot erase a longer wait on the envelope", () => {
+  const code = "overloaded";
+  const message = "full";
+  const envelope = { ok: false, code, message, retry_after_ms: 2500 };
+  for (const wait of [null, 100, 4000]) {
+    const problem = {
+      status: 503,
+      code,
+      message,
+      origin: "admission",
+      execution: "not_started",
+      retryable: true,
+      retry_after_ms: wait,
+    };
+    const { error } = decodeCall(
+      JSON.stringify({ ...envelope, problem }),
+      http(503, { "retry-after": "1" }),
+      true,
+    );
+    assert.equal(error.retryAfterMs, wait === 4000 ? 4000n : 2500n);
+  }
+});
+
 test("effective backoff honors Retry-After on both Flower and gateway responses", (t) => {
   const now = Date.UTC(2026, 11, 1, 0, 0, 0);
   t.mock.method(Date, "now", () => now);
@@ -505,6 +577,13 @@ test("a mutation token describes its receipt; a duplicate can omit the position 
   };
   for (const ok of [true, false]) {
     const fields = ok ? { ok, value: null } : { ok, code: "REFUSED", message: "refused" };
+    const missing = decodeCall(
+      JSON.stringify({ ...fields, read_token: token }),
+      http(ok ? 200 : 422),
+      true,
+    );
+    assert.equal(missing.error.kind, "invalid-response");
+    assert.equal(missing.error.execution, "unknown");
     for (const [duplicate, t, valid] of [
       [false, token, true],
       [true, { ...token, position: "0" }, true],

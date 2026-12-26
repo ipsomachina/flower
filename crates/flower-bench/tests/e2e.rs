@@ -330,9 +330,17 @@ async fn a_diagnostic_run_captures_telemetry_and_stacks() {
     if cfg!(windows) {
         let cpu = report.cpu_profile.as_ref().expect("a CPU profile");
         assert!(cpu.passed(), "{cpu:#?}");
+        assert!(cpu.rounds > 0);
         assert!(cpu.samples > 0);
         let summary = cpu.summary.as_ref().unwrap();
-        assert_eq!(summary.classification, "cpu-counter");
+        // Walking every server thread once can take the entire sampling
+        // window. A cycle delta needs two samples of the same thread.
+        let expected = if cpu.rounds == 1 {
+            "wait-frames"
+        } else {
+            "cpu-counter"
+        };
+        assert_eq!(summary.classification, expected, "{cpu:#?}");
         assert!(
             summary
                 .threads

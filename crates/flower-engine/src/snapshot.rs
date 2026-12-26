@@ -19,8 +19,8 @@
 //! incarnation differs from local history applies unconditionally and
 //! adopts the new incarnation: a restored history invalidates every
 //! local position. Otherwise the snapshot's applied position must not
-//! be behind the local one, so newer local state never loses to an
-//! older snapshot; reinstalling the same position is a harmless no-op.
+//! be behind the local one. Only a later group snapshot can prove that
+//! a placement change cleared the database's position.
 //! The wipe and the write share one transaction: installs never
 //! partially apply.
 //!
@@ -33,8 +33,9 @@ pub mod transport;
 use std::io::{self, Read, Write};
 
 use crate::error::{Error, Result};
+use crate::placement::{self, Placement};
 use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
-use crate::storage::{GroupStore, ReadTxn, SnapshotTable, meta};
+use crate::storage::{GroupStore, ReadTxn, SnapshotTable, WriteTxn, meta};
 
 /// Snapshot payload tag.
 const SNAPSHOT_TAG: u8 = 0x01;
@@ -231,6 +232,27 @@ pub fn apply_snapshot_from(
     meta: &SnapshotMeta,
     payload: impl Read,
 ) -> Result<()> {
+    let write = store.begin_write()?;
+    apply_snapshot_in(&write, meta, payload)?;
+    write.commit()
+}
+
+/// Stage a view in a caller's transaction. This lets a replica commit
+/// several views together after checking the enclosing stream's checksum.
+/// Discard the whole transaction on any error.
+pub fn apply_snapshot_in(write: &WriteTxn, meta: &SnapshotMeta, payload: impl Read) -> Result<()> {
+    apply_group_snapshot_in(write, meta, payload, 0)
+}
+
+/// Stage a view from a group snapshot whose covering index the caller
+/// has checked against the local group position. Zero provides no proof
+/// of a later placement change. Discard the transaction on any error.
+pub fn apply_group_snapshot_in(
+    write: &WriteTxn,
+    meta: &SnapshotMeta,
+    payload: impl Read,
+    group_index: u64,
+) -> Result<()> {
     let mut reader = PayloadReader(payload);
     if reader.fixed::<1>()? != [SNAPSHOT_TAG] {
         return Err(Error::corrupt("unknown snapshot tag"));
@@ -245,33 +267,44 @@ pub fn apply_snapshot_from(
     {
         return Err(Error::corrupt("snapshot header disagrees with its payload"));
     }
-    let write = store.begin_write()?;
     let local_incarnation = write.meta_u64(&meta.db, meta::HISTORY_INCARNATION)?;
     let local_applied = write.meta_u64(&meta.db, meta::APPLIED_LOG)?;
-    if meta.incarnation == local_incarnation && meta.applied_log < local_applied {
-        return Err(Error::corrupt(format!(
+    let behind = meta.incarnation == local_incarnation && meta.applied_log < local_applied;
+    let stale = || {
+        Error::corrupt(format!(
             "snapshot at {} is behind local {}",
             meta.applied_log, local_applied
-        )));
-    }
+        ))
+    };
+    let old_epoch = if behind {
+        if meta.applied_log != 0 || group_index <= local_applied {
+            return Err(stale());
+        }
+        placement::read_in(write, &meta.db)?.map(|p| p.epoch())
+    } else {
+        None
+    };
     let scope = crate::storage::keys::encode_db(&meta.db)?;
     write.clear_database(&meta.db)?;
+    // Both the original and streaming encoders emit every table once,
+    // including empty ones. Never replace a database from a partial set.
+    let mut seen = [false; SnapshotTable::ALL.len()];
     for _ in 0..reader.u32()? {
         let table = SnapshotTable::from_tag(reader.fixed::<1>()?[0])?;
+        if std::mem::replace(&mut seen[table.slot()], true) {
+            return Err(Error::corrupt("duplicate snapshot table"));
+        }
         for _ in 0..reader.u32()? {
             reader.sized(&mut key)?;
             if !key.starts_with(&scope) {
                 return Err(Error::corrupt("snapshot row lies outside its database"));
             }
-            if table == SnapshotTable::Meta {
-                // Metadata names are themselves length-prefixed.
-                let mut name = Reader::new(&key[scope.len()..]);
-                let len = name.u32()?;
-                name.skip(len as usize)?;
-            }
             reader.sized(&mut value)?;
             write.put_db_raw(table, &key, &value)?;
         }
+    }
+    if seen.contains(&false) {
+        return Err(Error::corrupt("missing snapshot table"));
     }
     if reader.0.read(&mut [0]).map_err(input_error)? != 0 {
         return Err(Error::corrupt("trailing snapshot bytes"));
@@ -289,7 +322,26 @@ pub fn apply_snapshot_from(
             ));
         }
     }
-    write.commit()
+    if behind {
+        // Discard and Retire wipe APPLIED_LOG. A later move back can
+        // already be copying rows, but only activation sets it again.
+        // Verify the actual placement row before accepting a reset.
+        let reset = match placement::read_in(write, &meta.db)? {
+            Some(Placement::Retired { epoch, .. }) => {
+                meta.revision == 0 && old_epoch.is_none_or(|old| epoch >= old)
+            }
+            Some(
+                Placement::Importing { epoch, .. }
+                | Placement::Copied { epoch, .. }
+                | Placement::Staged { epoch, .. },
+            ) => old_epoch.is_none_or(|old| epoch > old),
+            _ => false,
+        };
+        if !reset {
+            return Err(stale());
+        }
+    }
+    Ok(())
 }
 
 /// Do not reserve a claimed component length before its bytes arrive.
@@ -500,6 +552,27 @@ mod tests {
         check(&meta, &payload);
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn duplicate_or_missing_tables_cannot_wipe_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::create(dir.path().join("tables.redb")).unwrap();
+        let db = b"db";
+        let (meta, mut payload) = encode_snapshot(&store, db).unwrap();
+        let write = store.begin_write().unwrap();
+        write.put_record(db, 1, b"k", b"1").unwrap();
+        write.commit().unwrap();
+
+        // Each empty table has a one-byte tag and a four-byte count.
+        let tables = payload.len() - 5 * SnapshotTable::ALL.len();
+        payload[tables + 5 * SnapshotTable::Records.slot()] = SnapshotTable::Receipts.tag();
+        assert!(apply_snapshot(&store, &meta, &payload).is_err());
+        payload.truncate(tables - 4);
+        push_count(&mut payload, 0).unwrap();
+        assert!(apply_snapshot(&store, &meta, &payload).is_err());
+        let read = store.begin_read().unwrap();
+        assert_eq!(read.get_record(db, 1, b"k").unwrap().unwrap(), b"1");
     }
 
     #[test]

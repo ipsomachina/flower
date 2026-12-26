@@ -17,6 +17,7 @@ flower-crypto = { version = "0.0.20261105", path = "../flower-crypto" }
 flower-cluster = { version = "0.0.20261105", path = "../flower-cluster" }
 flower-engine = { version = "0.0.20261105", path = "../flower-engine" }
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
+redb = { package = "flower-redb", version = "=4.4.0-flower.1" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1", default-features = false, features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
 object_store = "0.14"
 bytes = "1"

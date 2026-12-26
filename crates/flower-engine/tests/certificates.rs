@@ -389,6 +389,44 @@ fn scans_see_rows_inserted_into_their_range() {
 }
 
 #[test]
+fn a_wire_10_snapshot_refreshes_derived_values_and_preserves_pins() {
+    use flower_engine::snapshot::{apply_snapshot, encode_snapshot};
+    use flower_engine::staging::code_era;
+    use flower_engine::storage::codec::{DerivedOutcome, OutcomeBody, OutcomeTime};
+
+    let mut source = Fixture::new("old-decoder");
+    source.put("a", 1.0000000000000007);
+    // Wire 10 stored the bare activation era and rounded this row up
+    // while reading it to compute the derived value.
+    let write = source.engine.store().begin_write().unwrap();
+    let id = write.intern_id(b"db", b"app\0cell").unwrap().unwrap();
+    let args = br#"{"key":"a"}"#;
+    let old = DerivedOutcome {
+        pinned: true,
+        code: code_era(1),
+        time: OutcomeTime::Always,
+        body: OutcomeBody::Value(b"1.0000000000000009".to_vec()),
+    };
+    write.put_derived(b"db", id, args, &old).unwrap();
+    write.commit().unwrap();
+
+    let (meta, payload) = encode_snapshot(source.engine.store(), b"db").unwrap();
+    let device = Fixture::new("new-decoder");
+    apply_snapshot(device.engine.store(), &meta, &payload).unwrap();
+    let direct = device.query("get", key("a"));
+    assert_eq!(direct, n(1.0000000000000007));
+    assert_eq!(device.query("via", key("a")), direct);
+    let read = device.engine.store().begin_read().unwrap();
+    let fresh = read.get_derived(b"db", id, args).unwrap().unwrap();
+    assert!(fresh.pinned);
+    assert_ne!(fresh.code, old.code);
+    assert_eq!(
+        fresh.body,
+        OutcomeBody::Value(b"1.0000000000000007".to_vec())
+    );
+}
+
+#[test]
 fn derived_reads_expire_with_what_they_read() {
     let mut fixture = Fixture::new("derived");
     fixture.put("a", 1.0);
@@ -584,6 +622,106 @@ fn code_principals_and_budgets_separate_results() {
     fixture.query("get", key("a"));
     fixture.query("get", key("a"));
     assert_eq!(fixture.since(mark), (2, 0));
+}
+
+#[test]
+fn forgetting_one_database_preserves_other_databases_cached_results() {
+    let mut fixture = Fixture::new("forget-database");
+    fixture.put("a", 1.0);
+    assert_eq!(fixture.query("get", key("a")), n(1.0));
+    let reader = fixture.engine.reader();
+    let before = reader.view().unwrap();
+    let old = before.anchor(b"moving").unwrap().unwrap();
+    let mark = fixture.mark();
+    fixture.engine.forget_database(b"moving");
+
+    // A replacement may reuse the same revision, but never its old chain.
+    assert!(before.anchor(b"moving").unwrap().is_none());
+    let new = reader.view().unwrap().anchor(b"moving").unwrap().unwrap();
+    assert_eq!(old.revision, new.revision);
+    assert_ne!(old.chain, new.chain);
+    assert_eq!(fixture.query("get", key("a")), n(1.0));
+    assert_eq!(fixture.since(mark), (0, 1));
+}
+
+#[test]
+fn a_batch_observer_can_read_a_derived_value_before_commit() {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut fixture = Fixture::new("batch-observer");
+        fixture.put("a", 1.0);
+        let item = BatchItem::Patch {
+            db: b"db".to_vec(),
+            patch: fixture.prepare("a", 2.0),
+        };
+        let staged = fixture.engine.store().begin_staged().unwrap();
+        fixture
+            .engine
+            .commit_batch_with(&staged, &[item], fixture.position + 1, 0, |_| {
+                // A cold derived read tries to persist its result. The observer
+                // already owns the store's writer, so that cache write must skip.
+                assert_eq!(fixture.query("via", key("a")), n(1.0));
+                Ok(())
+            })
+            .unwrap();
+        staged.commit().unwrap();
+        done.send(fixture.query("via", key("a"))).unwrap();
+    });
+    assert_eq!(
+        answer
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+        n(2.0)
+    );
+}
+
+#[test]
+fn aborted_batch_changes_cannot_vouch_for_a_later_local_write() {
+    for observer_fails in [true, false] {
+        let mut fixture = Fixture::new("aborted-batch");
+        fixture.put("a", 1.0);
+        assert_eq!(fixture.query("get", key("a")), n(1.0));
+        let item = BatchItem::Patch {
+            db: b"db".to_vec(),
+            patch: fixture.prepare("b", 2.0),
+        };
+        let staged = fixture.engine.store().begin_staged().unwrap();
+        let batch =
+            fixture
+                .engine
+                .commit_batch_with(&staged, &[item], fixture.position + 1, 0, |_| {
+                    if observer_fails {
+                        Err(fail("cancelled", "discard the batch"))
+                    } else {
+                        Ok(())
+                    }
+                });
+        if observer_fails {
+            assert!(matches!(batch, Err(e) if e.code == "cancelled"));
+            drop(staged);
+        } else {
+            batch.unwrap();
+            let store = fixture.engine.store();
+            store.set_before_durable(Arc::new(|| {
+                Err(flower_engine::error::Error::storage("aborted"))
+            }));
+            assert!(staged.commit().is_err());
+            store.set_before_durable(Arc::new(|| Ok(())));
+        }
+        // The local mutation reuses the discarded revision. A journal
+        // claiming it changed only b would incorrectly reuse the cached a.
+        fixture
+            .engine
+            .invoke_mutation(
+                b"db",
+                "app",
+                "put",
+                &obj(vec![("key", s("a")), ("v", n(3.0))]),
+                &MutationOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(fixture.query("get", key("a")), n(3.0));
+    }
 }
 
 #[test]
