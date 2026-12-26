@@ -639,7 +639,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flower-client"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "async-trait",
  "axum",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "flower-engine"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "flower-protocol",
  "flower-redb",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "flower-protocol"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "base64",
  "flower-sdk",
@@ -699,14 +699,14 @@ dependencies = [
 
 [[package]]
 name = "flower-sdk"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "flower-sdk-macros",
 ]
 
 [[package]]
 name = "flower-sdk-macros"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -715,14 +715,14 @@ dependencies = [
 
 [[package]]
 name = "flower-sql"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "flower-sdk",
 ]
 
 [[package]]
 name = "flower-worker"
-version = "0.0.20261227"
+version = "0.0.20261228"
 dependencies = [
  "flower-client",
  "flower-sdk",

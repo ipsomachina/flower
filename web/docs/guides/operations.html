@@ -132,9 +132,9 @@ cargo flower membership \
 
 <p>Members compare a <strong>compatibility contract</strong> covering how entries apply, how snapshots and values encode, and how peers frame messages. <code>cargo flower membership</code> also reports the runtime and build versions for diagnostics.</p>
 
-<pre><code class="language-console">compatibility=wire11-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261227</code></pre>
+<pre><code class="language-console">compatibility=wire11-state17-snapshot1-value4 runtime=wasmtime-49.0.7 build=0.0.20261228</code></pre>
 
-<p><strong>Upgrading from 0.0.20261105 requires a restore.</strong> That release used wire 7 and state machine 12. Stop writes and device sync, take a final backup with the old build and stop every member. Keep the old directories for rollback. With 0.0.20261227, <a href="backups.html#restore">restore the same backup into fresh directories</a> on each member and bootstrap the group together. Upgrade device clients before resuming sync.</p>
+<p><strong>Upgrading from 0.0.20261105 requires a restore.</strong> That release used wire 7 and state machine 12. Stop writes and device sync, take a final backup with the old build and stop every member. Keep the old directories for rollback. With 0.0.20261228, <a href="backups.html#restore">restore the same backup into fresh directories</a> on each member and bootstrap the group together. Upgrade device clients before resuming sync.</p>
 
 <p><strong>Upgrading from wire 10 requires a coordinated restart.</strong> Wire 11 keeps state machine 17 files and history. Pause device sync and check snapshots on every member before following the wire change procedure below. Upgrade device clients before resuming sync. For causal reads, wait until each serving endpoint advertises both <code>read_tokens</code> and <code>causal_read_ack</code> on <code>/v1/protocol</code>.</p>
 
