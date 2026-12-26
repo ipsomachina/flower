@@ -361,7 +361,8 @@ async fn incompatible_builds_neither_replicate_nor_join() {
         .await
         .unwrap();
     wait_until(|| one.status().leader == Some(1), "node 1 to lead").await;
-    let other = fake_member(2, "wire1-state1-snapshot1-value1-wasmtime-1.0.0").await;
+    let previous = "wire10-state17-snapshot1-value4";
+    let other = fake_member(2, previous).await;
     let error = one
         .reconfigure(MembershipChange {
             members: BTreeMap::from([(1, addr1.clone()), (2, other.clone())]),
@@ -370,12 +371,17 @@ async fn incompatible_builds_neither_replicate_nor_join() {
         .await
         .unwrap_err();
     assert_eq!(code(&error), MEMBERSHIP);
-    assert!(error.to_string().contains("wasmtime-1.0.0"), "{error}");
+    assert!(error.to_string().contains(previous), "{error}");
     assert_eq!(one.membership().nodes.len(), 1);
 
     // Our own listener refuses a dialer of another contract, and one
     // that dialed the wrong node, before reading any request.
-    for (target, contract, status) in [(1u64, "wire0-other", 3u8), (5, contract(), 2)] {
+    for (target, contract, status) in [
+        (1u64, "wire0-other", 3u8),
+        (1, previous, 3),
+        (1, "wire11-state16-snapshot1-value4", 3),
+        (5, contract(), 2),
+    ] {
         let mut socket = tokio::net::TcpStream::connect(&addr1).await.unwrap();
         let mut hello = b"FLRP\x04".to_vec();
         hello.extend_from_slice(&6u16.to_be_bytes());

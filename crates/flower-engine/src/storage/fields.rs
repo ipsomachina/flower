@@ -4,7 +4,6 @@
 //! can migrate independently and replay does not depend on allocation order.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, hash_map::Entry};
 
 use super::{
     Error, GroupStore, RECORDS, ReadTxn, Result, STORE, STORE_CONTRACT, SnapshotTable, Source,
@@ -16,7 +15,7 @@ use redb::ReadableTable;
 
 // No valid Flower row has a 4 GiB uncompressed length. Inside the LZ4
 // body 0xff cannot occur in UTF-8, even in a JSON string.
-const TAG: &[u8] = &[0xff; 4];
+pub(super) const TAG: &[u8] = &[0xff; 4];
 const REFERENCE: u8 = 0xff;
 const MAX_NAME: usize = 256;
 const MAX_FIELDS: u16 = 4096;
@@ -47,8 +46,8 @@ fn intern(
     name: &[u8],
 ) -> Result<Option<u16>> {
     let by_name = key(b'N', db, name)?;
-    if let Some(value) = table_get(table, &by_name)? {
-        return id(&value).map(Some);
+    if let Some(value) = table.get(by_name.as_slice()).map_err(storage)? {
+        return id(value.value()).map(Some);
     }
     let counter = key(b'C', db, &[])?;
     let next = table_get(table, &counter)?
@@ -92,6 +91,11 @@ fn substitute(json: &[u8], mut field: impl FnMut(&[u8]) -> Result<Option<u16>>) 
             && i - start <= MAX_NAME
             && let Some(number) = field(&json[start..i])?
         {
+            // Reserve once for small objects, without preallocating
+            // the entire original document for large records.
+            if copied == 0 {
+                compact.reserve(json.len().min(1024));
+            }
             compact.extend_from_slice(&json[copied..start]);
             compact.push(REFERENCE);
             compact.extend_from_slice(&number.to_be_bytes());
@@ -106,25 +110,52 @@ fn substitute(json: &[u8], mut field: impl FnMut(&[u8]) -> Result<Option<u16>>) 
 
 impl WriteTxn {
     pub(super) fn pack_record(&self, db: &[u8], json: &[u8]) -> Result<Vec<u8>> {
-        if !self.field_ids {
-            return Ok(pack_value(json));
+        if self.field_ids
+            && let Some(packed) = self.compact_record(db, json)?
+        {
+            return Ok(packed);
         }
+        Ok(pack_value(json))
+    }
+
+    // Movement digests cover the exact portable LZ4 bytes. Some legacy
+    // blocks decode to the same JSON but use a different LZ4 encoding.
+    // Keep those blocks verbatim, including across a migration.
+    pub(super) fn compact_portable(&self, db: &[u8], packed: &[u8]) -> Result<Option<Vec<u8>>> {
+        let json = unpack_value(packed)?;
+        if std::str::from_utf8(&json).is_err() || pack_value(&json) != packed {
+            return Ok(None);
+        }
+        self.compact_record(db, &json)
+    }
+
+    fn compact_record(&self, db: &[u8], json: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut table = self.table(STORE)?;
         let compact = substitute(json, |name| intern(&mut table, db, name))?;
         if compact.is_empty() {
-            return Ok(pack_value(json));
+            return Ok(None);
         }
         let size = u32::try_from(json.len()).map_err(|_| Error::corrupt("record too large"))?;
-        let mut out = TAG.to_vec();
+        let packed = pack_value(&compact);
+        let mut out = Vec::with_capacity(TAG.len() + 4 + packed.len());
+        out.extend_from_slice(TAG);
         out.extend_from_slice(&size.to_be_bytes());
-        out.extend_from_slice(&pack_value(&compact));
-        Ok(out)
+        out.extend_from_slice(&packed);
+        Ok(Some(out))
     }
 }
 
 pub(super) fn size(packed: &[u8]) -> Result<usize> {
     match packed.strip_prefix(TAG) {
-        Some(body) => Ok(Reader::new(body).u32()? as usize),
+        Some(body) => {
+            let expected = Reader::new(body).u32()? as usize;
+            // Even the shortest name plus colon takes three bytes. An
+            // ID cannot make the compact payload larger than the JSON.
+            if codec::unpacked_size(&body[4..])? > expected {
+                return Err(Error::corrupt("compact record exceeds its original size"));
+            }
+            Ok(expected)
+        }
         None => codec::unpacked_size(packed),
     }
 }
@@ -151,12 +182,17 @@ pub(super) trait Fields {
     }
 }
 
+// Index bounded field IDs directly. A sparse scan only allocates the
+// pages it visits, even when its first ID is near MAX_FIELDS.
+const NAMES_PER_PAGE: usize = 32;
+type NamePage = [Option<Box<[u8]>>; NAMES_PER_PAGE];
+
 /// A dictionary belongs to one database in one transaction. Reuse names
 /// across a scan, never across snapshots or a staged write's lifetime.
 pub(super) struct Decoder<'a, F: ?Sized> {
     fields: &'a F,
     db: &'a [u8],
-    names: Option<HashMap<u16, Vec<u8>>>,
+    names: Option<Vec<Option<Box<NamePage>>>>,
 }
 
 impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
@@ -164,11 +200,15 @@ impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
         Self {
             fields,
             db,
-            names: Some(HashMap::new()),
+            names: Some(Vec::new()),
         }
     }
 
     fn name(&mut self, bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+        let id = id(bytes)?;
+        if id >= MAX_FIELDS {
+            return Err(Error::corrupt("bad field ID"));
+        }
         let lookup = || {
             self.fields
                 .lookup(&key(b'I', self.db, bytes)?)?
@@ -177,9 +217,14 @@ impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
         let Some(names) = &mut self.names else {
             return lookup().map(Cow::Owned);
         };
-        let name = match names.entry(id(bytes)?) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(lookup()?),
+        let page = usize::from(id) / NAMES_PER_PAGE;
+        if page >= names.len() {
+            names.resize_with(page + 1, || None);
+        }
+        let slots = names[page].get_or_insert_with(Box::default);
+        let name = match &mut slots[usize::from(id) % NAMES_PER_PAGE] {
+            Some(name) => name,
+            slot @ None => slot.insert(lookup()?.into_boxed_slice()),
         };
         Ok(Cow::Borrowed(name))
     }
@@ -201,7 +246,8 @@ impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
         };
         let expected = size(packed)?;
         let compact = unpack_value(&body[4..])?;
-        let mut json = Vec::with_capacity(compact.len());
+        // Avoid trusting a corrupt outer length as an allocation size.
+        let mut json = Vec::with_capacity(expected.min(compact.len().saturating_mul(2)));
         let mut rest = compact.as_slice();
         while let Some(at) = rest.iter().position(|byte| *byte == REFERENCE) {
             json.extend_from_slice(&rest[..at]);
@@ -315,9 +361,12 @@ impl GroupStore {
                     continue;
                 }
                 let db = Reader::new(&key).sized()?;
-                let json = write.unpack_record(&db, &value)?;
-                let packed = write.pack_record(&db, &json)?;
-                if packed != value {
+                let replacement = if enable {
+                    write.compact_portable(&db, &value)?
+                } else {
+                    Some(pack_value(&write.unpack_record(&db, &value)?))
+                };
+                if let Some(packed) = replacement {
                     table_put(&mut records, &key, &packed)?;
                 }
             }
@@ -338,6 +387,75 @@ mod tests {
     use super::*;
     use crate::storage::keys::encode_record_key;
     const ROW: &[u8] = br#"{"long_field_name":{"escaped\"field":null},"also_long_field_name":[{"long_field_name":17}],"note":"a \"quoted\": value"}"#;
+
+    #[test]
+    fn compact_length_must_fit_the_declared_json_budget() {
+        let mut packed = TAG.to_vec();
+        packed.extend_from_slice(&7u32.to_be_bytes());
+        packed.extend_from_slice(&pack_value(&[b'a'; 4096]));
+        assert!(size(&packed).is_err());
+        assert!(size(&packed[..7]).is_err());
+    }
+
+    #[test]
+    fn raw_imports_reject_file_local_field_ids_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        store.claim_contract("demo").unwrap().unwrap();
+        let db = b"db";
+        let key = encode_record_key(db, 1, b"k").unwrap();
+        let packed = {
+            let write = store.begin_write().unwrap();
+            write.compact_record(db, ROW).unwrap().unwrap()
+        };
+        assert!(packed.starts_with(TAG));
+        for enabled in [false, true] {
+            store.migrate_record_fields("demo", enabled).unwrap();
+            let write = store.begin_write().unwrap();
+            assert!(
+                write
+                    .put_db_raw(SnapshotTable::Records, &key, &packed)
+                    .is_err()
+            );
+            assert!(write.get_record(db, 1, b"k").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn alternative_lz4_blocks_survive_import_and_migration_verbatim() {
+        use crate::movement::{Digest, RowChange, apply_changes, digest};
+        use crate::snapshot::encode_snapshot;
+
+        // A valid literal-only block, unlike the usual compressed ROW.
+        let mut literal = (ROW.len() as u32).to_le_bytes().to_vec();
+        literal.extend_from_slice(&[0xf0, (ROW.len() - 15) as u8]);
+        literal.extend_from_slice(ROW);
+        assert_eq!(unpack_value(&literal).unwrap(), ROW);
+        assert_ne!(literal, pack_value(ROW));
+        let db = b"db";
+        let mut change = RowChange {
+            table: SnapshotTable::Records,
+            key: encode_record_key(db, 1, b"k").unwrap(),
+            value: Some(literal),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+        store.claim_contract("demo").unwrap().unwrap();
+        let mut imported = Digest::default();
+        for compact in [false, true] {
+            let write = store.begin_write().unwrap();
+            apply_changes(&write, db, std::slice::from_ref(&change), &mut imported).unwrap();
+            write.commit().unwrap();
+            let snapshot = encode_snapshot(&store, db).unwrap();
+            assert_eq!(digest(&store.begin_read().unwrap(), db).unwrap(), imported);
+            store.migrate_record_fields("demo", !compact).unwrap();
+            assert_eq!(encode_snapshot(&store, db).unwrap(), snapshot);
+        }
+        change.value = None;
+        let write = store.begin_write().unwrap();
+        apply_changes(&write, db, &[change], &mut imported).unwrap();
+        assert_eq!(imported, Digest::default());
+    }
 
     #[test]
     fn scans_resolve_each_field_once_per_database_and_read() {
@@ -363,6 +481,12 @@ mod tests {
             }
         }
         assert_eq!(fields.0.get(), 2);
+        let mut decoder = Decoder::for_scan(&fields, b"a");
+        for number in [MAX_FIELDS - 1, 0, 32, 31, MAX_FIELDS - 1] {
+            decoder.name(&number.to_be_bytes()).unwrap();
+        }
+        assert!(decoder.name(&MAX_FIELDS.to_be_bytes()).is_err());
+        assert_eq!(fields.0.get(), 6);
     }
 
     #[test]

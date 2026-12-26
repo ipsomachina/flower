@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use flower_client::CancellationToken;
 use flower_client::client::{FlowerClient, RequestOptions};
-use flower_client::error::FlowerError;
+use flower_client::error::{FlowerError, RetryStop};
 use flower_client::retry::{Retry, RetryPolicy};
 use flower_client::transport::{Credentials, StreamResponse, Transport, TransportResponse};
 
@@ -240,6 +240,149 @@ async fn retries_wait_at_least_what_the_server_asks() {
     let sent = transport.sent();
     let waited = sent[1].0 - sent[0].0;
     assert!(waited >= Duration::from_secs(1), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_refusals_report_the_longer_retry_hint_without_retrying() {
+    for (status, header, body) in [
+        (410, 1000, 100),
+        (410, 1000, 2000),
+        (422, 1000, 100),
+        (422, 1000, 2000),
+    ] {
+        let transport = Scripted::new(vec![
+            Step::Reply(
+                status,
+                Some(header),
+                serde_json::json!({
+                    "ok": false, "code": "partition_retired", "message": "moved",
+                    "retry_after_ms": body
+                }),
+            ),
+            ok(),
+        ]);
+        let error = query(
+            &client(transport.clone()),
+            &RequestOptions::default().retry(fast(2)),
+        )
+        .await
+        .unwrap_err();
+        let problem = error.problem().unwrap();
+        assert_eq!(problem.status, status);
+        assert_eq!(problem.retry_after_ms, Some(header.max(body)));
+        assert_eq!(transport.sent().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_honor_the_problem_when_there_is_no_retry_after_header() {
+    for status in [429, 502, 503, 504] {
+        let refusal = |retryable| {
+            Step::Reply(
+                status,
+                None,
+                serde_json::json!({
+                    "ok": false, "code": "busy", "message": "busy",
+                    "problem": {
+                        "status": status, "code": "busy", "message": "busy",
+                        "origin": "host", "execution": "unknown", "retryable": retryable,
+                        "retry_after_ms": 1000
+                    }
+                }),
+            )
+        };
+        let transport = Scripted::new(vec![refusal(true), refusal(false), ok()]);
+        let client = client(transport.clone());
+        let start = tokio::time::Instant::now();
+        let error = query(&client, &RequestOptions::default().retry(fast(3)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.problem().unwrap().status, status);
+        assert_eq!(transport.sent().len(), 2);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_width_retry_advice_exhausts_the_budget_without_overflow() {
+    let refusal = Step::Reply(
+        503,
+        None,
+        serde_json::json!({
+            "ok": false, "code": "overloaded", "message": "busy", "retry_after_ms": u64::MAX
+        }),
+    );
+    let transport = Scripted::new(vec![refusal, ok()]);
+    let client = client(transport.clone());
+    let error = query(&client, &RequestOptions::default().retry(fast(2)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.problem().unwrap().retry_after_ms, Some(u64::MAX));
+    assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_attempt_timeout_never_enters_retry_backoff() {
+    let transport = Scripted::new(vec![ok()]);
+    let client = client(transport.clone());
+    let options = RequestOptions::retrying().timeout(Duration::ZERO);
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        query(&client, &options).await,
+        Err(FlowerError::Timeout)
+    ));
+    assert!(start.elapsed().is_zero());
+    assert!(transport.sent().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_cutoff_is_a_deadline_even_without_overload() {
+    let transport = Scripted::new(vec![unavailable(), ok()]);
+    let client = client(transport.clone());
+    let policy = fast(2).until(tokio::time::Instant::now().into_std());
+    let error = query(&client, &RequestOptions::default().retry(policy))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FlowerError::RetryFailed {
+                reason: RetryStop::Deadline,
+                attempts: 1,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.sent().len(), 1);
+    assert_eq!(client.overloads(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_wakeup_cannot_send_a_retry_past_its_cutoff() {
+    let cutoff = Duration::from_secs(1);
+    for (policy, expected) in [
+        (
+            fast(2).until((tokio::time::Instant::now() + cutoff).into_std()),
+            RetryStop::Deadline,
+        ),
+        (fast(2).overload_budget(cutoff), RetryStop::OverloadBudget),
+    ] {
+        let transport = Scripted::new(vec![overloaded(Some(50)), ok()]);
+        let client = client(transport.clone());
+        let options = RequestOptions::default().retry(policy);
+        let mut call = std::pin::pin!(query(&client, &options));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        // The timer is due after 50 ms, but the task is not polled until the cutoff.
+        tokio::time::advance(cutoff).await;
+        let error = call.await.unwrap_err();
+        assert_eq!(error.code(), Some("overloaded"));
+        assert!(matches!(
+            error,
+            FlowerError::RetryFailed { attempts: 1, reason, .. } if reason == expected
+        ));
+        assert_eq!(transport.sent().len(), 1);
+    }
 }
 
 #[tokio::test]

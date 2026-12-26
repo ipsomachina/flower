@@ -51,9 +51,19 @@ pub const STALENESS: &str = "x-flower-staleness-ms";
 pub(crate) const CALL_LIMIT: usize = 2 * 1024 * 1024;
 
 /// The request headers a forwarded request carries.
-const REQUEST_HEADERS: [&str; 4] = ["authorization", "content-type", "accept", MAX_STALENESS];
+const REQUEST_HEADERS: [&str; 5] = [
+    "authorization",
+    "content-type",
+    "accept",
+    MAX_STALENESS,
+    flower_protocol::AT_LEAST_HEADER,
+];
 /// The response headers relayed from the leader.
-const RESPONSE_HEADERS: [&str; 7] = [
+const RESPONSE_HEADERS: [&str; 11] = [
+    crate::protocol::VERSION_HEADER,
+    flower_protocol::AT_LEAST_HEADER,
+    flower_protocol::TOKEN_HEADER,
+    flower_protocol::CONSISTENCY_HEADER,
     "content-type",
     "retry-after",
     STALENESS,
@@ -84,7 +94,8 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
         ))
         .into_response();
     };
-    let at = tokio::time::Instant::now() + budget;
+    // A local group router can run inside an already timed dispatch.
+    let at = deadline::bounded(budget);
     deadline::scoped(Some(at), next.run(request)).await
 }
 
@@ -95,7 +106,20 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         // Never forwarded again; the answer still names this group's
         // leader for the member that relays it (another group's member
         // has no other way to learn it).
-        let response = next.run(request).await;
+        let mut response = next.run(request).await;
+        // A peer RPC carries a single reply. Collecting a live stream
+        // would wait forever. Keep ordinary failures (including moves)
+        // so the dispatcher can still retry against the current owner.
+        if response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|value| value == "text/event-stream")
+        {
+            response = ApiError::Unavailable(
+                "Open the event stream directly on a member of its group".to_string(),
+            )
+            .into_response();
+        }
         return name_leader(&state.node, response);
     }
     let path = request.uri().path();
@@ -226,7 +250,11 @@ pub(crate) async fn buffer(
     let mut leased = declared.unwrap_or(0);
     let mut buffered = Vec::with_capacity(declared.unwrap_or(0));
     let mut body = body;
-    while let Some(frame) = body.frame().await {
+    let deadline = deadline::current();
+    while let Some(frame) = crate::api::before_deadline(deadline, body.frame())
+        .await
+        .map_err(|error| Box::new(error.into_response()))?
+    {
         let Ok(frame) = frame else {
             return Err(Box::new(
                 (StatusCode::BAD_REQUEST, "request body failed").into_response(),
@@ -264,7 +292,26 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 /// The leader's answer, as the client gets it.
 pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    // Peer RPCs carry no response extensions. Restore the owner's refusal
+    // marker for a retry through either a local follower or a remote group.
+    let failure = if status == StatusCode::SERVICE_UNAVAILABLE
+        && forwarded.headers.iter().all(|(name, value)| {
+            !name.eq_ignore_ascii_case(crate::protocol::VERSION_HEADER) || value == "1"
+        }) {
+        flower_protocol::json::parse_json(&forwarded.body)
+            .ok()
+            .and_then(|body| {
+                body["code"]
+                    .as_str()
+                    .map(|code| crate::api::FailureCode(code.into()))
+            })
+    } else {
+        None
+    };
     let mut response = (status, forwarded.body).into_response();
+    if let Some(failure) = failure {
+        response.extensions_mut().insert(failure);
+    }
     for (name, value) in forwarded.headers {
         if let (Ok(name), Ok(value)) = (
             HeaderName::try_from(name.as_str()),
@@ -328,24 +375,165 @@ impl Forwarder for RouterForwarder {
                 });
             }
             let status = response.status().as_u16();
-            let headers = RESPONSE_HEADERS
+            let headers: Vec<_> = RESPONSE_HEADERS
                 .iter()
                 .filter_map(|name| {
                     let value = response.headers().get(*name)?.to_str().ok()?;
                     Some((name.to_string(), value.to_string()))
                 })
                 .collect();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .map_err(|error| MemberError::Failed {
-                    code: "render".to_string(),
-                    message: format!("leader response body: {error}"),
-                })?;
-            Ok(ForwardedResponse {
-                status,
-                headers,
-                body: body.to_vec(),
-            })
+            // Back on the peer task, with its own frame limit. Stop the
+            // snapshot producer as soon as the reply cannot fit.
+            let limit = flower_cluster::network::forwarded_body_limit(status, &headers);
+            collect_response(status, headers, response.into_body(), limit).await
         })
+    }
+}
+
+fn sync_too_large() -> ForwardedResponse {
+    ForwardedResponse {
+        status: StatusCode::BAD_GATEWAY.as_u16(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::json!({
+            "ok": false,
+            "code": "sync_too_large",
+            "message": "Sync exceeds the peer frame limit. Contact a member of this group directly.",
+        })
+        .to_string()
+        .into_bytes(),
+    }
+}
+
+async fn collect_response(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Body,
+    limit: Option<usize>,
+) -> Result<ForwardedResponse, MemberError> {
+    let Some(limit) = limit else {
+        return Ok(sync_too_large());
+    };
+    match axum::body::to_bytes(body, limit).await {
+        Ok(body) => Ok(ForwardedResponse {
+            status,
+            headers,
+            // Reuse the collected allocation when uniquely owned.
+            body: body.into(),
+        }),
+        Err(error)
+            if limit != usize::MAX
+                && std::error::Error::source(&error)
+                    .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
+        {
+            Ok(sync_too_large())
+        }
+        Err(error) => Err(MemberError::Failed {
+            code: "render".to_string(),
+            message: format!("leader response body: {error}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relayed_move_preserves_the_dispatchers_retry_marker() {
+        for (status, version, moved) in [(503, "1", true), (422, "1", false), (503, "2", false)] {
+            let reply = relay(ForwardedResponse {
+                status,
+                headers: vec![(crate::protocol::VERSION_HEADER.into(), version.into())],
+                body: br#"{"ok":false,"code":"partition_moved"}"#.to_vec(),
+            });
+            let code = reply.extensions().get::<crate::api::FailureCode>();
+            assert_eq!(
+                code.map(|c| c.0.as_str()),
+                moved.then_some("partition_moved")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_local_serving_share_one_deadline() {
+        let router = axum::Router::new()
+            .fallback(|| async {
+                assert_eq!(deadline::remaining(), Some(std::time::Duration::ZERO))
+            })
+            .layer(axum::middleware::from_fn(deadline));
+        let request = Request::get("/v1/sync?since=0")
+            .header(TIMEOUT_HEADER, "1000")
+            .body(Body::empty())
+            .unwrap();
+        deadline::scoped(Some(tokio::time::Instant::now()), router.oneshot(request))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_follower_preserves_the_leaders_protocol_and_error_body() {
+        use crate::protocol::{VERSION_HEADER, decorate};
+
+        const REFUSAL: &str = r#"{"ok":false,"code":"declined","message":"future peer"}"#;
+        let leader = RouterForwarder::new(axum::Router::new().fallback(|| async {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                [(VERSION_HEADER, "2")],
+                REFUSAL,
+            )
+        }));
+        let follower = axum::Router::new()
+            .fallback(move || async move {
+                let response = leader
+                    .forward(ForwardedRequest {
+                        method: "POST".into(),
+                        path: "/v1/mutate".into(),
+                        headers: vec![],
+                        body: "{}".into(),
+                    })
+                    .await
+                    .unwrap();
+                relay(response)
+            })
+            .layer(axum::middleware::from_fn(decorate));
+        let request = Request::post("/v1/mutate").body(Body::from("{}")).unwrap();
+        let response = follower.oneshot(request).await.unwrap();
+        assert_eq!(response.headers()[VERSION_HEADER], "2");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes, REFUSAL);
+    }
+
+    #[tokio::test]
+    async fn forwarded_sync_stops_at_the_first_chunk_over_budget() {
+        for size in [7, 8, 9, 10] {
+            let chunks = futures_util::stream::iter((0..size).map(|i| {
+                assert!(i < 9, "read beyond the first oversized chunk");
+                Ok::<_, std::io::Error>(vec![42u8])
+            }));
+            let reply = collect_response(200, vec![], Body::from_stream(chunks), Some(8))
+                .await
+                .unwrap();
+            if size <= 8 {
+                assert_eq!(reply.status, 200);
+                assert_eq!(reply.body, vec![42; size]);
+            } else {
+                assert_eq!(reply.status, 502);
+                let error: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(error["code"], "sync_too_large");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_sync_does_not_mask_a_stream_failure() {
+        let chunks = futures_util::stream::iter([Err::<Vec<u8>, _>(std::io::Error::other(
+            "snapshot failed",
+        ))]);
+        assert!(matches!(
+            collect_response(200, vec![], Body::from_stream(chunks), Some(8)).await,
+            Err(MemberError::Failed { code, .. }) if code == "render"
+        ));
     }
 }

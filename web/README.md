@@ -43,6 +43,11 @@ contain only their page content; their shared layout is
 `_includes/docs.11ty.js`, and navigation lives in `_data/navigation.js`.
 See [the documentation editing guide](docs/README.md) for code examples.
 
+The [interactive data flow guide](data-flow/index.html) is built alongside the
+landing page. Its illustration, fonts, [font licenses](data-flow/assets/OFL.txt),
+stylesheet and scripts live in `data-flow/assets/`. The guide works from disk
+with those assets alongside it. Use `?lang=fr` or `?lang=en` to select a language.
+
 Every build checks links, anchors, scripts and stylesheets across the entire
 output. The output contains only public pages and assets; source tooling and
 the Rust example workspace are not deployed.

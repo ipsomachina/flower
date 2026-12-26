@@ -15,6 +15,7 @@ pub struct Claim {
     /// Item ID.
     pub id: String,
     /// Guest payload.
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     pub payload: serde_json::Value,
     /// Claim token for report operations.
     pub token: String,
@@ -52,6 +53,7 @@ pub struct QueueItem {
     /// Item ID.
     pub id: String,
     /// Guest payload.
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     pub payload: serde_json::Value,
     /// `pending`, `claimed`, `dead` or `completed`.
     pub state: String,
@@ -85,7 +87,7 @@ pub struct QueueItem {
     #[serde(default)]
     pub turn: u64,
     /// The result its completion kept, for a completed job.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flower_protocol::json::literal_value")]
     pub result: serde_json::Value,
 }
 

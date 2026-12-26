@@ -42,8 +42,8 @@ use crate::error::{Error, HostResult};
 use crate::history::{EmptyHistory, HistoryProvider};
 use crate::host::{Env, PermissivePolicy, Policy};
 use crate::intent::{
-    INTENT_DB, Intent, IntentStatus, check_bound, count_meta, decode_intent, encode_intent,
-    ensure_intent_log, intent_counters, intent_ids, seq_meta, sequence_key,
+    INTENT_DB, Intent, IntentAcknowledgement, IntentStatus, check_bound, count_meta, decode_intent,
+    encode_intent, ensure_intent_log, intent_counters, intent_ids, seq_meta, sequence_key,
 };
 use crate::json::{parse_value, render};
 use crate::lane::{self, CommitSpec, PlannedCall, ReceiptSpec, Target, next_revision};
@@ -232,6 +232,31 @@ impl StagingStatus {
     }
 }
 
+/// Wire 10 could include an index kept by a removed module in a replicated
+/// backfill plan. Cancelling that plan (even before the upgrade) put the
+/// index on the retirement list. Check ownership before either collector
+/// can delete it. A later deployment reuses these entries without a scan.
+fn retained_index(write: &WriteTxn, db: &[u8], module: &str, index: u32) -> Result<bool, Error> {
+    let Some(identity) = write.meta(db, &crate::purge::removed_key(module))? else {
+        return Ok(false);
+    };
+    let identity = identity
+        .try_into()
+        .map_err(|_| Error::corrupt("a removed module's identity has the wrong length"))?;
+    let manifest = write
+        .code_manifest(db, &identity)?
+        .ok_or_else(|| Error::corrupt("a removed module's code is missing"))?;
+    let defs = load_module(&parse_value(&manifest)?)?;
+    let name = write
+        .intern_name(db, index)?
+        .ok_or_else(|| Error::corrupt("a retired index is not interned"))?;
+    Ok(defs.collections.iter().any(|collection| {
+        collection.indexes.iter().any(|index| {
+            crate::host::qualify_index(module, &collection.name, &index.name).as_bytes() == name
+        })
+    }))
+}
+
 /// Purge the retired entries of structures `target` re-adds: a re-added
 /// collection or index reuses its interned ID, so stale rows must go
 /// before the fresh backfill, and the retirement must go with them or
@@ -265,7 +290,9 @@ fn purge_readded(
             if let Some(index_id) = id(qualified)?
                 && held(retired, RetiredKind::Index, index_id)
             {
-                purge_index(write, db, index_id)?;
+                if !retained_index(write, db, module, index_id)? {
+                    purge_index(write, db, index_id)?;
+                }
                 retired.retain(|retired| {
                     !(retired.kind == RetiredKind::Index && retired.id == index_id)
                 });
@@ -615,6 +642,8 @@ pub struct ApplyOutcome {
     /// nothing ran again. Receipts written before they recorded where they
     /// committed answer as duplicates too, with no position.
     pub duplicate: bool,
+    /// The entry installed a receipt for its returned outcome in this transaction.
+    pub receipt_recorded: bool,
 }
 
 /// A patch checked against local state and ready to commit: the
@@ -648,6 +677,31 @@ enum BeginOutcome {
         /// The definition the call resolved to.
         definition: String,
     },
+}
+
+/// A stored module whose manifest is valid. Build its runtime before
+/// taking the catalog lock, then publish the whole set with its rows
+/// inside [`Engine::exclusive`].
+pub struct PreparedReload {
+    db: Vec<u8>,
+    module: String,
+    defs: ModuleDef,
+}
+
+impl PreparedReload {
+    pub fn new(db: &[u8], module: &str, manifest: &Value) -> HostResult<Self> {
+        let defs = load_module(manifest).map_err(Failure::from)?;
+        Engine::check_triggers(&defs)?;
+        Ok(Self {
+            db: db.to_vec(),
+            module: module.to_owned(),
+            defs,
+        })
+    }
+
+    pub fn install(self, engine: &mut Engine, runtime: Box<dyn Runtime>) {
+        engine.install_module(&self.db, &self.module, self.defs, runtime);
+    }
 }
 
 /// One database's active modules: descriptors and runtimes by module.
@@ -704,7 +758,7 @@ pub(crate) struct Shared {
     catalog: RwLock<Arc<Catalog>>,
     /// Recent commits' changes: applied patches record theirs before
     /// they commit.
-    journal: ChangeJournal,
+    journal: Arc<ChangeJournal>,
     /// Managed-key catalog changes on this member ([`KeyChange`]).
     keys: KeySequence,
     /// Query results reused while their certificates hold.
@@ -1477,6 +1531,9 @@ impl ReadView {
         args: &Value,
         options: &CallOptions,
     ) -> HostResult<(Authorized, Certificate)> {
+        // As in run_query, check placement before resolving an alias.
+        // A watch can reach the old owner after its modules are gone.
+        serving(&self.read, db)?;
         let timestamp = options.timestamp_ms.unwrap_or_else(now_ms);
         authorize_certified(
             Some(&self.shared.recall(&self.catalog, db, self.mark)),
@@ -1574,14 +1631,8 @@ impl StoredReceipt {
         if receipt.expired(now) {
             return Ok(StoredReceipt::Expired);
         }
-        let result = match receipt.result.as_ref() {
-            None => return Ok(StoredReceipt::Released),
-            Some(Outcome::Value(json)) => Ok(parse_value(json)?),
-            Some(Outcome::Failure(data)) => {
-                let mut failure = fail(data.code.clone(), data.message.clone());
-                failure.details = data.details.as_deref().map(parse_value).transpose()?;
-                Err(failure)
-            }
+        let Some(result) = receipt.decoded_outcome()? else {
+            return Ok(StoredReceipt::Released);
         };
         Ok(StoredReceipt::Replay(
             result,
@@ -1594,6 +1645,12 @@ impl StoredReceipt {
     fn decode(bytes: &[u8], now: u64) -> crate::error::Result<Self> {
         Self::of(&Receipt::decode(bytes)?, now)
     }
+}
+
+enum IntentSource {
+    Local,
+    Reply(IntentAcknowledgement),
+    Receipt,
 }
 
 /// The single-node engine and writer lane: store, modules, history,
@@ -1609,6 +1666,8 @@ pub struct Engine {
     /// catalog's write lock; it publishes when it ends.
     exclusive: bool,
     replicated: HashSet<Vec<u8>>,
+    /// One intent submission at a time across all queues sharing this device.
+    intent_submission: std::sync::Weak<()>,
     /// The unscoped idempotency fast path, shared with speculative
     /// preparations ([`Engine::speculation`]), which only read it.
     dedup: Arc<RwLock<UnscopedDedup>>,
@@ -1640,7 +1699,7 @@ impl Engine {
             shared: Arc::new(Shared {
                 store,
                 catalog: RwLock::new(catalog.clone()),
-                journal: ChangeJournal::default(),
+                journal: Arc::default(),
                 keys: KeySequence::default(),
                 queries: QueryCache::default(),
                 decisions: DecisionMemo::default(),
@@ -1648,6 +1707,7 @@ impl Engine {
             catalog,
             exclusive: false,
             replicated: HashSet::new(),
+            intent_submission: std::sync::Weak::new(),
             dedup: Arc::new(RwLock::new(UnscopedDedup::new(DEFAULT_DEDUP_CAPACITY))),
             staged: None,
             recording: None,
@@ -1764,7 +1824,7 @@ impl Engine {
     }
 
     /// Whether `module` is deployed in `db`.
-    pub(crate) fn is_deployed(&self, db: &[u8], module: &str) -> bool {
+    pub fn is_deployed(&self, db: &[u8], module: &str) -> bool {
         self.active_def(db, module).is_some()
     }
 
@@ -1841,6 +1901,7 @@ impl Engine {
     /// new rows deploy, so no module or cached outcome outlives the
     /// rows it came from.
     pub fn forget_database(&mut self, db: &[u8]) {
+        self.shared.journal.forget(db);
         if self.catalog.modules.contains_key(db) {
             Arc::make_mut(&mut self.catalog).modules.remove(db);
             self.publish();
@@ -2149,9 +2210,11 @@ impl Engine {
                 }
             },
         };
+        // A cancelled staging may still name this target while its
+        // partial backfill awaits collection. Rebuild it on this member.
         let needs_row = !matches!(
             existing,
-            Some(ref state) if state.identity == activation.identity
+            Some(ref state) if state.phase != StagingPhase::Gc && state.identity == activation.identity
         );
         // Once removed, what it ran last: its data and indexes stayed.
         let previous = self.previous_def(&read, db, module)?;
@@ -2499,15 +2562,13 @@ impl Engine {
         let identity: [u8; HASH_LEN] = identity
             .try_into()
             .map_err(|_| Error::corrupt("code identity has the wrong length"))?;
-        let (_, manifest_json) = read
-            .get_code(db, &identity)
+        let manifest_json = read
+            .with_code(db, &identity, |_, manifest| manifest.to_vec())
             .map_err(Failure::from)?
             .ok_or_else(|| Error::corrupt("deployed code is missing"))?;
         drop(read);
         let manifest = parse_value(&manifest_json).map_err(Failure::from)?;
-        let defs = load_module(&manifest).map_err(Failure::from)?;
-        Self::check_triggers(&defs)?;
-        self.install_module(db, module, defs, runtime);
+        PreparedReload::new(db, module, &manifest)?.install(self, runtime);
         Ok(())
     }
 
@@ -2870,9 +2931,19 @@ impl Engine {
     /// [`Engine::commit_patch`], possibly in a transaction shared with
     /// other records.
     pub fn check_patch(&self, patch_bytes: &[u8], position: u64) -> HostResult<CheckedPatch> {
-        let patch = decode_patch(patch_bytes).map_err(Failure::from)?;
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        Self::check_entry(&read, patch, position, true)
+        Self::check_patch_in(&read, patch_bytes, position)
+    }
+
+    /// Check an independent log entry against a staged view, including
+    /// any earlier entries that will share the same durable commit.
+    pub fn check_patch_in(
+        read: &ReadTxn,
+        patch_bytes: &[u8],
+        position: u64,
+    ) -> HostResult<CheckedPatch> {
+        let patch = decode_patch(patch_bytes).map_err(Failure::from)?;
+        Self::check_entry(read, patch, position, true)
     }
 
     /// Check one patch entry against a snapshot: positions must
@@ -3012,6 +3083,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // A prepared participant's read and write footprint must remain
@@ -3022,6 +3094,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Retention decides first, here as at preparation: a retired,
@@ -3036,6 +3109,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         // Duplicates replay before any other verdict: the key already
@@ -3053,12 +3127,14 @@ impl Engine {
                     revision: committed.map_or(checked.revision, |committed| committed.revision),
                     replayed_position: committed.map(|committed| committed.position),
                     duplicate: true,
+                    receipt_recorded: false,
                 },
                 Recorded::Refused(failure) => ApplyOutcome {
                     result: Err(failure),
                     revision: checked.revision,
                     replayed_position: None,
                     duplicate: false,
+                    receipt_recorded: false,
                 },
             });
         }
@@ -3071,6 +3147,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         let revision = if patch.failed {
@@ -3092,6 +3169,7 @@ impl Engine {
                 revision: checked.revision,
                 replayed_position: None,
                 duplicate: false,
+                receipt_recorded: false,
             });
         }
         let fresh = checked.revision == patch.base_revision;
@@ -3107,6 +3185,7 @@ impl Engine {
             // commit continues.
             if !write.is_scratch() {
                 let changes = ChangeSet::of_patch(patch).map_err(Failure::from)?;
+                write.track_journal(&self.shared.journal);
                 self.shared.journal.record(revision, Arc::new(changes));
             }
         }
@@ -3129,6 +3208,7 @@ impl Engine {
             revision,
             replayed_position: None,
             duplicate: false,
+            receipt_recorded: !stamped.is_empty() && !write.is_scratch(),
         })
     }
 
@@ -3275,7 +3355,16 @@ impl Engine {
     /// commit-or-reject verdict.
     pub fn check_multi_patch(&self, patch_bytes: &[u8], position: u64) -> HostResult<MultiChecked> {
         let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        Self::check_multi_entries(&read, patch_bytes, position, |_| true)
+        Self::check_multi_patch_in(&read, patch_bytes, position)
+    }
+
+    /// As [`Engine::check_patch_in`] for a multi-database entry.
+    pub fn check_multi_patch_in(
+        read: &ReadTxn,
+        patch_bytes: &[u8],
+        position: u64,
+    ) -> HostResult<MultiChecked> {
+        Self::check_multi_entries(read, patch_bytes, position, |_| true)
     }
 
     /// Check a multi-database patch against `read`, each participant's
@@ -3528,15 +3617,11 @@ impl Engine {
         expected_revision: Option<u64>,
         bound: usize,
     ) -> HostResult<u64> {
-        let mut parts = alias.splitn(2, '/');
-        match (parts.next(), parts.next()) {
-            (Some(module), Some(name)) if !module.is_empty() && !name.is_empty() => {}
-            _ => {
-                return Err(fail(
-                    codes::INVALID_VALUE,
-                    "intent alias is not module/name",
-                ));
-            }
+        if crate::intent::split_alias(alias).is_none() {
+            return Err(fail(
+                codes::INVALID_VALUE,
+                "intent alias is not module/name",
+            ));
         }
         if identity.is_empty() {
             return Err(fail(codes::INVALID_VALUE, "intent identity is empty"));
@@ -3617,56 +3702,172 @@ impl Engine {
         Self::find_intent(&read, collection, index, identity).map_err(Failure::from)
     }
 
+    /// Visit one intent at a time in sequence order from a stable read
+    /// transaction. Sync only needs the identities of pending submissions.
+    pub fn visit_intents(
+        &self,
+        mut visit: impl FnMut(Intent) -> crate::error::Result<()>,
+    ) -> HostResult<()> {
+        let read = self.shared.store.begin_read().map_err(Failure::from)?;
+        if let Some((collection, _)) = intent_ids(&read).map_err(Failure::from)? {
+            read.visit_records(INTENT_DB, collection, |_, json| visit(decode_intent(json)?))
+                .map_err(Failure::from)?;
+        }
+        Ok(())
+    }
+
     /// List intents in sequence order, optionally for one database.
     pub fn list_intents(&self, db: Option<&[u8]>) -> HostResult<Vec<Intent>> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let Some((collection, _)) = intent_ids(&read).map_err(Failure::from)? else {
-            return Ok(Vec::new());
-        };
-        let rows = read
-            .scan_records(INTENT_DB, collection, None, None, None, false)
-            .map_err(Failure::from)?;
-        let mut intents = Vec::with_capacity(rows.len());
-        for (_, json) in rows {
-            let intent = decode_intent(&json).map_err(Failure::from)?;
-            if db.map(|db| intent.db.as_slice() == db).unwrap_or(true) {
+        let mut intents = Vec::new();
+        self.visit_intents(|intent| {
+            if db.is_none_or(|db| intent.db == db) {
                 intents.push(intent);
             }
-        }
+            Ok(())
+        })?;
         Ok(intents)
+    }
+
+    /// Claim submission of the device queue without holding the writer
+    /// across network I/O. Dropping the claim (including cancellation)
+    /// allows another submitter to recover any still-submitted intent.
+    pub fn try_begin_intent_submission(&mut self) -> Option<Arc<()>> {
+        if self.intent_submission.strong_count() != 0 {
+            return None;
+        }
+        let claim = Arc::new(());
+        self.intent_submission = Arc::downgrade(&claim);
+        Some(claim)
     }
 
     /// Move an intent through its lifecycle, rejecting unknown intents
     /// and illegal transitions loudly.
     pub fn mark_intent(&mut self, identity: &[u8], status: IntentStatus) -> HostResult<()> {
-        let read = self.shared.store.begin_read().map_err(Failure::from)?;
-        let found = match intent_ids(&read).map_err(Failure::from)? {
-            None => None,
-            Some((collection, index)) => {
-                Self::find_intent(&read, collection, index, identity).map_err(Failure::from)?
+        let staged = self.shared.store.begin_staged().map_err(Failure::from)?;
+        Self::mark_intent_in(&staged, identity, status, IntentSource::Local)?;
+        staged.commit().map_err(Failure::from)
+    }
+
+    /// Remember the authorized result atomically with the status. A
+    /// snapshot may already have applied this write and collected its receipt.
+    pub fn acknowledge_intent(
+        &mut self,
+        identity: &[u8],
+        ack: IntentAcknowledgement,
+    ) -> HostResult<()> {
+        let staged = self.shared.store.begin_staged()?;
+        Self::mark_intent_in(
+            &staged,
+            identity,
+            IntentStatus::Acknowledged,
+            IntentSource::Reply(ack),
+        )?;
+        staged.commit().map_err(Failure::from)
+    }
+
+    /// Settle an intent in the transaction installing its receipt. A
+    /// standalone receipt arriving before authorization only stops preview.
+    /// A duplicate delivery cannot change a previously settled outcome.
+    pub fn settle_intent_in(
+        staged: &StagedWrite,
+        identity: &[u8],
+        status: IntentStatus,
+    ) -> HostResult<()> {
+        if !matches!(
+            status,
+            IntentStatus::Committed { .. } | IntentStatus::Failed { .. }
+        ) {
+            return Err(fail(
+                codes::INVALID_VALUE,
+                "expected a terminal receipt outcome",
+            ));
+        }
+        Self::mark_intent_in(staged, identity, status, IntentSource::Receipt)
+    }
+
+    fn mark_intent_in(
+        staged: &StagedWrite,
+        identity: &[u8],
+        mut status: IntentStatus,
+        source: IntentSource,
+    ) -> HostResult<()> {
+        let read = staged.read();
+        let unknown = || fail(codes::INVALID_VALUE, "unknown intent");
+        let (collection, index) = intent_ids(&read)
+            .map_err(Failure::from)?
+            .ok_or_else(unknown)?;
+        let mut intent = Self::find_intent(&read, collection, index, identity)
+            .map_err(Failure::from)?
+            .ok_or_else(unknown)?;
+        let standalone = identity.starts_with(b"f1:");
+        let receipt = matches!(source, IntentSource::Receipt);
+        if intent.status == IntentStatus::Submitted && standalone {
+            let key = intent.arrival_key();
+            if receipt {
+                // The receipt might belong to another principal. Remember
+                // only the successful revision (empty for a refusal), even
+                // if retention removes the row before the HTTP reply.
+                return match status {
+                    IntentStatus::Committed { revision } => {
+                        staged.write().set_meta_u64(INTENT_DB, &key, revision)
+                    }
+                    _ => staged.write().set_meta(INTENT_DB, &key, &[]),
+                }
+                .map_err(Failure::from);
             }
-        };
-        drop(read);
-        let Some(mut intent) = found else {
-            return Err(fail(codes::INVALID_VALUE, "unknown intent"));
-        };
+            if let Some(arrived) = read.meta(INTENT_DB, &key)? {
+                if status == IntentStatus::Acknowledged && !arrived.is_empty() {
+                    let revision = crate::storage::codec::decode_u64(&arrived)?;
+                    intent.status = IntentStatus::Acknowledged;
+                    status = IntentStatus::Committed { revision };
+                }
+                staged.write().delete_meta(INTENT_DB, &key)?;
+            }
+        }
+        if receipt {
+            match intent.status {
+                IntentStatus::Acknowledged => {
+                    // A standalone refusal cannot replace an authorized success.
+                    if standalone && matches!(status, IntentStatus::Failed { .. }) {
+                        return Ok(());
+                    }
+                }
+                IntentStatus::Submitted => intent.status = IntentStatus::Acknowledged,
+                _ => return Ok(()),
+            }
+        }
         if !intent.status.can_transition_to(&status) {
             return Err(fail(codes::INVALID_VALUE, "illegal intent transition"));
         }
+        if let IntentSource::Reply(ack) = source
+            && status == IntentStatus::Acknowledged
+        {
+            if ack.covered(&read, &intent.db)? {
+                status = IntentStatus::Committed {
+                    revision: ack.revision,
+                };
+            } else {
+                let bytes = serde_json::to_vec(&ack)
+                    .map_err(|error| Error::corrupt(format!("intent acknowledgement: {error}")))?;
+                staged
+                    .write()
+                    .set_meta(INTENT_DB, &intent.acknowledgement_key(), &bytes)?;
+            }
+        } else if intent.status == IntentStatus::Acknowledged {
+            staged
+                .write()
+                .delete_meta(INTENT_DB, &intent.acknowledgement_key())?;
+        }
         intent.status = status;
-        let write = self.shared.store.begin_write().map_err(Failure::from)?;
-        let (collection, _) = ensure_intent_log(&write).map_err(Failure::from)?;
-        let key = sequence_key(intent.sequence);
-        write
+        staged
+            .write()
             .put_record(
                 INTENT_DB,
                 collection,
-                &key,
+                &sequence_key(intent.sequence),
                 &encode_intent(&intent).map_err(Failure::from)?,
             )
-            .map_err(Failure::from)?;
-        write.commit().map_err(Failure::from)?;
-        Ok(())
+            .map_err(Failure::from)
     }
 
     /// Drop an intent from the queue, reporting whether it existed.
@@ -3685,6 +3886,12 @@ impl Engine {
         let write = self.shared.store.begin_write().map_err(Failure::from)?;
         let (collection, index) = ensure_intent_log(&write).map_err(Failure::from)?;
         let key = sequence_key(intent.sequence);
+        if intent.status == IntentStatus::Submitted && identity.starts_with(b"f1:") {
+            write.delete_meta(INTENT_DB, &intent.arrival_key())?;
+        }
+        if intent.status == IntentStatus::Acknowledged {
+            write.delete_meta(INTENT_DB, &intent.acknowledgement_key())?;
+        }
         write
             .delete_record(INTENT_DB, collection, &key)
             .map_err(Failure::from)?;
@@ -4531,13 +4738,9 @@ fn begin_mutation_in(
     })
 }
 
-/// Look up an unscoped idempotency result in memory for one database:
-/// the stored outcome envelope, decoded, when `owner` produced it;
-/// another owner's entry answers with a conflict. Expired entries miss;
-/// undecodable entries miss too, since the memory path only mirrors the
-/// durable table, which then answers. Memory answers only while the
-/// receipt it mirrors is kept (retention collects receipts in the log,
-/// out of its sight), and that receipt says where the outcome committed.
+/// A cached binary outcome is valid only for the exact durable receipt
+/// it was decoded from. A remote apply, collection or snapshot install
+/// can replace the row without touching this writer's memory cache.
 fn dedup_hit(
     dedup: &UnscopedDedup,
     read: &ReadTxn,
@@ -4552,13 +4755,7 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let Some((stored_owner, envelope)) = bytes.split_at_checked(HASH_LEN) else {
-        return Ok(None);
-    };
-    if stored_owner != owner {
-        return Ok(Some(Hit::Refuse(foreign_receipt())));
-    }
-    let Ok(value) = Value::decode_binary(envelope) else {
+    let Some((digest, envelope)) = bytes.split_at_checked(HASH_LEN) else {
         return Ok(None);
     };
     let Some(stored) = read
@@ -4567,7 +4764,17 @@ fn dedup_hit(
     else {
         return Ok(None);
     };
-    let committed = Receipt::decode(&stored).map_err(Failure::from)?.committed;
+    if durable_digest(&stored) != digest {
+        return Ok(None);
+    }
+    let durable = Receipt::decode(&stored).map_err(Failure::from)?;
+    if &durable.fingerprint != owner {
+        return Ok(Some(Hit::Refuse(foreign_receipt())));
+    }
+    let Ok(value) = Value::decode_binary(envelope) else {
+        return Ok(None);
+    };
+    let committed = durable.committed;
     Ok(Some(Hit::Replay(decode_envelope(value), committed)))
 }
 
@@ -4618,11 +4825,12 @@ impl Engine {
         let Some(bytes) = read.get_receipt(db, &identity).map_err(Failure::from)? else {
             return Ok(None);
         };
-        let owner = Receipt::decode(&bytes).map_err(Failure::from)?.fingerprint;
-        match StoredReceipt::decode(&bytes, now).map_err(Failure::from)? {
+        let receipt = Receipt::decode(&bytes).map_err(Failure::from)?;
+        match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
             StoredReceipt::Expired | StoredReceipt::Released => Ok(None),
             StoredReceipt::Replay(result, expires_at, committed) => Ok(Some(LiveReceipt {
-                owner,
+                bytes,
+                owner: receipt.fingerprint,
                 result,
                 expires_at,
                 committed,
@@ -4649,30 +4857,21 @@ impl Engine {
             .ok()
             .and_then(|read| Self::durable_receipt(&read, db, key, now).ok().flatten());
         if let Some(found) = found {
-            self.remember(db, key, &found.owner, &found.result, found.expires_at);
+            self.remember(db, key, &found, found.expires_at);
         }
     }
 
-    /// Insert one outcome into the memory fast path with the owner its
-    /// receipt records, skipping outcomes whose envelope cannot encode
-    /// rather than failing the call.
-    fn remember(
-        &mut self,
-        db: &[u8],
-        key: &[u8],
-        owner: &[u8; HASH_LEN],
-        outcome: &HostResult<Value>,
-        expires_at: u64,
-    ) {
-        let envelope = match outcome {
+    /// Tie the binary outcome to the exact durable bytes from which it was decoded.
+    fn remember(&mut self, db: &[u8], key: &[u8], found: &LiveReceipt, expires_at: u64) {
+        let envelope = match &found.result {
             Ok(value) => encode_ok(value.clone()),
             Err(failure) => encode_err(failure),
         };
         if let (Ok(bytes), Ok(key)) = (envelope.encode_binary(), dedup_key(db, key)) {
-            let mut owned = Vec::with_capacity(HASH_LEN + bytes.len());
-            owned.extend_from_slice(owner);
-            owned.extend_from_slice(&bytes);
-            self.dedup_mut().insert(&key, owned, expires_at);
+            let mut cached = Vec::with_capacity(HASH_LEN + bytes.len());
+            cached.extend_from_slice(&durable_digest(&found.bytes));
+            cached.extend_from_slice(&bytes);
+            self.dedup_mut().insert(&key, cached, expires_at);
         }
     }
 
@@ -4694,12 +4893,16 @@ impl Engine {
                 .ok()
                 .flatten()
         });
-        if let Some(found) = found {
+        // A losing proposal can return a refusal without writing a receipt.
+        // Its callback must never replace the winner's result in the cache.
+        if let Some(found) = found
+            && &found.result == outcome
+        {
             let expires_at = match found.expires_at {
                 0 => horizon,
                 expires_at => expires_at.min(horizon),
             };
-            self.remember(db, key, &found.owner, outcome, expires_at);
+            self.remember(db, key, &found, expires_at);
         }
     }
 
@@ -4712,14 +4915,24 @@ impl Engine {
         db: &[u8],
         options: &MutationOptions,
     ) -> crate::error::Result<Option<Option<Committed>>> {
+        let read = self.shared.store.begin_read()?;
+        Ok(Self::read_call_receipt(&read, db, options)?.map(|receipt| receipt.committed))
+    }
+
+    /// The exact receipt on this snapshot, including its intent/owner
+    /// fingerprint. A writer can compare a staged replay with durable evidence.
+    pub fn read_call_receipt(
+        read: &ReadTxn,
+        db: &[u8],
+        options: &MutationOptions,
+    ) -> crate::error::Result<Option<Receipt>> {
         let identity = match (&options.retry, &options.idempotency_key) {
             (Some(retry), _) => retry.identity.encode()?,
             (None, Some(key)) => unscoped_identity_key(key),
             (None, None) => return Ok(None),
         };
-        let read = self.shared.store.begin_read()?;
         read.get_receipt(db, &identity)?
-            .map(|bytes| Receipt::decode(&bytes).map(|receipt| receipt.committed))
+            .map(|bytes| Receipt::decode(&bytes))
             .transpose()
     }
 
@@ -4759,21 +4972,44 @@ impl Engine {
             .map(|bytes| Receipt::decode(&bytes))
             .transpose()
             .map_err(Failure::from)?;
+        // Session rows identify their owner. Standalone f1 receipts bind the subject
+        // and tenant to the content digest so apply can verify the same owner.
+        let fingerprint = if crate::retention::session_of(&retry.identity.intent).is_some() {
+            retry.fingerprint
+        } else {
+            use sha2::{Digest, Sha256};
+            // A content-only fingerprint cannot establish who may read this receipt.
+            if stored
+                .as_ref()
+                .is_some_and(|r| r.fingerprint == retry.fingerprint)
+            {
+                return Ok(AdmitOutcome::Done(Err(fail(
+                    "outcome_unavailable",
+                    "the stored receipt does not identify its original principal",
+                ))));
+            }
+            Sha256::new()
+                .chain_update(b"flower/f1/owner/v1\0")
+                .chain_update(owner)
+                .chain_update(retry.fingerprint)
+                .finalize()
+                .into()
+        };
         match admit(
             &history,
             floor,
             now,
             true,
             &retry.identity,
-            &retry.fingerprint,
+            &fingerprint,
             stored.as_ref(),
         ) {
             Admit::Replay(receipt) => {
                 match StoredReceipt::of(&receipt, now).map_err(Failure::from)? {
-                    // A replayed business failure fails the call itself, as
-                    // the original call did; replayed values answer as results.
+                    // Both a value and a business refusal are committed outcomes.
+                    // Keep the receipt location so the caller can identify a replay.
                     StoredReceipt::Replay(result, _, committed) => {
-                        Ok(AdmitOutcome::Replayed(Ok(result?), committed))
+                        Ok(AdmitOutcome::Replayed(result, committed))
                     }
                     StoredReceipt::Released => {
                         Ok(AdmitOutcome::Done(Err(reject(RejectReason::Released))))
@@ -4785,7 +5021,7 @@ impl Engine {
             }
             Admit::Execute => Ok(AdmitOutcome::Execute(ReceiptSpec {
                 identity: identity_bytes,
-                fingerprint: retry.fingerprint,
+                fingerprint,
                 floor,
                 expires_at: 0,
             })),
@@ -4853,6 +5089,8 @@ impl Hit {
 
 /// A live durable unscoped receipt.
 struct LiveReceipt {
+    /// Exact stored row, used to identify its in-memory mirror.
+    bytes: Vec<u8>,
     /// Who produced it.
     owner: [u8; HASH_LEN],
     /// Its recorded outcome.
@@ -4861,6 +5099,11 @@ struct LiveReceipt {
     expires_at: u64,
     /// Where the outcome committed, when the receipt records it.
     committed: Option<Committed>,
+}
+
+fn durable_digest(bytes: &[u8]) -> [u8; HASH_LEN] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
 }
 
 /// The memory dedup key for an idempotency key: scoped by database, so

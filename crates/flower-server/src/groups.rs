@@ -212,7 +212,13 @@ impl HostApi {
 
     /// The dispatcher: every request through one handler.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new().fallback(dispatch).with_state(self.clone())
+        // Routing and a retry after a move share the original request budget.
+        // Errors raised by the dispatcher also need the API's wire envelope.
+        Router::new()
+            .fallback(dispatch)
+            .layer(axum::middleware::from_fn(crate::forward::deadline))
+            .layer(axum::middleware::from_fn(crate::protocol::decorate))
+            .with_state(self.clone())
     }
 
     /// Close every served group's watch streams, for a drain.
@@ -352,13 +358,13 @@ async fn read_body(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Prebuffered;
 
-/// The request headers a cross-group forward carries.
+/// The request headers a cross-group forward copies. The deadline is recomputed.
 const FORWARD_HEADERS: [&str; 6] = [
+    flower_protocol::AT_LEAST_HEADER,
     "authorization",
     "content-type",
     "accept",
     crate::forward::MAX_STALENESS,
-    flower_cluster::deadline::TIMEOUT_HEADER,
     "traceparent",
 ];
 
@@ -533,24 +539,33 @@ async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) 
 /// Forward a request to a group this process does not host.
 async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::BAD_REQUEST, "request body failed").into_response(),
+    // A request naming a remote group can still have an unread body.
+    let read = axum::body::to_bytes(body, usize::MAX);
+    let bytes = match crate::api::before_deadline(flower_cluster::deadline::current(), read).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return (StatusCode::BAD_REQUEST, "request body failed").into_response(),
+        Err(error) => return error.into_response(),
     };
     let Ok(body) = String::from_utf8(bytes.to_vec()) else {
         return ApiError::BadRequest("request bodies are UTF-8 JSON".to_string()).into_response();
     };
-    let mut headers: Vec<(String, String)> = FORWARD_HEADERS
-        .iter()
-        .filter_map(|name| {
-            let value = parts.headers.get(*name)?.to_str().ok()?;
-            Some((name.to_string(), value.to_string()))
-        })
-        .collect();
+    // The peer protocol carries text headers. Silently dropping a value
+    // it cannot represent could turn a bounded query into an unbounded one.
+    let mut headers = Vec::new();
+    for name in FORWARD_HEADERS {
+        if let Some(value) = parts.headers.get(name) {
+            let Ok(value) = value.to_str() else {
+                return ApiError::BadRequest(format!("invalid {name} header")).into_response();
+            };
+            headers.push((name.to_string(), value.to_string()));
+        }
+    }
     headers.push((GROUP_HEADER.to_string(), route.group.name.to_string()));
     headers.push((FORWARDED_BY.to_string(), api.host.id().to_string()));
     if let Some(left) = flower_cluster::deadline::remaining() {
-        headers.retain(|(name, _)| name != flower_cluster::deadline::TIMEOUT_HEADER);
+        if left.is_zero() {
+            return ApiError::deadline_exceeded().into_response();
+        }
         headers.push((
             flower_cluster::deadline::TIMEOUT_HEADER.to_string(),
             left.as_millis().max(1).to_string(),
@@ -570,20 +585,7 @@ async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
         .send(&route.group, MemberRequest::Forward(request), true)
         .await
     {
-        Ok(MemberResponse::Forward(response)) => {
-            // The owner's refusal code, for the dispatcher's retry.
-            let code = (response.status == StatusCode::SERVICE_UNAVAILABLE.as_u16())
-                .then(|| serde_json::from_slice::<serde_json::Value>(&response.body).ok())
-                .flatten()
-                .and_then(|body| body.get("code")?.as_str().map(str::to_string));
-            let mut relayed = crate::forward::relay(response);
-            if let Some(code) = code {
-                relayed
-                    .extensions_mut()
-                    .insert(crate::api::FailureCode(code));
-            }
-            relayed
-        }
+        Ok(MemberResponse::Forward(response)) => crate::forward::relay(response),
         Ok(_) => ApiError::Fatal("a group's leader answered a forward with another kind".into())
             .into_response(),
         Err(error) => ApiError::node(error).into_response(),

@@ -59,6 +59,9 @@
             pkgs.clang
             pkgs.cmake
             pkgs.pkg-config
+            pkgs.process-compose
+            pkgs.caddy
+            pkgs.nodejs_24
             (import ./nix/bun.nix { inherit pkgs; })
             pkgs.git
             pkgs.actionlint

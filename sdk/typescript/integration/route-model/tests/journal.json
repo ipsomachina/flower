@@ -1,0 +1,54 @@
+{
+  "snapshot": {
+    "driver": "d",
+    "parcels": [
+      "delivered",
+      "back",
+      "queued",
+      "blocked",
+      "review",
+      "retry",
+      "fresh"
+    ],
+    "complete": false
+  },
+  "actions": [],
+  "query": {
+    "prefix": "",
+    "journal": {
+      "revision": "18446744073709551613",
+      "receipts": [
+        {
+          "parcel": "back",
+          "at": "18446744073709551615",
+          "assigned_here": true
+        },
+        { "parcel": "delivered", "at": "18446744073709551614" },
+        { "parcel": "back", "at": "18446744073709551614" },
+        { "parcel": "fresh", "at": "18446744073709551613" }
+      ],
+      "heads": [
+        {
+          "status": "retry",
+          "gesture": { "parcel": "retry", "driver": "d", "intent": "i1" }
+        },
+        {
+          "status": "queued",
+          "gesture": { "parcel": "delivered", "driver": "d", "intent": "i2" }
+        },
+        {
+          "status": "verify",
+          "gesture": { "parcel": "review", "driver": "d", "intent": "i3" }
+        },
+        {
+          "status": "blocked",
+          "gesture": { "parcel": "blocked", "driver": "d", "intent": "i4" }
+        },
+        {
+          "status": "queued",
+          "gesture": { "parcel": "queued", "driver": "d", "intent": "i5" }
+        }
+      ]
+    }
+  }
+}

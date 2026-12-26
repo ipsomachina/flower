@@ -1,0 +1,20 @@
+[
+  {
+    "incarnation": "0000000000000abc",
+    "epoch": "4",
+    "intent": "order:42",
+    "key": "f1:0000000000000abc:4:da68380de022bac727782efee3c495d4ae08ba3233b4976543cb5247b100424a"
+  },
+  {
+    "incarnation": "ffffffffffffffff",
+    "epoch": "18446744073709551615",
+    "intent": "Livré 🚚",
+    "key": "f1:ffffffffffffffff:18446744073709551615:c1df7f1515afd42f2f1bfc9de8f9804e57c4651f7e7b953967e44f1d8c221090"
+  },
+  {
+    "incarnation": "0000000000000001",
+    "epoch": "0",
+    "intent": "",
+    "key": "f1:0000000000000001:0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+]

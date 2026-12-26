@@ -54,22 +54,32 @@ fn header(bytes: &[u8]) -> io::Result<(u64, &[u8])> {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> io::Result<Entry<TypeConfig>> {
+    decode_sized(bytes).map(|(entry, _)| entry)
+}
+
+/// Count the serialized bytes before compression while decoding the entry.
+pub(super) fn decode_sized(bytes: &[u8]) -> io::Result<(Entry<TypeConfig>, u64)> {
     let Some(body) = bytes.strip_prefix(MAGIC) else {
-        return serde_json::from_slice(bytes).map_err(invalid);
+        return Ok((
+            serde_json::from_slice(bytes).map_err(invalid)?,
+            bytes.len() as u64,
+        ));
     };
     let (stamp, frame) = header(body)?;
     let mut decoder = zstd::stream::Decoder::with_buffer(frame)?.single_frame();
     decoder.window_log_max(MAX_WINDOW_LOG)?;
-    let mut reader = BufReader::new(decoder);
+    let mut reader = BufReader::new(decoder.take(u64::MAX));
     let entry = ciborium::from_reader(&mut reader).map_err(invalid)?;
     // Read through the checksum and reject trailing data inside or after the frame.
-    if reader.read(&mut [0])? != 0
-        || !reader.into_inner().finish().is_empty()
-        || proposed(&entry) != stamp
-    {
+    if reader.read(&mut [0])? != 0 || proposed(&entry) != stamp {
         return Err(invalid("invalid log entry framing or timestamp"));
     }
-    Ok(entry)
+    let counted = reader.into_inner();
+    let size = u64::MAX - counted.limit();
+    if !counted.into_inner().finish().is_empty() {
+        return Err(invalid("trailing data after log entry"));
+    }
+    Ok((entry, size))
 }
 
 pub(super) fn matches_contract(stored: &str, contract: &str) -> bool {
@@ -229,6 +239,8 @@ mod tests {
         assert!(compact.len() * 3 < legacy.len());
         let (_, frame) = header(compact.strip_prefix(MAGIC).unwrap()).unwrap();
         let plain = zstd::decode_all(frame).unwrap();
+        assert_eq!(decode_sized(&legacy).unwrap().1, legacy.len() as u64);
+        assert_eq!(decode_sized(&compact).unwrap().1, plain.len() as u64);
         assert!(plain.windows(256).any(|w| w.iter().copied().eq(0..=255)));
         let mut bad = compact.clone();
         bad[MAGIC.len()] ^= 1;
@@ -240,6 +252,47 @@ mod tests {
         let mut bad = compact;
         *bad.last_mut().unwrap() ^= 1;
         assert!(decode(&bad).is_err());
+    }
+
+    #[test]
+    fn sync_byte_budget_stops_between_entries_and_never_skips_a_gap() {
+        for compact in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LogStore::open(&dir.path().join("raft.redb")).unwrap();
+            let write = store.inner.db.begin_write().unwrap();
+            {
+                let mut log = write.open_table(LOG).unwrap();
+                for index in [1u64, 2, 3, 5] {
+                    let bytes = encode(&sample(index), compact).unwrap();
+                    log.insert(index.to_be_bytes().as_slice(), bytes.as_slice())
+                        .unwrap();
+                }
+            }
+            write.commit().unwrap();
+            let pull = |since, applied, budget| {
+                crate::sync::try_open_since(&store, since, 10, applied, 1, budget)
+            };
+            let size = decode_sized(&encode(&sample(1), compact).unwrap())
+                .unwrap()
+                .1;
+            let exact = pull(0, 3, size).unwrap().unwrap();
+            assert_eq!(exact.current, 1);
+            assert_eq!(exact.entries.len(), 1);
+            // A single byte left admits the next whole entry.
+            let next = pull(exact.current, 3, 1).unwrap().unwrap();
+            assert_eq!((next.current, next.entries[0].index), (2, 2));
+            let last = pull(next.current, 3, size).unwrap().unwrap();
+            assert_eq!(last.current, 3);
+            assert_eq!(pull(0, 3, size + 1).unwrap().unwrap().current, 2);
+
+            // Missing tail and interior hole, even if the out-of-order
+            // entry exhausts the budget.
+            assert!(pull(last.current, 4, 1).is_err());
+            assert!(pull(last.current, 5, 1).is_err());
+            assert_eq!(store.open_sync_view(0, 3, None).unwrap().entries.len(), 3);
+            assert_eq!(store.read_entries(1, 4).unwrap().len(), 3);
+            assert_eq!(store.read_retained(1, 4).unwrap().len(), 3);
+        }
     }
 
     #[test]

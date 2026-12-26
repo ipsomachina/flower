@@ -635,6 +635,35 @@ async fn a_write_past_its_deadline_in_the_writer_queue_never_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_deadline_releases_an_unfinished_upload() {
+    use axum::body::{Body, Bytes};
+    use tower::ServiceExt;
+
+    let cluster = Cluster::start(1, AdmissionConfig::default()).await;
+    let node = &cluster.nodes[0];
+    let router = flower_server::api::router(AppState::new(node.clone()));
+    let pending = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+    let request = axum::http::Request::post("/v1/mutate")
+        .header("content-type", "application/json")
+        .header("content-length", "1024")
+        .header("x-flower-timeout-ms", "50")
+        .body(Body::from_stream(pending))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), router.oneshot(request))
+        .await
+        .expect("body receipt outlived the caller's deadline")
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(node.admission().metrics().ingress_bytes, 0);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "caller_deadline_exceeded");
+    assert_eq!(body["problem"]["retryable"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bodies_lease_their_bytes_before_they_are_read() {
     let admission = AdmissionConfig {
         queued_input_bytes: 4096,

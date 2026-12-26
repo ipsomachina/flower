@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use flower_protocol::json::decode_record;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::FlowerError;
 use crate::retry::{Retry, RetryPolicy, retry_delay};
 use crate::transport::{
-    Credentials, Headers, HttpTransport, TIMEOUT_HEADER, Transport, TransportOptions,
+    Credentials, Headers, HttpTransport, Refusal, TIMEOUT_HEADER, Transport, TransportOptions,
 };
 
 /// Default per-attempt timeout.
@@ -256,11 +257,11 @@ pub(crate) struct Envelope {
     #[serde(default)]
     pub(crate) leader: Option<u64>,
     /// Failure details: only a call's own failure carries any.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
     pub(crate) details: Option<serde_json::Value>,
 }
 
-/// HTTP verb for [`send`].
+/// HTTP verb for [`send_call`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Method {
     /// GET: the query rides the path; the body is ignored.
@@ -269,13 +270,25 @@ pub(crate) enum Method {
     Post,
 }
 
-/// Map a non-success status outside the retry set to an error,
-/// preferring the envelope's code and message. A 422 is the call's own
-/// failure, a business failure; every other status is the server's.
-pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
-    let problem = flower_protocol::Problem::from_body(status, body, None);
+// A query has no write receipt. Keep the structured problem when
+// Business would reinterpret a guest code as a write refusal, or lose
+// the server's explicit origin or retry advice.
+fn requires_query_problem(problem: &flower_protocol::Problem) -> bool {
+    problem.origin != flower_protocol::Origin::Application
+        || problem.execution != flower_protocol::Execution::Decided
+        || problem.retryable
+        || problem.retry_after_ms.is_some()
+        || flower_protocol::unresolved_outcome(&problem.code)
+        || crate::error::CLEARING_REFUSALS.contains(&problem.code.as_str())
+}
+
+/// Map a non-success status outside the retry set to an error. A watch
+/// can fail with a query's failure envelope before the stream opens.
+fn status_error(status: u16, body: &[u8], retry_after_ms: Option<u64>) -> FlowerError {
+    let problem = flower_protocol::Problem::from_body(status, body, retry_after_ms);
     if status == 422
-        && let Ok(envelope) = serde_json::from_slice::<Envelope>(body)
+        && !requires_query_problem(&problem)
+        && let Ok(envelope) = decode_record::<Envelope>(body)
         && !envelope.ok
         && envelope.code.is_some()
         && envelope.message.is_some()
@@ -285,6 +298,7 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
             message: problem.message,
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: problem.details,
         };
     }
@@ -293,15 +307,28 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> FlowerError {
 
 /// Whether a body is a call's failure envelope: `{ok: false, code, ...}`.
 fn call_envelope(body: &[u8]) -> bool {
-    serde_json::from_slice::<Envelope>(body)
-        .is_ok_and(|envelope| !envelope.ok && envelope.code.is_some())
+    // Leave the potentially deep application details to the call decoder.
+    #[derive(serde::Deserialize)]
+    struct Prefix {
+        ok: bool,
+        code: Option<String>,
+    }
+    serde_json::from_slice::<Prefix>(body).is_ok_and(|body| !body.ok && body.code.is_some())
+}
+
+// A 413 can replay a coordinator abort or, before the receipt marker,
+// a guest refusal recovered by replaying the same mutation.
+fn limit_replay(body: &[u8]) -> Option<CallResponse> {
+    CallResponse::decode(body).ok().filter(|call| {
+        !call.ok && call.duplicate && call.code.as_deref() == Some("transaction_too_large")
+    })
 }
 
 /// Decode a 200 body whose envelope reports `ok`: business failures
 /// surface as [`FlowerError::Business`], successes decode as `T`.
 pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerError> {
-    let envelope: Envelope = serde_json::from_slice(body)
-        .map_err(|error| FlowerError::Decode(format!("envelope: {error}")))?;
+    let envelope: Envelope =
+        decode_record(body).map_err(|error| FlowerError::Decode(format!("envelope: {error}")))?;
     if !envelope.ok {
         if envelope.code.is_none() || envelope.message.is_none() {
             return Err(FlowerError::Decode(
@@ -313,10 +340,27 @@ pub(crate) fn decode_ok<T: DeserializeOwned>(body: &[u8]) -> Result<T, FlowerErr
             message: envelope.message.unwrap_or_default(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: envelope.details,
         });
     }
-    serde_json::from_slice(body).map_err(|error| FlowerError::Decode(format!("body: {error}")))
+    decode_record(body).map_err(|error| FlowerError::Decode(format!("body: {error}")))
+}
+
+/// Return an already decoded JSON tree as-is for dynamic calls (including
+/// the input to FlowerType codecs). Running Value::deserialize a second
+/// time can reinterpret literal object fields as serde_json type markers.
+pub(crate) fn decode_result<T: DeserializeOwned + 'static>(
+    value: serde_json::Value,
+) -> Result<T, FlowerError> {
+    let mut result = None;
+    if let Some(slot) =
+        (&mut result as &mut dyn std::any::Any).downcast_mut::<Option<serde_json::Value>>()
+    {
+        *slot = Some(value);
+        return Ok(result.expect("just set the JSON result"));
+    }
+    serde_json::from_value(value).map_err(|error| FlowerError::Decode(error.to_string()))
 }
 
 /// One request as the retry loop sends it.
@@ -336,12 +380,80 @@ pub(crate) struct Call<'a> {
     pub(crate) db: Option<&'a str>,
 }
 
-/// A 200 reply: its body plus its `x-flower-*` headers.
+/// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
+    status: u16,
+    /// Transport delay, including for errors decoded from a call envelope.
+    retry_after_ms: Option<u64>,
+    /// Attempt count if an earlier write attempt may have committed.
+    uncertain_attempts: Option<u32>,
     /// Response body.
     pub(crate) body: Vec<u8>,
     /// Response headers the transport reported.
     pub(crate) headers: Headers,
+}
+
+impl Reply {
+    fn single_header(&self, key: &str) -> Result<Option<&str>, FlowerError> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        let first = values.next().map(|(_, value)| value.as_str());
+        if values.next().is_some() {
+            return Err(FlowerError::Decode(format!("duplicate {key} header")));
+        }
+        Ok(first)
+    }
+
+    // Queries normally send the token as a header and mutations in the
+    // envelope. Both must agree before the caller can rely on either.
+    fn read_token(
+        &self,
+        db: &str,
+        body: Option<flower_protocol::ReadToken>,
+        require_header: bool,
+    ) -> Result<Option<flower_protocol::ReadToken>, FlowerError> {
+        let token = if let Some(header) = self.single_header(flower_protocol::TOKEN_HEADER)? {
+            let token = flower_protocol::ReadToken::decode(header).map_err(FlowerError::Decode)?;
+            if body.as_ref().is_some_and(|other| other != &token) {
+                return Err(FlowerError::Decode(
+                    "conflicting read tokens in response".into(),
+                ));
+            }
+            Some(token)
+        } else if require_header {
+            return Err(FlowerError::Unsupported(
+                "peer did not acknowledge a causal read".into(),
+            ));
+        } else {
+            body
+        };
+        if token.as_ref().is_some_and(|token| token.database != db) {
+            return Err(FlowerError::Decode(
+                "peer returned a read token for another database".into(),
+            ));
+        }
+        Ok(token)
+    }
+}
+
+// A retry can fail authorization before the peer even looks up the
+// original write. Only a recorded refusal can settle that delivery.
+fn retry_refusal(error: FlowerError, uncertain_attempts: Option<u32>) -> FlowerError {
+    use flower_protocol::Execution;
+    if let Some(attempts) = uncertain_attempts
+        && (error.execution() == Execution::NotStarted
+            || (error.execution() == Execution::Decided && error.unrecorded_refusal()))
+    {
+        return FlowerError::RetryFailed {
+            last: Box::new(error),
+            attempts,
+            reason: crate::error::RetryStop::Refused,
+            execution: Execution::Unknown,
+        };
+    }
+    error
 }
 
 /// Where each database's leader serves its API, as the last reply for it
@@ -461,48 +573,149 @@ pub(crate) struct Bounds<'a> {
     pub(crate) overloads: Option<&'a AtomicU64>,
 }
 
-impl Bounds<'_> {
-    /// Attempts under `attempt_timeout` with no deadline, cancellation or
-    /// overload count.
-    #[cfg(feature = "replica")]
-    pub(crate) fn timeout(attempt_timeout: Duration) -> Bounds<'static> {
-        Bounds {
-            attempt_timeout,
-            deadline: None,
-            cancel: None,
-            overloads: None,
-        }
+pub(crate) fn timeout_header(timeout: Duration) -> (&'static str, String) {
+    let milliseconds = timeout.as_millis().clamp(1, u128::from(u64::MAX));
+    (TIMEOUT_HEADER, milliseconds.to_string())
+}
+
+// A plain forward carries a leader ID. If the peer or a proxy adds
+// retry constraints, keep the full problem so both retry loops see them.
+fn forward_error(leader: Option<u64>, body: &[u8], retry_after_ms: Option<u64>) -> FlowerError {
+    let problem = flower_protocol::Problem::from_body(503, body, retry_after_ms);
+    if !problem.retryable
+        || problem.origin == flower_protocol::Origin::Authorization
+        || problem.retry_after_ms.is_some()
+    {
+        FlowerError::Http(Box::new(problem))
+    } else {
+        FlowerError::Forward { leader }
     }
 }
 
-/// [`send_call`] for one request, through one transport.
-#[cfg(feature = "replica")]
-pub(crate) async fn send(
-    transport: &dyn Transport,
-    method: Method,
-    path: &str,
-    body: &[u8],
-    credentials: Option<&Credentials>,
-    policy: Option<&RetryPolicy>,
-    attempt_timeout: Duration,
-) -> Result<Vec<u8>, FlowerError> {
-    let call = Call {
-        method,
-        path,
-        body,
-        headers: &[],
-        credentials,
-        db: None,
-    };
-    send_call(
-        transport,
-        None,
-        &call,
-        policy,
-        &Bounds::timeout(attempt_timeout),
+fn interrupted_problem(refusal: Refusal) -> flower_protocol::Problem {
+    flower_protocol::Problem::from_body(
+        refusal.status,
+        b"HTTP refusal body interrupted",
+        refusal.retry_after_ms,
     )
+}
+
+// A broken body cannot make a terminal status retryable, shorten the
+// requested wait or charge a 429 to the ordinary retry budget. Otherwise
+// keep the original timeout or transport error.
+fn interrupted_refusal(refusal: Refusal) -> Option<Box<flower_protocol::Problem>> {
+    let problem = interrupted_problem(refusal);
+    (!problem.retryable || refusal.retry_after_ms.is_some() || refusal.status == 429)
+        .then(|| Box::new(problem))
+}
+
+/// If the runtime resumes with both the timer and the response ready,
+/// enforce the deadline before consuming late headers or body bytes.
+pub(crate) async fn before_timeout<T>(
+    timeout: Duration,
+    future: impl Future<Output = T>,
+) -> Result<T, FlowerError> {
+    if timeout.is_zero() {
+        return Err(FlowerError::Timeout);
+    }
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(timeout) => Err(FlowerError::Timeout),
+        output = future => Ok(output),
+    }
+}
+
+/// Open a watch or sync stream under one deadline, including any refusal
+/// body. A dropped watch poll can resume after the headers have arrived.
+pub(crate) async fn open_stream(
+    request: impl Future<Output = Result<crate::transport::StreamResponse, FlowerError>>,
+    timeout: Duration,
+    watch_event_limit: Option<usize>,
+    interrupted: &mut Option<Refusal>,
+) -> Result<crate::transport::ByteStream, FlowerError> {
+    // A dropped poll left no transport error to drive reconnect policy.
+    // Even a retryable status without a delay must spend a reconnect.
+    if let Some(refusal) = interrupted.take() {
+        return Err(FlowerError::Http(Box::new(interrupted_problem(refusal))));
+    }
+    let result = before_timeout(timeout, async {
+        let response = request.await?;
+        if response.status != 200 {
+            *interrupted = Some(Refusal {
+                status: response.status,
+                retry_after_ms: response.retry_after_ms,
+            });
+        }
+        stream_body(response, watch_event_limit).await
+    })
     .await
-    .map(|reply| reply.body)
+    .flatten();
+    let refusal = interrupted.take();
+    if matches!(
+        result,
+        Err(FlowerError::Timeout | FlowerError::Transport(_))
+    ) && let Some(problem) = refusal.and_then(interrupted_refusal)
+    {
+        return Err(FlowerError::Http(problem));
+    }
+    result
+}
+
+async fn stream_body(
+    response: crate::transport::StreamResponse,
+    watch_event_limit: Option<usize>,
+) -> Result<crate::transport::ByteStream, FlowerError> {
+    let mut stream = response.body;
+    if response.status == 200 {
+        return Ok(stream);
+    }
+    // A watch can return a declared failure before sending its first
+    // event. Allow the same payload budget for a 422 call envelope.
+    // Keep sync and proxy errors small and never parse a truncated reply.
+    const MAX_ERROR_BODY: usize = 512 << 10;
+    let too_large = |limit: usize| {
+        status_error(
+            response.status,
+            format!("HTTP error body exceeds {} KiB", limit >> 10).as_bytes(),
+            response.retry_after_ms,
+        )
+    };
+    let mut limit = MAX_ERROR_BODY;
+    let mut candidate = watch_event_limit.filter(|_| response.status == 422);
+    let mut body = Vec::new();
+    while let Some(chunk) = crate::transport::next_chunk(&mut stream).await {
+        let chunk = chunk?;
+        if let Some(max) = candidate
+            && let Some(byte) = chunk.iter().find(|byte| !byte.is_ascii_whitespace())
+        {
+            if *byte == b'{' {
+                limit = max.max(limit);
+            }
+            candidate = None;
+        }
+        if chunk.len() > limit - body.len() {
+            return Err(too_large(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if body.len() > MAX_ERROR_BODY && !call_envelope(&body) {
+        return Err(too_large(MAX_ERROR_BODY));
+    }
+    if response.status == 503
+        && let Ok(envelope) = decode_record::<Envelope>(&body)
+        && envelope.code.as_deref() == Some("forward")
+    {
+        return Err(forward_error(
+            envelope.leader,
+            &body,
+            response.retry_after_ms,
+        ));
+    }
+    Err(status_error(
+        response.status,
+        &body,
+        response.retry_after_ms,
+    ))
 }
 
 /// Resolve `future` unless `cancel` fires first.
@@ -551,16 +764,17 @@ pub(crate) async fn send_call(
 ) -> Result<Reply, FlowerError> {
     let attempts = policy.map(|policy| policy.attempts.max(1)).unwrap_or(1);
     let write = call.method == Method::Post && call.path != "/v1/query";
+    let track_outcome = matches!(call.path, "/v1/mutate" | "/v1/transaction");
     // Tokio's clock, so paused-time tests see the budget pass.
     let deadline = bounds.deadline.map(tokio::time::Instant::from_std);
-    let overload_until = tokio::time::Instant::now()
-        + policy.map_or(Duration::ZERO, |policy| policy.overload_budget);
+    let started = tokio::time::Instant::now();
     // `attempt` grows the backoff with every retry; `failed` is what the
     // attempt cap counts: refusals for load do not when the policy goes
     // on through them.
     let (mut attempt, mut failed) = (0u32, 0u32);
     let mut last = None;
     let mut uncertain = false;
+    let mut fallback = false;
     loop {
         if bounds.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(FlowerError::Cancelled);
@@ -574,49 +788,68 @@ pub(crate) async fn send_call(
             timeout = timeout.min(left);
         }
         let mut headers = call.headers.to_vec();
-        let milliseconds = timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
-        headers.push((TIMEOUT_HEADER, milliseconds.to_string()));
+        headers.push(timeout_header(timeout));
+        // A failing route, or a concurrent request, can advertise another
+        // leader while we're retrying. Give the main member one attempt
+        // to forward the write before using any new route.
         let routed = routing
-            .filter(|_| write)
+            .filter(|_| write && !fallback)
             .and_then(|routing| routing.current(call.db));
         let transport = routed
             .as_ref()
             .map_or(main, |(_, transport)| transport.as_ref());
-        let request = async {
-            match call.method {
-                Method::Post => {
-                    transport
-                        .post_with_headers(call.path, call.body, call.credentials, &headers)
-                        .await
-                }
-                Method::Get => {
-                    transport
-                        .get_with_headers(call.path, call.credentials, &headers)
-                        .await
+        let mut refusal = None;
+        let request = transport.unary_with_headers(
+            call.path,
+            (call.method == Method::Post).then_some(call.body),
+            call.credentials,
+            &headers,
+            &mut refusal,
+        );
+        let outcome = cancellable(bounds.cancel, before_timeout(timeout, request))
+            .await?
+            .flatten();
+        if let Ok((response, headers)) = &outcome
+            && !crate::transport::is_discovery_reply(call.path, response.status)
+        {
+            crate::transport::check_protocol(headers, flower_protocol::VERSION)?;
+            if let Some(routing) = routing {
+                routing.learn(call.db, headers);
+            }
+        }
+        let uncertain_attempts = (uncertain && track_outcome).then_some(attempt + 1);
+        let (error, misrouted, overloaded) = match outcome {
+            Err(error) if error.retryable() => {
+                if let Some(mut problem) = refusal.and_then(interrupted_refusal) {
+                    // A missing body cannot prove a write's outcome. In
+                    // particular, a 413 might be a replayed decision.
+                    if track_outcome {
+                        problem.execution = flower_protocol::Execution::Unknown;
+                    }
+                    let overloaded = problem.status == 429;
+                    let misrouted = problem.retryable && !overloaded;
+                    (FlowerError::Http(problem), misrouted, overloaded)
+                } else {
+                    (error, true, false)
                 }
             }
-        };
-        let outcome = cancellable(bounds.cancel, tokio::time::timeout(timeout, request)).await?;
-        if let (Some(routing), Ok(Ok((_, headers)))) = (routing, &outcome) {
-            routing.learn(call.db, headers);
-        }
-        let (error, retry_after_ms, misrouted, overloaded) = match outcome {
-            Err(_) => (FlowerError::Timeout, None, true, false),
-            Ok(Err(error)) if error.retryable() => (error, None, true, false),
-            Ok(Err(error)) => return Err(error),
-            Ok(Ok((response, headers))) => match response.status {
+            Err(error) => return Err(retry_refusal(error, uncertain_attempts)),
+            Ok((response, headers)) => match response.status {
                 // A call's own failure is an answer too: its envelope
                 // says `ok: false`, and decoding it makes it a business
                 // failure, never retried. A 422 that is no envelope
                 // (a proxy's, a framework's) is the server's failure.
-                200 => {
+                status
+                    if status == 200
+                        || (status == 422 && call_envelope(&response.body))
+                        || (status == 413
+                            && call.path == "/v1/mutate"
+                            && limit_replay(&response.body).is_some()) =>
+                {
                     return Ok(Reply {
-                        body: response.body,
-                        headers,
-                    });
-                }
-                422 if call_envelope(&response.body) => {
-                    return Ok(Reply {
+                        status,
+                        retry_after_ms: response.retry_after_ms,
+                        uncertain_attempts,
                         body: response.body,
                         headers,
                     });
@@ -627,25 +860,22 @@ pub(crate) async fn send_call(
                         &response.body,
                         response.retry_after_ms,
                     ))),
-                    response.retry_after_ms,
                     response.status != 429,
                     response.status == 429,
                 ),
                 503 => {
                     // Forwards name a leader and never retry on one
                     // URL; other 503s (quorum, overload) retry.
-                    let envelope: Envelope =
-                        serde_json::from_slice(&response.body).unwrap_or_default();
+                    let envelope: Envelope = decode_record(&response.body).unwrap_or_default();
                     if envelope.code.as_deref() == Some("forward") {
-                        let forward = FlowerError::Forward {
-                            leader: envelope.leader,
-                        };
+                        let forward =
+                            forward_error(envelope.leader, &response.body, response.retry_after_ms);
                         if routed.is_none() {
-                            return Err(forward);
+                            return Err(retry_refusal(forward, uncertain_attempts));
                         }
                         // The routed leader stopped leading: the next
                         // attempt goes through the main URL.
-                        (forward, None, true, false)
+                        (forward, true, false)
                     } else {
                         let overloaded = envelope.code.as_deref() == Some("overloaded");
                         // The refusal says why (`KEYS_LOCKED`, say): the
@@ -655,33 +885,46 @@ pub(crate) async fn send_call(
                             &response.body,
                             response.retry_after_ms,
                         );
-                        if !problem.retryable {
-                            return Err(FlowerError::Http(Box::new(problem)));
-                        }
                         (
                             FlowerError::Http(Box::new(problem)),
-                            response.retry_after_ms,
                             !overloaded,
                             overloaded,
                         )
                     }
                 }
-                401 | 403 => {
-                    return Err(status_error(response.status, &response.body));
+                413 if call.path == "/v1/transaction" && replayed_size_abort(&response.body)? => {
+                    // The coordinator already decided this transaction. Keep the
+                    // HTTP size error, including its details, on a replay.
+                    let mut problem = flower_protocol::Problem::from_body(
+                        413,
+                        &response.body,
+                        response.retry_after_ms,
+                    );
+                    problem.execution = flower_protocol::Execution::Decided;
+                    return Err(FlowerError::Http(Box::new(problem)));
                 }
-                status => return Err(status_error(status, &response.body)),
+                status => {
+                    return Err(retry_refusal(
+                        status_error(status, &response.body, response.retry_after_ms),
+                        uncertain_attempts,
+                    ));
+                }
             },
         };
         if overloaded && let Some(overloads) = bounds.overloads {
             overloads.fetch_add(1, Ordering::Relaxed);
         }
-        uncertain |= error.execution() == flower_protocol::Execution::Unknown;
-        // A routed attempt that failed tells about the route, not the
-        // cluster: the next attempt goes through the main URL at once.
-        let rerouted = routed.is_some() && misrouted;
+        // Even when this call must stop, the next write should go
+        // through the main URL instead of the failed leader.
         if let (Some(routing), Some((url, _)), true) = (routing, &routed, misrouted) {
             routing.forget(url);
         }
+        // A structured problem may override the status's default retry
+        // advice, even when a proxy omitted the Retry-After header.
+        if !error.is_transient() {
+            return Err(retry_refusal(error, uncertain_attempts));
+        }
+        uncertain |= error.execution() == flower_protocol::Execution::Unknown;
         let Some(policy) = policy else {
             return Err(error);
         };
@@ -702,26 +945,42 @@ pub(crate) async fn send_call(
                 execution,
             });
         }
-        let delay = if rerouted {
+        // Fall back to the main URL without ordinary backoff. A leader
+        // can still ask us to wait, e.g. while a partition is moving.
+        fallback = routed.is_some() && misrouted;
+        let retry_after_ms = error.problem().and_then(|problem| problem.retry_after_ms);
+        let delay = if fallback && retry_after_ms.unwrap_or(0) == 0 {
             Duration::ZERO
         } else {
             retry_delay(policy, attempt, retry_after_ms)
         };
-        // Refusals for load wait out their own budget when the policy
-        // sets no `until`.
-        let until = match policy.until.map(tokio::time::Instant::from_std) {
-            None if through => Some(overload_until),
-            until => until,
-        };
-        let resume = tokio::time::Instant::now() + delay;
-        if until.is_some_and(|until| resume >= until)
-            || deadline.is_some_and(|deadline| resume >= deadline)
-        {
-            let reason = if deadline.is_some_and(|deadline| resume >= deadline) {
-                crate::error::RetryStop::Deadline
+        // Compare durations. A peer can ask for more milliseconds than
+        // the platform can add to an Instant.
+        let stop_reason = |wait| {
+            let now = tokio::time::Instant::now();
+            let remaining = |until: tokio::time::Instant| until.saturating_duration_since(now);
+            if deadline.is_some_and(|end| remaining(end) <= wait)
+                || policy
+                    .until
+                    .is_some_and(|end| remaining(end.into()) <= wait)
+            {
+                Some(crate::error::RetryStop::Deadline)
+            } else if through
+                && policy.until.is_none()
+                && policy.overload_budget.saturating_sub(now - started) <= wait
+            {
+                Some(crate::error::RetryStop::OverloadBudget)
             } else {
-                crate::error::RetryStop::OverloadBudget
-            };
+                None
+            }
+        };
+        let mut stop = stop_reason(delay);
+        if stop.is_none() {
+            cancellable(bounds.cancel, tokio::time::sleep(delay)).await?;
+            // A busy runtime can wake us well after the scheduled retry.
+            stop = stop_reason(Duration::ZERO);
+        }
+        if let Some(reason) = stop {
             let execution = if uncertain {
                 flower_protocol::Execution::Unknown
             } else {
@@ -734,8 +993,7 @@ pub(crate) async fn send_call(
                 execution,
             });
         }
-        cancellable(bounds.cancel, tokio::time::sleep(delay)).await?;
-        last = Some(error);
+        last = Some(retry_refusal(error, uncertain_attempts));
         attempt += 1;
     }
 }
@@ -813,21 +1071,22 @@ impl FlowerClient {
             .map(|bound| (MAX_STALENESS_HEADER, bound.as_millis().to_string()))
             .into_iter()
             .collect();
-        if let Some(token) = &options.at_least {
+        let bound = if let Some(token) = &options.at_least {
             if token.database != db {
                 return Err(FlowerError::Decode(
                     "read token belongs to another database".into(),
                 ));
             }
-            headers.push((
-                flower_protocol::AT_LEAST_HEADER,
-                token.encode().map_err(FlowerError::Decode)?,
-            ));
-        }
+            let header = token.encode().map_err(FlowerError::Decode)?;
+            headers.push((flower_protocol::AT_LEAST_HEADER, header.clone()));
+            Some((token, header))
+        } else {
+            None
+        };
         let reply = self
             .send_with(Method::Post, "/v1/query", Some(&body), &headers, options)
             .await?;
-        let response = decode_call(&reply.body)?;
+        let response = decode_call(&reply, CallKind::Query)?;
         response.validate(false).map_err(FlowerError::Decode)?;
         let mut staleness = reply
             .headers
@@ -840,19 +1099,17 @@ impl FlowerClient {
         if staleness.is_none() && !fresh {
             staleness = Some(Staleness::Unknown);
         }
-        let read_token = reply
-            .headers
-            .iter()
-            .find(|(name, _)| name == flower_protocol::TOKEN_HEADER)
-            .map(|(_, value)| {
-                flower_protocol::ReadToken::decode(value).map_err(FlowerError::Decode)
-            })
-            .transpose()?;
-        if let Some(minimum) = &options.at_least {
-            let observed = read_token.as_ref().ok_or_else(|| {
-                FlowerError::Unsupported("peer did not acknowledge a causal read".into())
-            })?;
-            if observed.database != minimum.database || observed.revision < minimum.revision {
+        let read_token = reply.read_token(db, response.read_token, bound.is_some())?;
+        if let Some((minimum, header)) = bound {
+            if reply.single_header(flower_protocol::AT_LEAST_HEADER)? != Some(header.as_str()) {
+                return Err(FlowerError::Unsupported(
+                    "peer did not acknowledge the requested causal bound".into(),
+                ));
+            }
+            let observed = read_token.as_ref().expect("required for a bounded read");
+            if observed.revision < minimum.revision
+                || (observed.group == minimum.group && observed.position < minimum.position)
+            {
                 return Err(FlowerError::Decode(
                     "peer violated causal read bound".into(),
                 ));
@@ -885,7 +1142,10 @@ impl FlowerClient {
             expected_revision: options.expected_revision,
         })
         .map_err(|e| FlowerError::Decode(e.to_string()))?;
-        let response = self.execute("/v1/mutate", &body, &options.base).await?;
+        let reply = self
+            .send_with(Method::Post, "/v1/mutate", Some(&body), &[], &options.base)
+            .await?;
+        let response = decode_call(&reply, CallKind::Mutation(db))?;
         response.validate(true).map_err(FlowerError::Decode)?;
         Ok(MutationResult {
             value: response.value.expect("validated value"),
@@ -898,7 +1158,12 @@ impl FlowerClient {
     }
 
     /// Typed query over serde data.
-    pub async fn query<A: Serialize + ?Sized, T: DeserializeOwned>(
+    ///
+    /// A `serde_json::Value` result preserves literal keys. Other result
+    /// types use their own `Deserialize` implementation. For a nested
+    /// `serde_json::Value` field, use `#[serde(deserialize_with = "flower_protocol::json::literal_value")]`
+    /// to preserve keys that serde_json treats as type markers.
+    pub async fn query<A: Serialize + ?Sized, T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -909,8 +1174,7 @@ impl FlowerClient {
         let args =
             serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
         let result = self.query_value(db, module, name, &args, options).await?;
-        let value = serde_json::from_value(result.value)
-            .map_err(|error| FlowerError::Decode(error.to_string()))?;
+        let value = decode_result(result.value)?;
         Ok(QueryResult {
             value,
             staleness: result.staleness,
@@ -918,8 +1182,9 @@ impl FlowerClient {
         })
     }
 
-    /// Typed mutation over serde data.
-    pub async fn mutate<A: Serialize + ?Sized, T: DeserializeOwned>(
+    /// Typed mutation over serde data. The same [literal JSON field
+    /// handling](Self::query) applies to the result.
+    pub async fn mutate<A: Serialize + ?Sized, T: DeserializeOwned + 'static>(
         &self,
         db: &str,
         module: &str,
@@ -930,8 +1195,7 @@ impl FlowerClient {
         let args =
             serde_json::to_value(args).map_err(|error| FlowerError::Decode(error.to_string()))?;
         let result = self.mutate_value(db, module, name, &args, options).await?;
-        let value = serde_json::from_value(result.value)
-            .map_err(|error| FlowerError::Decode(error.to_string()))?;
+        let value = decode_result(result.value)?;
         Ok(MutationResult {
             value,
             revision: result.revision,
@@ -942,10 +1206,37 @@ impl FlowerClient {
         })
     }
 
-    /// Run one request through [`send`] with this client's resolved
-    /// retry policy, attempt timeout and credentials. The attempt
-    /// timeout is the per-call override, else an explicit policy's
-    /// `attempt_timeout`, else the client default.
+    /// Resolve the per-attempt limit before delivery. A zero limit can
+    /// never dispatch, so retrying it would only spend time in backoff.
+    /// Typed writes run this check while execution is still NotStarted.
+    pub(crate) fn delivery_timeout(
+        &self,
+        options: &RequestOptions,
+    ) -> Result<Duration, FlowerError> {
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(FlowerError::Cancelled);
+        }
+        let retry = options.retry.as_ref().unwrap_or(&self.retry);
+        let timeout = options
+            .timeout
+            .or_else(|| retry.attempt_timeout())
+            .unwrap_or(self.timeout);
+        if timeout.is_zero()
+            || options.deadline.is_some_and(|end| {
+                tokio::time::Instant::from_std(end) <= tokio::time::Instant::now()
+            })
+        {
+            return Err(FlowerError::Timeout);
+        }
+        Ok(timeout)
+    }
+
+    /// Run one request through [`send_call`] with this client's resolved
+    /// retry policy, attempt timeout and credentials.
     pub(crate) async fn send(
         &self,
         method: Method,
@@ -969,12 +1260,8 @@ impl FlowerClient {
         headers: &[(&'static str, String)],
         options: &RequestOptions,
     ) -> Result<Reply, FlowerError> {
-        let retry = options.retry.as_ref().unwrap_or(&self.retry);
-        let policy = retry.policy();
-        let timeout = options
-            .timeout
-            .or_else(|| retry.attempt_timeout())
-            .unwrap_or(self.timeout);
+        let policy = options.retry.as_ref().unwrap_or(&self.retry).policy();
+        let timeout = self.delivery_timeout(options)?;
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let bytes = match body {
             Some(body) => {
@@ -1015,23 +1302,130 @@ impl FlowerClient {
 
     /// POST a call through the retry loop and decode its envelope:
     /// business failures surface as [`FlowerError::Business`].
-    async fn execute(
+    pub(crate) async fn execute(
         &self,
         path: &str,
         body: &serde_json::Value,
         options: &RequestOptions,
     ) -> Result<CallResponse, FlowerError> {
-        let bytes = self.send(Method::Post, path, Some(body), options).await?;
-        decode_call(&bytes)
+        let reply = self
+            .send_with(Method::Post, path, Some(body), &[], options)
+            .await?;
+        let kind = if path == "/v1/transaction" {
+            CallKind::Transaction
+        } else {
+            CallKind::Other
+        };
+        decode_call(&reply, kind)
     }
 }
 
-/// Decode a call envelope: business failures surface as
-/// [`FlowerError::Business`].
-fn decode_call(bytes: &[u8]) -> Result<CallResponse, FlowerError> {
-    let call: CallResponse = serde_json::from_slice(bytes)
+enum CallKind<'a> {
+    Mutation(&'a str),
+    Transaction,
+    Query,
+    Other,
+}
+
+fn replayed_size_abort(body: &[u8]) -> Result<bool, FlowerError> {
+    let Some(call) = limit_replay(body) else {
+        return Ok(false);
+    };
+    recorded_refusal(413, body, &call, CallKind::Transaction)
+}
+
+/// Decode a call envelope and classify the operation's failure.
+fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, FlowerError> {
+    let mut call = CallResponse::decode(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
-    finish(call)
+    // Both successes and recorded refusals can settle a durable command.
+    // A replay can carry a receipt from the previous group, so Flower
+    // may omit its position fence. The revision still names the write.
+    if let CallKind::Mutation(db) = kind {
+        call.read_token = reply.read_token(db, call.read_token, false)?;
+        if let Some(token) = &call.read_token
+            && (Some(token.revision.0) != call.revision
+                || (Some(token.position.0) != call.position
+                    && !(call.duplicate && token.position.0 == 0)))
+        {
+            return Err(FlowerError::Decode(
+                "read token disagrees with mutation receipt".into(),
+            ));
+        }
+    }
+    if call.ok {
+        Ok(call)
+    } else {
+        let query = matches!(kind, CallKind::Query);
+        let receipt_recorded = recorded_refusal(reply.status, &reply.body, &call, kind)?;
+        if query && reply.status == 422 {
+            let problem = flower_protocol::Problem::from_body(
+                reply.status,
+                &reply.body,
+                reply.retry_after_ms,
+            );
+            if requires_query_problem(&problem) {
+                return Err(FlowerError::Http(Box::new(problem)));
+            }
+        }
+        let error = FlowerError::Business {
+            code: call.code.unwrap_or_else(|| "business".to_string()),
+            message: call.message.unwrap_or_default(),
+            revision: call.revision,
+            position: call.position,
+            receipt_recorded,
+            details: call.details,
+        };
+        Err(retry_refusal(error, reply.uncertain_attempts))
+    }
+}
+
+// Before the receipt marker, two guest codes could be reported as
+// not_started even when a duplicate proved the original mutation ran.
+fn recorded_refusal(
+    status: u16,
+    body: &[u8],
+    call: &CallResponse,
+    kind: CallKind<'_>,
+) -> Result<bool, FlowerError> {
+    use flower_protocol::{Execution, Origin};
+    // A precondition refusal can report just the current revision. A
+    // replayed coordinator abort needs both coordinates (both can be
+    // zero) and a duplicate flag. The receipt marker is mutation-only.
+    let replay = matches!(kind, CallKind::Mutation(_) | CallKind::Transaction) && call.duplicate;
+    call.validate(call.receipt_recorded || replay)
+        .map_err(FlowerError::Decode)?;
+    let invalid = || FlowerError::Decode("contradictory recorded refusal".into());
+    if (call.receipt_recorded && !matches!(kind, CallKind::Mutation(_)))
+        || (status == 413 && (call.receipt_recorded || !replay))
+    {
+        return Err(invalid());
+    }
+    if !call.receipt_recorded && !replay {
+        return Ok(false);
+    }
+    let body = flower_protocol::json::parse_wire_json(body)
+        .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
+    if let Some(value) = body.get("problem") {
+        let p: flower_protocol::Problem =
+            serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        let old_mapping = !call.receipt_recorded
+            && p.execution == Execution::NotStarted
+            && matches!(
+                (p.status, p.code.as_str(), p.origin),
+                (422, "overloaded", Origin::Admission)
+                    | (413, "transaction_too_large", Origin::Protocol)
+            );
+        if p.status != status
+            || Some(&p.code) != call.code.as_ref()
+            || Some(&p.message) != call.message.as_ref()
+            || !(old_mapping
+                || (p.origin == Origin::Application && p.execution == Execution::Decided))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(true)
 }
 
 /// A server's status.
@@ -1159,22 +1553,6 @@ impl FlowerClient {
     }
 }
 
-/// Finish a 200 call envelope: success decodes, business failure errors.
-fn finish(call: CallResponse) -> Result<CallResponse, FlowerError> {
-    if call.ok {
-        Ok(call)
-    } else {
-        call.validate(false).map_err(FlowerError::Decode)?;
-        Err(FlowerError::Business {
-            code: call.code.unwrap_or_else(|| "business".to_string()),
-            message: call.message.unwrap_or_default(),
-            revision: call.revision,
-            position: call.position,
-            details: call.details,
-        })
-    }
-}
-
 impl Builder {
     /// Set client credentials.
     pub fn credentials(mut self, credentials: Credentials) -> Self {
@@ -1258,6 +1636,148 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{MockReply, MockTransport};
+    use serde_json::json;
+
+    fn routed_client(main: &Arc<MockTransport>, leader: &Arc<MockTransport>) -> FlowerClient {
+        let routing = Arc::new(LeaderRouting::new(TransportOptions::default()));
+        {
+            let mut leaders = routing.leaders.lock().unwrap();
+            leaders.by_db.insert(Some("db".into()), "leader".into());
+            leaders.transports.insert("leader".into(), leader.clone());
+        }
+        let mut client = main.client();
+        client.routing = Some(routing);
+        client
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nonretryable_gateway_failure_invalidates_the_route_for_later_writes() {
+        for (status, code) in [
+            (502, "gateway"),
+            (503, "gateway"),
+            (503, "forward"),
+            (504, "gateway"),
+        ] {
+            let leader = MockTransport::scripted([MockReply::json(
+                status,
+                &json!({
+                    "ok": false, "code": code, "message": "failed",
+                    "problem": {
+                        "status": status, "code": code, "message": "failed",
+                        "origin": "host", "execution": "unknown", "retryable": false
+                    }
+                }),
+            )]);
+            let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+            let client = routed_client(&main, &leader);
+            let options = MutationOptions::new().retry(Retry::Default);
+            let error = client
+                .mutate_value("db", "app", "put", &json!({}), &options)
+                .await
+                .unwrap_err();
+            assert_eq!(error.problem().unwrap().status, status);
+            assert!(main.requests().is_empty());
+            client
+                .mutate_value("db", "app", "put", &json!({}), &MutationOptions::new())
+                .await
+                .unwrap();
+            assert_eq!(leader.requests().len(), 1);
+            assert_eq!(main.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_route_cannot_redirect_its_own_fallback_away_from_the_main_url() {
+        let successor = "http://127.0.0.1:12";
+        let leader = MockTransport::scripted([
+            MockReply::forward(Some(2)).with_header(LEADER_URL_HEADER, successor)
+        ]);
+        let stale = MockTransport::scripted([MockReply::error(502, "gateway", "no response")]);
+        let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+        let client = routed_client(&main, &leader);
+        // A leader change can name a different URL whose API the client
+        // cannot reach directly. The main member can still forward there.
+        client
+            .routing
+            .as_ref()
+            .unwrap()
+            .leaders
+            .lock()
+            .unwrap()
+            .transports
+            .insert(successor.into(), stale.clone());
+        let options = MutationOptions::new().retry(RetryPolicy::default().attempts(2));
+        client
+            .mutate_value("db", "app", "put", &json!({}), &options)
+            .await
+            .unwrap();
+        assert!(stale.requests().is_empty());
+        assert_eq!(main.requests().len(), 1);
+        assert_eq!(main.requests()[0].body, leader.requests()[0].body);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_from_a_cached_leader_cannot_bypass_retry_after() {
+        let mut reply = MockReply::forward(Some(2));
+        reply.retry_after_ms = Some(5_000);
+        let leader = MockTransport::scripted([reply]);
+        let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+        let client = routed_client(&main, &leader);
+        let start = tokio::time::Instant::now();
+        let options =
+            MutationOptions::retrying().deadline((start + Duration::from_secs(2)).into_std());
+        let error = client
+            .mutate_value("db", "app", "put", &json!({}), &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            FlowerError::RetryFailed {
+                reason: crate::error::RetryStop::Deadline,
+                ..
+            }
+        ));
+        assert!(main.requests().is_empty());
+        assert_eq!(leader.requests().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routed_retries_respect_the_leaders_retry_hint_and_call_deadline() {
+        for (retry, header_ms, fallback) in [
+            (Retry::Default, None, true),
+            (Retry::Default, Some(2_000), false),
+            (Retry::Off, None, false),
+        ] {
+            let mut reply = MockReply::json(
+                503,
+                &json!({
+                    "ok": false, "code": "partition_moving", "message": "retry shortly",
+                    "retry_after_ms": 1000
+                }),
+            );
+            reply.retry_after_ms = header_ms;
+            let leader = MockTransport::scripted([reply]);
+            let main = MockTransport::scripted([MockReply::ok(json!(1))]);
+            let client = routed_client(&main, &leader);
+            let start = tokio::time::Instant::now();
+            let options = MutationOptions::new()
+                .retry(retry)
+                .deadline((start + Duration::from_secs(2)).into_std());
+            let result = client
+                .mutate_value("db", "app", "put", &json!({}), &options)
+                .await;
+            assert_eq!(leader.requests().len(), 1);
+            if fallback {
+                result.unwrap();
+                assert!(start.elapsed() >= Duration::from_secs(1));
+                assert_eq!(main.requests()[0].body, leader.requests()[0].body);
+            } else {
+                assert_eq!(result.unwrap_err().code(), Some("partition_moving"));
+                assert!(main.requests().is_empty());
+            }
+        }
+    }
 
     fn named(url: &str) -> Headers {
         vec![(LEADER_URL_HEADER.to_string(), url.to_string())]

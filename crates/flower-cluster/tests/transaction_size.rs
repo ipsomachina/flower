@@ -138,25 +138,26 @@ async fn a_transaction_across_groups_stays_within_the_bound() {
     // Each step fits its own group; the decision carrying both results
     // would not: the transaction aborts as too large, a 413.
     let both = [step("a", "big", 40_000), step("b", "big", 40_000)];
-    let answer = host
-        .distributed_transaction(&both, &MutationOptions::default())
-        .await;
-    assert_eq!(
-        code(&answer).as_deref(),
-        Some(TRANSACTION_TOO_LARGE),
-        "{answer:?}"
-    );
     // A step too large for its own group aborts the same way, under the
     // same code: not `transaction_aborted`, which is a 422.
     let one = [step("a", "big", 10), step("b", "big", 100_000)];
-    let answer = host
-        .distributed_transaction(&one, &MutationOptions::default())
-        .await;
-    assert_eq!(
-        code(&answer).as_deref(),
-        Some(TRANSACTION_TOO_LARGE),
-        "{answer:?}"
-    );
+    for (id, steps) in [("decision", both), ("participant", one)] {
+        let options = MutationOptions {
+            idempotency_key: Some(id.as_bytes().to_vec()),
+            ..MutationOptions::default()
+        };
+        for replay in [false, true] {
+            let answer = host.distributed_transaction(&steps, &options).await;
+            assert_eq!(
+                code(&answer).as_deref(),
+                Some(TRANSACTION_TOO_LARGE),
+                "{answer:?}"
+            );
+            let response = answer.unwrap();
+            assert_eq!(response.duplicate, replay);
+            assert!(!response.receipt_recorded);
+        }
+    }
     // Nothing changed anywhere: a small transaction still commits.
     let small = [step("a", "incr", 0), step("b", "incr", 0)];
     let answer = host

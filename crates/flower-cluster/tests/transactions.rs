@@ -8,8 +8,6 @@ mod hosts;
 use std::time::{Duration, Instant};
 
 use counters::{key, obj, s, value};
-use flower_cluster::group::GroupId;
-use flower_cluster::node::NodeError;
 use flower_cluster::txn::{CallWire, PrepareRequest, StepWire};
 use flower_engine::engine::{CallOptions, MultiStep, MutationOptions};
 use flower_engine::txn::{
@@ -418,58 +416,79 @@ async fn a_prepared_database_holds_writes_and_an_orphan_prepare_is_aborted() {
     hosts.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_coordinator_that_crashes_after_every_prepare_still_commits() {
-    let mut hosts = two_groups().await;
-    let east_uid = hosts.any().cached_catalog().groups["east"].uid;
-    // Move root's leadership to node 1 (which hosts no `east`) so that
-    // crashing it crashes the coordinator alone.
-    let root = hosts.leader_of("root").await;
-    if root.status().id != 1 {
-        root.transfer_leadership(1).await.unwrap();
+// These raw commands bypass the transaction driver's live-request guard.
+// Pause background resolution until the intended failure is in place.
+// Otherwise the resolver can abort between prepares or commit before the crash.
+async fn prepare_root(hosts: &Hosts, id: &str) {
+    for host in hosts.hosts.iter().flatten() {
+        host.stop_following().await;
     }
-    drop(root);
+    let east_uid = hosts.any().cached_catalog().groups["east"].uid;
     let coordinator = hosts.leader_of("root").await;
-    assert_eq!(coordinator.status().id, 1);
-    // The coordinator began the transaction and both participants
-    // prepared; then it crashed before deciding.
     coordinator
-        .txn_command(begun("aa", east_uid))
+        .txn_command(begun(id, east_uid))
         .await
         .unwrap()
         .unwrap();
     coordinator
-        .prepare_txn(prepare_request("aa", "a", 0))
+        .prepare_txn(prepare_request(id, "a", 0))
         .await
         .unwrap()
         .unwrap();
-    hosts
-        .owner("b")
-        .await
-        .prepare_txn(prepare_request("aa", "b", 1))
+}
+
+async fn prepare_both(hosts: &Hosts, id: &str) -> u64 {
+    prepare_root(hosts, id).await;
+    let east = hosts.owner("b").await;
+    east.prepare_txn(prepare_request(id, "b", 1))
         .await
         .unwrap()
         .unwrap();
-    drop(coordinator);
-    hosts.crash(1).await;
-    // The new root leader's resolver finds the undecided record, hears that
-    // every participant prepared, and commits it.
+    east.status().id
+}
+
+fn resume_resolution(hosts: &Hosts) {
+    for host in hosts.hosts.iter().flatten() {
+        host.start();
+    }
+}
+
+async fn await_commit(hosts: &Hosts, id: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let leader = hosts.leader_of("root").await;
         let (records, _) = leader.txn_records().unwrap();
-        if records.iter().any(|record| record.complete) {
-            assert_eq!(records[0].decision, Some(Decision::Commit));
+        if let Some(record) = records.iter().find(|r| r.id == id && r.complete) {
+            assert_eq!(record.decision, Some(Decision::Commit));
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the transaction was never resolved"
+            "transaction {id} never completed: {records:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(read(&hosts.owner("a").await, "a").await, 1.0);
     assert_eq!(read(&hosts.owner("b").await, "b").await, 1.0);
+    let (_, prepared) = hosts.owner("b").await.txn_records().unwrap();
+    assert!(prepared.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinator_that_crashes_after_every_prepare_still_commits() {
+    let mut hosts = two_groups().await;
+    // Node 1 hosts no `east`, so crashing it crashes the coordinator alone.
+    let root = hosts.leader_of("root").await;
+    if root.status().id != 1 {
+        root.transfer_leadership(1).await.unwrap();
+    }
+    drop(root);
+    prepare_both(&hosts, "aa").await;
+    assert_eq!(hosts.leader_of("root").await.status().id, 1);
+    hosts.crash(1).await;
+    // The new root leader finds both prepares and decides to commit.
+    resume_resolution(&hosts);
+    await_commit(&hosts, "aa").await;
     hosts.restart(1).await;
     hosts.stop().await;
 }
@@ -477,26 +496,7 @@ async fn a_coordinator_that_crashes_after_every_prepare_still_commits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_participant_that_crashes_while_prepared_commits_after_it_returns() {
     let mut hosts = two_groups().await;
-    let east_uid = hosts.any().cached_catalog().groups["east"].uid;
-    let coordinator = hosts.leader_of("root").await;
-    coordinator
-        .txn_command(begun("bb", east_uid))
-        .await
-        .unwrap()
-        .unwrap();
-    coordinator
-        .prepare_txn(prepare_request("bb", "a", 0))
-        .await
-        .unwrap()
-        .unwrap();
-    let east = hosts.owner("b").await;
-    east.prepare_txn(prepare_request("bb", "b", 1))
-        .await
-        .unwrap()
-        .unwrap();
-    let east_id = east.status().id;
-    drop(east);
-    drop(coordinator);
+    let east_id = prepare_both(&hosts, "bb").await;
     // `east` loses its leader's process: with one of its two members
     // left, it cannot apply anything until that one returns.
     hosts.crash(east_id).await;
@@ -514,29 +514,24 @@ async fn a_participant_that_crashes_while_prepared_commits_after_it_returns() {
         .unwrap()
         .unwrap();
     drop(coordinator);
-    // Decided, the reachable participant commits at once; `east` holds
-    // its prepared record while it is down.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    // Back, it recovers its prepared record from its log, and the
-    // decision reaches it: both commit.
-    hosts.restart(east_id).await;
+    resume_resolution(&hosts);
+    // The reachable participant must commit before `east` regains quorum.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let leader = hosts.leader_of("root").await;
-        let (records, _) = leader.txn_records().unwrap();
-        if records.iter().any(|record| record.complete) {
+        let (records, prepared) = hosts.leader_of("root").await.txn_records().unwrap();
+        if prepared.is_empty() {
+            assert_eq!(records[0].decision, Some(Decision::Commit));
+            assert!(!records[0].complete);
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the decision never reached every participant"
+            "the reachable participant stayed prepared"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(read(&hosts.owner("a").await, "a").await, 1.0);
-    assert_eq!(read(&hosts.owner("b").await, "b").await, 1.0);
-    let (_, prepared) = hosts.owner("b").await.txn_records().unwrap();
-    assert!(prepared.is_empty());
+    hosts.restart(east_id).await;
+    await_commit(&hosts, "bb").await;
     hosts.stop().await;
 }
 
@@ -550,8 +545,6 @@ async fn a_prepare_at_a_stale_epoch_is_refused() {
     assert_eq!(refused.code, flower_engine::txn::TXN_PLACEMENT);
     // And nothing was locked.
     assert_eq!(incr(&east, "b").await.unwrap(), 1.0);
-    let _ = GroupId::root();
-    let _: Option<NodeError> = None;
     hosts.stop().await;
 }
 
@@ -565,31 +558,18 @@ async fn an_unreachable_participant_aborts_an_undecided_transaction() {
     hosts.group("east", vec![4]).await;
     hosts.deploy("a").await;
     hosts.partition("b", "east").await;
-    let east_uid = hosts.any().cached_catalog().groups["east"].uid;
     let root = hosts.leader_of("root").await;
     if root.status().id == 4 {
         root.transfer_leadership(1).await.unwrap();
     }
     drop(root);
-    let coordinator = hosts.leader_of("root").await;
-    assert_ne!(coordinator.status().id, 4);
-    // The coordinator began the transaction and prepared its own part;
-    // then every link to `east`'s only member goes.
-    coordinator
-        .txn_command(begun("dd", east_uid))
-        .await
-        .unwrap()
-        .unwrap();
-    coordinator
-        .prepare_txn(prepare_request("dd", "a", 0))
-        .await
-        .unwrap()
-        .unwrap();
-    drop(coordinator);
+    prepare_root(&hosts, "dd").await;
+    assert_ne!(hosts.leader_of("root").await.status().id, 4);
     for id in 1..=3 {
         hosts.registry.block(id, 4);
         hosts.registry.block(4, id);
     }
+    resume_resolution(&hosts);
     // The resolver cannot hear from `east` and aborts: `a` is free while
     // `east` is still away.
     let deadline = Instant::now() + Duration::from_secs(60);

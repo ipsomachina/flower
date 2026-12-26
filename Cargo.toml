@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/flower-sdk",
+    "crates/flower-offline",
     "crates/flower-sql",
     "crates/flower-protocol",
     "crates/flower-sdk-macros",
@@ -25,6 +26,8 @@ members = [
     "examples/typed-modules-provider",
     "examples/typed-modules-consumer",
     "examples/sql-queries",
+    "sdk/typescript/integration/route-model",
+    "sdk/typescript/integration/routes",
 ]
 # Vendored dependency forks are patches, not members: the workspace lint
 # gate and test run cover Flower's own crates only.

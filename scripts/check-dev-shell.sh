@@ -11,6 +11,10 @@ rustfmt --version
 rust-analyzer --version
 clang --version
 cmake --version
+process-compose version
+caddy version
+node --version
+npm --version
 bun --version
 xmit --help
 

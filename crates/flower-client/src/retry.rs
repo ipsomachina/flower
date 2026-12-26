@@ -170,13 +170,13 @@ pub(crate) fn retry_delay(
     delay.max(spread.min(policy.max_delay.max(asked)))
 }
 
-/// Sleep equal-jitter backoff before the next attempt, honoring any
-/// `Retry-After` floor.
-pub(crate) async fn backoff(policy: &RetryPolicy, attempt: u32, retry_after_ms: Option<u64>) {
-    let delay = jittered(policy, attempt).max(Duration::from_millis(retry_after_ms.unwrap_or(0)));
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
+/// Equal-jitter backoff before reconnecting, honoring any `Retry-After` floor.
+pub(crate) fn reconnect_delay(
+    policy: &RetryPolicy,
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+) -> Duration {
+    jittered(policy, attempt).max(Duration::from_millis(retry_after_ms.unwrap_or(0)))
 }
 
 #[cfg(test)]

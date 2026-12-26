@@ -147,12 +147,14 @@ pub struct FileCommandStore {
     path: Arc<PathBuf>,
 }
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     checksum: String,
     record: CommandRecord,
 }
+
 fn checksum(record: &CommandRecord) -> Result<String, StoreError> {
     let mut value = serde_json::to_value(record)?;
     value.sort_all_objects();
@@ -160,6 +162,17 @@ fn checksum(record: &CommandRecord) -> Result<String, StoreError> {
         &value,
     )?)))
 }
+
+fn decode_entry(bytes: &[u8]) -> Result<CommandRecord, StoreError> {
+    let entry: Entry = flower_protocol::json::decode_record(bytes)?;
+    if checksum(&entry.record)? != entry.checksum {
+        return Err(StoreError::message(
+            "journal checksum mismatch; refusing to discard a complete entry",
+        ));
+    }
+    Ok(entry.record)
+}
+
 impl FileCommandStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = std::path::absolute(path)?;
@@ -204,19 +217,14 @@ impl FileCommandStore {
                     partial = true;
                     break;
                 }
-                let entry: Entry = serde_json::from_slice(&bytes)?;
-                if checksum(&entry.record)? != entry.checksum {
-                    return Err(StoreError::message(
-                        "journal checksum mismatch; refusing to discard a complete entry",
-                    ));
-                }
-                let id = entry.record.request_id()?.to_owned();
+                let record = decode_entry(&bytes)?;
+                let id = record.request_id()?.to_owned();
                 if let Some(generation) = records.get(&id).map(|record| record.generation) {
-                    if !compare_exchange(&mut records, generation, entry.record)? {
+                    if !compare_exchange(&mut records, generation, record)? {
                         return Err(StoreError::message("invalid journal generation"));
                     }
                 } else {
-                    insert(&mut records, entry.record)?;
+                    insert(&mut records, record)?;
                 }
                 offset += count as u64;
             }
@@ -254,6 +262,9 @@ fn append(file: &mut File, record: CommandRecord) -> Result<(), StoreError> {
     if bytes.len() > MAX_ENTRY_BYTES {
         return Err(StoreError::message("journal entry exceeds 16 MiB"));
     }
+    // Reconciliation can supply arbitrary application JSON. Check the
+    // same checksum as recovery, even when decoding succeeds but is lossy.
+    decode_entry(&bytes)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())

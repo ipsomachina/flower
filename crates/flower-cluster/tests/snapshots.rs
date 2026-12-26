@@ -206,17 +206,44 @@ fn blank(index: u64) -> openraft::Entry<TypeConfig> {
 }
 
 /// The bytes the Raft file holds for its snapshot.
-fn recorded_bytes(raft: &std::path::Path) -> (usize, bool) {
+fn recorded_bytes(raft: &std::path::Path) -> usize {
     let table = redb::TableDefinition::<&[u8], &[u8]>::new("raft_snapshot");
     let db = redb::Database::open(raft).unwrap();
     let read = db.begin_read().unwrap();
     let table = read.open_table(table).unwrap();
-    let image = table
+    assert_eq!(redb::ReadableTableMetadata::len(&table).unwrap(), 1);
+    table
         .get(b"image".as_slice())
         .unwrap()
-        .map(|row| row.value().len());
-    let legacy = table.get(b"current".as_slice()).unwrap().is_some();
-    (image.unwrap_or(0), legacy)
+        .unwrap()
+        .value()
+        .len()
+}
+
+#[tokio::test]
+async fn dropping_a_superseded_transfer_releases_only_its_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut member, logs, _engine) = machine(dir.path());
+    member.apply([blank(1)]).await.unwrap();
+    let current = member
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
+    let sealed = current.snapshot.path().to_owned();
+    drop(current);
+    let mut first = member.begin_receiving_snapshot().await.unwrap();
+    first.write_all(b"first segment").await.unwrap();
+    first.flush().await.unwrap();
+    let part = first.path().to_owned();
+    let next = member.begin_receiving_snapshot().await.unwrap();
+    // OpenRaft drops the older transfer without an install call.
+    drop(first);
+    assert!(!part.exists());
+    assert!(next.path().exists());
+    assert_eq!(logs.current_image().unwrap().unwrap().path, sealed);
+    assert!(sealed.exists());
 }
 
 /// A snapshot builds into an image file and travels in segments into a
@@ -277,13 +304,11 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
             .await
             .unwrap();
         assert!(logs.pending_install().unwrap().is_none());
-        let installed_path = logs.current_image().unwrap().unwrap().path;
-        assert_eq!(std::fs::read(installed_path).unwrap(), wire);
-        let legacy = logs.load_snapshot().unwrap().unwrap().bytes;
-        let sync: flower_cluster::sync::SyncSnapshotFile = serde_json::from_slice(&legacy).unwrap();
-        assert_eq!(sync.applied, built.meta.last_log_id);
-        assert!(legacy.len() > 2 << 20);
-        assert!(wire.len() < legacy.len() / 3);
+        let image = logs.current_image().unwrap().unwrap();
+        assert_eq!(image.meta, built.meta);
+        assert_eq!(std::fs::read(image.path).unwrap(), wire);
+        let source_bytes = 300 * value(0).len();
+        assert!(wire.len() < source_bytes * 2 / 3, "{} bytes", wire.len());
         let installed = || {
             let engine = follower_engine.blocking_lock();
             let read = engine.store().begin_read().unwrap();
@@ -304,21 +329,19 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
         // logical payload must still fail the image ID checksum.
         let corrupt = zstd::encode_all(raw.as_slice(), 5).unwrap();
         assert_ne!(corrupt, wire);
-        // Truncated, padded and corrupt images fail their check: no
-        // marker, the same current snapshot, the same state.
-        for bad in [
-            &wire[..wire.len() - 1],
-            &[wire.as_slice(), b"junk"].concat(),
-            &corrupt,
+        // A missing checksum or invalid image must leave the current
+        // snapshot, install marker and engine state untouched.
+        let mut unchecked = built.meta.clone();
+        unchecked.snapshot_id = "1-2".into();
+        for (meta, bytes) in [
+            (&unchecked, wire.as_slice()),
+            (&built.meta, &wire[..wire.len() - 1]),
+            (&built.meta, &[wire.as_slice(), b"junk"].concat()),
+            (&built.meta, &corrupt),
         ] {
             let mut receiving = follower.begin_receiving_snapshot().await.unwrap();
-            receiving.write_all(bad).await.unwrap();
-            assert!(
-                follower
-                    .install_snapshot(&built.meta, receiving)
-                    .await
-                    .is_err()
-            );
+            receiving.write_all(bytes).await.unwrap();
+            assert!(follower.install_snapshot(meta, receiving).await.is_err());
             assert!(logs.pending_install().unwrap().is_none());
             assert_eq!(logs.snapshot_meta().unwrap(), Some(built.meta.clone()));
             assert_eq!(tokio::task::block_in_place(installed), before);
@@ -328,9 +351,8 @@ async fn images_spool_through_files_and_bad_ones_change_nothing() {
     }
     // The Raft file holds a small record, not the image; reopening finds
     // the same snapshot and leaves no stray files.
-    let (record, legacy) = recorded_bytes(&follower_dir.join("raft.redb"));
+    let record = recorded_bytes(&follower_dir.join("raft.redb"));
     assert!(record > 0 && record < 1024, "{record} bytes");
-    assert!(!legacy);
     let (mut reopened, logs, _engine) = machine(&follower_dir);
     assert_eq!(logs.snapshot_meta().unwrap(), Some(built.meta.clone()));
     let mut current = reopened.get_current_snapshot().await.unwrap().unwrap();

@@ -15,6 +15,7 @@ pub struct TimerInfo {
     /// Handler definition name.
     pub handler: String,
     /// Scheduled arguments.
+    #[serde(deserialize_with = "flower_protocol::json::literal_value")]
     pub args: serde_json::Value,
     /// Due time in milliseconds.
     pub due_ms: u64,

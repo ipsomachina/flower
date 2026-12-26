@@ -488,6 +488,21 @@ enum Route {
     Tcp(Dialer),
 }
 
+// Up to dispatch, a forward can still time out without running. After
+// sending, wait for the serving member's actual reply and execution state.
+async fn before_dispatch<T>(
+    forward: bool,
+    wait: impl Future<Output = T>,
+) -> Result<T, MemberError> {
+    if forward && let Some(at) = crate::deadline::current() {
+        return match tokio::time::timeout_at(at, wait).await {
+            Ok(value) if Instant::now() < at => Ok(value),
+            _ => Err(crate::peer::forward_expired().into()),
+        };
+    }
+    Ok(wait.await)
+}
+
 impl Peers {
     /// The group these peers serve.
     pub fn group(&self) -> &GroupId {
@@ -596,7 +611,10 @@ impl Peers {
         timeout: Duration,
         abandon: impl Future<Output = ()>,
     ) -> Result<MemberResponse, MemberError> {
-        let Ok(Ok(_slot)) = tokio::time::timeout(timeout, self.members.acquire()).await else {
+        let slot = tokio::time::timeout(timeout, self.members.acquire());
+        let Ok(Ok(_slot)) =
+            before_dispatch(matches!(request, MemberRequest::Forward(_)), slot).await?
+        else {
             return Err(MemberError::Unreachable(format!(
                 "no member request slot freed within {timeout:?}"
             )));
@@ -1242,16 +1260,38 @@ impl Dialer {
         abandon: impl Future<Output = ()>,
     ) -> Result<MemberResponse, MemberError> {
         let once = matches!(request, MemberRequest::Forward(_));
-        let body =
-            encode(&TcpRequest::Member(request), self.config.max_frame).map_err(|failure| {
-                match failure {
-                    Failure::TooLarge(len) => MemberError::Failed {
-                        code: "too_large".to_string(),
-                        message: format!("a {len}-byte member request exceeds the frame cap"),
-                    },
-                    other => MemberError::Unreachable(format!("{other:?}")),
-                }
-            })?;
+        let encode_frame = |wire: &TcpRequest| {
+            encode(wire, self.config.max_frame).map_err(|failure| match failure {
+                Failure::TooLarge(len) => MemberError::Failed {
+                    code: "too_large".to_string(),
+                    message: format!("a {len}-byte member request exceeds the frame cap"),
+                },
+                other => MemberError::Unreachable(format!("{other:?}")),
+            })
+        };
+        // Only a timed forward needs the original request after dialing.
+        // All other RPCs reuse one pre-encoded frame, even on a redial.
+        let (mut timed, bytes) = {
+            let wire = TcpRequest::Member(request);
+            if once && crate::deadline::current().is_some() {
+                (Some(Box::new(wire)), Vec::new())
+            } else {
+                (None, encode_frame(&wire)?)
+            }
+        };
+        let mut frame = || -> Result<_, MemberError> {
+            let Some(wire) = timed.as_deref_mut() else {
+                return Ok(std::borrow::Cow::Borrowed(bytes.as_slice()));
+            };
+            if let TcpRequest::Member(MemberRequest::Forward(forward)) = wire {
+                forward.refresh_deadline()?;
+            }
+            let body = encode_frame(wire)?;
+            if crate::deadline::remaining() == Some(Duration::ZERO) {
+                return Err(crate::peer::forward_expired().into());
+            }
+            Ok(std::borrow::Cow::Owned(body))
+        };
         let connect = |failure: Failure| match failure {
             Failure::Connect(message) => MemberError::Unreachable(message),
             other => MemberError::Broken(format!("{other:?}")),
@@ -1280,7 +1320,7 @@ impl Dialer {
             let mut stream = match pooled {
                 Some(stream) => stream,
                 None => tokio::select! {
-                    dialed = self.dial(target, addr) => dialed.map_err(connect)?,
+                    dialed = before_dispatch(once, self.dial(target, addr)) => dialed?.map_err(connect)?,
                     () = abandon => {
                         return Err(MemberError::Unreachable(format!(
                             "dialing node {target} was given up"
@@ -1288,10 +1328,15 @@ impl Dialer {
                     }
                 },
             };
+            let body = frame()?;
             match send(&mut stream, &body, self.config.max_frame).await {
                 Ok(response) => Ok((response, stream)),
                 Err(error) if again(&error, reused) => {
-                    let mut stream = self.dial(target, addr).await.map_err(connect)?;
+                    drop(body);
+                    let mut stream = before_dispatch(once, self.dial(target, addr))
+                        .await?
+                        .map_err(connect)?;
+                    let body = frame()?;
                     let response = send(&mut stream, &body, self.config.max_frame)
                         .await
                         .map_err(unknown)?;
@@ -1494,21 +1539,22 @@ fn decode_append(body: &[u8]) -> Option<TcpRequest> {
 // segment, including any zero bytes.
 const SNAPSHOT_FRAME: u8 = 0;
 
-fn decode_request(bytes: &[u8]) -> Option<TcpRequest> {
+fn decode_request(mut bytes: Vec<u8>) -> Option<TcpRequest> {
     if let Some((&APPEND_FRAME, body)) = bytes.split_first() {
         return decode_append(body);
     }
     if let Some((&SNAPSHOT_FRAME, body)) = bytes.split_first() {
         let ((vote, meta, offset, done), data) = postcard::take_from_bytes(body).ok()?;
+        bytes.drain(..bytes.len() - data.len());
         return Some(TcpRequest::InstallSnapshot(InstallSnapshotRequest {
             vote,
             meta,
             offset,
             done,
-            data: data.to_vec(),
+            data: bytes,
         }));
     }
-    serde_json::from_slice(bytes).ok()
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Encode a request within the frame cap.
@@ -1539,34 +1585,61 @@ fn encode(request: &TcpRequest, cap: u64) -> Result<Vec<u8>, Failure> {
 // and carry the HTTP body verbatim, as for snapshot request segments.
 const BINARY_FORWARD: u8 = 0;
 
-fn encode_response(response: &TcpResponse) -> Result<Vec<u8>, String> {
-    if let TcpResponse::Member(Ok(MemberResponse::Forward(reply))) = response
-        && reply.headers.iter().any(|(name, value)| {
+tokio::task_local! {
+    static FORWARD_MAX_FRAME: u64;
+}
+
+fn binary_forward_header(status: u16, headers: &[(String, String)]) -> Option<impl Serialize + '_> {
+    headers
+        .iter()
+        .any(|(name, value)| {
             name.eq_ignore_ascii_case("content-type")
                 && value == flower_engine::snapshot::transport::MIME
         })
-    {
-        let mut bytes = vec![BINARY_FORWARD];
-        postcard::to_io(&(reply.status, &reply.headers), &mut bytes).map_err(|e| e.to_string())?;
-        bytes.extend_from_slice(&reply.body);
-        return Ok(bytes);
-    }
-    serde_json::to_vec(response).map_err(|error| error.to_string())
+        .then_some((BINARY_FORWARD, status, headers))
 }
 
-fn decode_response(bytes: &[u8]) -> Result<TcpResponse, String> {
+/// Bytes a forwarder can collect for a binary sync reply on this TCP
+/// connection, after its exact wire header. `None` if even the header
+/// cannot be sent. Text and in-process replies retain no collection limit.
+pub fn forwarded_body_limit(status: u16, headers: &[(String, String)]) -> Option<usize> {
+    let Ok(cap) = FORWARD_MAX_FRAME.try_with(|cap| *cap) else {
+        return Some(usize::MAX);
+    };
+    let Some(header) = binary_forward_header(status, headers) else {
+        return Some(usize::MAX);
+    };
+    let count = postcard::to_io(&header, Capped::new(std::io::sink(), cap)).ok()?;
+    Some(usize::try_from(cap - count.written).unwrap_or(usize::MAX))
+}
+
+fn encode_response(response: &TcpResponse) -> Result<(Vec<u8>, &[u8]), String> {
+    if let TcpResponse::Member(Ok(MemberResponse::Forward(reply))) = response
+        && let Some(header) = binary_forward_header(reply.status, &reply.headers)
+    {
+        let bytes = postcard::to_stdvec(&header).map_err(|e| e.to_string())?;
+        return Ok((bytes, &reply.body));
+    }
+    Ok((
+        serde_json::to_vec(response).map_err(|error| error.to_string())?,
+        &[],
+    ))
+}
+
+fn decode_response(mut bytes: Vec<u8>) -> Result<TcpResponse, String> {
     if let Some((&BINARY_FORWARD, body)) = bytes.split_first() {
-        let ((status, headers), bytes) =
+        let ((status, headers), data) =
             postcard::take_from_bytes(body).map_err(|error| error.to_string())?;
+        bytes.drain(..bytes.len() - data.len());
         return Ok(TcpResponse::Member(Ok(MemberResponse::Forward(
             ForwardedResponse {
                 status,
                 headers,
-                body: bytes.to_vec(),
+                body: bytes,
             },
         ))));
     }
-    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 /// Write one request frame and read its response frame.
@@ -1585,7 +1658,7 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     let bytes = read_body(stream, len, max)
         .await
         .map_err(|error| SendError::Broken(error.to_string()))?;
-    decode_response(&bytes).map_err(SendError::Broken)
+    decode_response(bytes).map_err(SendError::Broken)
 }
 
 /// Factory for TCP connections to member addresses.
@@ -1795,7 +1868,18 @@ async fn read_body<R: AsyncRead + Unpin>(
 
 /// Write one length-prefixed frame.
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> std::io::Result<()> {
-    writer.write_all(&(body.len() as u64).to_be_bytes()).await?;
+    write_frame_parts(writer, body, &[]).await
+}
+
+// Keep a forwarded sync image in its original allocation while sending it.
+async fn write_frame_parts<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &[u8],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let len = header.len() as u64 + body.len() as u64;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(header).await?;
     writer.write_all(body).await?;
     writer.flush().await
 }
@@ -2683,6 +2767,8 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
         let mut reservation = room.take(len);
+        // A slow reader still occupies a connection and holds the reply.
+        let mut forward_permit = None;
         let response = match &mut reservation {
             Some(held) => {
                 let body = match tokio::time::timeout(
@@ -2701,16 +2787,17 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 if !held.grow(size) {
                     TcpResponse::Busy
                 } else {
-                    let Some(request) = decode_request(&body) else {
+                    let Some(request) = decode_request(body) else {
                         return;
                     };
-                    drop(body);
                     if matches!(request, TcpRequest::Member(MemberRequest::Forward(_))) {
-                        match connections.forwards.try_acquire() {
-                            Ok(_serving) => route(service, request).await,
-                            Err(_) => TcpResponse::Member(Ok(MemberResponse::Forward(
-                                forward_overloaded(),
-                            ))),
+                        forward_permit = connections.forwards.try_acquire().ok();
+                        if forward_permit.is_some() {
+                            FORWARD_MAX_FRAME
+                                .scope(config.max_frame, route(service, request))
+                                .await
+                        } else {
+                            TcpResponse::Member(Ok(MemberResponse::Forward(forward_overloaded())))
                         }
                     } else {
                         route(service, request).await
@@ -2731,13 +2818,16 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 TcpResponse::Busy
             }
         };
-        let Ok(bytes) = encode_response(&response) else {
+        let Ok((header, body)) = encode_response(&response) else {
             return;
         };
-        match tokio::time::timeout(config.io_timeout, write_frame(socket, &bytes)).await {
+        match tokio::time::timeout(config.io_timeout, write_frame_parts(socket, &header, body))
+            .await
+        {
             Ok(Ok(())) => {}
             _ => return,
         }
+        drop(forward_permit);
     }
 }
 
@@ -2785,7 +2875,7 @@ mod tests {
             Err(Failure::TooLarge(_))
         ));
         assert!(matches!(encode(&request, 8), Err(Failure::TooLarge(_))));
-        let decoded = decode_request(&wire).unwrap();
+        let decoded = decode_request(wire.clone()).unwrap();
         assert_eq!(
             serde_json::to_vec(&decoded).unwrap(),
             serde_json::to_vec(&request).unwrap()
@@ -2793,13 +2883,13 @@ mod tests {
         for len in [0, plain - 1, plain + 1, u64::MAX] {
             let mut bad = wire.clone();
             bad[1..9].copy_from_slice(&len.to_be_bytes());
-            assert!(decode_request(&bad).is_none());
+            assert!(decode_request(bad).is_none());
         }
         let mut corrupt = wire.clone();
         *corrupt.last_mut().unwrap() ^= 1;
-        assert!(decode_request(&corrupt).is_none());
-        assert!(decode_request(&wire[..wire.len() - 1]).is_none());
-        assert!(decode_request(&[wire.as_slice(), &wire[9..]].concat()).is_none());
+        assert!(decode_request(corrupt).is_none());
+        assert!(decode_request(wire[..wire.len() - 1].to_vec()).is_none());
+        assert!(decode_request([wire.as_slice(), &wire[9..]].concat()).is_none());
         assert!(request_size(&wire[..8]).is_none());
 
         // A small frame must still compete for its full decoded size.
@@ -2833,18 +2923,144 @@ mod tests {
         let cap = data.len() as u64 + 128;
         let bytes = encode(&request, cap).unwrap();
         assert!(bytes.ends_with(&data));
-        let Some(TcpRequest::InstallSnapshot(decoded)) = decode_request(&bytes) else {
-            panic!("expected a snapshot segment")
-        };
-        assert_eq!(decoded.data, data);
-        assert_eq!(decoded.offset, 1 << 35);
-        assert!(decoded.done);
-        assert_eq!(decoded.meta.snapshot_id, "3-71-abcd");
         assert!(matches!(
             encode(&request, bytes.len() as u64 - 1),
             Err(Failure::TooLarge(_))
         ));
-        assert!(decode_request(&bytes[..2]).is_none());
+        assert!(decode_request(bytes[..2].to_vec()).is_none());
+        let buffer = bytes.as_ptr();
+        let Some(TcpRequest::InstallSnapshot(decoded)) = decode_request(bytes) else {
+            panic!("expected a snapshot segment")
+        };
+        assert_eq!(decoded.data.as_ptr(), buffer);
+        assert_eq!(decoded.data, data);
+        assert_eq!(decoded.offset, 1 << 35);
+        assert!(decoded.done);
+        assert_eq!(decoded.meta.snapshot_id, "3-71-abcd");
+    }
+
+    #[tokio::test]
+    async fn forwarded_sync_limit_accounts_for_the_exact_binary_header_only_on_tcp() {
+        let reply = ForwardedResponse {
+            status: 200,
+            headers: vec![
+                (
+                    "Content-Type".into(),
+                    flower_engine::snapshot::transport::MIME.into(),
+                ),
+                ("server-timing".into(), "x".repeat(130)),
+            ],
+            body: vec![0; 512],
+        };
+        let limit = || forwarded_body_limit(reply.status, &reply.headers);
+        let wire = TcpResponse::Member(Ok(MemberResponse::Forward(reply.clone())));
+        let (header, body) = encode_response(&wire).unwrap();
+        let mut expected = vec![BINARY_FORWARD];
+        postcard::to_io(&(reply.status, &reply.headers), &mut expected).unwrap();
+        assert_eq!(header, expected);
+        let frame = header.len() + body.len();
+        assert_eq!(limit(), Some(usize::MAX));
+        for cap in [frame - 1, frame, frame + 1] {
+            FORWARD_MAX_FRAME
+                .scope(cap as u64, async {
+                    assert_eq!(limit(), Some(cap - header.len()));
+                    assert_eq!(forwarded_body_limit(200, &[]), Some(usize::MAX));
+                })
+                .await;
+        }
+        FORWARD_MAX_FRAME
+            .scope(header.len() as u64 - 1, async { assert_eq!(limit(), None) })
+            .await;
+        assert_eq!(limit(), Some(usize::MAX));
+    }
+
+    #[tokio::test]
+    async fn forwarded_sync_uses_one_frame_and_reuses_the_receive_buffer() {
+        let reply = TcpResponse::Member(Ok(MemberResponse::Forward(ForwardedResponse {
+            status: 200,
+            headers: vec![(
+                "Content-Type".into(),
+                flower_engine::snapshot::transport::MIME.into(),
+            )],
+            body: (0..=255).cycle().take(128 * 1024).collect(),
+        })));
+        let (header, body) = encode_response(&reply).unwrap();
+        let mut wire = Vec::new();
+        write_frame_parts(&mut wire, &header, body).await.unwrap();
+        let mut input = wire.as_slice();
+        let len = input.read_u64().await.unwrap();
+        assert_eq!(len as usize, input.len());
+        let frame = read_body(&mut input, len, len).await.unwrap();
+        let buffer = frame.as_ptr();
+        let TcpResponse::Member(Ok(MemberResponse::Forward(decoded))) =
+            decode_response(frame).unwrap()
+        else {
+            panic!("expected a forwarded reply")
+        };
+        assert_eq!(decoded.status, 200);
+        assert_eq!(decoded.body.as_ptr(), buffer);
+        assert_eq!(decoded.body, body);
+        assert_eq!(
+            decoded.headers[0].1,
+            flower_engine::snapshot::transport::MIME
+        );
+        assert!(decode_response(vec![BINARY_FORWARD]).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwarded_sync_holds_its_permit_through_the_socket_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = crate::node::Node::open(
+            1,
+            dir.path(),
+            Arc::new(openraft::Config::default().validate().unwrap()),
+            InProcessFactory::new(Registry::new()),
+            Arc::new(crate::wasm::WasmFactory::default()),
+        )
+        .await
+        .unwrap();
+        let directory = PeerDirectory::new(1);
+        directory.insert(node.peer_service());
+        let config = PeerConfig::default();
+        let room = Room::new(config.queued_bytes());
+        let connections = Arc::new(Connections::new(2));
+        // Only the length prefix fits. Even the refusal from a node
+        // serving no API leaves the listener blocked in write_frame_parts.
+        let (mut client, mut socket) = tokio::io::duplex(8);
+        let serve = serve_connection(
+            &mut socket,
+            &directory,
+            &config,
+            &room,
+            &connections,
+            connections.greet().unwrap(),
+        );
+        let read = async {
+            let hello = encode_hello(b"", 2, 1, &GroupId::root(), contract().as_bytes(), 1);
+            client.write_all(&hello).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), ACCEPTED);
+            read_identity(&mut client).await.unwrap();
+            let request =
+                TcpRequest::Member(MemberRequest::Forward(crate::peer::ForwardedRequest {
+                    method: "GET".into(),
+                    path: "/v1/sync?since=0".into(),
+                    headers: vec![],
+                    body: String::new(),
+                }));
+            let frame = encode(&request, config.max_frame).unwrap();
+            write_frame(&mut client, &frame).await.unwrap();
+            let len = client.read_u64().await.unwrap();
+            assert!(len > 8);
+            assert!(connections.forwards.try_acquire().is_err());
+            read_body(&mut client, len, config.max_frame).await.unwrap();
+            drop(client);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, read) })
+            .await
+            .unwrap();
+        assert_eq!(connections.forwards.available_permits(), 1);
+        drop(directory);
+        node.shutdown().await.unwrap();
     }
 
     #[test]
@@ -2895,7 +3111,7 @@ mod tests {
                                 return;
                             };
                             let body = read_body(&mut socket, len, u64::MAX).await.unwrap();
-                            let request = decode_request(&body).unwrap();
+                            let request = decode_request(body).unwrap();
                             if received.fetch_add(1, Ordering::SeqCst) == 0 {
                                 tokio::time::sleep(delay).await;
                             }
@@ -2947,6 +3163,66 @@ mod tests {
         })))
     }
 
+    fn sync_forward() -> MemberRequest {
+        MemberRequest::Forward(crate::peer::ForwardedRequest {
+            method: "GET".into(),
+            path: "/v1/sync?since=0".into(),
+            headers: vec![(crate::deadline::TIMEOUT_HEADER.into(), "10000".into())],
+            body: String::new(),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forward_waiting_for_a_member_slot_stops_at_the_client_deadline() {
+        let peers = InProcessFactory::new(Registry::new()).peers();
+        let _held = peers
+            .members
+            .acquire_many(peers.members.available_permits() as u32)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let request = peers.member(2, "", sync_forward(), Duration::from_secs(10));
+        let answer = crate::deadline::scoped(Some(deadline), request).await;
+        assert!(Instant::now() <= deadline + Duration::from_millis(1));
+        assert!(
+            matches!(answer, Err(MemberError::Failed { code, .. }) if code == "caller_deadline_exceeded")
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarded_sync_spends_the_client_budget_while_dialing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let receiver = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_hello(&mut socket).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut ack = vec![ACCEPTED];
+            ack.extend_from_slice(&encode_identity(2, contract()));
+            socket.write_all(&ack).await.unwrap();
+            let len = socket.read_u64().await.unwrap();
+            let body = read_body(&mut socket, len, u64::MAX).await.unwrap();
+            let Some(TcpRequest::Member(MemberRequest::Forward(request))) = decode_request(body)
+            else {
+                panic!("expected a forwarded sync")
+            };
+            write_frame(&mut socket, &serde_json::to_vec(&forwarded()).unwrap())
+                .await
+                .unwrap();
+            request.headers[0].1.parse::<u64>().unwrap()
+        });
+        let peers = TcpFactory::new(1, PeerConfig::default()).peers();
+        let timeout = Duration::from_secs(10);
+        crate::deadline::scoped(
+            Some(Instant::now() + timeout),
+            peers.member(2, &addr, sync_forward(), timeout),
+        )
+        .await
+        .unwrap();
+        let left = receiver.await.unwrap();
+        assert!(left > 0 && left <= 9980, "peer received {left} ms");
+    }
+
     #[tokio::test]
     async fn a_forward_the_listener_evicted_unread_is_sent_again_and_runs_once() {
         // The listener answers a first forward, then closes the pooled
@@ -2981,7 +3257,7 @@ mod tests {
                             return;
                         };
                         let body = read_body(&mut socket, len, u64::MAX).await.unwrap();
-                        let _ = decode_request(&body).unwrap();
+                        let _ = decode_request(body).unwrap();
                         served.fetch_add(1, Ordering::SeqCst);
                         let response = serde_json::to_vec(&forwarded()).unwrap();
                         if write_frame(&mut socket, &response).await.is_err() {

@@ -10,6 +10,8 @@
 
 <p>That holds whichever member the retry reaches, and after any number of later writes. A business failure is an outcome too: a retry of a request that failed with <code>TASK_EXISTS</code> gets <code>TASK_EXISTS</code> again. If the original is still committing when the retry arrives, the retry waits for it (up to five seconds).</p>
 
+<p>A failed mutation carrying <code>"receipt_recorded": true</code> and its revision and position has a durable business refusal. This holds even when its application code is also used for routing or admission. The first recorded refusal has <code>"duplicate": false</code>. A redelivery that recovers it has <code>"duplicate": true</code>. Older servers omit the marker. In that case, the coordinates of a refused log entry alone cannot prove a stored outcome for an ambiguous code.</p>
+
 <p>Retries are authorized again before they are answered: a caller whose credentials were revoked cannot read a recorded result. A receipt also remembers which principal wrote it; another principal presenting the same key gets <code>identity_conflict</code>.</p>
 
 <div class="callout warning">
@@ -18,20 +20,20 @@
 
 <h2 id="unknown-outcomes">When to retry</h2>
 
-<p>Retry with the same key whenever you cannot tell whether a write committed: a timeout, a dropped connection, a cancelled request, <code>503 leader_isolated</code>, <code>503 forward_failed</code>. Retry, with or without the key, after refusals that guarantee nothing ran: <code>503 overloaded</code> (honour <code>Retry-After</code>), <code>503 quorum</code>, <code>503 partition_moving</code> and the other 503s. Never treat an HTTP 422 with <code>"ok":false</code> as transient: that is your method's own answer, recorded like a success. The <a href="../guides/errors-retries.html">client guide</a> lists every case, and <code>flower-client</code> implements this policy for you.</p>
+<p>After a timeout, dropped connection or other uncertain write, keep the same request ID and command. A later refusal with <code>execution: not_started</code> describes only that attempt. Honour <code>Retry-After</code> on admission failures. Treat a recorded business refusal as final. HTTP 422 can also carry a precondition or retention error. Inspect its structured code and receipt evidence before deciding whether to retry. See the <a href="../guides/errors-retries.html">client guide</a>.</p>
 
 <h2 id="how-long">How long receipts last</h2>
 
 <p>Every database served by <code>cargo flower serve</code> gets a <strong>retry window</strong>, by default 24 hours (<code>--retry-window-ms</code>). Receipts are grouped into epochs of one eighth of the window, and nine epochs are kept, so a write stays retryable for at least the window and at most one eighth longer — 24 to 27 hours by default — before the leader collects its receipt. Operators can change a database's retention with <code>cargo flower retention</code>: the epoch length, how many epochs to keep, and a byte budget beyond which new writes are refused with <code>receipt_budget_exceeded</code> rather than evicting anything.</p>
 
-<p>A retry with a key whose receipt has been collected runs again as a new write. Design for the window: a client that might retry after a day needs its own deduplication.</p>
+<p>A plain key can execute again after its receipt is collected. The browser action queue uses scoped IDs. When Flower refuses a retired epoch after a possible execution, the queue keeps the action in <code>verify</code> until the application reconciles it with business evidence.</p>
 
 <h2 id="scoped-ids">Scoped request IDs</h2>
 
 <p>Two kinds of ID give stronger guarantees than a plain key. Both are minted from the database's current <em>retry identity</em>, which <code>GET /v1/retry?db=…</code> returns and <code>cargo flower retry --db …</code> prints:</p>
 
 <ul>
-  <li><strong><code>f1:</code> IDs</strong> are derived from a business intent: <code>f1:&lt;incarnation&gt;:&lt;epoch&gt;:&lt;sha-256 of the intent&gt;</code>. Their receipt pins the module, alias, canonical arguments and expected revision, so the same ID with different content is refused with <code>identity_conflict</code>. Mint one with <code>cargo flower retry --db D id --intent order:42</code> or <code>client.retry_identity(db)</code> and <code>RetryIdentity::request_id(intent)</code>.</li>
+  <li><strong><code>f1:</code> IDs</strong> are derived from a business intent: <code>f1:&lt;incarnation&gt;:&lt;epoch&gt;:&lt;sha-256 of the intent&gt;</code>. Their receipt binds the authenticated subject and tenant to the module, alias, canonical arguments and expected revision, so the same ID with different content is refused with <code>identity_conflict</code>. Mint one with <code>cargo flower retry --db D id --intent order:42</code> or <code>client.retry_identity(db)</code> and <code>RetryIdentity::request_id(intent)</code>.</li>
   <li><strong><code>f2:</code> IDs</strong> belong to a <strong>retry session</strong>: a numbered sequence of writes a client opens, acknowledges as it learns their outcomes, and closes. The server can then release acknowledged receipts early, and refuses IDs older than what was acknowledged (<code>already_acknowledged</code>). Sessions are for clients that issue many writes and track them, such as a device draining an offline queue.</li>
 </ul>
 
@@ -45,6 +47,7 @@
     <tr><td><code>identity_conflict</code></td><td>The key belongs to another principal, or a scoped ID was reused for different content.</td></tr>
     <tr><td><code>epoch_retired</code> / <code>epoch_not_admitted</code></td><td>The scoped ID's epoch is older than the oldest kept, or from the future.</td></tr>
     <tr><td><code>wrong_history</code></td><td>The scoped ID was minted in another history of the database (before a restore).</td></tr>
+    <tr><td><code>outcome_unavailable</code></td><td>Flower cannot establish a matching authorized receipt, for example when a stored f1 receipt lacks an owner fingerprint. Reconcile a potentially executed write using authorized business evidence.</td></tr>
     <tr><td><code>receipt_released</code></td><td>The receipt was released by a retry session acknowledgement.</td></tr>
     <tr><td><code>retry_session_unknown</code>, <code>retry_session_closed</code>, <code>retry_session_forbidden</code>, <code>already_acknowledged</code>, <code>retry_ack_gap</code></td><td>Retry-session states.</td></tr>
     <tr><td><code>receipt_budget_exceeded</code></td><td>The database's receipt budget is full.</td></tr>

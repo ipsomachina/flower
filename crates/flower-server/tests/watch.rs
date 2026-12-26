@@ -178,6 +178,7 @@ fn manifest() -> serde_json::Value {
 
 struct Served {
     base: String,
+    node: Arc<Node>,
     hub: Arc<Hub>,
     http: reqwest::Client,
 }
@@ -248,7 +249,15 @@ async fn serve_bundle(
         .await
         .unwrap();
     assert_eq!(deployed.status(), 200);
-    (dir, Served { base, hub, http })
+    (
+        dir,
+        Served {
+            base,
+            node,
+            hub,
+            http,
+        },
+    )
 }
 
 impl Served {
@@ -493,6 +502,32 @@ async fn the_hub_bounds_what_its_watches_hold() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(admitted);
+}
+
+#[tokio::test]
+async fn joining_before_a_commit_notice_cannot_hide_the_change_from_an_existing_watch() {
+    let (_dir, mut served) = serve_node(|hub| hub).await;
+    // Own the pump so the commit notice waits until both subscriptions
+    // are registered. The server continues to handle the writes.
+    served.hub = Arc::new(Hub::new(served.node.clone()));
+    served.put("a", "first").await;
+    let (first, mut old) = served.watch("get", key("a"), false).await;
+    assert_eq!(first.value, br#""first""#);
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let mut pump = std::pin::pin!(served.hub.clone().run(stopped));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+
+    served.put("a", "second").await;
+    let (second, mut new) = served.watch("get", key("a"), false).await;
+    assert_eq!(second.value, br#""second""#);
+    tokio::select! {
+        () = &mut pump => panic!("pump stopped"),
+        value = snapshot(&mut old) => assert_eq!(value, serde_json::json!("second")),
+    }
+    assert!(matches!(
+        new.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]

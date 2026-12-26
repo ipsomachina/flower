@@ -194,7 +194,7 @@ pub struct Recorded {
 impl Recorded {
     /// The body as JSON.
     pub fn json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
+        flower_protocol::json::parse_wire_json(&self.body).unwrap_or(serde_json::Value::Null)
     }
 
     /// A request header by name.
@@ -378,6 +378,7 @@ impl Transport for MockTransport {
         credentials: Option<&Credentials>,
     ) -> Result<StreamResponse, FlowerError> {
         let reply = self.take("STREAM", path, body, credentials, &[]);
+        crate::transport::check_protocol(&reply.headers, flower_protocol::VERSION)?;
         let body = match reply.body {
             MockBody::Full(bytes) => futures_util::stream::iter([Ok(bytes)]).boxed(),
             MockBody::Stream(receiver) => {

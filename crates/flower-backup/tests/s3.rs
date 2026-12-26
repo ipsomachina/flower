@@ -116,7 +116,7 @@ async fn s3_backup_restore_roundtrip() {
     assert_eq!(manifest.objects.len(), 1);
     assert_eq!(manifest.objects[0].revision, 2);
 
-    let restored = dir.path().join("restored.redb");
+    let restored = restore_target(dir.path(), "restored");
     let summary = driver.restore_latest(&restored).await.unwrap();
     assert_eq!(summary.objects, 1);
     let store = GroupStore::open(&restored).unwrap();
@@ -166,13 +166,13 @@ async fn s3_retention_uses_listing() {
     assert_eq!(summary.deleted_objects, 1);
     assert!(matches!(
         driver
-            .restore_backup(&dir.path().join("r.redb"), &names[0])
+            .restore_backup(&restore_target(dir.path(), "r"), &names[0])
             .await
             .unwrap_err(),
         BackupError::NotFound(_)
     ));
     driver
-        .restore_backup(&dir.path().join("r.redb"), &names[2])
+        .restore_backup(&restore_target(dir.path(), "r"), &names[2])
         .await
         .unwrap();
     // Nothing orphaned: retention deleted exactly the pruned set.
@@ -243,7 +243,7 @@ async fn s3_large_objects_go_up_in_parts() {
         let read = store.begin_read().unwrap();
         read.meta_u64(b"db", meta::REVISION).unwrap()
     };
-    let restored = dir.path().join("restored.redb");
+    let restored = restore_target(dir.path(), "restored");
     driver.restore_latest(&restored).await.unwrap();
     assert_eq!(revision(&restored), 14);
 
@@ -263,7 +263,7 @@ async fn s3_large_objects_go_up_in_parts() {
         .0;
     let head = store.head(&ObjPath::from(view.as_str())).await.unwrap();
     assert_eq!(parts(head.e_tag), 2);
-    let restored = dir.path().join("reencrypted.redb");
+    let restored = restore_target(dir.path(), "reencrypted");
     offline.restore_latest(&restored).await.unwrap();
     assert_eq!(revision(&restored), 14);
 }
@@ -311,7 +311,7 @@ async fn s3_urls_configure_from_the_environment() {
     );
     assert!(names.contains(&format!("deploy/one/{}", summary.manifest)));
     driver
-        .restore_latest(&dir.path().join("restored.redb"))
+        .restore_latest(&restore_target(dir.path(), "restored"))
         .await
         .unwrap();
 

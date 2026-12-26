@@ -67,3 +67,62 @@ fn completing_a_task_closes_it() {
     let _ = std::fs::remove_file(&path);
 }
 // ANCHOR_END: test
+
+#[test]
+fn page_size_controls_each_read_without_truncating_the_list() {
+    let path = std::env::temp_dir().join(format!("tasks-pages-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut engine = Engine::new(GroupStore::create(&path).unwrap());
+    let runtime = NativeRuntime::new(&tasks::APP);
+    let manifest = runtime.manifest().unwrap();
+    engine
+        .deploy(b"demo", "tasks", [0; 32], b"", &manifest, Box::new(runtime))
+        .unwrap();
+
+    let mut expected = Vec::new();
+    for i in 0..102 {
+        let task = AddTaskArgs {
+            id: format!("{i:03}"),
+            title: format!("Task {i}"),
+        };
+        engine
+            .invoke_mutation(
+                b"demo",
+                "tasks",
+                ADD_TASK.name,
+                &task.encode().unwrap(),
+                &MutationOptions::default(),
+            )
+            .unwrap();
+        expected.push(OpenTask {
+            id: task.id,
+            title: task.title,
+        });
+    }
+    // An empty argument object still works. Six full pages of 17 need a
+    // final empty read, while 100 leaves a short last page.
+    assert_eq!(open(&mut engine), expected);
+    let query = |page_size| {
+        let args = tasks::OpenTasksArgs {
+            page_size: Some(page_size),
+        };
+        engine.invoke_query(
+            b"demo",
+            "tasks",
+            OPEN_TASKS.name,
+            &args.encode().unwrap(),
+            &CallOptions::default(),
+        )
+    };
+    for size in [17, 100, 10_000] {
+        assert_eq!(
+            Vec::<OpenTask>::decode(query(size).unwrap()).unwrap(),
+            expected
+        );
+    }
+    for size in [0, 10_001] {
+        assert_eq!(query(size).unwrap_err().code, "INVALID_ARGUMENT");
+    }
+    drop(engine);
+    let _ = std::fs::remove_file(path);
+}

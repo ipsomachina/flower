@@ -98,7 +98,12 @@ pub async fn add_milk(client: &FlowerClient) -> Result<Vec<tasks::OpenTask>, Flo
         .await
         .map_err(|error| error.source().clone())?;
     client
-        .call("demo", "tasks", &OPEN_TASKS, &OpenTasksArgs {})
+        .call(
+            "demo",
+            "tasks",
+            &OPEN_TASKS,
+            &OpenTasksArgs { page_size: None },
+        )
         .await
         .map_err(|error| error.source().clone())
 }
@@ -293,6 +298,7 @@ pub async fn causal_roundtrip(
     client: &FlowerClient,
     args: &TasksContractAddTaskArgs,
 ) -> Result<QueryResult<Option<tasks::Task>>, Box<dyn std::error::Error>> {
+    require_causal_peer(client).await?;
     let session = client.causal_session();
     let tasks = TasksApi::client(session.database("demo").module("tasks"));
     let command = tasks.prepare_add_task(args).await?;
@@ -319,7 +325,11 @@ pub async fn require_causal_peer(
     use flower_client::protocol::{Capability, ProtocolRequirements};
     client
         .negotiate(
-            &ProtocolRequirements::requiring([Capability::ReadTokens, Capability::ScopedCommands]),
+            &ProtocolRequirements::requiring([
+                Capability::ReadTokens,
+                Capability::CausalReadAck,
+                Capability::ScopedCommands,
+            ]),
             &RequestOptions::new(),
         )
         .await

@@ -33,11 +33,18 @@ pub enum FlowerError {
         revision: Option<u64>,
         /// Applied log position, when reported.
         position: Option<u64>,
+        /// A mutation receipt or replayed transaction decision proves the
+        /// refusal was durably recorded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt_recorded: bool,
         /// Structured details, when the failure carries any (a declared
         /// error variant's payload).
+        #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
         details: Option<serde_json::Value>,
     },
-    /// The server is not the leader.
+    /// The server is not the leader. A forward with a retry delay or
+    /// an explicit refusal to retry surfaces as [`Self::Http`] so the
+    /// caller can inspect that advice.
     Forward {
         /// Known leader, if any.
         leader: Option<u64>,
@@ -121,12 +128,24 @@ pub enum RetryStop {
     Attempts,
     Deadline,
     OverloadBudget,
+    /// A retry was refused without establishing an earlier attempt's outcome.
+    Refused,
 }
 
 impl FlowerError {
     /// Whether the retry loop may try again.
     pub(crate) fn retryable(&self) -> bool {
         matches!(self, FlowerError::Transport(_) | FlowerError::Timeout)
+    }
+
+    pub(crate) fn unrecorded_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Business {
+                receipt_recorded: false,
+                ..
+            }
+        )
     }
 
     /// Whether the failure may clear if the same request is sent again:
@@ -137,11 +156,15 @@ impl FlowerError {
     /// business failure, an auth refusal or a cancellation.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Http(problem) => problem.retryable,
+            Self::Http(problem) => problem.retryable && !self.is_auth(),
             Self::RetryFailed { last, .. } => last.is_transient(),
             FlowerError::Transport(_) | FlowerError::Timeout | FlowerError::Forward { .. } => true,
             FlowerError::RetryExhausted(_) => true,
-            FlowerError::Business { code, .. } => CLEARING_REFUSALS.contains(&code.as_str()),
+            FlowerError::Business {
+                code,
+                receipt_recorded,
+                ..
+            } => !receipt_recorded && CLEARING_REFUSALS.contains(&code.as_str()),
             FlowerError::Server { code, .. } => matches!(
                 code.as_str(),
                 "status 429" | "status 502" | "status 503" | "status 504"
@@ -164,6 +187,10 @@ impl FlowerError {
         match self {
             Self::Http(problem) => problem.execution,
             Self::RetryFailed { execution, .. } => *execution,
+            Self::Business {
+                receipt_recorded: true,
+                ..
+            } => Execution::Decided,
             Self::Business { code, .. } if flower_protocol::unresolved_outcome(code) => {
                 Execution::Unknown
             }
@@ -186,10 +213,15 @@ impl FlowerError {
     }
 
     pub fn is_auth(&self) -> bool {
-        matches!(self, Self::Auth(_))
-            || self
-                .problem()
-                .is_some_and(|p| p.origin == flower_protocol::Origin::Authorization)
+        match self {
+            Self::RetryFailed { last, .. } => last.is_auth(),
+            Self::Auth(_) => true,
+            Self::Http(problem) => {
+                matches!(problem.status, 401 | 403)
+                    || problem.origin == flower_protocol::Origin::Authorization
+            }
+            _ => false,
+        }
     }
 
     pub fn is_timeout(&self) -> bool {
@@ -221,6 +253,7 @@ mod tests {
             message: String::new(),
             revision: None,
             position: None,
+            receipt_recorded: false,
             details: None,
         }
     }

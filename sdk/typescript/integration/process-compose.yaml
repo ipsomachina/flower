@@ -1,0 +1,13 @@
+version: "0.5"
+
+# Independent histories let the browser tests change the deployment behind a URL.
+# Flower chooses free ports. run.sh reads the addresses from these private logs.
+processes:
+  primary:
+    command: exec cargo-flower serve --dir primary --id 1 --bootstrap 1 --http 127.0.0.1:0 --raft 127.0.0.1:0 >primary.log 2>&1
+    availability:
+      exit_on_end: true
+  secondary:
+    command: exec cargo-flower serve --dir secondary --id 1 --bootstrap 1 --http 127.0.0.1:0 --raft 127.0.0.1:0 >secondary.log 2>&1
+    availability:
+      exit_on_end: true

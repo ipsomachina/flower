@@ -21,43 +21,8 @@ use crate::error::{Error, Result};
 /// last occurrence; numbers become finite `f64`s (integers beyond the safe
 /// range may round); nesting beyond [`MAX_VALUE_DEPTH`] fails.
 pub fn parse_value(text: &[u8]) -> Result<Value> {
-    let json: serde_json::Value =
-        serde_json::from_slice(text).map_err(|_| Error::corrupt("stored bytes are not JSON"))?;
-    convert(&json, 0)
-}
-
-fn convert(json: &serde_json::Value, depth: usize) -> Result<Value> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err(Error::corrupt("JSON exceeds depth bound"));
-    }
-    match json {
-        serde_json::Value::Null => Ok(Value::Null),
-        serde_json::Value::Bool(flag) => Ok(Value::Bool(*flag)),
-        serde_json::Value::Number(number) => {
-            let value = number
-                .as_f64()
-                .ok_or_else(|| Error::corrupt("JSON number is not a finite f64"))?;
-            if !value.is_finite() {
-                return Err(Error::corrupt("JSON number is not a finite f64"));
-            }
-            Ok(Value::Number(value))
-        }
-        serde_json::Value::String(text) => Ok(Value::String(text.clone())),
-        serde_json::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(convert(item, depth + 1)?);
-            }
-            Ok(Value::Array(out))
-        }
-        serde_json::Value::Object(map) => {
-            let mut out = std::collections::BTreeMap::new();
-            for (key, item) in map {
-                out.insert(key.clone(), convert(item, depth + 1)?);
-            }
-            Ok(Value::Object(out))
-        }
-    }
+    flower_protocol::json::parse_value(text)
+        .map_err(|_| Error::corrupt("stored bytes are not JSON"))
 }
 
 /// Canonicalize JSON text: parse, then render through the SDK's canonical
@@ -79,6 +44,50 @@ pub fn render(value: &Value) -> Result<Vec<u8>> {
         .map_err(|failure| {
             Error::corrupt(format!("cannot render canonical JSON: {}", failure.message))
         })
+}
+
+/// Render storage metadata around separately bounded guest values. The
+/// enclosing object never crosses the guest ABI.
+pub(crate) fn render_record(
+    fields: std::collections::BTreeMap<&'static str, Value>,
+) -> Result<Vec<u8>> {
+    render_nested_record(fields, &[])
+}
+
+/// A storage envelope can itself contain a record. Only follow the
+/// specified metadata path so guest objects keep their usual depth bound.
+pub(crate) fn render_nested_record(
+    fields: std::collections::BTreeMap<impl AsRef<str>, Value>,
+    path: &[&str],
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![b'{'];
+    for (name, value) in fields {
+        let name = name.as_ref();
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        serde_json::to_writer(&mut bytes, name)
+            .map_err(|error| Error::corrupt(format!("invalid record field: {error}")))?;
+        bytes.push(b':');
+        match (path.split_first(), value) {
+            (Some((field, rest)), Value::Object(nested)) if name == *field => {
+                bytes.extend(render_nested_record(nested, rest)?);
+            }
+            (_, value) => bytes.extend(render(&value)?),
+        }
+    }
+    bytes.push(b'}');
+    Ok(bytes)
+}
+
+/// Read one storage object, preserving integer metadata such as legacy
+/// numeric queue incarnations until each field is interpreted.
+pub(crate) fn parse_record(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Record(
+        #[serde(deserialize_with = "flower_protocol::json::literal_object")] serde_json::Value,
+    );
+    flower_protocol::json::decode_record(bytes).map(|Record(value)| value)
 }
 
 /// Whether a canonical key fits before rendering it or retaining a dependency.
@@ -186,6 +195,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn storage_records_keep_canonical_bytes_and_read_legacy_integer_metadata() {
+        let fields = std::collections::BTreeMap::from([
+            ("payload", Value::Number(-0.0)),
+            ("attempts", Value::Number(1.0)),
+            ("token", Value::from("a\"b")),
+        ]);
+        let row = render_record(fields).unwrap();
+        assert_eq!(row, br#"{"attempts":1,"payload":-0,"token":"a\"b"}"#);
+        let legacy = parse_record(br#"{"incarnation":18446744073709551615}"#).unwrap();
+        assert_eq!(legacy["incarnation"].as_u64(), Some(u64::MAX));
+    }
+
+    #[test]
     fn canonical_lookup_key_limits_include_escapes_and_composite_framing() {
         let text = "\0\u{8}\u{c}\n\r\t\"\\é";
         for value in [
@@ -213,6 +235,15 @@ mod tests {
             assert!(key_fits(&value, size));
             assert!(!key_fits(&value, size - 1));
         }
+    }
+
+    #[test]
+    fn stored_fields_are_literal_even_with_raw_json_enabled() {
+        let rows =
+            br#"[{"$serde_json::private::RawValue":"null"},{"$serde_json::private::Number":"42"}]"#;
+        assert_eq!(canonicalize(rows).unwrap(), rows);
+        assert_eq!(canonicalize(br#"{"a":1,"a":-0}"#).unwrap(), br#"{"a":-0}"#);
+        assert!(parse_value(b"null true").is_err());
     }
 
     #[test]

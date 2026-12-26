@@ -4,21 +4,21 @@
 //! apply in index order. Devices follow upstream positions
 //! verbatim: nothing resets on this path.
 //!
-//! Crash safety. Every patch, and every batch entry's items together,
-//! commits in the same transaction as the sync position it advances
-//! to, along with the group head batches check exactly as the server
+//! Crash safety. Adjacent patch entries can share a bounded transaction.
+//! Their effects commit with the position of the last entry in the group,
+//! along with the group head batches check exactly as the server
 //! does (see [`flower_engine::batch`]); deployments activate idempotently by
 //! code identity and advance the position right after; a module
 //! removal commits in the transaction that advances the position, and
-//! a removed module's purge pages arrive as batch items. A crash or an
-//! apply error at entry `k` therefore leaves exactly the entries
-//! before `k` applied, and the next pull resumes at `k`. Batches are
+//! a removed module's purge pages arrive as batch items. A crash leaves
+//! a durable prefix. On a malformed patch the valid prefix of the group
+//! commits separately before the client reports the error. Batches are
 //! checked before anything applies: entries must sit strictly after
 //! the position, in increasing order, within the covered index.
-//! Snapshots are journaled in `$sync` before their views install; an
-//! interrupted install finishes from the journal before anything else
-//! applies (a newer snapshot replaces the journal), so a partial
-//! install never stays visible to later entries.
+//! After checking the entire stream, snapshot views commit with their
+//! position or, on a runtime build failure, a list of databases to
+//! reload. Recovery uses the installed rows. Position and journal
+//! removal then commit together.
 //!
 //! History. Positions restart when the server's cluster is restored or
 //! re-bootstrapped, so the replica records the group incarnation it
@@ -41,38 +41,71 @@
 //! leader's wall clock stepped back. Snapshots carry the server's
 //! `$cluster` view, clock included.
 //!
-//! Intent receipts. After each batch, submitted or acknowledged
-//! intents whose receipts arrived are marked committed (at the
-//! revision of the entry that delivered them) or failed with the
-//! recorded outcome, so acknowledged intents keep previewing until
-//! their effects are present locally.
+//! Intent receipts. An acknowledged intent keeps previewing until its
+//! receipt arrives with the corresponding effects or a snapshot of the
+//! same history covers the acknowledged revision and position. Session receipts can
+//! settle a submitted call directly. Standalone f1 receipts require a
+//! successful server acknowledgement because only the server can check
+//! the original principal. A receipt that arrives first stops preview
+//! and the device remembers the arrival even if retention collects it.
+//! Retry a lost reply with the same request ID.
 
-use std::collections::HashMap;
+mod apply;
+mod download;
+mod install;
+mod receipts;
+
+use std::borrow::Borrow;
+use std::io::{self, BufRead, Cursor, Seek};
 use std::sync::Arc;
 use std::time::Duration;
 
-use flower_engine::batch::{Applied, BatchItem, Head};
-use flower_engine::engine::{Activation, Engine};
-use flower_engine::intent::IntentStatus;
+use flower_engine::batch::{BatchItem, Head, byte_string};
+use flower_engine::engine::{Activation, Engine, PreparedReload};
 use flower_engine::json::parse_value;
-use flower_engine::patch::Patch;
-use flower_engine::placement::PlacementEffect;
-use flower_engine::retry::{Outcome, Receipt};
+use flower_engine::replication::{self, CLUSTER_DB};
 use flower_engine::runtime::Runtime;
-use flower_engine::snapshot::{SnapshotMeta, apply_snapshot, apply_snapshot_from, transport};
+use flower_engine::snapshot::transport::incremental;
 use flower_engine::staging::{CODE_IDENTITY_PREFIX, code_identity_key};
-use flower_engine::storage::{WriteTxn, meta};
-use flower_sdk::{Value, fail};
+use flower_engine::storage::{ReadTxn, WriteTxn};
+use flower_sdk::Value;
+use tokio::sync::{OwnedMutexGuard, watch};
 
-use crate::client::{Method, send};
 use crate::error::{FlowerError, engine_err};
-use crate::queue::receipt_identity;
+use crate::retry::{RetryPolicy, retry_delay};
 use crate::transport::{Credentials, Transport};
 
 /// Builds device runtimes from synced code. The module name keys
-/// backends caching compiled code.
+/// backends caching compiled code. Builders may consult an EngineReader.
+/// They run synchronously, sometimes with a staged write open. Do not
+/// wait for a write or for the device mutex from inside the callback.
 pub type DeviceRuntimeBuilder =
     Arc<dyn Fn(&str, &[u8], &Value) -> Result<Box<dyn Runtime>, String> + Send + Sync>;
+
+type ReadyModule = (PreparedReload, Box<dyn Runtime>);
+
+// A builder can be temporarily unavailable even for a valid module.
+// A malformed identity, missing artifact or storage failure must abort
+// the transaction instead of leaving an unrecoverable reload marker.
+enum ReloadError {
+    Builder(String),
+    Invalid(FlowerError),
+}
+
+impl From<FlowerError> for ReloadError {
+    fn from(error: FlowerError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl From<ReloadError> for FlowerError {
+    fn from(error: ReloadError) -> Self {
+        match error {
+            ReloadError::Builder(message) => Self::Engine(message),
+            ReloadError::Invalid(error) => error,
+        }
+    }
+}
 
 /// Local sync-position database.
 const SYNC_DB: &[u8] = b"$sync";
@@ -80,19 +113,6 @@ const SYNC_DB: &[u8] = b"$sync";
 const SYNC_POS: &[u8] = b"pos";
 /// Followed group incarnation meta row, zero until adopted.
 const SYNC_INCARNATION: &[u8] = b"incarnation";
-/// Journaled snapshot install: the covered index and the incarnation
-/// to adopt (each `u64` big-endian, zero for none) followed by the
-/// snapshot file bytes. Present only while an install is unfinished.
-const SYNC_INSTALL: &[u8] = b"install";
-/// The server's group coordination database. Mirrors `CLUSTER_DB` in
-/// flower-cluster's `statemachine.rs`, the source of truth: devices
-/// never link the cluster crate.
-const CLUSTER_DB: &[u8] = b"$cluster";
-/// The expiry clock meta row inside [`CLUSTER_DB`]. Mirrors
-/// `GROUP_EXPIRY_CLOCK` in the same file.
-const GROUP_EXPIRY_CLOCK: &[u8] = b"group_expiry_clock";
-/// Snapshot file wire version the client installs.
-const SNAPSHOT_VERSION: u32 = 1;
 /// Default timeout for one sync pull, snapshots included.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -104,8 +124,10 @@ pub enum WireWrite {
     /// A mutation patch.
     Patch {
         /// Database identifier bytes.
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Encoded patch bytes.
+        #[serde(with = "byte_string")]
         patch: Vec<u8>,
         /// Leader proposal stamp in ms.
         #[serde(default)]
@@ -114,6 +136,7 @@ pub enum WireWrite {
     /// An atomic multi-database transaction patch.
     MultiPatch {
         /// Encoded multi-patch bytes.
+        #[serde(with = "byte_string")]
         patches: Vec<u8>,
         /// Leader proposal stamp in ms.
         #[serde(default)]
@@ -122,12 +145,15 @@ pub enum WireWrite {
     /// A staged deployment.
     Deploy {
         /// Database identifier bytes.
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Module name.
         module: String,
         /// Wasm bundle bytes.
+        #[serde(with = "byte_string")]
         wasm: Vec<u8>,
         /// Canonical manifest JSON bytes.
+        #[serde(with = "byte_string")]
         manifest: Vec<u8>,
         /// Target code identity.
         identity: [u8; 32],
@@ -142,6 +168,7 @@ pub enum WireWrite {
     /// pages.
     Remove {
         /// Database identifier bytes.
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Module name.
         module: String,
@@ -179,6 +206,7 @@ pub enum WireWrite {
     /// group head as it does on members.
     Keys {
         /// Database identifier bytes.
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Leader proposal stamp in ms.
         #[serde(default)]
@@ -186,21 +214,22 @@ pub enum WireWrite {
     },
 }
 
+impl WireWrite {
+    fn proposed_ms(&self) -> u64 {
+        match self {
+            Self::Patch { proposed_ms, .. }
+            | Self::MultiPatch { proposed_ms, .. }
+            | Self::Batch { proposed_ms, .. }
+            | Self::Deploy { proposed_ms, .. }
+            | Self::Remove { proposed_ms, .. }
+            | Self::Keys { proposed_ms, .. }
+            | Self::Incarnation { proposed_ms, .. } => *proposed_ms,
+        }
+    }
+}
+
 pub type WireSnapshot = flower_protocol::SyncSnapshot;
 pub type WireBatch = flower_protocol::SyncBatch<WireWrite>;
-
-// A crash can leave a pre-upgrade JSON journal on the device. Only
-// locally persisted installs may use this format.
-#[derive(serde::Deserialize)]
-struct LegacyDb {
-    meta: SnapshotMeta,
-    payload: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct LegacyJournal {
-    version: u32,
-    dbs: Vec<LegacyDb>,
-}
 
 /// One sync run's progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,17 +242,15 @@ pub struct SyncProgress {
     pub snapshot: bool,
 }
 
-/// Revisions at which receipts arrived during one batch, keyed by
-/// `(database, receipt identity)`.
-type ArrivedReceipts = HashMap<(Vec<u8>, Vec<u8>), u64>;
-
 /// A sync-down client over a device engine.
+#[derive(Clone)]
 pub struct SyncClient {
     transport: Arc<dyn Transport>,
     credentials: Option<Credentials>,
     engine: Arc<tokio::sync::Mutex<Engine>>,
     build_runtime: DeviceRuntimeBuilder,
     timeout: Duration,
+    restored: Arc<std::sync::atomic::AtomicBool>,
     /// The group followed, when not the root.
     group: Option<String>,
 }
@@ -244,8 +271,19 @@ impl SyncClient {
             engine,
             build_runtime,
             timeout: DEFAULT_TIMEOUT,
+            restored: Arc::default(),
             group: None,
         }
+    }
+
+    #[cfg(test)]
+    fn test_device(store: flower_engine::GroupStore) -> Self {
+        Self::new(
+            crate::testing::MockTransport::scripted([]),
+            None,
+            Arc::new(tokio::sync::Mutex::new(Engine::new(store))),
+            Arc::new(|_, _, _| unreachable!()),
+        )
     }
 
     /// Follow `group`'s history instead of the root's: a device follows
@@ -273,100 +311,245 @@ impl SyncClient {
         read_incarnation(&engine)
     }
 
-    /// Pull and apply one batch of up to `limit` entries.
+    /// Pull and apply one batch of up to `limit` entries. If another pull
+    /// advances the device during the download, report its position without
+    /// applying the overlapping batch. The next pull starts there.
     pub async fn sync_once(&self, limit: u64) -> Result<SyncProgress, FlowerError> {
-        let since = self.position().await?;
-        let mut path = format!("/v1/sync?since={since}&limit={limit}");
-        if let Some(group) = &self.group {
-            path.push_str("&group=");
-            path.push_str(&crate::admin::encode_query(group));
+        let since = self
+            .position_for_pull(self.engine.clone().lock_owned().await)
+            .await?;
+        let body = self.download(since, limit).await?;
+        self.apply_download(since, body, None)
+            .await?
+            .ok_or(FlowerError::Cancelled)
+    }
+
+    // Shutdown may interrupt a wait for the device. Once a local install
+    // owns it, keep awaiting that install so no detached writer survives.
+    async fn lock_for_pull(
+        &self,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Option<OwnedMutexGuard<Engine>> {
+        let lock = self.engine.clone().lock_owned();
+        let Some(shutdown) = shutdown else {
+            return Some(lock.await);
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&stop| stop) => None,
+            engine = lock => Some(engine),
         }
-        let body = send(
-            self.transport.as_ref(),
-            Method::Get,
-            &path,
-            &[],
-            self.credentials.as_ref(),
-            None,
-            self.timeout,
-        )
-        .await?;
-        let batch: WireBatch = transport::decode_batch(body)
-            .map_err(|error| FlowerError::Decode(format!("sync batch: {error}")))?;
-        self.apply_batch(&batch).await
+    }
+
+    async fn apply_download(
+        &self,
+        since: u64,
+        body: download::Download,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SyncProgress>, FlowerError> {
+        match body {
+            download::Download::Memory(bytes) => {
+                let size = bytes.len() as u64;
+                self.receive_batch(since, Cursor::new(bytes), size, shutdown)
+                    .await
+            }
+            download::Download::File(reader, size) => {
+                self.receive_batch(since, reader, size, shutdown).await
+            }
+        }
+    }
+
+    async fn receive_batch(
+        &self,
+        since: u64,
+        mut reader: impl BufRead + Seek + Send + 'static,
+        size: u64,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SyncProgress>, FlowerError> {
+        // Even a small body can expand into a large batch. Validate its
+        // schema and checksum before taking the device lock. Coverage and
+        // lineage must still be checked against the locked position.
+        let ((batch, cache), reader) = tokio::task::spawn_blocking(move || {
+            download::decode(&mut reader, size).map(|decoded| (decoded, reader))
+        })
+        .await
+        .map_err(|e| FlowerError::Engine(e.to_string()))?
+        .map_err(batch_decode)?;
+        let Some(mut engine) = self.lock_for_pull(shutdown).await else {
+            return Ok(None);
+        };
+        let client = self.clone();
+        tokio::task::spawn_blocking(move || {
+            client.apply_decoded(&mut engine, since, batch, reader, cache)
+        })
+        .await
+        .map_err(|e| FlowerError::Engine(e.to_string()))?
+        .map(Some)
+    }
+
+    fn apply_decoded(
+        &self,
+        engine: &mut Engine,
+        since: u64,
+        batch: incremental::Batch<WireWrite>,
+        reader: impl BufRead + Seek,
+        cache: Option<io::BufReader<std::fs::File>>,
+    ) -> Result<SyncProgress, FlowerError> {
+        match batch {
+            incremental::Batch::Buffered(batch) => self.apply_received(
+                engine,
+                Some(since),
+                &batch,
+                reader,
+                batch.entries.iter().map(Ok),
+            ),
+            incremental::Batch::Replay(batch) if batch.entries.is_empty() => self.apply_received(
+                engine,
+                Some(since),
+                &batch,
+                reader,
+                std::iter::empty::<io::Result<WireEntry>>(),
+            ),
+            incremental::Batch::Replay(batch) => {
+                if let Some(cache) = cache {
+                    drop(reader);
+                    let entries =
+                        incremental::cached_entries(cache, &batch).map_err(batch_decode)?;
+                    return self.apply_received(engine, Some(since), &batch, io::empty(), entries);
+                }
+                let entries = incremental::entries(reader, &batch).map_err(batch_decode)?;
+                self.apply_received(engine, Some(since), &batch, io::empty(), entries)
+            }
+        }
     }
 
     /// Apply one batch to the device engine. The batch's incarnation is
     /// checked first: another history refuses the batch with
     /// [`FlowerError::HistoryChanged`], and a server without one yet
     /// applies nothing while this replica follows one (see the module
-    /// docs). A snapshot batch journals and installs its views, then
+    /// docs). A snapshot batch installs all its views atomically, then
     /// moves the position to the snapshot's covered index. An entry
     /// batch first finishes any interrupted install, checks the batch
-    /// against the position, then applies entries in index order, each
-    /// advancing the position atomically with its effects, and finally
-    /// advances to the covered index. Applied entries stay applied when
-    /// a later one fails.
+    /// against the position, then applies entries in index order. Each
+    /// transaction commits its effects and position together. A rejected
+    /// patch leaves a durable prefix, as does a failed commit.
     pub async fn apply_batch(&self, batch: &WireBatch) -> Result<SyncProgress, FlowerError> {
-        let mut guard = self.engine.lock().await;
-        let engine = &mut *guard;
-        let mut arrived = ArrivedReceipts::new();
+        let mut engine = self.engine.lock().await;
+        let image = batch
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.bytes.as_slice());
+        self.apply_received(
+            &mut engine,
+            None,
+            batch,
+            image,
+            batch.entries.iter().map(Ok),
+        )
+    }
+
+    fn apply_received<W, E: Borrow<WireEntry>>(
+        &self,
+        engine: &mut Engine,
+        requested: Option<u64>,
+        batch: &flower_protocol::SyncBatch<W>,
+        image: impl BufRead,
+        entries: impl ExactSizeIterator<Item = io::Result<E>>,
+    ) -> Result<SyncProgress, FlowerError> {
         let unchanged = |position| SyncProgress {
             applied: 0,
             current: position,
             snapshot: false,
         };
-        if batch.version != flower_protocol::VERSION {
+        if !batch.supported_version() {
+            if batch.version == 1 {
+                return Err(FlowerError::Unsupported(
+                    "version 1 sync writes require the old JSON decoder. Retry from the saved \
+                     position after the server upgrades to wire 11"
+                        .into(),
+                ));
+            }
             return Err(FlowerError::Unsupported(format!(
                 "sync version {}",
                 batch.version
             )));
         }
+        let mut position = read_position(engine)?;
+        let mut since = requested.unwrap_or(position);
+        let local = read_incarnation(engine)?;
+        let fresh = batch.snapshot.is_some() || position == 0;
+        let Lineage::Apply(mut adopt) = lineage(local, batch.incarnation, fresh)? else {
+            return Ok(unchanged(position));
+        };
+        let pending = Self::pending_install(engine)?;
+        if let Some((index, history)) = pending {
+            // A failed reload may have published the rows but not yet
+            // recorded their history. Check it before resuming the install.
+            if matches!(lineage(history, batch.incarnation, false)?, Lineage::Wait) {
+                return Ok(unchanged(position));
+            }
+            if batch.snapshot.is_none() && requested.is_none() && batch.since == index {
+                // A direct delta can start at either the durable position
+                // or the position the pending snapshot will establish.
+                since = index;
+            }
+        }
+        batch.validate(since).map_err(FlowerError::Decode)?;
+        // A concurrent pull can overtake a download. Request its suffix
+        // from the new position without disturbing any newer install.
+        if requested.is_some() && position > since {
+            return Ok(unchanged(position));
+        }
+        if batch.snapshot.is_none()
+            && let Some((index, history)) = pending
+        {
+            self.resume_install(engine, false)?;
+            position = index;
+            // The snapshot settled adoption. Even an unlabelled snapshot
+            // past position zero is no longer a fresh replica.
+            if index != 0 || history != 0 {
+                adopt = None;
+            }
+            if position > since && (requested.is_some() || batch.current <= position) {
+                return Ok(unchanged(position));
+            }
+        }
         if let Some(snapshot) = &batch.snapshot {
-            let local = read_incarnation(engine)?;
-            let Lineage::Apply(adopt) = lineage(local, batch.incarnation, true)? else {
-                return Ok(unchanged(read_position(engine)?));
-            };
-            check_batch(batch, read_position(engine)?)?;
-            self.install_snapshot(engine, snapshot, adopt.unwrap_or(0))?;
-            reconcile_intents(engine, &arrived)?;
+            if pending.is_some_and(|(index, _)| snapshot.last_index < index) {
+                return Err(FlowerError::Decode(
+                    "snapshot conflicts with pending install".into(),
+                ));
+            }
+            self.install_image(
+                engine,
+                snapshot.last_index,
+                adopt.unwrap_or(0),
+                image,
+                batch.version == 1,
+            )?;
             return Ok(SyncProgress {
                 applied: 0,
                 current: snapshot.last_index,
                 snapshot: true,
             });
         }
-        let before_resume = read_position(engine)?;
-        self.resume_install(engine)?;
-        let position = read_position(engine)?;
-        let local = read_incarnation(engine)?;
-        let Lineage::Apply(mut adopt) = lineage(local, batch.incarnation, position == 0)? else {
-            return Ok(unchanged(position));
+        drop(image);
+        self.restore_catalog(engine, position)?;
+        let current = batch.current;
+        // Only a direct batch can overlap here. Its entries were validated
+        // above and the recovered snapshot already contains the prefix.
+        let skip = if position > since {
+            batch
+                .entries
+                .partition_point(|entry| entry.index <= position)
+        } else {
+            0
         };
-        // A journaled install may have overtaken the response requested before it resumed.
-        if position > before_resume && batch.current <= position {
-            return Ok(unchanged(position));
-        }
-        check_batch(batch, position)?;
-        let mut applied = 0usize;
-        let mut outcome = Ok(());
-        for entry in &batch.entries {
-            if let Err(error) = self.apply_entry(engine, entry, &mut arrived, &mut adopt) {
-                outcome = Err(error);
-                break;
-            }
-            applied += 1;
-        }
-        // Receipts that arrived before a failing entry still settle
-        // their intents; the apply error wins over a reconcile error.
-        let reconciled = reconcile_intents(engine, &arrived);
-        outcome?;
-        reconciled?;
-        // Blanks and membership entries past the last data entry
-        // still advance the position; it never moves backwards.
-        let reached = read_position(engine)?;
-        let current = batch.current.max(reached);
-        if current > reached {
+        let entries = entries.skip(skip);
+        let applied = entries.len();
+        self.apply_entries(engine, entries, &mut adopt, current, batch.incarnation)?;
+        // A range of blanks or membership changes has no data commit.
+        if applied == 0 && current > position {
             let write = engine.store().begin_write().map_err(engine_err)?;
             record_position(&write, current, &mut adopt)?;
             write.commit().map_err(engine_err)?;
@@ -391,17 +574,55 @@ impl SyncClient {
     }
 
     /// Run sync until shutdown flips true or its sender drops: catch
-    /// up, sleep, repeat. The first error aborts for the supervisor.
+    /// up, sleep, repeat. Shutdown interrupts a download or a wait for the
+    /// device lock. Any installation already in progress finishes before
+    /// returning. A server that is temporarily refusing downloads and names
+    /// a retry delay is asked again after at least that long, with backoff.
+    /// Any other error aborts for the supervisor.
     pub async fn run_forever(
         &self,
         interval: Duration,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), FlowerError> {
+        let mut refusals = 0u32;
         loop {
-            if *shutdown.borrow() {
+            let Some(engine) = self.lock_for_pull(Some(&mut shutdown)).await else {
                 return Ok(());
+            };
+            let since = self.position_for_pull(engine).await?;
+            let body = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&stop| stop) => return Ok(()),
+                body = self.download(since, 512) => body,
+            };
+            let body = match body {
+                Ok(body) => body,
+                // Many devices can need a snapshot at once, e.g. after an upgrade.
+                Err(error) if error.is_transient() => {
+                    let advice = error.problem().and_then(|problem| problem.retry_after_ms);
+                    if advice.is_none() {
+                        return Err(error);
+                    }
+                    let wait = retry_delay(&RetryPolicy::default(), refusals, advice);
+                    refusals = refusals.saturating_add(1);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|&stop| stop) => return Ok(()),
+                        () = tokio::time::sleep(wait) => continue,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            refusals = 0;
+            let Some(progress) = self
+                .apply_download(since, body, Some(&mut shutdown))
+                .await?
+            else {
+                return Ok(());
+            };
+            if progress.current > since {
+                continue;
             }
-            self.sync_catch_up(512).await?;
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 changed = shutdown.changed() => {
@@ -413,391 +634,202 @@ impl SyncClient {
         }
     }
 
-    /// Apply one entry, advancing the expiry clock and the position to
-    /// its index in the same transaction as its effects (deployments:
-    /// right after their idempotent activation). A pending adoption
-    /// rides with the first position write.
-    fn apply_entry(
+    /// Control entries need their own publication fences. A deployment
+    /// activates idempotently before opening the position transaction.
+    fn apply_control(
         &self,
         engine: &mut Engine,
         entry: &WireEntry,
-        arrived: &mut ArrivedReceipts,
         adopt: &mut Option<u64>,
+        through: u64,
+        batch_incarnation: u64,
     ) -> Result<(), FlowerError> {
-        let index = entry.index;
-        match &entry.write {
-            WireWrite::Patch {
-                patch, proposed_ms, ..
-            } => {
-                let checked = engine.check_patch(patch, index).map_err(engine_err)?;
-                let write = engine.store().begin_write().map_err(engine_err)?;
-                let clock = advance_expiry_clock(&write, *proposed_ms)?;
-                let outcome = engine
-                    .commit_patch(&write, &checked, index, clock)
-                    .map_err(engine_err)?;
-                flower_engine::replication::register(&write, &checked.patch.db)
-                    .map_err(engine_err)?;
-                Head::Entry(index).record(&write).map_err(engine_err)?;
-                record_position(&write, index, adopt)?;
-                write.commit().map_err(engine_err)?;
-                note_receipts(arrived, &checked.patch, outcome.revision);
-            }
-            WireWrite::MultiPatch {
-                patches,
-                proposed_ms,
-            } => {
-                let checked = engine
-                    .check_multi_patch(patches, index)
-                    .map_err(engine_err)?;
-                let write = engine.store().begin_write().map_err(engine_err)?;
-                let clock = advance_expiry_clock(&write, *proposed_ms)?;
-                let outcome = engine
-                    .commit_multi(&write, &checked, index, clock)
-                    .map_err(engine_err)?;
-                for (db, _) in &outcome.revisions {
-                    flower_engine::replication::register(&write, db).map_err(engine_err)?;
-                }
-                Head::Entry(index).record(&write).map_err(engine_err)?;
-                record_position(&write, index, adopt)?;
-                write.commit().map_err(engine_err)?;
-                for (step, (_, revision)) in checked.patches.iter().zip(&outcome.revisions) {
-                    note_receipts(arrived, &step.patch, *revision);
-                }
-            }
-            WireWrite::Deploy {
-                db,
-                module,
-                wasm,
-                manifest,
-                identity,
-                bindings,
-                proposed_ms,
-            } => {
-                let value = parse_value(manifest).map_err(engine_err)?;
-                let read = engine.store().begin_read().map_err(engine_err)?;
-                let active = read
-                    .meta(db, &code_identity_key(module))
-                    .map_err(engine_err)?;
-                // As members apply it: a database that does not serve
-                // here, or that a prepared transaction holds, takes no
-                // deployment, nor does a module whose data, or a queue it
-                // declares, is being purged.
-                let refused = flower_engine::txn::unwritable(&read, db)
+        let mut register = None;
+        if let WireWrite::Deploy {
+            db,
+            module,
+            wasm,
+            manifest,
+            identity,
+            bindings,
+            ..
+        } = &entry.write
+        {
+            check_remote_db(db)?;
+            let value = parse_value(manifest).map_err(engine_err)?;
+            let read = engine.store().begin_read().map_err(engine_err)?;
+            let active = read
+                .meta(db, &code_identity_key(module))
+                .map_err(engine_err)?;
+            // As members apply it: a database that does not serve
+            // here, or that a prepared transaction holds, takes no
+            // deployment, nor does a module whose data, or a queue it
+            // declares, is being purged.
+            let refused = flower_engine::txn::unwritable(&read, db)
+                .map_err(engine_err)?
+                .is_some()
+                || flower_engine::purge::activation_refusal(&read, db, module, &value)
                     .map_err(engine_err)?
-                    .is_some()
-                    || flower_engine::purge::activation_refusal(&read, db, module, &value)
-                        .map_err(engine_err)?
-                        .is_some();
-                drop(read);
-                if !refused
-                    && !matches!(active, Some(bytes) if bytes.as_slice() == identity.as_slice())
-                {
-                    let runtime =
-                        (self.build_runtime)(module, wasm, &value).map_err(FlowerError::Engine)?;
-                    let activation = Activation {
-                        identity: *identity,
-                        bindings: bindings.clone(),
-                    };
-                    engine
-                        .apply_activation(db, module, wasm, &value, &activation, runtime)
-                        .map_err(engine_err)?;
+                    .is_some();
+            if !refused && active.as_deref() == Some(identity.as_slice()) {
+                engine.cancel_open_staging(db, module).map_err(engine_err)?;
+                // A crash after the first activation may leave the code
+                // durable but the database absent from the registry.
+                // Recover the runtime without advancing its code era.
+                if !engine.is_deployed(db, module) {
+                    let modules =
+                        self.prepare_modules(&read, std::slice::from_ref(db), Some(engine))?;
+                    engine.exclusive(|engine| {
+                        for (module, runtime) in modules {
+                            module.install(engine, runtime);
+                        }
+                    });
                 }
-                let write = engine.store().begin_write().map_err(engine_err)?;
-                advance_expiry_clock(&write, *proposed_ms)?;
-                if !refused {
-                    flower_engine::replication::register(&write, db).map_err(engine_err)?;
+            } else if !refused {
+                let runtime =
+                    (self.build_runtime)(module, wasm, &value).map_err(FlowerError::Engine)?;
+                let activation = Activation {
+                    identity: *identity,
+                    bindings: bindings.clone(),
+                };
+                engine
+                    .apply_activation(db, module, wasm, &value, &activation, runtime)
+                    .map_err(engine_err)?;
+            }
+            if !refused {
+                engine.set_replicated(db);
+                register = Some(db);
+            }
+        }
+        let _guard =
+            matches!(entry.write, WireWrite::Keys { .. }).then(|| engine.begin_key_change());
+        let staged = engine.store().begin_staged().map_err(engine_err)?;
+        let write = staged.write();
+        replication::advance_expiry_clock(write, entry.write.proposed_ms()).map_err(engine_err)?;
+        Head::Entry(entry.index).record(write).map_err(engine_err)?;
+        record_position(write, through, adopt)?;
+        match &entry.write {
+            WireWrite::Deploy { .. } => {
+                if let Some(db) = register {
+                    replication::register(write, db).map_err(engine_err)?;
                 }
-                Head::Entry(index).record(&write).map_err(engine_err)?;
-                record_position(&write, index, adopt)?;
-                write.commit().map_err(engine_err)?;
             }
             WireWrite::Remove {
-                db,
-                module,
-                purge,
-                proposed_ms,
+                db, module, purge, ..
             } => {
-                // As members apply it: the removal, or its refusal,
-                // commits with the clock, the head and the position.
-                let staged = engine.store().begin_staged().map_err(engine_err)?;
-                advance_expiry_clock(staged.write(), *proposed_ms)?;
-                Head::Entry(index)
-                    .record(staged.write())
-                    .map_err(engine_err)?;
-                record_position(staged.write(), index, adopt)?;
-                let _ = engine
+                check_remote_db(db)?;
+                // As on members, an accepted purge can register a database
+                // even if the module was never deployed. A refusal cannot.
+                if engine
+                    .removal_refusal(&staged.read(), db, module, *purge)
+                    .map_err(engine_err)?
+                    .is_none()
+                {
+                    replication::register(write, db).map_err(engine_err)?;
+                }
+                if engine
                     .commit_removal(staged, db, module, *purge)
-                    .map_err(engine_err)?;
+                    .map_err(engine_err)?
+                    .is_ok()
+                {
+                    engine.set_replicated(db);
+                }
+                return Ok(());
             }
-            WireWrite::Keys { db, proposed_ms } => {
-                // Devices hold no key material and cannot tell which
-                // key changed, or whether it did: every derived value
-                // of the database a member computed from a key drops,
-                // as members drop it.
-                let _key_change = engine.begin_key_change();
-                let write = engine.store().begin_write().map_err(engine_err)?;
-                advance_expiry_clock(&write, *proposed_ms)?;
-                Head::Entry(index).record(&write).map_err(engine_err)?;
-                record_position(&write, index, adopt)?;
-                engine.drop_key_readers(&write, db).map_err(engine_err)?;
-                write.commit().map_err(engine_err)?;
+            WireWrite::Keys { db, .. } => {
+                // Invalidate derived values even though the device holds no key material.
+                check_remote_db(db)?;
+                engine.drop_key_readers(write, db).map_err(engine_err)?;
             }
-            WireWrite::Incarnation {
-                incarnation,
-                proposed_ms,
-            } => {
-                let write = engine.store().begin_write().map_err(engine_err)?;
-                flower_engine::replication::establish(&write, *incarnation).map_err(engine_err)?;
-                advance_expiry_clock(&write, *proposed_ms)?;
-                Head::Entry(index).record(&write).map_err(engine_err)?;
-                record_position(&write, index, adopt)?;
-                // First wins, as on the server: a replica following no
-                // incarnation yet joins the group's when it arrives.
-                let followed = write
-                    .meta_u64(SYNC_DB, SYNC_INCARNATION)
-                    .map_err(engine_err)?;
-                if followed == 0 && *incarnation != 0 {
+            WireWrite::Incarnation { incarnation, .. } => {
+                // The batch names the established history. A later
+                // competing proposal can name a different one and lose.
+                let established =
+                    replication::establish(write, *incarnation).map_err(engine_err)?;
+                if established != batch_incarnation {
+                    return Err(FlowerError::Decode("sync incarnation mismatch".into()));
+                }
+                if established != 0
+                    && write
+                        .meta_u64(SYNC_DB, SYNC_INCARNATION)
+                        .map_err(engine_err)?
+                        == 0
+                {
                     write
-                        .set_meta_u64(SYNC_DB, SYNC_INCARNATION, *incarnation)
+                        .set_meta_u64(SYNC_DB, SYNC_INCARNATION, established)
                         .map_err(engine_err)?;
                 }
-                write.commit().map_err(engine_err)?;
             }
-            WireWrite::Batch {
-                items,
-                follows,
-                writer,
-                seq,
-                proposed_ms,
-            } => {
-                // As the server applies it: in order and in one
-                // transaction, and only right after the entry it was
-                // prepared after; a stale batch applies nothing.
-                // A move's activation commits its rows and loads its code
-                // with readers fenced out, as on members.
-                let activates = items.iter().any(BatchItem::activates);
-                let mut apply = |engine: &mut Engine| -> Result<(), FlowerError> {
-                    let staged = engine.store().begin_staged().map_err(engine_err)?;
-                    let clock = advance_expiry_clock(staged.write(), *proposed_ms)?;
-                    let head = Head::read(&staged.read()).map_err(engine_err)?;
-                    let mut delivered = Vec::new();
-                    let mut dropped = Vec::new();
-                    let mut activated = Vec::new();
-                    if head == *follows {
-                        for item in engine
-                            .commit_batch(&staged, items, index, clock)
-                            .map_err(engine_err)?
-                        {
-                            flower_engine::replication::register_applied(staged.write(), &item)
-                                .map_err(engine_err)?;
-                            match item {
-                                Applied::Patch { checked, outcome } => {
-                                    delivered.push((checked.patch, outcome.revision));
-                                }
-                                Applied::Multi { checked, outcome } => {
-                                    for (step, (_, revision)) in
-                                        checked.patches.into_iter().zip(outcome.revisions)
-                                    {
-                                        delivered.push((step.patch, revision));
-                                    }
-                                }
-                                // Retention, the catalog, cross-group
-                                // transactions, a removed module's purge
-                                // and staged deployments change no
-                                // intent's fate: intents never run as
-                                // transaction steps, nor in a removed
-                                // module, and a staging only builds what
-                                // activation switches to.
-                                Applied::Retention { .. }
-                                | Applied::Catalog { .. }
-                                | Applied::Txn { .. }
-                                | Applied::Purge { .. }
-                                | Applied::Staging { .. } => {}
-                                // A database that left this group leaves
-                                // the device too, as it leaves members.
-                                Applied::Placement { db, effect, .. } => match effect {
-                                    PlacementEffect::Dropped => dropped.push(db),
-                                    PlacementEffect::Activated => activated.push(db),
-                                    PlacementEffect::None => {}
-                                },
+            _ => unreachable!("patches and batches use staged application"),
+        }
+        staged.commit().map_err(engine_err)
+    }
+
+    /// The user-supplied builder may consult an EngineReader. It must
+    /// never run while the catalog is exclusively locked.
+    fn prepare_modules(
+        &self,
+        read: &ReadTxn,
+        dbs: &[Vec<u8>],
+        loaded: Option<&Engine>,
+    ) -> Result<Vec<ReadyModule>, ReloadError> {
+        let mut modules = Vec::new();
+        let mut failed = None;
+        for db in dbs {
+            if !flower_engine::placement::modules_ready(read, db).map_err(engine_err)? {
+                continue;
+            }
+            let rows = read
+                .scan_meta_prefix(db, CODE_IDENTITY_PREFIX)
+                .map_err(engine_err)?;
+            for (name, identity) in &rows {
+                let module = String::from_utf8(name[CODE_IDENTITY_PREFIX.len()..].to_vec())
+                    .map_err(|_| FlowerError::Decode("bad module name".to_string()))?;
+                if loaded.is_some_and(|engine| engine.is_deployed(db, &module)) {
+                    continue;
+                }
+                let hash: [u8; 32] = identity.as_slice().try_into().map_err(|_| {
+                    FlowerError::Decode(format!(
+                        "code identity for `{module}` has {} bytes, want 32",
+                        identity.len()
+                    ))
+                })?;
+                read.with_code(db, &hash, |wasm, manifest| -> Result<(), FlowerError> {
+                    let value = parse_value(manifest).map_err(engine_err)?;
+                    let plan = PreparedReload::new(db, &module, &value).map_err(engine_err)?;
+                    // A marker commits every view. Even if one builder fails,
+                    // validate the remaining code before allowing recovery.
+                    if failed.is_none() {
+                        match (self.build_runtime)(&module, wasm, &value) {
+                            Ok(runtime) => modules.push((plan, runtime)),
+                            Err(error) => {
+                                modules.clear();
+                                failed = Some(error);
                             }
                         }
-                        Head::Batch {
-                            writer: *writer,
-                            seq: *seq,
-                        }
-                        .record(staged.write())
-                        .map_err(engine_err)?;
-                    } else {
-                        Head::Entry(index)
-                            .record(staged.write())
-                            .map_err(engine_err)?;
-                    }
-                    record_position(staged.write(), index, adopt)?;
-                    staged.commit().map_err(engine_err)?;
-                    for db in &dropped {
-                        engine.forget_database(db);
-                    }
-                    // A database that moved into this group serves from its
-                    // imported code, as on members.
-                    for db in &activated {
-                        engine.set_replicated(db);
-                        self.reload_db(engine, db)?;
-                    }
-                    for (patch, revision) in &delivered {
-                        note_receipts(arrived, patch, *revision);
                     }
                     Ok(())
-                };
-                if activates {
-                    engine.exclusive(apply)?;
-                } else {
-                    apply(engine)?;
-                }
+                })
+                .map_err(engine_err)?
+                .ok_or_else(|| FlowerError::Decode(format!("code missing for `{module}`")))??;
             }
         }
-        Ok(())
+        match failed {
+            Some(error) => Err(ReloadError::Builder(error)),
+            None => Ok(modules),
+        }
     }
+}
 
-    /// Journal a snapshot with the incarnation to adopt (zero for
-    /// none), then install it. The journal is written before the first
-    /// view lands, so a crash mid-install resumes from it; a newer
-    /// snapshot simply replaces it.
-    fn install_snapshot(
-        &self,
-        engine: &mut Engine,
-        snapshot: &WireSnapshot,
-        adopt: u64,
-    ) -> Result<(), FlowerError> {
-        let bytes = snapshot.bytes.as_slice();
-        transport::visit(bytes, snapshot.last_index, |_, payload| {
-            std::io::copy(payload, &mut std::io::sink()).map(|_| ())
-        })
-        .map_err(sync_decode)?;
-        let mut journal = Vec::with_capacity(16 + bytes.len());
-        journal.extend_from_slice(&snapshot.last_index.to_be_bytes());
-        journal.extend_from_slice(&adopt.to_be_bytes());
-        journal.extend_from_slice(bytes);
-        let write = engine.store().begin_write().map_err(engine_err)?;
-        write
-            .set_meta(SYNC_DB, SYNC_INSTALL, &journal)
-            .map_err(engine_err)?;
-        write.commit().map_err(engine_err)?;
-        drop(journal);
-        self.finish_install(engine, snapshot.last_index, adopt, bytes)
+// A replicated database must never alias the device's recovery state or
+// offline queue, whether its rows arrive by image or by entry.
+fn check_remote_db(db: &[u8]) -> Result<(), FlowerError> {
+    if db == SYNC_DB || db == flower_engine::intent::INTENT_DB {
+        return Err(FlowerError::Decode(
+            "sync targets a device-local database".into(),
+        ));
     }
-
-    /// Finish an install a crash or error interrupted, if any.
-    fn resume_install(&self, engine: &mut Engine) -> Result<(), FlowerError> {
-        let read = engine.store().begin_read().map_err(engine_err)?;
-        let journal = read.meta(SYNC_DB, SYNC_INSTALL).map_err(engine_err)?;
-        drop(read);
-        let Some(journal) = journal else {
-            return Ok(());
-        };
-        let truncated = || FlowerError::Decode("truncated snapshot journal".to_string());
-        let (index, rest) = journal.split_first_chunk::<8>().ok_or_else(truncated)?;
-        let (adopt, bytes) = rest.split_first_chunk::<8>().ok_or_else(truncated)?;
-        self.finish_install(
-            engine,
-            u64::from_be_bytes(*index),
-            u64::from_be_bytes(*adopt),
-            bytes,
-        )
-    }
-
-    /// Fence and install every view, reload runtimes from the
-    /// installed code, then move the position, adopt `adopt` (unless
-    /// zero or an incarnation is already followed) and drop the
-    /// journal in one transaction. Reinstalling views already
-    /// installed at the same position is a no-op, so this is safe to
-    /// repeat.
-    fn finish_install(
-        &self,
-        engine: &mut Engine,
-        last_index: u64,
-        adopt: u64,
-        bytes: &[u8],
-    ) -> Result<(), FlowerError> {
-        let views = if bytes.first() == Some(&b'{') {
-            let journal: LegacyJournal = serde_json::from_slice(bytes)
-                .map_err(|error| FlowerError::Decode(format!("snapshot journal: {error}")))?;
-            if journal.version != SNAPSHOT_VERSION {
-                return Err(FlowerError::Decode("unsupported snapshot journal".into()));
-            }
-            let mut views = Vec::new();
-            for db in journal.dbs {
-                apply_snapshot(engine.store(), &db.meta, &db.payload).map_err(engine_err)?;
-                views.push(db.meta);
-            }
-            views
-        } else {
-            transport::visit(bytes, last_index, |meta, payload| {
-                apply_snapshot_from(engine.store(), meta, payload)
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-            })
-            .map_err(sync_decode)?
-        };
-        for view in &views {
-            engine.forget_modules(&view.db);
-            self.reload_db(engine, &view.db)?;
-        }
-        let write = engine.store().begin_write().map_err(engine_err)?;
-        if adopt != 0 {
-            flower_engine::replication::establish(&write, adopt).map_err(engine_err)?;
-        }
-        for view in &views {
-            if view.db != CLUSTER_DB {
-                flower_engine::replication::register(&write, &view.db).map_err(engine_err)?;
-            }
-        }
-        let followed = write
-            .meta_u64(SYNC_DB, SYNC_INCARNATION)
-            .map_err(engine_err)?;
-        let mut adopt = (followed == 0 && adopt != 0).then_some(adopt);
-        record_position(&write, last_index, &mut adopt)?;
-        write
-            .delete_meta(SYNC_DB, SYNC_INSTALL)
-            .map_err(engine_err)?;
-        write.commit().map_err(engine_err)?;
-        Ok(())
-    }
-
-    /// Reload every deployed module's runtime from installed code.
-    fn reload_db(&self, engine: &mut Engine, db: &[u8]) -> Result<(), FlowerError> {
-        let read = engine.store().begin_read().map_err(engine_err)?;
-        if !flower_engine::placement::modules_ready(&read, db).map_err(engine_err)? {
-            return Ok(());
-        }
-        let rows = read
-            .scan_meta_prefix(db, CODE_IDENTITY_PREFIX)
-            .map_err(engine_err)?;
-        let mut modules = Vec::new();
-        for (name, identity) in &rows {
-            let module = String::from_utf8(name[CODE_IDENTITY_PREFIX.len()..].to_vec())
-                .map_err(|_| FlowerError::Decode("bad module name".to_string()))?;
-            let hash: [u8; 32] = identity.as_slice().try_into().map_err(|_| {
-                FlowerError::Decode(format!(
-                    "code identity for `{module}` has {} bytes, want 32",
-                    identity.len()
-                ))
-            })?;
-            let Some((wasm, manifest)) = read.get_code(db, &hash).map_err(engine_err)? else {
-                return Err(FlowerError::Decode(format!("code missing for `{module}`")));
-            };
-            modules.push((module, wasm, manifest));
-        }
-        drop(read);
-        for (module, wasm, manifest) in &modules {
-            let value = parse_value(manifest).map_err(engine_err)?;
-            let runtime =
-                (self.build_runtime)(module, wasm, &value).map_err(FlowerError::Engine)?;
-            engine
-                .reload_module(db, module, runtime)
-                .map_err(engine_err)?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Read the persisted sync position.
@@ -831,22 +863,6 @@ fn record_position(
     Ok(())
 }
 
-/// Advance the replica's copy of the server's expiry clock past an
-/// entry's proposal stamp inside an open transaction, returning the
-/// clock the entry reads receipt expiry at. Mirrors
-/// `StateMachine::advance_expiry_clock` in flower-cluster: the largest
-/// stamp applied so far, so verdicts match the server's.
-fn advance_expiry_clock(write: &WriteTxn, proposed_ms: u64) -> Result<u64, FlowerError> {
-    let clock = write
-        .meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK)
-        .map_err(engine_err)?
-        .max(proposed_ms);
-    write
-        .set_meta_u64(CLUSTER_DB, GROUP_EXPIRY_CLOCK, clock)
-        .map_err(engine_err)?;
-    Ok(clock)
-}
-
 /// A batch's place in the history this replica follows.
 enum Lineage {
     /// The followed history, or one the replica cannot tell apart:
@@ -873,85 +889,10 @@ fn lineage(local: u64, remote: u64, fresh: bool) -> Result<Lineage, FlowerError>
     }
 }
 
-/// Refuse a batch that does not continue from `position`: every
-/// entry must sit strictly after it, in strictly increasing index
-/// order, at or below the covered index. Nothing applies from a
-/// refused batch, so the position never skips an entry.
-fn check_batch(batch: &WireBatch, position: u64) -> Result<(), FlowerError> {
-    batch.validate(position).map_err(FlowerError::Decode)
+fn batch_decode(error: std::io::Error) -> FlowerError {
+    FlowerError::Decode(format!("sync batch: {error}"))
 }
 
 fn sync_decode(error: std::io::Error) -> FlowerError {
     FlowerError::Decode(format!("snapshot file: {error}"))
-}
-
-/// Record the revision at which a patch's receipts arrived.
-fn note_receipts(arrived: &mut ArrivedReceipts, patch: &Patch, revision: u64) {
-    for (identity, _) in &patch.receipts {
-        arrived.insert((patch.db.clone(), identity.clone()), revision);
-    }
-}
-
-/// Settle submitted and acknowledged intents whose receipts are now
-/// present locally: a recorded failure marks the intent failed,
-/// anything else committed. The revision is the one at which the
-/// receipt arrived in this batch; receipts that arrived inside a
-/// snapshot, or before a crash cut an earlier reconciliation short,
-/// report the database's synced revision.
-fn reconcile_intents(engine: &mut Engine, arrived: &ArrivedReceipts) -> Result<(), FlowerError> {
-    for intent in engine.list_intents(None).map_err(engine_err)? {
-        if !matches!(
-            intent.status,
-            IntentStatus::Submitted | IntentStatus::Acknowledged
-        ) {
-            continue;
-        }
-        let identity = receipt_identity(&intent.identity)?;
-        let read = engine.store().begin_read().map_err(engine_err)?;
-        let Some(bytes) = read
-            .get_receipt(&intent.db, &identity)
-            .map_err(engine_err)?
-        else {
-            continue;
-        };
-        let revision = match arrived.get(&(intent.db.clone(), identity)) {
-            Some(revision) => *revision,
-            None => read
-                .meta_u64(&intent.db, meta::REVISION)
-                .map_err(engine_err)?,
-        };
-        drop(read);
-        let next = match Receipt::decode(&bytes) {
-            Ok(Receipt {
-                result: Some(Outcome::Failure(data)),
-                ..
-            }) => {
-                let mut failure = fail(data.code, data.message);
-                failure.details = data
-                    .details
-                    .as_deref()
-                    .and_then(|json| parse_value(json).ok());
-                IntentStatus::Failed { failure }
-            }
-            // A stamped receipt says exactly which revision it committed.
-            Ok(Receipt {
-                committed: Some(committed),
-                ..
-            }) => IntentStatus::Committed {
-                revision: committed.revision,
-            },
-            _ => IntentStatus::Committed { revision },
-        };
-        if intent.status == IntentStatus::Submitted
-            && matches!(next, IntentStatus::Committed { .. })
-        {
-            engine
-                .mark_intent(&intent.identity, IntentStatus::Acknowledged)
-                .map_err(engine_err)?;
-        }
-        engine
-            .mark_intent(&intent.identity, next)
-            .map_err(engine_err)?;
-    }
-    Ok(())
 }

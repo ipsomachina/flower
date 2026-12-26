@@ -1,15 +1,45 @@
+import { type SharedWorkerOption, sharedWatch } from "./coordinator.js";
+import { normalizeEndpoint } from "./endpoint.js";
+import {
+  encodeExpectedRevision,
+  freezeArgs,
+  frozenMutationBody,
+  type Json,
+  serialize,
+  snapshotCredentials,
+} from "./json.js";
+import { type OfflineScope, scopeKey, viewKey } from "./offline-key.js";
+import { type PagePlan, watchPages } from "./offline-pages.js";
+import {
+  invalidateOfflineScope,
+  type OfflineSubscription,
+  type OfflineWatchOptions,
+  type SavedViewSubscription,
+  startOfflineWatch,
+} from "./offline-watch.js";
 import {
   type CallError,
   type CallResult,
   decodeCall,
-  hasUnpairedSurrogate,
+  encodeReadBound,
   invalidResponse,
+  type ReadToken,
+  responseBytes,
   transportError,
+  unsupportedProtocol,
   type WriteResult,
 } from "./protocol.js";
+import {
+  credentialsChanged,
+  credentialsUnavailable,
+  startWatch,
+  unavailableCredentialsError,
+  type WatchObserver,
+  type WatchOptions,
+  type WatchSubscription,
+} from "./watch.js";
 
-/** JSON carried by the module's authorization hook. Omit credentials for anonymous calls. */
-export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export type { Json } from "./json.js";
 export interface ClientOptions {
   /** Absolute HTTP(S) base URL, optionally including a reverse proxy path. */
   endpoint: string | URL;
@@ -18,14 +48,23 @@ export interface ClientOptions {
   /** Synchronously read the current JSON credentials. */
   credentials?: () => Json | undefined;
   fetch?: typeof globalThis.fetch;
+  /** Share identical watches within this browser origin. Custom fetch stays local. */
+  sharedWorker?: SharedWorkerOption;
 }
 
 export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+export interface QueryOptions extends RequestOptions {
+  /** Require a read at least as recent as this token from the same database. */
+  atLeast?: ReadToken;
+}
+
 export interface MutationOptions extends RequestOptions {
   idempotencyKey?: string;
+  /** Require the database to be at this revision when applying the mutation. */
+  expectedRevision?: bigint;
 }
 
 export type MutationResult<T, E> = WriteResult<T, E> & { idempotencyKey: string };
@@ -40,8 +79,8 @@ interface Method {
   result: unknown;
   errors: unknown;
 }
-type Contract<C> = { [K in keyof C]: Method };
-type Alias<C> = Extract<keyof C, string>;
+export type Contract<C> = { [K in keyof C]: Method };
+export type Alias<C> = Extract<keyof C, string>;
 // A generated Json type includes an open string-keyed object. Leave it intact,
 // including its recursive arrays and objects.
 type OpenObject<T> = T extends object ? (string extends keyof T ? true : never) : never;
@@ -73,19 +112,30 @@ type WireArgs<T, Candidates> =
               [P in Exclude<ClosedKeys<Candidates>, keyof T>]?: never;
             }
         : T;
-type Args<C extends Contract<C>, K extends Alias<C>> = {
+export type Args<C extends Contract<C>, K extends Alias<C>> = {
   [P in K]: (args: WireArgs<C[P]["args"], C[K]["args"]>) => void;
 }[K] extends (args: infer A) => void
   ? A
   : never;
 
 export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
-  /** Cancel pending requests and retire prepared intents when switching accounts. */
+  /** Cancel pending requests, clear watches and retire prepared intents when switching accounts. */
   invalidateIdentity(): void;
+  watch<K extends Alias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
+  ): WatchSubscription<Q[K]["result"]>;
+  watchOffline<K extends Alias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
+  ): OfflineSubscription<Q[K]["result"]>;
+  invalidateOfflineScope(scope: OfflineScope): Promise<void>;
   query<K extends Alias<Q>>(
     name: K,
     args: NoInfer<Args<Q, K>>,
-    options?: RequestOptions,
+    options?: QueryOptions,
   ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>>;
   mutate<K extends Alias<M>>(
     name: K,
@@ -95,51 +145,8 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
   prepareMutation<K extends Alias<M>>(
     name: K,
     args: NoInfer<Args<M, K>>,
-    options?: Pick<MutationOptions, "idempotencyKey">,
+    options?: Omit<MutationOptions, "signal">,
   ): PreparedMutation<M[K]["result"], M[K]["errors"]>;
-}
-
-// Plain records can come from another window or customize Symbol.toStringTag.
-// Ordinary data classes and explicit toJSON methods can also supply wire values.
-function isJsonRecord(value: object): boolean {
-  const prototype = Object.getPrototypeOf(value);
-  return (
-    prototype === null ||
-    Object.getPrototypeOf(prototype) === null ||
-    Object.prototype.toString.call(value) === "[object Object]"
-  );
-}
-
-// Reject inputs that JSON.stringify would silently replace or drop.
-// Optional members can be omitted. An explicit JSON null travels unchanged.
-function serialize(value: unknown): string {
-  const rawJSON = (JSON as JSON & { rawJSON?: (text: string) => unknown }).rawJSON;
-  let markedNegativeZero = false;
-  const wire = JSON.stringify(value, (key, member: unknown) => {
-    if (
-      hasUnpairedSurrogate(key) ||
-      (typeof member === "string" && hasUnpairedSurrogate(member)) ||
-      member === undefined ||
-      typeof member === "function" ||
-      typeof member === "symbol" ||
-      (typeof member === "number" && !Number.isFinite(member)) ||
-      (member !== null &&
-        typeof member === "object" &&
-        !Array.isArray(member) &&
-        !isJsonRecord(member))
-    ) {
-      throw new TypeError(`Expected a JSON value at ${key || "the root"}`);
-    }
-    if (Object.is(member, -0)) {
-      if (rawJSON) return rawJSON("-0");
-      // A lone surrogate cannot occur in a validated key or string value.
-      // Use its quoted JSON token as a placeholder on older Fetch runtimes.
-      markedNegativeZero = true;
-      return "\ud800";
-    }
-    return member;
-  });
-  return markedNegativeZero ? wire.replaceAll('"\\ud800"', "-0") : wire;
 }
 
 function newKey(): string {
@@ -151,32 +158,64 @@ function newKey(): string {
 export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   options: ClientOptions,
 ): FlowerClient<Q, M> {
+  return createPagingClient<Q, M>(options);
+}
+
+type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
+  PagePlan<P, A, T> & {
+    /** Open the saved view without sending anonymous requests. */
+    requireCredentials?: boolean;
+    /** Ask the server for a fresh revision even if a matching stream is open. */
+    fresh?: boolean;
+    /** Application refusal when a page belongs to another principal. */
+    scopeChangeCode?: string;
+    /** Check for a newer saved view when polling the action journal. */
+    refreshOnProjection?: boolean;
+    /** A larger download budget can expand coverage without changing the revision. */
+    coverage?(value: T): number;
+    /** A newer database revision can cover the same version of this paged view. */
+    sameVersion?(saved: T, next: T): boolean;
+  };
+
+interface PageCallbacks {
+  onHeaders(response: Response): void;
+  onAccessRefused(): void;
+}
+
+// The delivery example also needs to follow cursors before publishing a
+// snapshot. Keep the collector internal until more guests share its contract.
+export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>(
+  options: ClientOptions,
+): FlowerClient<Q, M> & {
+  queryWithCredentials<K extends Alias<Q>>(
+    name: K,
+    args: NoInfer<Args<Q, K>>,
+    signal: AbortSignal,
+  ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>>;
+  watchOfflinePages<K extends Alias<Q>, T>(
+    name: K,
+    firstPage: () => NoInfer<Args<Q, K>>,
+    options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
+  ): SavedViewSubscription<T>;
+} {
   const { db, module, credentials } = options;
-  const endpoint = new URL(options.endpoint);
-  if (
-    !["http:", "https:"].includes(endpoint.protocol) ||
-    endpoint.username ||
-    endpoint.password ||
-    endpoint.search ||
-    endpoint.hash
-  ) {
-    throw new TypeError("Expected an HTTP(S) endpoint without user info, query or fragment");
-  }
-  if (!endpoint.pathname.endsWith("/")) endpoint.pathname += "/";
+  const endpoint = normalizeEndpoint(options.endpoint);
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
+  // Public operations capture this signal before an option getter can switch accounts.
   let identity = new AbortController();
   let lastCredentials: string | undefined;
   // Handles can outlive sign-out. Keep their serialized arguments and credentials
   // in the active identity only, and allow abandoned handles to be collected.
   let preparedBodies = new WeakMap<object, ReturnType<typeof body>>();
 
-  function replaceIdentity(encoded: string | undefined) {
+  function replaceIdentity(encoded: string | undefined, reason?: unknown) {
     const previous = identity;
     const next = new AbortController();
     identity = next;
     lastCredentials = encoded;
     preparedBodies = new WeakMap();
-    previous.abort();
+    // Aborting can synchronously re-enter the client through an observer.
+    previous.abort(reason);
     return next.signal;
   }
 
@@ -190,30 +229,36 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const provided = credentials?.();
       // Compare and send the same JSON snapshot. Object key order has no
       // meaning to Flower, and getters/toJSON must only run once per read.
-      const snapshot: Json | undefined =
-        provided === undefined
-          ? undefined
-          : JSON.parse(serialize(provided), (_key, value: Json) => {
-              if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
-              return Object.fromEntries(
-                Object.keys(value)
-                  .sort()
-                  .map((key) => [key, value[key]]),
-              );
-            });
+      const snapshot = snapshotCredentials(provided);
       // A provider or toJSON hook can sign out while producing its snapshot.
       if (before.aborted) return { credential: snapshot, owner: before };
       const encoded = snapshot === undefined ? undefined : serialize(snapshot);
-      const owner = encoded === lastCredentials ? before : replaceIdentity(encoded);
+      const owner =
+        encoded === lastCredentials ? before : replaceIdentity(encoded, credentialsChanged);
       return { credential: snapshot, owner };
     } catch (cause) {
-      if (!before.aborted) invalidateIdentity();
+      if (!before.aborted) replaceIdentity(undefined, credentialsUnavailable);
       throw cause;
     }
   }
 
-  function body(name: string, args: unknown, extra: Record<string, unknown> = {}) {
-    const { credential, owner } = currentCredentials();
+  // The login can change while IndexedDB reads the saved view, including
+  // when a cache-only watch has no live request to recheck the credentials.
+  function canRestore(session: AbortSignal) {
+    try {
+      return currentCredentials().owner === session && !session.aborted;
+    } catch {
+      // currentCredentials already retired the old session.
+      return false;
+    }
+  }
+
+  function body(
+    name: string,
+    args: unknown,
+    extra: Record<string, unknown> = {},
+    { credential, owner } = currentCredentials(),
+  ) {
     const payload = serialize({
       db,
       module,
@@ -225,10 +270,33 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
     return { payload, owner };
   }
 
-  function post(path: "query" | "mutate", payload: string, signal?: AbortSignal) {
+  function mutationBody(name: string, args: unknown, key: string, revision: string | null) {
+    const { credential, owner } = currentCredentials();
+    const payload = frozenMutationBody(
+      db,
+      module,
+      name,
+      freezeArgs(args),
+      key,
+      revision,
+      credential,
+    );
+    return { payload, owner };
+  }
+
+  function post(
+    path: "query" | "mutate" | "watch",
+    payload: string,
+    signal?: AbortSignal,
+    atLeast?: string,
+  ) {
     return request(new URL(`v1/${path}`, endpoint), {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(atLeast && { "x-flower-at-least": atLeast }),
+        accept: path === "watch" ? "text/event-stream" : "application/json",
+      },
       redirect: "error",
       body: payload,
       ...(signal && { signal }),
@@ -256,17 +324,21 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   function call<T, E>(
     path: "mutate",
     requestBody: ReturnType<typeof body>,
-    options: RequestOptions,
+    signal: AbortSignal | undefined,
   ): Promise<WriteResult<T, E>>;
   function call<T, E>(
     path: "query",
     requestBody: ReturnType<typeof body>,
-    options: RequestOptions,
+    signal: AbortSignal | undefined,
+    atLeast?: ReturnType<typeof encodeReadBound>,
+    page?: PageCallbacks,
   ): Promise<CallResult<T, E>>;
   async function call<T, E>(
     path: "query" | "mutate",
     { owner, payload }: ReturnType<typeof body>,
-    { signal }: RequestOptions,
+    signal: AbortSignal | undefined,
+    atLeast?: ReturnType<typeof encodeReadBound>,
+    page?: PageCallbacks,
   ): Promise<CallResult<T, E>> {
     if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
     if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
@@ -282,26 +354,46 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       signal?.addEventListener("abort", interrupt, { once: true });
     });
     let response: Response | undefined;
-    async function receive() {
-      const reply = await post(path, payload, controller.signal);
+    async function receive(): Promise<CallResult<T, E>> {
+      const reply = await post(path, payload, controller.signal, atLeast?.header);
       response = reply;
       // An injected Fetch implementation may still return a response after abort.
       if (controller.signal.aborted) {
         void reply.body?.cancel().catch(() => {});
         throw controller.signal.reason;
       }
-      // Tie body consumption to the same signal even for injected response streams.
-      const bytes = reply.body
-        ? await new Response(
-            reply.body.pipeThrough(new TransformStream(), { signal: controller.signal }),
-          ).arrayBuffer()
-        : new ArrayBuffer(0);
+      page?.onHeaders(reply);
+      if (page && (reply.status === 401 || reply.status === 403)) {
+        // A continuation denial revokes the whole assembled view. Don't wait
+        // for its body or let a timeout restart the subscription.
+        page.onAccessRefused();
+        void reply.body?.cancel().catch(() => {});
+        return {
+          ok: false,
+          error: {
+            kind: "authorization",
+            code: "access_denied",
+            message: "Page access refused",
+            status: reply.status,
+            execution: "not_started",
+            retryable: false,
+          },
+        };
+      }
+      // A stalled body must not turn a known protocol mismatch into a
+      // retryable timeout on a page request.
+      const incompatible = unsupportedProtocol(reply);
+      if (incompatible) {
+        void reply.body?.cancel().catch(() => {});
+        return { ok: false, error: incompatible };
+      }
+      const bytes = await responseBytes(reply, controller.signal);
       let raw: string;
       try {
         raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         return {
-          ok: false as const,
+          ok: false,
           error: invalidResponse("Call response is not valid UTF-8", reply),
         };
       }
@@ -309,9 +401,27 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       const token = result.ok ? result.readToken : result.error.readToken;
       if (token && token.database !== db) {
         return {
-          ok: false as const,
+          ok: false,
           error: invalidResponse("Read token belongs to a different database", reply),
         };
+      }
+      if (result.ok && atLeast) {
+        if (
+          reply.headers.get("x-flower-at-least") !== atLeast.header ||
+          !reply.headers.has("x-flower-read-token") ||
+          !token
+        ) {
+          return { ok: false, error: invalidResponse("Missing causal read acknowledgment", reply) };
+        }
+        if (
+          BigInt(token.revision) < atLeast.revision ||
+          (token.group === atLeast.group && BigInt(token.position) < atLeast.position)
+        ) {
+          return {
+            ok: false,
+            error: invalidResponse("Read token is below the requested causal bound", reply),
+          };
+        }
       }
       return result;
     }
@@ -341,40 +451,200 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
   async function deliver<T, E>(
     idempotencyKey: string,
     requestBody: ReturnType<typeof body>,
-    options: RequestOptions,
+    signal: AbortSignal | undefined,
   ): Promise<MutationResult<T, E>> {
-    const outcome = await call<T, E>("mutate", requestBody, options);
+    const outcome = await call<T, E>("mutate", requestBody, signal);
     return { ...outcome, idempotencyKey };
+  }
+
+  const coordinator = !options.fetch && options.sharedWorker;
+  function watchTransport<T, E>(scope: string) {
+    let shared = coordinator;
+    return (payload: string, signal: AbortSignal, fresh = false) => {
+      const local = () => post("watch", payload, signal);
+      if (!shared || fresh) return local();
+      return sharedWatch<T, E>(
+        shared,
+        { type: "watch", scope, payload, url: new URL("v1/watch", endpoint).href },
+        signal,
+        local,
+        () => {
+          // A worker can answer the handshake but lose every watch. Keep
+          // the normal backoff and credential check, then reconnect locally.
+          shared = false;
+        },
+      );
+    };
+  }
+
+  function watchPayload<T, E>(
+    request: ReturnType<typeof body>,
+    options: WatchObserver<T, E>,
+    onAccessRefused?: () => void,
+    scope = "",
+  ) {
+    // An offline watch can spend time opening local storage before dispatch.
+    // Revalidate its captured credentials on that first request as well.
+    let checkCredentials = onAccessRefused !== undefined;
+    const open = watchTransport<T, E>(scope);
+    return startWatch(
+      (signal, fresh) => {
+        if (checkCredentials) currentCredentials();
+        checkCredentials = true;
+        signal.throwIfAborted();
+        return open(request.payload, signal, fresh);
+      },
+      request.owner,
+      options,
+      onAccessRefused,
+    );
   }
 
   return {
     invalidateIdentity,
+    watch<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: WatchOptions<Q[K]["result"], Q[K]["errors"]>,
+    ) {
+      const owner = identity.signal;
+      const signal = options.signal;
+      if (signal?.aborted || owner.aborted) return { latest: undefined, cancel() {} };
+      const request = body(name, args, { deltas: false });
+      return watchPayload<Q[K]["result"], Q[K]["errors"]>(request, {
+        ...(signal && { signal }),
+        onSnapshot: (snapshot) => options.onSnapshot(snapshot),
+        onError: (error, reconnecting) => options.onError?.(error, reconnecting),
+      });
+    },
+    watchOffline<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
+    ) {
+      const owner = identity.signal;
+      const signal = options.signal;
+      if (signal?.aborted) return { latest: undefined, cancel() {} };
+      const scope = scopeKey(endpoint, db, module, options.scope);
+      // A scope accessor can sign out or close the view while supplying its address.
+      if (owner.aborted || signal?.aborted) return { latest: undefined, cancel() {} };
+      const request = body(name, args, { deltas: false });
+      const key = viewKey(options.version, name, request.payload);
+      return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
+        scope,
+        key,
+        request.owner,
+        canRestore,
+        (observer, onAccessRefused, behindView) =>
+          watchPayload(request, { ...observer, behindView }, onAccessRefused, scope),
+        options,
+        signal,
+      );
+    },
+    watchOfflinePages<K extends Alias<Q>, T>(
+      name: K,
+      firstPage: () => NoInfer<Args<Q, K>>,
+      options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
+    ) {
+      const owner = identity.signal;
+      const { signal } = options;
+      const scope = scopeKey(endpoint, db, module, options.scope);
+      if (owner.aborted || signal?.aborted)
+        return {
+          latest: undefined,
+          cancel() {},
+          isSaved: async () => false,
+        };
+      const { owner: session, credential } = currentCredentials();
+      const cacheOnly = options.requireCredentials && credential == null;
+      const key = viewKey(options.version, name, serialize({ args: options.cacheArgs }));
+      return startOfflineWatch<T, Q[K]["errors"]>(
+        scope,
+        key,
+        session,
+        canRestore,
+        (observer, denied, behindView) => {
+          if (cacheOnly) return { latest: undefined, cancel() {} };
+          const open = watchTransport<Q[K]["result"], Q[K]["errors"]>(scope);
+          const fresh = options.fresh;
+          return watchPages<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>(
+            (page, retryFresh) =>
+              startWatch(
+                (signal) => {
+                  // Rebuild the first-page guard on every SSE reconnect, even
+                  // when the original request predated the first saved view.
+                  const { payload } = body(name, firstPage(), { deltas: false });
+                  signal.throwIfAborted();
+                  return open(payload, signal, fresh || retryFresh);
+                },
+                session,
+                page,
+                denied,
+                options,
+              ),
+            (next, signal, onHeaders) =>
+              call<Q[K]["result"], Q[K]["errors"]>("query", body(name, next), signal, undefined, {
+                onHeaders,
+                onAccessRefused: denied,
+              }),
+            options,
+            observer,
+            behindView,
+          );
+        },
+        options,
+        signal,
+      );
+    },
+    invalidateOfflineScope(scope: OfflineScope) {
+      return invalidateOfflineScope(scopeKey(endpoint, db, module, scope));
+    },
+    async queryWithCredentials<K extends Alias<Q>>(
+      name: K,
+      args: NoInfer<Args<Q, K>>,
+      signal: AbortSignal,
+    ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
+      if (signal.aborted) return { ok: false, error: cancelled(signal, "not_started") };
+      // Check the same snapshot that goes on the wire, even for a rotating provider.
+      const session = currentCredentials();
+      if (session.credential == null) return { ok: false, error: unavailableCredentialsError() };
+      return call("query", body(name, args, {}, session), signal);
+    },
     async query<K extends Alias<Q>>(
       name: K,
       args: NoInfer<Args<Q, K>>,
-      options: RequestOptions = {},
+      options: QueryOptions = {},
     ): Promise<CallResult<Q[K]["result"], Q[K]["errors"]>> {
-      if (options.signal?.aborted)
-        return { ok: false, error: cancelled(options.signal, "not_started") };
-      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), options);
+      const owner = identity.signal;
+      const signal = options.signal;
+      if (signal?.aborted) return { ok: false, error: cancelled(signal, "not_started") };
+      const token = options.atLeast;
+      const atLeast = token === undefined ? undefined : encodeReadBound(token, db);
+      if (owner.aborted) return { ok: false, error: identityChanged("not_started") };
+      return call<Q[K]["result"], Q[K]["errors"]>("query", body(name, args), signal, atLeast);
     },
     prepareMutation<K extends Alias<M>>(
       name: K,
       args: NoInfer<Args<M, K>>,
-      options: Pick<MutationOptions, "idempotencyKey"> = {},
+      options: Omit<MutationOptions, "signal"> = {},
     ): PreparedMutation<M[K]["result"], M[K]["errors"]> {
+      const owner = identity.signal;
       const idempotencyKey = mutationKey(options);
       const handle: PreparedMutation<M[K]["result"], M[K]["errors"]> = {
         idempotencyKey,
         async send(options: RequestOptions = {}) {
-          if (!options.signal?.aborted && preparedBodies.has(handle)) currentCredentials();
+          const signal = options.signal;
+          if (!signal?.aborted && preparedBodies.has(handle)) currentCredentials();
           const intent = preparedBodies.get(handle);
           if (!intent) return { ok: false, idempotencyKey, error: identityChanged("not_started") };
-          return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
+          return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
         },
       };
-      const intent = body(name, args, { idempotency_key: idempotencyKey });
-      if (!intent.owner.aborted) preparedBodies.set(handle, intent);
+      const revision = encodeExpectedRevision(options.expectedRevision);
+      if (!owner.aborted) {
+        const intent = mutationBody(name, args, idempotencyKey, revision);
+        if (!intent.owner.aborted) preparedBodies.set(handle, intent);
+      }
       return Object.freeze(handle);
     },
     async mutate<K extends Alias<M>>(
@@ -382,12 +652,17 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
       args: NoInfer<Args<M, K>>,
       options: MutationOptions = {},
     ): Promise<MutationResult<M[K]["result"], M[K]["errors"]>> {
+      const owner = identity.signal;
       const idempotencyKey = mutationKey(options);
-      if (options.signal?.aborted) {
-        return { ok: false, idempotencyKey, error: cancelled(options.signal, "not_started") };
+      const signal = options.signal;
+      if (signal?.aborted) {
+        return { ok: false, idempotencyKey, error: cancelled(signal, "not_started") };
       }
-      const intent = body(name, args, { idempotency_key: idempotencyKey });
-      return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, options);
+      const revision = encodeExpectedRevision(options.expectedRevision);
+      if (owner.aborted)
+        return { ok: false, idempotencyKey, error: identityChanged("not_started") };
+      const intent = mutationBody(name, args, idempotencyKey, revision);
+      return deliver<M[K]["result"], M[K]["errors"]>(idempotencyKey, intent, signal);
     },
   };
 }

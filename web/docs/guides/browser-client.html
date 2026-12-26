@@ -1,0 +1,44 @@
+<h1>Personal views in the browser</h1>
+<p class="lede">A shopkeeper can close a page, reopen it without a connection and see the tips Flower last confirmed. Use <code>watchOffline</code> for a query whose complete result belongs on that device. The page can show when the result was last confirmed and replace it when Flower responds again.</p>
+
+<h2 id="connect">Connect a typed client</h2>
+<p>Use Node.js 24 with npm and <a href="../quickstart.html#install">install the Flower CLI</a>. In the Flower checkout, run <code>npm ci</code> and <code>npm pack</code> in <code>sdk/typescript/</code>. In your frontend project, install the archive with <code>npm install /path/to/archive.tgz</code>. Generate the types from the same manifest you deployed. For the authenticated Goblin Pizza example, run the following command next to the client source.</p>
+
+<pre><code class="language-bash">cargo flower contract typescript --manifest /path/to/goblin-pizza.manifest.json --out goblin-pizza.ts</code></pre>
+
+<pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#browser_client"></code></pre>
+
+<p>Pass <code>location.origin</code> as the endpoint if Flower is served at the root of your application origin. For a reverse proxy, pass its full base URL, such as <code>https://example.test/a</code>. The network and cache use the same normalized base. In one browser profile, <code>/a/</code> reopens views from <code>/a</code>, while <code>/b</code> keeps its own views.</p>
+
+<h2 id="sql-contracts">Watch joined rows</h2>
+<p>Generate each TypeScript contract from the Rust manifest you deployed. Watch <code>all_project_tasks</code> to receive updates when a parent project or its visibility changes. A hidden project name is omitted from a result row. A LEFT JOIN returns <code>null</code> for an unmatched project. See <a href="sql.html#contracts">Parameters and result contracts</a>.</p>
+<p>To run the example from the repository root, enter <code>nix develop</code> or install Process Compose and the <a href="../quickstart.html#prerequisites">Rust prerequisites</a>. Set <code>CHROME_BIN</code> to an installed Chrome executable or install Chromium as shown. The test compiles a consumer against the generated contract, runs it in a browser and checks that a watch resets and an old read token is refused when the server changes history.</p>
+<pre><code class="language-bash">cd sdk/typescript
+npm ci
+npx --no-install playwright-core install chromium
+bash integration/run.sh --sql</code></pre>
+
+<h2 id="open-a-view">Display a saved query</h2>
+<p>Give the signed-in account a stable local ID and include an organization ID when it changes which data the account can see. For example, pass <code>{ account: session.localAccountId, organization: session.localOrganizationId }</code> as the scope. Omit <code>organization</code> for an account-wide view. Keep the bearer token in the credentials provider. Choose query arguments and returned fields that the device may retain. The SDK also keys the view by database, module, query alias, arguments and the version you supply. Change the version when the meaning or shape of the result changes.</p>
+
+<pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#offline_shop"></code></pre>
+
+<p><code>empty</code> means this view has no usable local result. <code>cached</code> carries the last known snapshot and the device time when it arrived. Permissions or records may have changed since then. <code>confirmed</code> carries a full server response. Replace the whole display even when the response is an empty list or a valid <code>null</code>. On a first offline visit there is nothing to restore. Fetching more data or getting a mutation receipt requires a connection.</p>
+
+<h2 id="sign-out">Close a view or sign out</h2>
+<p>When leaving the page, call <code>cancel()</code> on the subscription returned by <code>watchShop</code>. Its saved result remains available for the same scope. When signing out or switching accounts, retire the client identity and await erasure of the old scope before opening views for the next account.</p>
+
+<pre><code class="language-typescript" data-include="../../sdk/typescript/test/example.ts#leave_account"></code></pre>
+
+<p>If erasure rejects, retry it before switching accounts. A confirmed access refusal clears the affected view. A server <code>watch_scope_changed</code> error clears the old scope. If an opening watch reports <code>client_offline_view_changed</code>, reopen it under the currently signed-in identity. When a token rotates for the same account, reuse its stable local scope.</p>
+
+<h2 id="local-queries">Search a saved route offline</h2>
+<p>A driver can type a new parcel prefix after restarting offline. The delivery demo watches <code>route_page</code> for the signed-in driver. It follows every cursor and checks that all pages belong to the same driver, route version and database history. A newer version cancels the old download. The previous saved route remains available while the same driver’s new route loads. If a reconnect identifies another driver, the screen clears the old route before requesting any more pages.</p>
+<p>Set <code>pageSize</code> on <code>mountDeliveryScreen</code> to adjust the number of stops per request. The default is 100. Searches include stops on every page. The browser marks the route as partial if the parcel IDs exceed <code>maxRouteBytes</code>, which defaults to 1 MiB. An empty search on a partial route says only that the downloaded stops did not match.</p>
+<p>The browser and server share the <a href="https://github.com/ipsomachina/flower/tree/main/sdk/typescript/integration/route-model">Rust search and delivery rules</a>. The <a href="../quickstart.html#compose-demo">demo build</a> packages the browser model with the application. To build just the model for your own frontend, run this from the checkout root.</p>
+<pre><code class="language-bash">cargo build --locked -p flower-route-model --features browser --lib --release --target wasm32-unknown-unknown</code></pre>
+<p>Serve <code>target/wasm32-unknown-unknown/release/flower_route_model.wasm</code> at <code>/sdk/route-model.wasm</code> and cache it alongside your scripts for offline use. The npm package supplies the loader. For a local preview, await <code>loadOfflineModel</code> once per login. Call <code>model.evaluate({ snapshot, actions, query })</code> whenever the saved route, queued actions or search text changes. The model computes remaining and pending stops in memory. Keep the confirmed snapshot intact and clear the display if the watch becomes empty.</p>
+
+<h2 id="pending-deliveries">Record an offline delivery</h2>
+<p>The <a href="../quickstart.html#compose-demo">delivery demo with Process Compose</a> pairs a saved route with a durable action queue. Import <code>createActionQueue</code> from <code>@flower-local/browser/actions</code>. Present a delivery as pending once <code>enqueue</code> has persisted it. A receipt can confirm the delivery or report that the parcel was reassigned. If the response was lost and the SDK can no longer resolve the outcome safely, display the action for verification. The confirmed route continues to come from the watch.</p>
+<p>Lock the queue on logout and clear the account’s saved views. Retain the queue for the original account so it can resolve outstanding actions when it signs in again. The package exports the working example as <code>@flower-local/browser/examples/mark-delivered</code>.</p>

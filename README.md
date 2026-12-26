@@ -6,7 +6,13 @@ tracked state; the native engine validates and atomically publishes their
 consequences; Raft replicates accepted consequences across server members;
 devices follow as synced replicas with offline intent queues.
 
-See `spec.md` for the architecture and API specification.
+[Run the tasks and delivery demo](examples/tasks-compose/README.md) with Process Compose
+to try live queries, offline delivery and reconnects. While disconnected, search
+the saved route and see pending deliveries. The browser and server run the same
+[Rust rules](sdk/typescript/integration/route-model/src/lib.rs). The [interactive guide](web/data-flow/index.html)
+traces a parcel through the same application.
+
+See [the specification](spec.md) for the architecture and API.
 
 Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
 a declared foreign key to a local collection's primary key. Scoped SDK
@@ -16,7 +22,8 @@ See [SQL semantics and limits](SQL.md) and the
 
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
-[dependency forks](vendor/) and [Bodoni Moda font](web/fonts/OFL.txt).
+[dependency forks](vendor/), the [Bodoni Moda font](web/fonts/OFL.txt) and the
+[interactive guide fonts](web/data-flow/assets/OFL.txt).
 
 ## Layout
 
@@ -52,6 +59,11 @@ Bundled third-party components retain their own licenses, including the
   sync-down and offline intents. Scoped typed handles, persisted commands,
   typed transactions and lease handles are described in its
   [API and migration guide](crates/flower-client/README.md).
+- `sdk/typescript` — the browser SDK calls typed queries and mutations, watches
+  for changes, saves personal views in IndexedDB and retries queued mutations
+  across reloads. [Browser SDK guide](sdk/typescript/README.md)
+- `crates/flower-offline` — a Wasm adapter for running application rules over
+  saved data and pending actions. [Build a browser model](sdk/typescript/README.md#query-saved-data-with-a-rust-model)
 - `crates/flower-worker` — native queue workers with fixed or adaptive
   concurrency and concurrent claimers over a `QueueClient` trait, the
   `reconcile` worker for external values, and an in-memory queue
@@ -80,8 +92,9 @@ With Nix flakes enabled, run `nix develop`, or run `direnv allow` once if
 direnv is hooked into your shell. The locked development shell supports
 Linux and macOS on x86-64 and ARM64; on Windows, use it inside WSL. It supplies
 Rust 1.99.1 with Clippy, rustfmt, rust-analyzer, Rust sources and the Wasm
-target, plus the C/Clang build tools, OpenSSL, Bun 1.4.4 and
-actionlint. Use `nix fmt flake.nix nix/bun.nix` to format the flake. Commit `flake.lock` updates
+target, plus the C/Clang build tools, OpenSSL, Bun 1.4.4, Node.js 24 and
+actionlint. The local demo uses the included Process Compose and Caddy.
+Use `nix fmt flake.nix nix/bun.nix` to format the flake. Commit `flake.lock` updates
 when intentionally upgrading its inputs.
 
 GitHub Actions run tests and package checks on pull requests and `main`.

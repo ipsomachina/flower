@@ -232,6 +232,13 @@ impl Node {
         // Register only the missing members: their committed learner
         // entries publish their addresses and start replication without
         // changing the voters' quorum.
+        if change
+            .members
+            .keys()
+            .any(|id| !initial.nodes.contains_key(id))
+        {
+            self.wait_for_restore().await?;
+        }
         for (id, addr) in &change.members {
             if !initial.nodes.contains_key(id) {
                 self.raft

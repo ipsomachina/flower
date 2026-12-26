@@ -69,6 +69,12 @@ fn handler(seen: Seen) -> Handler {
                     if session.is_null() {
                         return Err(fail("UNAUTHENTICATED", "unknown session"));
                     }
+                    if field(&session, "role").as_str() == Some("io_error") {
+                        return Err(fail(
+                            flower_engine::error::IO_FAILURE,
+                            "session read failed",
+                        ));
+                    }
                     let now = hc(host, HostOp::Now, vec![])?.as_f64().unwrap_or(0.0);
                     if field(&session, "expires_ms").as_f64().unwrap_or(0.0) <= now {
                         return Err(fail("UNAUTHENTICATED", "session expired"));
@@ -86,10 +92,14 @@ fn handler(seen: Seen) -> Handler {
                 }
                 (CallKind::Query, "whoami" | "whoami_local") => {
                     let principal = hc(host, HostOp::Principal, vec![])?;
+                    let note = get(host, "notes", &k("n"))?;
+                    if note.as_str() == Some("io_error") {
+                        return Err(fail(flower_engine::error::IO_FAILURE, "note read failed"));
+                    }
                     Ok(obj(vec![
                         ("subject", field(&principal, "subject").clone()),
                         ("role", field(field(&principal, "claims"), "role").clone()),
-                        ("note", get(host, "notes", &k("n"))?),
+                        ("note", note),
                     ]))
                 }
                 (CallKind::Mutation, "note") => {
@@ -127,6 +137,13 @@ fn handler(seen: Seen) -> Handler {
                         HostOp::Delete,
                         vec![s(""), s("sessions"), s(&k(&token))],
                     )?;
+                    if let Some(text) = field(args, "note").as_str() {
+                        hc(
+                            host,
+                            HostOp::Set,
+                            vec![s(""), s("notes"), s(&k("n")), s(text)],
+                        )?;
+                    }
                     Ok(Value::Null)
                 }
                 _ => Err(fail("UNKNOWN_METHOD", "unknown definition")),
@@ -497,6 +514,16 @@ async fn a_revoked_caller_never_replays_its_idempotent_result() {
     assert_eq!(body["code"], "unauthorized");
 }
 
+async fn watch_error(response: &mut reqwest::Response) -> serde_json::Value {
+    let text = read_until_end(response, "event: error").await;
+    let data = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap();
+    serde_json::from_str(data).unwrap()
+}
+
 #[tokio::test]
 async fn a_watch_ends_when_its_credentials_are_revoked() {
     let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
@@ -507,8 +534,28 @@ async fn a_watch_ends_when_its_credentials_are_revoked() {
     assert_eq!(response.status(), 200);
     assert!(read_dispatch(&mut response).await.contains("\"ada\""));
     served.revoke("t1").await;
-    let text = read_until_end(&mut response, "event: error").await;
-    assert!(text.contains("unauthorized"), "{text}");
+    let event = watch_error(&mut response).await;
+    assert_eq!(event["code"], "unauthorized");
+    assert_eq!(event["problem"]["status"], 403);
+    assert_eq!(event["problem"]["retryable"], false);
+}
+
+#[tokio::test]
+async fn a_failed_session_read_during_refresh_is_retryable() {
+    let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
+    served
+        .grant("t1", "ada", "reader", now_ms() + HOUR_MS)
+        .await;
+    let mut response = served.watch(Some("t1")).await;
+    assert!(read_dispatch(&mut response).await.contains("\"reader\""));
+    served
+        .grant("t1", "ada", "io_error", now_ms() + HOUR_MS)
+        .await;
+    let event = watch_error(&mut response).await;
+    assert_eq!(event["code"], flower_engine::error::IO_FAILURE);
+    assert_eq!(event["problem"]["status"], 503);
+    assert_eq!(event["problem"]["origin"], "host");
+    assert_eq!(event["problem"]["retryable"], true);
 }
 
 #[tokio::test]
@@ -561,6 +608,39 @@ async fn subscribers_share_an_evaluation_but_not_access() {
     // The other subscriber keeps its stream and its updates.
     served.note("hello", "t1").await;
     read_until(&mut first, "hello").await;
+}
+
+#[tokio::test]
+async fn a_failed_shared_evaluation_preserves_an_individual_denial() {
+    let (_dir, served) = serve_node(Duration::from_secs(3600)).await;
+    for token in ["t1", "t2"] {
+        served
+            .grant(token, "ada", "reader", now_ms() + HOUR_MS)
+            .await;
+    }
+    let mut first = served.watch(Some("t1")).await;
+    let mut second = served.watch(Some("t2")).await;
+    assert!(read_dispatch(&mut first).await.contains("snapshot"));
+    assert!(read_dispatch(&mut second).await.contains("snapshot"));
+    assert_eq!(served.hub.keys().await, 1);
+    // Both changes must be visible to the same refresh.
+    let response = served
+        .call(
+            "mutate",
+            "revoke",
+            serde_json::json!({"token":"t2", "note":"io_error"}),
+            None,
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let retry = watch_error(&mut first).await;
+    assert_eq!(retry["problem"]["status"], 503);
+    assert_eq!(retry["problem"]["retryable"], true);
+    let denied = watch_error(&mut second).await;
+    assert_eq!(denied["problem"]["status"], 403);
+    assert_eq!(denied["code"], "unauthorized");
+    assert_eq!(denied["problem"]["retryable"], false);
 }
 
 /// Three members serving the test module, each with its own API.

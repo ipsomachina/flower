@@ -57,29 +57,67 @@ pub fn binary_bytes<S: serde::Serializer>(
     }
 }
 
+/// Take ownership of binary byte strings. Asking for a sequence instead
+/// makes ciborium build another Vec from the same buffer byte by byte.
+#[doc(hidden)]
+pub mod byte_string {
+    use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor, value::SeqAccessDeserializer};
+
+    pub use super::binary_bytes as serialize;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+        if input.is_human_readable() {
+            return Vec::deserialize(input);
+        }
+        input.deserialize_byte_buf(Bytes)
+    }
+
+    struct Bytes;
+
+    impl<'de> Visitor<'de> for Bytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a byte string or array of bytes")
+        }
+
+        fn visit_byte_buf<E>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(bytes)
+        }
+
+        fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+            Ok(bytes.to_vec())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Vec::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+}
+
 /// One write inside a batch entry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum BatchItem {
     /// An accepted mutation, queue or timer patch for one database.
     Patch {
         /// Database identifier bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Encoded patch bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         patch: Vec<u8>,
     },
     /// An atomic multi-database transaction patch.
     MultiPatch {
         /// Encoded multi-patch bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         patches: Vec<u8>,
     },
     /// A retention transition for one database: epochs, collection or
     /// a retry session (see [`crate::retention`]).
     Retention {
         /// Database identifier bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// The transition.
         command: RetentionCommand,
@@ -94,7 +132,7 @@ pub enum BatchItem {
     /// [`crate::placement`]).
     Placement {
         /// Database identifier bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// The change.
         command: PlacementCommand,
@@ -108,7 +146,7 @@ pub enum BatchItem {
     /// [`crate::purge`]).
     Purge {
         /// Database identifier bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// The page.
         page: PurgePage,
@@ -117,7 +155,7 @@ pub enum BatchItem {
     /// [`crate::staging`]).
     Staging {
         /// Database identifier bytes.
-        #[serde(serialize_with = "binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// The step.
         command: StagingCommand,
@@ -387,10 +425,39 @@ impl Engine {
         position: u64,
         clock: u64,
     ) -> HostResult<Vec<Applied>> {
+        self.commit_items(staged, items, position, clock, |_| Ok(()))
+    }
+
+    /// Observe each applied item before the next one runs. A synced
+    /// replica can settle a receipt before a later retention item removes
+    /// it. If the observer fails, the caller must discard the transaction.
+    /// The observer may write through `staged`. Opening another write on
+    /// this store from the callback would deadlock and is refused.
+    pub fn commit_batch_with(
+        &self,
+        staged: &StagedWrite,
+        items: &[BatchItem],
+        position: u64,
+        clock: u64,
+        mut observe: impl FnMut(&Applied) -> HostResult<()>,
+    ) -> HostResult<Vec<Applied>> {
+        self.commit_items(staged, items, position, clock, |item| {
+            staged.write().with_callback(|| observe(item))
+        })
+    }
+
+    fn commit_items(
+        &self,
+        staged: &StagedWrite,
+        items: &[BatchItem],
+        position: u64,
+        clock: u64,
+        mut observe: impl FnMut(&Applied) -> HostResult<()>,
+    ) -> HostResult<Vec<Applied>> {
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let mut applied = Vec::with_capacity(items.len());
         for item in items {
-            match item {
+            let outcome = match item {
                 BatchItem::Patch { db, patch } => {
                     let patch = decode_patch(patch).map_err(Failure::from)?;
                     if &patch.db != db {
@@ -403,10 +470,10 @@ impl Engine {
                     let strict = seen.insert(db.clone());
                     let checked = Self::check_entry(&staged.read(), patch, position, strict)?;
                     let outcome = self.commit_patch(staged.write(), &checked, position, clock)?;
-                    applied.push(Applied::Patch {
+                    Applied::Patch {
                         checked: Box::new(checked),
                         outcome,
-                    });
+                    }
                 }
                 BatchItem::MultiPatch { patches } => {
                     let checked =
@@ -414,17 +481,17 @@ impl Engine {
                             seen.insert(db.to_vec())
                         })?;
                     let outcome = self.commit_multi(staged.write(), &checked, position, clock)?;
-                    applied.push(Applied::Multi { checked, outcome });
+                    Applied::Multi { checked, outcome }
                 }
                 BatchItem::Retention { db, command } => {
                     let strict = seen.insert(db.clone());
                     let (result, revision) =
                         self.commit_retention(staged.write(), db, command, position, strict)?;
-                    applied.push(Applied::Retention {
+                    Applied::Retention {
                         db: db.clone(),
                         result,
                         revision,
-                    });
+                    }
                 }
                 BatchItem::Catalog { change } => {
                     let result = crate::catalog::apply(staged.write(), change, clock)
@@ -433,18 +500,18 @@ impl Engine {
                         .write()
                         .meta_u64(crate::catalog::CATALOG_DB, crate::catalog::REVISION_ROW)
                         .map_err(Failure::from)?;
-                    applied.push(Applied::Catalog { result, revision });
+                    Applied::Catalog { result, revision }
                 }
                 BatchItem::Txn { command } => {
                     let (result, finished) =
                         self.commit_txn(staged, command, position, clock, &mut |db: &[u8]| {
                             seen.insert(db.to_vec())
                         })?;
-                    applied.push(Applied::Txn {
+                    Applied::Txn {
                         result,
                         revisions: finished.revisions,
                         records: finished.records,
-                    });
+                    }
                 }
                 BatchItem::Staging { db, command } => {
                     let revision = staged
@@ -457,13 +524,13 @@ impl Engine {
                     let result =
                         match crate::txn::unwritable(&staged.read(), db).map_err(Failure::from)? {
                             Some(refusal) => Err(refusal),
-                            None => self.commit_staging(staged.write(), db, command)?,
+                            None => self.commit_staging(staged, db, command)?,
                         };
-                    applied.push(Applied::Staging {
+                    Applied::Staging {
                         db: db.clone(),
                         result,
                         revision,
-                    });
+                    }
                 }
                 BatchItem::Placement { db, command } => {
                     let (result, effect) =
@@ -473,24 +540,26 @@ impl Engine {
                         .write()
                         .meta_u64(db, crate::storage::meta::REVISION)
                         .map_err(Failure::from)?;
-                    applied.push(Applied::Placement {
+                    Applied::Placement {
                         db: db.clone(),
                         result,
                         effect,
                         revision,
-                    });
+                    }
                 }
                 BatchItem::Purge { db, page } => {
                     let strict = seen.insert(db.clone());
                     let (result, revision) =
                         self.commit_purge(staged, db, page, position, strict)?;
-                    applied.push(Applied::Purge {
+                    Applied::Purge {
                         db: db.clone(),
                         result,
                         revision,
-                    });
+                    }
                 }
-            }
+            };
+            observe(&outcome)?;
+            applied.push(outcome);
         }
         Ok(applied)
     }
@@ -500,6 +569,34 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::storage::GroupStore;
+
+    #[cfg(feature = "snapshot-transport")]
+    #[test]
+    fn opaque_bytes_accept_json_arrays_and_both_cbor_representations() {
+        let item = BatchItem::Patch {
+            db: vec![0, 255],
+            patch: (0..=255).cycle().take(16384).collect(),
+        };
+        let legacy = serde_json::to_value(&item).unwrap();
+        assert_eq!(legacy["Patch"]["db"], serde_json::json!([0, 255]));
+        assert_eq!(
+            serde_json::from_value::<BatchItem>(legacy.clone()).unwrap(),
+            item
+        );
+        let mut compact = Vec::new();
+        ciborium::into_writer(&item, &mut compact).unwrap();
+        assert_eq!(
+            ciborium::from_reader::<BatchItem, _>(&compact[..]).unwrap(),
+            item
+        );
+        let mut array = Vec::new();
+        ciborium::into_writer(&legacy, &mut array).unwrap();
+        assert!(compact.len() < array.len());
+        assert_eq!(
+            ciborium::from_reader::<BatchItem, _>(&array[..]).unwrap(),
+            item
+        );
+    }
 
     #[test]
     fn heads_round_trip_and_default_to_the_start() {

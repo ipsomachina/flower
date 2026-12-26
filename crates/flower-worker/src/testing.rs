@@ -198,6 +198,7 @@ fn refused(message: &str) -> FlowerError {
         message: message.to_string(),
         revision: None,
         position: None,
+        receipt_recorded: false,
         details: None,
     }
 }

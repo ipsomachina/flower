@@ -42,6 +42,15 @@ type Handler = Arc<
     dyn Fn(CallKind, &str, &str, &Value, &mut dyn HostCall) -> Result<Value, Failure> + Send + Sync,
 >;
 
+const READ_FAILURE_CODES: &[&str] = &[
+    "forward",
+    "queue_purging",
+    "receipt_commit_timeout",
+    "transaction_too_large",
+    "wrong_history",
+    "invalid_read_token",
+];
+
 fn app_handler() -> Handler {
     Arc::new(
         |kind: CallKind, _module: &str, name: &str, args: &Value, host: &mut dyn HostCall| {
@@ -56,6 +65,13 @@ fn app_handler() -> Handler {
             match (kind, name) {
                 (CallKind::Mutation, "put") => {
                     let title = map.get("title").cloned().unwrap_or(Value::Null);
+                    if title == s("large_refusal") {
+                        return Err(Failure::with_details(
+                            "TASK_REFUSED",
+                            "this task is refused",
+                            Value::String("x".repeat(2 * 1024 * 1024)),
+                        ));
+                    }
                     set(host, "tasks", &key, obj(vec![("title", title)]))?;
                     Ok(s("put-ok"))
                 }
@@ -68,6 +84,12 @@ fn app_handler() -> Handler {
                             "this task is refused",
                             obj(vec![("key", s(&key))]),
                         ));
+                    }
+                    if let Value::Object(task) = &row
+                        && let Some(Value::String(code)) = task.get("title")
+                        && READ_FAILURE_CODES.contains(&code.as_str())
+                    {
+                        return Err(fail(code, "application decision"));
                     }
                     Ok(row)
                 }
@@ -217,6 +239,71 @@ async fn deploy_db(http: &reqwest::Client, base: &str, db: &str) -> serde_json::
     response.json().await.unwrap()
 }
 
+fn nested_json(depth: usize) -> serde_json::Value {
+    (0..depth).fold(serde_json::Value::Null, |v, _| {
+        serde_json::Value::Array(vec![v])
+    })
+}
+
+#[tokio::test]
+async fn deployment_manifests_preserve_literal_policy_operands() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    let mut manifest = manifest();
+    // Include a valid operand near the manifest depth limit. The deployment
+    // request itself is transport framing, including on the staged path.
+    let nested = nested_json(flower_sdk::value::MAX_VALUE_DEPTH - 8);
+    manifest["collections"][0]["access"] = serde_json::json!({
+        "read": {"eq": [
+            {"ref": ["principal", "claims", "metadata"]},
+            {"value": [
+                {"$serde_json::private::RawValue": "null"},
+                {"$serde_json::private::Number": "42"},
+                2.5,
+                nested
+            ]}
+        ]}
+    });
+    let canonical =
+        flower_engine::json::canonicalize(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let expected = flower_crypto::hash::content_identity(b"{}", &canonical);
+    let mut body = serde_json::json!({
+        "db": "direct", "module": "app", "wasm_b64": "e30=", "manifest": manifest
+    });
+    let deployed = http
+        .post(format!("{}/v1/deploy", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deployed.status(), 200);
+    let listing = served.node.modules(Some(b"direct")).await.unwrap();
+    assert_eq!(listing[0].modules[0].identity, Some(expected));
+
+    body["operation"] = "stage".into();
+    body["db"] = "staged".into();
+    let staged = http
+        .post(format!("{}/v1/admin/deployments", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staged.status(), 200);
+    let response: serde_json::Value = staged.json().await.unwrap();
+    assert_eq!(response["identity"], flower_engine::hex::encode(&expected));
+
+    body.as_object_mut().unwrap().remove("manifest");
+    let missing = http
+        .post(format!("{}/v1/admin/deployments", served.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 422);
+    let problem: serde_json::Value = missing.json().await.unwrap();
+    assert_eq!(problem["code"], "MISSING_FIELD");
+}
+
 #[tokio::test]
 async fn transaction_commits_two_databases() {
     let (_dir, served) = serve_node().await;
@@ -350,6 +437,56 @@ async fn deploy_mutate_query_roundtrip() {
 }
 
 #[tokio::test]
+async fn optional_read_tokens_can_outgrow_the_header_limit() {
+    use flower_protocol::{AT_LEAST_HEADER, TOKEN_HEADER};
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    served.node.establish_incarnation().await.unwrap();
+    // At revision zero this token just fits. Once the revision reaches
+    // two digits the same database cannot send the new token as a header.
+    deploy(&http, &served.base).await;
+    let mut token = served.node.read_token(b"db", 0, 0).await.unwrap().unwrap();
+    token.database.clear();
+    token.database = "x".repeat(6144 - serde_json::to_vec(&token).unwrap().len());
+    let bound = token.encode().unwrap();
+    assert_eq!(bound.len(), 8192);
+    deploy_db(&http, &served.base, &token.database).await;
+    let query = || {
+        http.post(format!("{}/v1/query", served.base))
+            .json(&serde_json::json!({
+                "db": token.database, "module": "app", "name": "get", "args": {"key": k("a")}
+            }))
+    };
+    let first = query().send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()[TOKEN_HEADER], bound);
+    let mut receipt = serde_json::Value::Null;
+    for i in 1..=10 {
+        let response = http
+            .post(format!("{}/v1/mutate", served.base))
+            .json(&serde_json::json!({
+                "db": token.database, "module": "app", "name": "put",
+                "args": {"key": k("a"), "title": i.to_string()},
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        receipt = response.json().await.unwrap();
+    }
+    let plain = query().send().await.unwrap();
+    assert_eq!(plain.status(), 200);
+    assert!(!plain.headers().contains_key(TOKEN_HEADER));
+    let result: serde_json::Value = plain.json().await.unwrap();
+    assert_eq!(result["value"]["title"], "10");
+    assert_eq!(receipt["revision"], 10);
+    assert!(receipt.get("read_token").is_none());
+    let bounded = query().header(AT_LEAST_HEADER, bound).send().await.unwrap();
+    assert_eq!(bounded.status(), 400);
+    assert!(!bounded.headers().contains_key(AT_LEAST_HEADER));
+}
+
+#[tokio::test]
 async fn business_failure_shapes() {
     let (_dir, served) = serve_node().await;
     let http = reqwest::Client::new();
@@ -405,6 +542,96 @@ async fn business_failure_shapes() {
 }
 
 #[tokio::test]
+async fn call_wrappers_do_not_reduce_the_depth_of_guest_arguments() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+
+    // Leave one level for the guest ABI's [name, args] pair and one
+    // for the argument object. HTTP framing must not consume any more.
+    let nested = nested_json(flower_sdk::value::MAX_VALUE_DEPTH - 2);
+    let args = serde_json::json!({"key": k("a"), "title": "first", "extra": nested});
+    for (path, name) in [
+        ("mutate", "put"),
+        ("query", "get"),
+        ("watch", "get"),
+        ("transaction", "put"),
+    ] {
+        let body = if path == "transaction" {
+            serde_json::json!({"steps": [{"db": "db", "module": "app", "method": name, "args": args}]})
+        } else {
+            serde_json::json!({"db": "db", "module": "app", "name": name, "args": args})
+        };
+        let response = http
+            .post(format!("{}/v1/{path}", served.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn watch_identity_keeps_the_same_claims_depth_as_queries() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    deploy(&http, &served.base).await;
+    let claims = nested_json(flower_sdk::value::MAX_VALUE_DEPTH);
+    let body = serde_json::json!({
+        "db": "db", "module": "app", "name": "get", "args": {"key": k("a")},
+        "principal": {"subject": "ada", "claims": claims},
+    });
+    for path in ["query", "watch"] {
+        let response = http
+            .post(format!("{}/v1/{path}", served.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn retry_sessions_accept_the_same_nested_credentials_as_mutations() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    deploy(&http, &served.base).await;
+    let credentials = nested_json(flower_sdk::value::MAX_VALUE_DEPTH - 1);
+    for (path, body) in [
+        (
+            "admin/retention",
+            serde_json::json!({"db": "db", "operation": "rotate", "keep_epochs": 2}),
+        ),
+        (
+            "retry/session",
+            serde_json::json!({
+                "db": "db", "module": "app", "credentials": credentials,
+                "session": "0123456789abcdef0123456789abcdef", "operation": "open"
+            }),
+        ),
+        (
+            "mutate",
+            serde_json::json!({
+                "db": "db", "module": "app", "credentials": credentials,
+                "name": "put", "args": {"key": k("a"), "title": "first"}
+            }),
+        ),
+    ] {
+        let response = http
+            .post(format!("{}/v1/{path}", served.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let result: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+    }
+}
+
+#[tokio::test]
 async fn malformed_requests_answer_400_with_an_envelope() {
     let (_dir, served) = serve_node().await;
     let base = &served.base;
@@ -425,6 +652,26 @@ async fn malformed_requests_answer_400_with_an_envelope() {
         let envelope: serde_json::Value = response.json().await.unwrap();
         assert_eq!(envelope["ok"], false);
         assert_eq!(envelope["code"], "bad_request", "{envelope}");
+    }
+}
+
+#[tokio::test]
+async fn call_extraction_accepts_json_media_types_and_requires_a_content_type() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+    for (media_type, status) in [
+        (None, 415),
+        (Some("text/json"), 415),
+        (Some("application/vnd.flower+json; charset=UTF-8"), 200),
+    ] {
+        let mut request = http.post(format!("{}/v1/query", served.base));
+        if let Some(media_type) = media_type {
+            request = request.header("content-type", media_type);
+        }
+        let body = serde_json::json!({"db":"db","module":"app","name":"get","args":{"key":k("a")}});
+        let response = request.body(body.to_string()).send().await.unwrap();
+        assert_eq!(response.status(), status, "{media_type:?}");
     }
 }
 
@@ -516,6 +763,66 @@ async fn queue_readiness_is_its_own_read() {
         .await
         .unwrap();
     assert_eq!(bad["ok"], false, "{bad}");
+    assert_eq!(bad["problem"]["status"], 200);
+    assert_eq!(bad["problem"]["code"], bad["code"]);
+    assert_eq!(bad["problem"]["execution"], "decided");
+}
+
+#[tokio::test]
+async fn large_refusals_preserve_the_recorded_receipt_and_problem() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    deploy(&http, &served.base).await;
+    let request = serde_json::json!({
+        "db": "db", "module": "app", "name": "put",
+        "args": {"key": k("a"), "title": "large_refusal"},
+        "idempotency_key": "large-guest-failure"
+    });
+    for duplicate in [false, true] {
+        let response = http
+            .post(format!("{}/v1/mutate", served.base))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["receipt_recorded"], true);
+        assert_eq!(body["duplicate"], duplicate);
+        assert_eq!(body["details"].as_str().unwrap().len(), 2 * 1024 * 1024);
+        assert_eq!(body["problem"]["code"], "TASK_REFUSED");
+        assert_eq!(body["problem"]["execution"], "decided");
+    }
+}
+
+#[tokio::test]
+async fn queue_poll_returns_the_whole_claim_even_when_the_payloads_exceed_the_call_limit() {
+    let (_dir, served) = serve_node().await;
+    let http = admin_http();
+    deploy(&http, &served.base).await;
+    let payload = "x".repeat(1024 * 1024);
+    {
+        let engine = served.node.engine().lock().await;
+        for _ in 0..2 {
+            engine
+                .enqueue(b"db", "jobs", &s(&payload), 0, 5, test_now_ms())
+                .unwrap();
+        }
+    }
+    let response = http
+        .post(format!("{}/v1/queue/poll", served.base))
+        .json(&serde_json::json!({"db": "db", "queue": "jobs", "limit": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let polled: serde_json::Value = response.json().await.unwrap();
+    let items = polled["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item["payload"].as_str(), Some(payload.as_str()));
+        assert!(item["token"].is_string());
+    }
 }
 
 #[tokio::test]
@@ -1229,6 +1536,56 @@ async fn a_watch_error_event_keeps_the_details() {
 }
 
 #[tokio::test]
+async fn queries_and_watches_keep_payload_free_guest_errors_with_host_code_names() {
+    let (_dir, served) = serve_node().await;
+    let http = reqwest::Client::new();
+    deploy(&http, &served.base).await;
+    for &code in READ_FAILURE_CODES {
+        check_guest_read_failure(&http, &served.base, code).await;
+    }
+}
+
+async fn check_guest_read_failure(http: &reqwest::Client, base: &str, code: &str) {
+    let body =
+        serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": k(code)}});
+    let mut watch = http
+        .post(format!("{base}/v1/watch"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(read_dispatch(&mut watch).await.contains("event: snapshot"));
+
+    put_task(http, base, code, code).await;
+    let event = read_dispatch(&mut watch).await;
+    assert!(event.contains("event: error"), "{event}");
+    let data = event
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let error: serde_json::Value = serde_json::from_str(data).unwrap();
+    let problem: flower_protocol::Problem =
+        serde_json::from_value(error["problem"].clone()).unwrap();
+    assert_eq!(problem.code, code);
+    assert_eq!(problem.status, 422, "{code}");
+    assert_eq!(problem.origin, flower_protocol::Origin::Application);
+    assert_eq!(problem.execution, flower_protocol::Execution::Decided);
+    assert!(!problem.retryable);
+
+    for route in ["query", "watch"] {
+        let response = http
+            .post(format!("{base}/v1/{route}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422, "{route}: {code}");
+        let error: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(error["problem"], serde_json::to_value(&problem).unwrap());
+    }
+}
+
+#[tokio::test]
 async fn watch_rejects_unknown_definitions() {
     let (_dir, served) = serve_node().await;
     let http = reqwest::Client::new();
@@ -1259,6 +1616,19 @@ async fn sync_status_and_metrics() {
         .await
         .unwrap();
 
+    // Refuse an expired pull before committing a successful binary response,
+    // even for a delta that does not need a snapshot encoder.
+    let response = http
+        .get(format!("{}/v1/sync?since=0", served.base))
+        .header("x-flower-timeout-ms", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let refusal: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(refusal["code"], "caller_deadline_exceeded");
+    assert_eq!(refusal["problem"]["retryable"], true);
+
     let response = http
         .get(format!("{}/v1/sync?since=0", served.base))
         .send()
@@ -1267,6 +1637,9 @@ async fn sync_status_and_metrics() {
     assert_eq!(response.status(), 200);
     let batch = sync_response(response).await;
     assert!(batch.entries.len() >= 2);
+    // A version 1 device must reject these writes before applying them.
+    assert_eq!(batch.version, 2);
+    batch.validate(0).unwrap();
     let current = batch.current;
     assert!(current >= 1);
     let response = http
@@ -1276,6 +1649,8 @@ async fn sync_status_and_metrics() {
         .unwrap();
     let batch = sync_response(response).await;
     assert!(batch.entries.is_empty());
+    assert_eq!(batch.version, 2);
+    batch.validate(current).unwrap();
 
     let response = http
         .get(format!("{}/v1/status", served.base))

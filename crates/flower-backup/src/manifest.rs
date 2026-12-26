@@ -67,6 +67,10 @@ pub struct BackupManifest {
     /// they did live. Absent in manifests from before batch entries.
     #[serde(default)]
     pub head: Option<Head>,
+    /// The source member finished the sync v2 upgrade before this cut.
+    /// Older manifests have no proof for partially imported indexes.
+    #[serde(default)]
+    pub sync_v2: bool,
     /// Superseded manifest name, set by re-encryption.
     pub supersedes: Option<String>,
     /// One entry per database view.

@@ -9,7 +9,7 @@
 //! removal entries and patches share the order, so every member
 //! applies every patch under the code version the leader used.
 
-use flower_engine::batch::{BatchItem, Head};
+use flower_engine::batch::{BatchItem, Head, byte_string};
 use openraft::{BasicNode, Entry, RaftTypeConfig, TokioRuntime};
 use serde::{Deserialize, Serialize};
 
@@ -37,10 +37,10 @@ pub enum ClusterWrite {
     /// An accepted mutation patch for one database.
     Patch {
         /// Database identifier bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Encoded patch bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         patch: Vec<u8>,
         /// Leader proposal time in ms since epoch. Agreed by all
         /// members as part of the entry, this is the PITR cutoff
@@ -52,7 +52,7 @@ pub enum ClusterWrite {
     /// participant, committed all-or-nothing at one log position.
     MultiPatch {
         /// Encoded multi-patch bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         patches: Vec<u8>,
         /// Leader proposal time in ms since epoch, as for patches.
         #[serde(default)]
@@ -61,15 +61,15 @@ pub enum ClusterWrite {
     /// A staged deployment awaiting activation on every member.
     Deploy {
         /// Database identifier bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Module name.
         module: String,
         /// Wasm bundle bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         wasm: Vec<u8>,
         /// Canonical manifest JSON bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         manifest: Vec<u8>,
         /// Target code identity.
         identity: [u8; 32],
@@ -115,7 +115,7 @@ pub enum ClusterWrite {
     /// time through later batch items.
     Remove {
         /// Database identifier bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Module name.
         module: String,
@@ -129,10 +129,10 @@ pub enum ClusterWrite {
     /// deterministically on every member (see [`crate::keys`]).
     Keys {
         /// Database identifier bytes.
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         db: Vec<u8>,
         /// Encoded [`flower_crypto::catalog::CatalogChange`].
-        #[serde(serialize_with = "flower_engine::batch::binary_bytes")]
+        #[serde(with = "byte_string")]
         change: Vec<u8>,
         /// Leader proposal time in ms since epoch, as for patches.
         #[serde(default)]
@@ -263,6 +263,9 @@ pub struct WriteResponse {
     /// the receipt records them) without running anything again.
     #[serde(default)]
     pub duplicate: bool,
+    /// This entry installed a receipt for the outcome. Older responses omit this proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt_recorded: bool,
 }
 
 impl WriteResponse {
@@ -276,6 +279,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 
@@ -289,6 +293,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 
@@ -302,6 +307,7 @@ impl WriteResponse {
             positions: Vec::new(),
             items: Vec::new(),
             duplicate: false,
+            receipt_recorded: false,
         }
     }
 }

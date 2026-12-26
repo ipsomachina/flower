@@ -4,10 +4,11 @@
 
 use super::SnapshotMeta;
 use flower_protocol::SyncBatch;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 mod columns;
 pub mod frames;
+pub mod incremental;
 
 pub const MIME: &str = "application/vnd.flower.sync.v2";
 const BATCH: &[u8] = b"FLSYNC02";
@@ -19,18 +20,18 @@ fn invalid(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-fn encoder(out: Vec<u8>) -> io::Result<BufWriter<zstd::Encoder<'static, Vec<u8>>>> {
+fn encoder<W: Write>(out: W) -> io::Result<BufWriter<zstd::Encoder<'static, W>>> {
     let mut enc = zstd::Encoder::new(out, LEVEL)?;
     enc.include_checksum(true)?;
     Ok(BufWriter::new(enc))
 }
 
-fn finish(out: BufWriter<zstd::Encoder<'static, Vec<u8>>>) -> io::Result<Vec<u8>> {
+fn finish<W: Write>(out: BufWriter<zstd::Encoder<'static, W>>) -> io::Result<W> {
     out.into_inner().map_err(|e| e.into_error())?.finish()
 }
 
-fn decoder(bytes: &[u8]) -> io::Result<BufReader<zstd::Decoder<'static, &[u8]>>> {
-    let mut decoder = zstd::Decoder::with_buffer(bytes)?.single_frame();
+fn decoder<R: BufRead>(reader: R) -> io::Result<BufReader<zstd::Decoder<'static, R>>> {
+    let mut decoder = zstd::Decoder::with_buffer(reader)?.single_frame();
     decoder.window_log_max(MAX_WINDOW_LOG)?;
     Ok(BufReader::new(decoder))
 }
@@ -46,26 +47,51 @@ pub fn batch_prefix<W: serde::Serialize>(batch: &SyncBatch<W>) -> io::Result<Vec
 pub fn decode_batch<W: serde::de::DeserializeOwned>(
     mut bytes: Vec<u8>,
 ) -> io::Result<SyncBatch<W>> {
-    let mut input = decoder(
-        bytes
-            .strip_prefix(BATCH)
-            .ok_or_else(|| invalid("unknown sync format"))?,
-    )?;
-    let mut batch: SyncBatch<W> = ciborium::from_reader(&mut input).map_err(invalid)?;
+    let mut reader = bytes.as_slice();
+    let mut batch = read_batch_prefix(&mut reader)?;
+    if let Some(snapshot) = &mut batch.snapshot {
+        let remaining = reader.len();
+        bytes.drain(..bytes.len() - remaining);
+        snapshot.bytes = bytes;
+    }
+    Ok(batch)
+}
+
+/// Decode one batch, leaving the optional image in the same buffered
+/// reader, including any bytes already prefetched past the first frame.
+/// The returned snapshot's bytes are empty.
+pub fn read_batch_prefix<W: serde::de::DeserializeOwned>(
+    reader: &mut impl BufRead,
+) -> io::Result<SyncBatch<W>> {
+    let mut input = batch_decoder(&mut *reader)?;
+    let batch = ciborium::from_reader(&mut input).map_err(invalid)?;
+    check_end(input, &batch)?;
+    Ok(batch)
+}
+
+fn batch_decoder<R: BufRead>(mut reader: R) -> io::Result<BufReader<zstd::Decoder<'static, R>>> {
+    let mut magic = [0; 8];
+    reader.read_exact(&mut magic)?;
+    if magic != BATCH {
+        return Err(invalid("unknown sync format"));
+    }
+    decoder(reader)
+}
+
+fn check_end<W, R: BufRead>(
+    mut input: BufReader<zstd::Decoder<'static, R>>,
+    batch: &SyncBatch<W>,
+) -> io::Result<()> {
     if input.read(&mut [0])? != 0 {
         return Err(invalid("trailing sync metadata"));
     }
-    let remaining = input.into_inner().finish().len();
-    if let Some(snapshot) = &mut batch.snapshot {
-        if remaining == 0 {
-            return Err(invalid("missing sync snapshot"));
-        }
-        bytes.drain(..bytes.len() - remaining);
-        snapshot.bytes = bytes;
-    } else if remaining != 0 {
-        return Err(invalid("unexpected sync snapshot"));
+    let mut reader = input.into_inner().finish();
+    match (batch.snapshot.is_some(), reader.fill_buf()?.is_empty()) {
+        (true, true) => return Err(invalid("missing sync snapshot")),
+        (false, false) => return Err(invalid("unexpected sync snapshot")),
+        _ => {}
     }
-    Ok(batch)
+    Ok(())
 }
 
 /// The device header omits Raft membership. Payload framing is shared.
@@ -74,7 +100,18 @@ pub fn image(
     views: &[SnapshotMeta],
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
-    let mut out = encoder(Vec::new())?;
+    image_to(Vec::new(), index, views, write)
+}
+
+/// Stream a device image into the caller's sink. A producer error
+/// leaves the Zstandard frame incomplete.
+pub fn image_to<W: Write>(
+    sink: W,
+    index: u64,
+    views: &[SnapshotMeta],
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<W> {
+    let mut out = encoder(sink)?;
     out.write_all(IMAGE)?;
     ciborium::into_writer(&(index, views), &mut out).map_err(invalid)?;
     write(&mut out)?;
@@ -86,9 +123,19 @@ pub fn image(
 pub fn visit<E: From<io::Error>>(
     bytes: &[u8],
     index: u64,
+    consume: impl FnMut(&SnapshotMeta, &mut dyn Read) -> Result<(), E>,
+) -> Result<Vec<SnapshotMeta>, E> {
+    visit_from(bytes, index, consume)
+}
+
+/// Visit a device image from a bounded reader. Callers staging writes
+/// must wait for success before committing any of them.
+pub fn visit_from<E: From<io::Error>>(
+    reader: impl BufRead,
+    index: u64,
     mut consume: impl FnMut(&SnapshotMeta, &mut dyn Read) -> Result<(), E>,
 ) -> Result<Vec<SnapshotMeta>, E> {
-    let mut input = decoder(bytes)?;
+    let mut input = decoder(reader)?;
     let mut magic = [0; 8];
     input.read_exact(&mut magic)?;
     if magic != IMAGE {
@@ -99,6 +146,11 @@ pub fn visit<E: From<io::Error>>(
     if actual != index {
         return Err(invalid("device snapshot position mismatch").into());
     }
+    // The next delta starts after this cut. No database may already
+    // contain writes from that delta, even if its own payload is valid.
+    if views.iter().any(|view| view.applied_log > index) {
+        return Err(invalid("database position exceeds device snapshot index").into());
+    }
     for view in &views {
         let mut payload = frames::Payload::new(&mut input);
         consume(view, &mut payload)?;
@@ -106,7 +158,7 @@ pub fn visit<E: From<io::Error>>(
             return Err(invalid("unconsumed device payload").into());
         }
     }
-    if input.read(&mut [0])? != 0 || !input.into_inner().finish().is_empty() {
+    if input.read(&mut [0])? != 0 || !input.into_inner().finish().fill_buf()?.is_empty() {
         return Err(invalid("trailing device snapshot data").into());
     }
     Ok(views)

@@ -251,6 +251,7 @@ impl Compactor {
     /// waits for redb's write lock and flushes. Errors leave the file as
     /// it was; [`Error::Io`] means the disk failed.
     pub fn step(&self, settings: &CompactionSettings) -> Result<Step> {
+        self.inner.hook.check_write()?;
         let state = &self.inner.state;
         let started = Instant::now();
         let mut transaction = self.inner.db.begin_write().map_err(storage)?;

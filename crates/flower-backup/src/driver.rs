@@ -42,14 +42,16 @@
 //!
 //! PITR into an existing cluster means stopping every member,
 //! restoring the same target on each group file, wiping the Raft
-//! logs and re-bootstrapping membership. Restore refuses nothing
-//! itself beyond corrupt data: redb's exclusive file lock fails the
-//! install when a member still runs, which is the fencing. A new
-//! cluster restores one group file and bootstraps around it.
+//! logs and re-bootstrapping membership. Restore builds the new file
+//! beside its target and checks for open member files before replacing
+//! them. Keep members stopped for the entire restore. A new cluster
+//! restores one group file and bootstraps around it.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufReader, BufWriter, Seek, Write};
+use std::ops::Bound::Unbounded;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +73,8 @@ use futures::TryStreamExt;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use openraft::EntryPayload;
+use redb::StorageBackend;
+use redb::backends::FileBackend;
 
 use crate::error::BackupError;
 use crate::manifest::{
@@ -645,16 +649,27 @@ impl Driver {
     /// compress, seal and upload each in parts as it goes, then the
     /// manifest. Applies go on meanwhile. The views, covered index,
     /// expiry clock, incarnation and head form one cut because they
-    /// come from one read. `$cluster` never backs up: a fresh ordering
-    /// rebuilds it from the restored registry and the manifest's clock.
+    /// come from one read. Restore rebuilds `$cluster` from the registry
+    /// and manifest. The sync upgrade marker is fixed before Raft starts.
     pub async fn backup_now(&self) -> Result<BackupSummary, BackupError> {
-        let engine = self
-            .engine
-            .as_ref()
-            .ok_or_else(|| BackupError::Refused("offline driver cannot back up".to_string()))?;
-        let mut read = {
+        Ok(self.backup_with_cut().await?.0)
+    }
+
+    /// Also return the monotonic time of the cut for continuous scheduling.
+    async fn backup_with_cut(&self) -> Result<(BackupSummary, tokio::time::Instant), BackupError> {
+        let (Some(engine), Some(logs)) = (&self.engine, &self.logs) else {
+            return Err(BackupError::Refused(
+                "offline driver cannot back up".to_string(),
+            ));
+        };
+        let sync_v2 = !logs
+            .needs_sync_upgrade()
+            .map_err(|error| BackupError::Store(error.to_string()))?;
+        let (mut read, created_ms, cut) = {
             let engine = engine.lock().await;
-            engine.store().begin_read().map_err(BackupError::engine)?
+            let read = engine.store().begin_read().map_err(BackupError::engine)?;
+            // Timestamp the cut. A slow upload can finish after a later backup.
+            (read, now_ms(), tokio::time::Instant::now())
         };
         let dbs = StateMachine::replicated_databases_in(&read).map_err(BackupError::engine)?;
         let covered = StateMachine::group_applied_in(&read)
@@ -679,25 +694,27 @@ impl Driver {
         let manifest = BackupManifest {
             version: MANIFEST_VERSION,
             backup_id: backup_id.clone(),
-            created_ms: now_ms(),
+            created_ms,
             covered_index: covered,
             expiry_clock,
             incarnation,
             head: Some(head),
+            sync_v2,
             supersedes: None,
             objects,
         };
         let manifest_name = object_name("manifest");
         self.put_sealed(&manifest_name, &encode_json(&manifest)?)
             .await?;
-        Ok(BackupSummary {
+        let summary = BackupSummary {
             backup_id,
             manifest: manifest_name,
             objects: views,
             covered_index: covered,
             plaintext_bytes,
             ciphertext_bytes,
-        })
+        };
+        Ok((summary, cut))
     }
 
     /// Archive newly committed entries of the group's current history
@@ -911,30 +928,32 @@ impl Driver {
                     "no base of history {incarnation:016x} at or before index {index}"
                 ))
             })?;
-        let spans = self.segment_spans(incarnation).await?;
-        let chain = plan_chain(&spans, base.covered_index);
-        if chain.next <= index {
-            return Err(BackupError::Refused(if chain.stranded {
-                format!("archive gap: no segment covers entry {}", chain.next)
-            } else {
-                format!(
-                    "the archive of history {incarnation:016x} holds entries through {} only",
-                    chain.next - 1
-                )
-            }));
+        let mut segments = Vec::new();
+        if index > base.covered_index {
+            let spans = self.segment_spans(incarnation).await?;
+            let chain = plan_chain(&spans, base.covered_index);
+            if chain.next <= index {
+                return Err(BackupError::Refused(if chain.stranded {
+                    format!("archive gap: no segment covers entry {}", chain.next)
+                } else {
+                    format!(
+                        "the archive of history {incarnation:016x} holds entries through {} only",
+                        chain.next - 1
+                    )
+                }));
+            }
+            for span in chain.spans {
+                segments.push(self.download_segment(span).await?);
+                // A later segment can overlap this one at the target.
+                if span.last >= index {
+                    break;
+                }
+            }
         }
-        let needed = chain.spans.into_iter().filter(|span| span.first <= index);
-        let segments = self.download_segments(needed).await?;
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(
-            group_path,
-            views,
-            base.expiry_clock,
-            base.head,
-            Some(base.incarnation),
-        )?;
-        let replay =
-            self.replay_segments(&mut engine, &segments, &base, |entry| entry.index > index)?;
+        let replay = self.install_views(group_path, views, &base, true, |engine| {
+            self.replay_segments(engine, &segments, &base, |entry| entry.index > index)
+        })?;
         Ok(IndexRestoreSummary {
             backup_id: base.backup_id,
             manifest: base_name,
@@ -971,10 +990,10 @@ impl Driver {
                 let last_write = match last_writes.get(&span.name) {
                     Some(last_write) => *last_write,
                     None => {
-                        let segment = self.download_segments([*span]).await?;
+                        let segment = self.download_segment(span).await?;
                         let last_write = segment
-                            .first()
-                            .and_then(|segment| segment.entries.last())
+                            .entries
+                            .last()
                             .map(|entry| (entry.index, entry.proposed_ms));
                         last_writes.insert(span.name.clone(), last_write);
                         last_write
@@ -1036,7 +1055,7 @@ impl Driver {
         manifest: &BackupManifest,
     ) -> Result<RestoreSummary, BackupError> {
         let views = self.download_views(manifest, group_path).await?;
-        self.install_views(group_path, views, manifest.expiry_clock, None, None)?;
+        self.install_views(group_path, views, manifest, false, |_| Ok(()))?;
         Ok(RestoreSummary {
             backup_id: manifest.backup_id.clone(),
             manifest: name.to_string(),
@@ -1053,8 +1072,8 @@ impl Driver {
     /// replayed stamp, as live members did. Recovered state is always
     /// a consistent prefix; under clock skew it may sit seconds before
     /// the target, and a base taken before the group established its
-    /// incarnation has no archived history to replay. Archive gaps
-    /// refuse loudly.
+    /// incarnation has no archived history to replay. Gaps before the
+    /// stopping point refuse recovery.
     pub async fn pitr(
         &self,
         group_path: &Path,
@@ -1091,18 +1110,14 @@ impl Driver {
         target_ms: u64,
     ) -> Result<PitrSummary, BackupError> {
         let views = self.download_views(&base, group_path).await?;
-        let mut engine = self.install_views(
-            group_path,
-            views,
-            base.expiry_clock,
-            base.head,
-            Some(base.incarnation),
-        )?;
+        // Check the archive before replacing the group and removing its Raft log.
         let segments = self
-            .load_segments_after(base.incarnation, base.covered_index)
+            .load_segments_after(base.incarnation, base.covered_index, target_ms)
             .await?;
-        let replay = self.replay_segments(&mut engine, &segments, &base, |entry| {
-            entry.proposed_ms > target_ms
+        let replay = self.install_views(group_path, views, &base, true, |engine| {
+            self.replay_segments(engine, &segments, &base, |entry| {
+                entry.proposed_ms > target_ms
+            })
         })?;
         Ok(PitrSummary {
             backup_id: base.backup_id,
@@ -1256,7 +1271,13 @@ impl Driver {
                     advance_clock(engine, *proposed_ms, index)?;
                     return Ok(());
                 }
-                if !matches!(active, Some(bytes) if bytes.as_slice() == identity.as_slice()) {
+                if active.as_deref() == Some(identity.as_slice()) {
+                    // Raft closes any open staging even when the code is
+                    // already active. The backup may predate that cleanup.
+                    engine
+                        .cancel_open_staging(db, module)
+                        .map_err(BackupError::engine)?;
+                } else {
                     let runtime =
                         build_runtime(db, module, wasm, &value).map_err(BackupError::Engine)?;
                     let activation = Activation {
@@ -1367,9 +1388,9 @@ impl Driver {
     /// stays, or the oldest when every base is newer, with all after it;
     /// older bases go, as do the segments at or below the oldest kept cut,
     /// which no kept base replays. Of the bases kept, those older than
-    /// `spacing` thin out to one per `spacing`, and the newest stays: a point
-    /// a dropped one covered restores from an earlier base through the
-    /// segments after it, which all stay. A history that ended before the
+    /// `spacing` thin out to one per `spacing` where the archive can replay
+    /// the dropped cuts from an earlier kept base. The newest stays, as
+    /// does the first base after a gap. A history that ended before the
     /// horizon (its newest base and segment are older), other than the newest
     /// base's, goes whole; a history with no base keeps its segments until
     /// they are older than the horizon. Each manifest goes before its
@@ -1386,7 +1407,7 @@ impl Driver {
         // Segments list before manifests: a base published after the
         // manifest listing cuts at or past every segment archived
         // before it, so only listed bases can need a listed segment.
-        let segments: Vec<(SegmentRange, String, u64)> = self
+        let mut segments: Vec<(SegmentRange, String, u64)> = self
             .list_meta(SEGMENT_DIR)
             .await?
             .into_iter()
@@ -1410,9 +1431,21 @@ impl Driver {
                 .or_default()
                 .push(position);
         }
+        // A capped purge hold can leave gaps. Merge adjacent and overlapping
+        // ranges once so checking every base doesn't rescan the whole archive.
+        segments.sort_unstable_by_key(|(range, _, _)| *range);
+        let mut coverage = Vec::<SegmentRange>::new();
         for (range, _, modified) in &segments {
             let end = ended.entry(range.incarnation).or_default();
             *end = (*end).max(*modified);
+            if let Some(previous) = coverage.last_mut()
+                && previous.incarnation == range.incarnation
+                && range.first <= previous.last.saturating_add(1)
+            {
+                previous.last = previous.last.max(range.last);
+            } else {
+                coverage.push(*range);
+            }
         }
         let mut dropped = vec![false; manifests.len()];
         for (incarnation, bases) in &histories {
@@ -1427,15 +1460,25 @@ impl Driver {
                 .rev()
                 .find(|rank| at(*rank) <= horizon)
                 .unwrap_or(0);
-            let mut kept_at = at(floor);
+            let cut = |rank: usize| manifests[bases[rank]].1.covered_index;
+            let reachable = |from: u64, to: u64| {
+                let i = coverage.partition_point(|r| (r.incarnation, r.last) < (*incarnation, to));
+                from == to
+                    || (from < to
+                        && coverage
+                            .get(i)
+                            .is_some_and(|r| r.incarnation == *incarnation && r.first <= from + 1))
+            };
+            let mut kept = floor;
             for rank in 0..bases.len() {
                 if rank < floor {
                     dropped[bases[rank]] = true;
                 } else if rank > floor && rank + 1 < bases.len() {
                     if at(rank) >= now.saturating_sub(spacing)
-                        || at(rank) >= kept_at.saturating_add(spacing)
+                        || at(rank) >= at(kept).saturating_add(spacing)
+                        || !reachable(cut(kept), cut(rank))
                     {
-                        kept_at = at(rank);
+                        kept = rank;
                     } else {
                         dropped[bases[rank]] = true;
                     }
@@ -1705,6 +1748,18 @@ impl Driver {
             .map_err(|error| BackupError::Store(error.to_string()))?;
         self.update_status(|status| status.role = "starting");
         let ended = self.continuous_loop(settings, &mut shutdown).await;
+        if let Err(error @ BackupError::Foreign(_)) = &ended {
+            tracing::error!(
+                target: "flower::backup",
+                error = %error,
+                "continuous backup refuses this store and lets go of the log it held"
+            );
+            self.update_status(|status| {
+                status.errors += 1;
+                status.failing = true;
+                status.last_error = Some((error.to_string(), now_ms()));
+            });
+        }
         self.update_status(|status| status.role = "stopped");
         if ended.is_err() {
             logs.drop_purge_hold()
@@ -1745,18 +1800,8 @@ impl Driver {
                     continue;
                 }
             };
-            if let Err(error @ BackupError::Foreign(_)) = &outcome {
-                tracing::error!(
-                    target: "flower::backup",
-                    error = %error,
-                    "continuous backup refuses this store and lets go of the log it held"
-                );
-                self.update_status(|status| {
-                    status.errors += 1;
-                    status.failing = true;
-                    status.last_error = Some((error.to_string(), now_ms()));
-                });
-                return Err(error.clone());
+            if matches!(outcome, Err(BackupError::Foreign(_))) {
+                return outcome;
             }
             self.update_status(|status| {
                 status.role = role;
@@ -1798,15 +1843,19 @@ impl Driver {
             }
         }
         let within = settings.final_archive_within;
-        if tokio::time::timeout(within, self.final_archive())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
+        match tokio::time::timeout(within, self.final_archive(checked)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error @ BackupError::Foreign(_))) => return Err(error),
+            Ok(Err(error)) => tracing::warn!(
+                target: "flower::backup",
+                error = %error,
+                "could not check the store format before the final archive"
+            ),
+            Err(_) => tracing::warn!(
                 target: "flower::backup",
                 timeout_ms = within.as_millis() as u64,
                 "the final archive before stopping did not finish in time"
-            );
+            ),
         }
         Ok(())
     }
@@ -1933,10 +1982,19 @@ impl Driver {
             };
             archived = Some(summary.to);
             self.note_archived(&summary);
-            if !based {
+            if summary.from == current.counted_through {
                 current.archived += summary.bytes;
-                *plan = Some(current);
+                current.counted_through = summary.to;
+            } else if summary.to > current.covered
+                && (summary.segments > 0 || summary.to > current.counted_through)
+            {
+                // A stale pointer can resend or replace segments already
+                // counted, and a gap-filling base can cut through a batch.
+                // Count just the chain restore would read in either case.
+                (current.archived, current.counted_through) =
+                    self.archive_size(incarnation, current.covered).await?;
             }
+            *plan = Some(current);
             if summary.to == summary.from {
                 break;
             }
@@ -1994,9 +2052,14 @@ impl Driver {
     /// start to send. No base: a log that needs one leaves it to the next
     /// leader's first tick. [`ContinuousSettings::final_archive_within`]
     /// bounds it.
-    async fn final_archive(&self) {
+    async fn final_archive(&self, checked: bool) -> Result<(), BackupError> {
         if !(self.leads)() || self.logs.is_none() {
-            return;
+            return Ok(());
+        }
+        // Shutdown can interrupt the first format check or arrive before
+        // any tick. Check within the same deadline before writing anything.
+        if !checked {
+            self.check_format().await?;
         }
         let mut archived = None;
         for _ in 0..ARCHIVE_CALLS_PER_TICK {
@@ -2027,6 +2090,7 @@ impl Driver {
                 "releasing the log after the final archive failed"
             );
         }
+        Ok(())
     }
 
     /// Count one archive run in the continuous status.
@@ -2041,7 +2105,7 @@ impl Driver {
     /// Take a base and plan the next; retention, collection and
     /// retirement follow it within the tick.
     async fn take_base(&self, settings: &ContinuousSettings) -> Result<BasePlan, BackupError> {
-        let base = self.backup_now().await?;
+        let (base, cut) = self.backup_with_cut().await?;
         self.update_status(|status| {
             status.bases_taken += 1;
             status.newest_base = Some(BaseStatus {
@@ -2051,13 +2115,14 @@ impl Driver {
                 ciphertext_bytes: base.ciphertext_bytes,
             });
         });
-        let now = tokio::time::Instant::now();
         Ok(BasePlan {
-            due: now + settings.base_interval,
+            due: cut + settings.base_interval,
+            covered: base.covered_index,
+            counted_through: base.covered_index,
             archived: 0,
             base: base.ciphertext_bytes,
             retry: None,
-            maintain: now,
+            maintain: tokio::time::Instant::now(),
         })
     }
 
@@ -2076,6 +2141,8 @@ impl Driver {
         let Some((_, manifest)) = newest else {
             return Ok(BasePlan {
                 due: now,
+                covered: 0,
+                counted_through: 0,
                 archived: 0,
                 base: 0,
                 retry: None,
@@ -2083,20 +2150,13 @@ impl Driver {
             });
         };
         let age = Duration::from_millis(now_ms().saturating_sub(manifest.created_ms));
-        let sizes: HashMap<String, u64> = self
-            .list_meta(&segment_dir(incarnation))
-            .await?
-            .into_iter()
-            .map(|meta| (meta.location.to_string(), meta.size))
-            .collect();
-        let spans = spans_of(incarnation, sizes.keys().cloned());
-        let archived = plan_chain(&spans, manifest.covered_index)
-            .spans
-            .iter()
-            .map(|span| sizes[&span.name])
-            .sum();
+        let (archived, counted_through) = self
+            .archive_size(incarnation, manifest.covered_index)
+            .await?;
         Ok(BasePlan {
             due: now + interval.saturating_sub(age),
+            covered: manifest.covered_index,
+            counted_through,
             archived,
             base: manifest
                 .objects
@@ -2106,6 +2166,24 @@ impl Driver {
             retry: None,
             maintain: now,
         })
+    }
+
+    /// Sealed bytes and last index of the restore chain following a base.
+    async fn archive_size(
+        &self,
+        incarnation: u64,
+        covered: u64,
+    ) -> Result<(u64, u64), BackupError> {
+        let sizes: HashMap<String, u64> = self
+            .list_meta(&segment_dir(incarnation))
+            .await?
+            .into_iter()
+            .map(|meta| (meta.location.to_string(), meta.size))
+            .collect();
+        let spans = spans_of(incarnation, sizes.keys().cloned());
+        let chain = plan_chain(&spans, covered);
+        let bytes = chain.spans.iter().map(|span| sizes[&span.name]).sum();
+        Ok((bytes, chain.next - 1))
     }
 
     /// Let this member's log go of entries its history's shared archive
@@ -2138,48 +2216,39 @@ impl Driver {
         StateMachine::incarnation(&engine).map_err(BackupError::engine)
     }
 
-    /// Install spooled views into a group file offline and return the
-    /// engine: apply each snapshot, read back one at a time, and
-    /// register its database, start a new
+    /// Install spooled views into a new group file offline. Apply each
+    /// snapshot one at a time, register its database and start a new
     /// history (applied positions reset for a fresh ordering, no
     /// incarnation until the new leader proposes one) with the expiry
     /// clock seeded from the backup's, then reload runtimes and mark
-    /// replicated. Any existing group file is replaced, and a sibling
-    /// Raft log is removed: the restored node must re-bootstrap
-    /// membership before serving.
+    /// replicated. Only after `finish` succeeds do we replace any
+    /// existing group file and remove its sibling Raft log.
     ///
-    /// A restore that replays the archive (`replay`: the backed-up
-    /// history's incarnation) keeps that history until replay ends it
-    /// ([`Driver::replay_segments`]): its archived entries apply as its
-    /// members applied them, scoped identities and sessions included,
-    /// which a new history would refuse.
-    fn install_views(
+    /// A restore that replays the archive keeps the backed-up history
+    /// until [`Driver::replay_segments`] ends it. Archived entries see
+    /// the same scoped identities and sessions they saw on live members.
+    fn install_views<T>(
         &self,
         group_path: &Path,
         views: Vec<SpooledView>,
-        expiry_clock: u64,
-        head: Option<Head>,
-        replay: Option<u64>,
-    ) -> Result<Engine, BackupError> {
-        if group_path.exists() {
-            std::fs::remove_file(group_path).map_err(|error| BackupError::Io(error.to_string()))?;
-        }
-        if let Some(dir) = group_path.parent() {
-            let raft = dir.join("raft.redb");
-            if raft.exists() {
-                std::fs::remove_file(&raft).map_err(|error| BackupError::Io(error.to_string()))?;
-            }
-        }
-        let store = GroupStore::create(group_path).map_err(BackupError::engine)?;
+        base: &BackupManifest,
+        replay: bool,
+        finish: impl FnOnce(&mut Engine) -> Result<T, BackupError>,
+    ) -> Result<T, BackupError> {
+        // Snapshot installation, runtime loading and replay can all fail
+        // after the first commit. Keep those commits off the target.
+        let staging = tempfile::tempdir_in(restore_dir(group_path)).map_err(io_error)?;
+        let store =
+            GroupStore::create(staging.path().join("group.redb")).map_err(BackupError::engine)?;
         // The member that opens it checks what it was written under.
         store
             .claim_contract(flower_cluster::compat::storage_contract())
             .map_err(BackupError::engine)?
             .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
-        if let Some(incarnation) = replay {
+        if replay {
             // Registering labels each database with it.
             let txn = store.begin_write().map_err(BackupError::engine)?;
-            StateMachine::adopt_history(&txn, incarnation).map_err(BackupError::engine)?;
+            StateMachine::adopt_history(&txn, base.incarnation).map_err(BackupError::engine)?;
             txn.commit().map_err(BackupError::engine)?;
         }
         let mut dbs = Vec::with_capacity(views.len());
@@ -2195,28 +2264,102 @@ impl Driver {
         // from the backup's clock rather than from zero. The head is
         // the cut's, for replay; without replay, a new history's.
         let txn = store.begin_write().map_err(BackupError::engine)?;
-        match replay {
-            Some(_) => StateMachine::restart_positions(&txn),
-            None => StateMachine::restart_history(&txn),
+        if base.sync_v2 {
+            StateMachine::mark_restored_sync_v2(&txn).map_err(BackupError::engine)?;
         }
-        .map_err(BackupError::engine)?;
-        StateMachine::advance_expiry_clock(&txn, expiry_clock).map_err(BackupError::engine)?;
-        head.unwrap_or(Head::Entry(0))
-            .record(&txn)
-            .map_err(BackupError::engine)?;
+        let head = if replay {
+            StateMachine::restart_positions(&txn).map_err(BackupError::engine)?;
+            base.head.unwrap_or(Head::Entry(0))
+        } else {
+            StateMachine::restart_history(&txn).map_err(BackupError::engine)?;
+            Head::Entry(0)
+        };
+        StateMachine::advance_expiry_clock(&txn, base.expiry_clock).map_err(BackupError::engine)?;
+        head.record(&txn).map_err(BackupError::engine)?;
         txn.commit().map_err(BackupError::engine)?;
         let mut engine = Engine::new(store);
         for db in &dbs {
             engine.set_replicated(db);
-            self.reload_db(&mut engine, db)?;
+            reload_modules(&self.build_runtime, &mut engine, db)?;
         }
-        Ok(engine)
+        let result = finish(&mut engine)?;
+        drop(engine);
+        publish_restore(staging, group_path)?;
+        Ok(result)
     }
+}
 
-    /// Reload every deployed module's runtime from installed code.
-    fn reload_db(&self, engine: &mut Engine, db: &[u8]) -> Result<(), BackupError> {
-        reload_modules(&self.build_runtime, engine, db)
+fn restore_dir(group_path: &Path) -> &Path {
+    group_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+// An open database can be unlinked on Unix. Use redb's own locking
+// backend because a whole-file flock can be independent of its range
+// locks. Only move regular files into the disposable staging directory.
+fn lock_restore_file(path: &Path) -> Result<Option<FileBackend>, BackupError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
+        Ok(meta) if !meta.is_file() => {
+            return Err(BackupError::Refused(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
     }
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io_error)?;
+    let backend = FileBackend::new(file).map_err(|error| BackupError::Io(error.to_string()))?;
+    if !backend
+        .try_lock_range(Unbounded, Unbounded)
+        .map_err(|error| BackupError::Io(error.to_string()))?
+    {
+        return Err(BackupError::Refused(format!(
+            "{} is in use",
+            path.display()
+        )));
+    }
+    Ok(Some(backend))
+}
+
+fn publish_restore(staging: tempfile::TempDir, group: &Path) -> Result<(), BackupError> {
+    let raft = group.with_file_name("raft.redb");
+    if group == raft {
+        return Err(BackupError::Refused(
+            "the group cannot be the Raft log".into(),
+        ));
+    }
+    let _group_lock = lock_restore_file(group)?;
+    let raft_lock = lock_restore_file(&raft)?;
+    // Windows may refuse to replace a file with an open handle.
+    #[cfg(windows)]
+    drop(_group_lock);
+    // Never pair the new group with a log from its former history.
+    // Save that log until the replacement succeeds so we can roll back.
+    let saved = staging.path().join("raft.redb");
+    if raft_lock.is_some() {
+        fs::rename(&raft, &saved).map_err(io_error)?;
+    }
+    if let Err(error) = fs::rename(staging.path().join("group.redb"), group) {
+        if raft_lock.is_some()
+            && let Err(rollback) = fs::rename(&saved, &raft)
+        {
+            let _ = staging.keep();
+            return Err(BackupError::Io(format!(
+                "replacing group failed ({error}), restoring Raft log failed ({rollback}), log saved at {}",
+                saved.display()
+            )));
+        }
+        return Err(io_error(error));
+    }
+    Ok(())
 }
 
 /// Reload every deployed module of `db` from its installed code, with
@@ -2228,6 +2371,11 @@ fn reload_modules(
 ) -> Result<(), BackupError> {
     {
         let read = engine.store().begin_read().map_err(BackupError::engine)?;
+        // As in live recovery, a partial import may already have the
+        // deployed identities but still be waiting for their code.
+        if !flower_engine::placement::modules_ready(&read, db).map_err(BackupError::engine)? {
+            return Ok(());
+        }
         let rows = read
             .scan_meta_prefix(db, CODE_IDENTITY_PREFIX)
             .map_err(BackupError::engine)?;
@@ -2265,22 +2413,43 @@ impl Driver {
     /// alone: from the next needed index, take the segment reaching
     /// furthest among those starting at or before it. Overlap left by
     /// interrupted archive runs is harmless (replay skips indexes
-    /// already replayed); an index no segment covers, with archived
-    /// ranges beyond it, refuses as a gap.
+    /// already replayed). A gap before a later segment or through the
+    /// recorded archive position refuses recovery unless the contiguous
+    /// prefix already proves where replay must stop.
     async fn load_segments_after(
         &self,
         incarnation: u64,
         covered: u64,
+        target_ms: u64,
     ) -> Result<Vec<LogSegment>, BackupError> {
+        // The position follows successful uploads. Read it before listing
+        // so a concurrent archive cannot make the listing look incomplete.
+        let archived = self.archive_position(incarnation).await?;
         let spans = self.segment_spans(incarnation).await?;
         let chain = plan_chain(&spans, covered);
-        if chain.stranded {
+        let mut segments = Vec::new();
+        let mut through = covered;
+        for span in chain.spans {
+            let segment = self.download_segment(span).await?;
+            // Stamps can go backwards. Only the first write strictly past
+            // the target in replay order proves that later gaps are harmless.
+            let stop = segment
+                .entries
+                .iter()
+                .any(|entry| entry.index > through && entry.proposed_ms > target_ms);
+            segments.push(segment);
+            if stop {
+                return Ok(segments);
+            }
+            through = span.last;
+        }
+        if chain.stranded || chain.next <= archived {
             return Err(BackupError::Refused(format!(
                 "archive gap: no segment covers entry {}",
                 chain.next
             )));
         }
-        self.download_segments(chain.spans).await
+        Ok(segments)
     }
 
     /// One history's segments by name, sorted by range.
@@ -2291,32 +2460,25 @@ impl Driver {
         ))
     }
 
-    /// Download, open and check segments in order.
-    async fn download_segments<'a>(
-        &self,
-        spans: impl IntoIterator<Item = &'a Span>,
-    ) -> Result<Vec<LogSegment>, BackupError> {
-        let mut segments = Vec::new();
-        for span in spans {
-            let name = &span.name;
-            let bytes = self.get_object(name, true).await?;
-            let segment: LogSegment = serde_json::from_slice(&bytes)
-                .map_err(|error| BackupError::Format(error.to_string()))?;
-            if segment.version != SEGMENT_VERSION {
-                return Err(BackupError::Format(format!(
-                    "segment {name} version {} is not {SEGMENT_VERSION}",
-                    segment.version
-                )));
-            }
-            if (segment.first_index, segment.last_index) != (span.first, span.last) {
-                return Err(BackupError::Format(format!(
-                    "segment {name} holds {}..{}",
-                    segment.first_index, segment.last_index
-                )));
-            }
-            segments.push(segment);
+    /// Download, open and check one segment against its name.
+    async fn download_segment(&self, span: &Span) -> Result<LogSegment, BackupError> {
+        let name = &span.name;
+        let bytes = self.get_object(name, true).await?;
+        let segment: LogSegment = serde_json::from_slice(&bytes)
+            .map_err(|error| BackupError::Format(error.to_string()))?;
+        if segment.version != SEGMENT_VERSION {
+            return Err(BackupError::Format(format!(
+                "segment {name} version {} is not {SEGMENT_VERSION}",
+                segment.version
+            )));
         }
-        Ok(segments)
+        if (segment.first_index, segment.last_index) != (span.first, span.last) {
+            return Err(BackupError::Format(format!(
+                "segment {name} holds {}..{}",
+                segment.first_index, segment.last_index
+            )));
+        }
+        Ok(segment)
     }
 
     /// List live manifests, excluding superseded garbage.
@@ -2370,10 +2532,7 @@ impl Driver {
         manifest: &BackupManifest,
         group_path: &Path,
     ) -> Result<Vec<SpooledView>, BackupError> {
-        let dir = match group_path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir,
-            _ => Path::new("."),
-        };
+        let dir = restore_dir(group_path);
         let mut views = Vec::with_capacity(manifest.objects.len());
         for object in &manifest.objects {
             let spool = Spool {
@@ -2635,6 +2794,10 @@ fn spans_of(incarnation: u64, names: impl IntoIterator<Item = String>) -> Vec<Sp
 struct BasePlan {
     /// When the newest base grows `base_interval` old.
     due: tokio::time::Instant,
+    /// Entries through this index are already in the base.
+    covered: u64,
+    /// Last index in the chain counted toward `archived`.
+    counted_through: u64,
     /// Sealed segment bytes archived in its history after the newest
     /// base.
     archived: u64,
@@ -2790,4 +2953,42 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_group_rename_puts_the_previous_log_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("group.redb");
+        let raft = dir.path().join("raft.redb");
+        fs::write(&group, b"group").unwrap();
+        fs::write(&raft, b"raft").unwrap();
+        // A missing staged group fails the second rename, after moving the log.
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        assert!(matches!(
+            publish_restore(staging, &group),
+            Err(BackupError::Io(_))
+        ));
+        assert_eq!(fs::read(group).unwrap(), b"group");
+        assert_eq!(fs::read(raft).unwrap(), b"raft");
+    }
+
+    #[test]
+    fn restore_never_moves_a_directory_into_staging_for_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("group.redb");
+        let raft = dir.path().join("raft.redb");
+        fs::create_dir(&raft).unwrap();
+        let staging = tempfile::tempdir_in(dir.path()).unwrap();
+        fs::write(staging.path().join("group.redb"), b"new").unwrap();
+        assert!(matches!(
+            publish_restore(staging, &group),
+            Err(BackupError::Refused(_))
+        ));
+        assert!(raft.is_dir());
+        assert!(!group.exists());
+    }
 }

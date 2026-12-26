@@ -17,6 +17,7 @@ flower-server = { version = "0.0.20261105", path = "../flower-server" }
 flower-client = { version = "0.0.20261105", path = "../flower-client" }
 flower-cluster = { version = "0.0.20261105", path = "../flower-cluster" }
 flower-engine = { version = "0.0.20261105", path = "../flower-engine" }
+flower-protocol = { version = "0.0.20261105", path = "../flower-protocol" }
 flower-sdk = { version = "0.0.20261105", path = "../flower-sdk" }
 flower-crypto = { version = "0.0.20261105", path = "../flower-crypto" }
 flower-backup = { version = "0.0.20261105", path = "../flower-backup", features = ["s3"] }

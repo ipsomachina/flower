@@ -167,6 +167,13 @@ pub enum MemberError {
     },
 }
 
+pub(crate) fn forward_expired() -> NodeError {
+    NodeError::coded(
+        flower_engine::runtime::wasm::CALLER_DEADLINE_EXCEEDED,
+        "the request deadline passed before forwarding",
+    )
+}
+
 impl std::fmt::Display for MemberError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -212,6 +219,30 @@ pub struct ForwardedRequest {
     pub headers: Vec<(String, String)>,
     /// The body: API bodies are JSON, so UTF-8.
     pub body: String,
+}
+
+impl ForwardedRequest {
+    /// Leader selection, admission and dialing spend the original caller's
+    /// budget. Shorten it at dispatch, including on an unsent retry.
+    pub(crate) fn refresh_deadline(&mut self) -> Result<(), MemberError> {
+        let Some(left) = crate::deadline::remaining() else {
+            return Ok(());
+        };
+        if left.is_zero() {
+            return Err(forward_expired().into());
+        }
+        for (name, value) in &mut self.headers {
+            if name.eq_ignore_ascii_case(crate::deadline::TIMEOUT_HEADER)
+                && let Some(original) = crate::deadline::parse(value)
+            {
+                *value = original
+                    .as_millis()
+                    .min(left.as_millis().max(1))
+                    .to_string();
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The leader API's answer to a forwarded request.
@@ -305,7 +336,9 @@ impl MemberDesk {
             MemberRequest::ReadFence => {
                 Ok(MemberResponse::ReadFence(self.reads.serve_fence().await?))
             }
-            MemberRequest::Forward(request) => {
+            MemberRequest::Forward(mut request) => {
+                // In-process forwarding can run in the caller's task.
+                request.refresh_deadline()?;
                 let forwarder = self
                     .forwarder
                     .read()

@@ -109,6 +109,7 @@ impl<W: Write> Write for Frames<W> {
 pub struct Payload<R> {
     reader: R,
     frame: Cursor<Vec<u8>>,
+    raw_left: usize,
     done: bool,
 }
 
@@ -117,6 +118,7 @@ impl<R: Read> Payload<R> {
         Self {
             reader,
             frame: Cursor::default(),
+            raw_left: 0,
             done: false,
         }
     }
@@ -127,7 +129,9 @@ impl<R: Read> Read for Payload<R> {
         if self.done || buf.is_empty() {
             return Ok(0);
         }
-        if self.frame.position() == self.frame.get_ref().len() as u64 {
+        if self.raw_left == 0 && self.frame.position() == self.frame.get_ref().len() as u64 {
+            // Release the previous decoded batch before allocating the next.
+            self.frame = Cursor::default();
             let mut kind = [0];
             self.reader.read_exact(&mut kind)?;
             if kind[0] == END {
@@ -140,13 +144,22 @@ impl<R: Read> Read for Payload<R> {
             if len == 0 || len > MAX_FRAME {
                 return Err(invalid("invalid snapshot frame length"));
             }
-            let mut frame = vec![0; len];
-            self.reader.read_exact(&mut frame)?;
-            self.frame = Cursor::new(match kind[0] {
-                RAW => frame,
-                PARQUET => columns::decode(frame)?,
+            match kind[0] {
+                RAW => self.raw_left = len,
+                PARQUET => {
+                    let mut frame = vec![0; len];
+                    self.reader.read_exact(&mut frame)?;
+                    self.frame = Cursor::new(columns::decode(frame)?);
+                }
                 _ => return Err(invalid("unexpected snapshot frame tag")),
-            });
+            }
+        }
+        if self.raw_left != 0 {
+            // Raw payloads can go straight into the consumer's row buffer.
+            let n = buf.len().min(self.raw_left);
+            self.reader.read_exact(&mut buf[..n])?;
+            self.raw_left -= n;
+            return Ok(n);
         }
         self.frame.read(buf)
     }

@@ -52,8 +52,7 @@ use flower_cluster::timing::{RaftTiming, SnapshotSettings, TimingSettings, raft_
 use flower_cluster::tls::PeerTls;
 use flower_cluster::wasm::WasmFactory;
 use flower_crypto::replicated::ManagedKeys;
-use flower_engine::descriptors::{ModuleDef, load_module};
-use flower_engine::json::parse_value;
+use flower_engine::descriptors::ModuleDef;
 use flower_engine::runtime::wasm;
 use flower_engine::storage::compact::CompactionSettings;
 use flower_server::api::{AppState, decode_identity_hex, parse_members};
@@ -2201,9 +2200,7 @@ async fn run(command: Command) -> Result<(), String> {
     match command {
         Command::Dev(options) => dev::run(options).await,
         Command::SqlExplain { manifest, plan } => {
-            let bytes = std::fs::read(&manifest).map_err(|e| e.to_string())?;
-            let manifest = parse_value(&bytes).map_err(|e| e.to_string())?;
-            let module = load_module(&manifest).map_err(|e| e.to_string())?;
+            let module = load_manifest(&manifest)?;
             let plan = module
                 .sql
                 .get(&plan)
@@ -2348,8 +2345,8 @@ async fn run(command: Command) -> Result<(), String> {
                 Some(path) => std::fs::read_to_string(path).map_err(|error| error.to_string())?,
                 None => args,
             };
-            let args: serde_json::Value =
-                serde_json::from_str(&args).map_err(|error| error.to_string())?;
+            let args = flower_protocol::json::parse_json(args.as_bytes())
+                .map_err(|error| error.to_string())?;
             if let Some(path) = contract {
                 codegen::validate_call(&load_manifest(&path)?, &name, mutation, &args)?;
             }
@@ -2798,7 +2795,7 @@ async fn run_deployment(
             bind,
         } => {
             let wasm = std::fs::read(&wasm).map_err(|error| error.to_string())?;
-            let mut manifest: serde_json::Value = serde_json::from_slice(
+            let mut manifest = flower_protocol::json::parse_json(
                 &std::fs::read(&manifest).map_err(|error| error.to_string())?,
             )
             .map_err(|error| error.to_string())?;
@@ -3314,11 +3311,13 @@ async fn run_timer(
     Ok(())
 }
 
-/// Load and validate a manifest file.
+/// Offline contract tools consume build artifacts, whose import slots
+/// are bound only at deployment time.
 fn load_manifest(path: &Path) -> Result<ModuleDef, String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let value = parse_value(&bytes).map_err(|error| error.to_string())?;
-    load_module(&value).map_err(|error| error.to_string())
+    let manifest = flower_protocol::json::parse_json(&bytes)
+        .map_err(|error| format!("parsing {}: {error}", path.display()))?;
+    artifact::check_artifact(&manifest)
 }
 
 fn run_contract(command: ContractCommand) -> Result<(), String> {

@@ -267,6 +267,138 @@ async fn open_single_node(dir: &std::path::Path, registry: &Registry) -> Node {
     node
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn literal_json_fix_reopens_existing_state_17_files() {
+    let dir = tempfile::tempdir().unwrap();
+    // Pin the contract written by the previous build independently of
+    // the version reported by the reader under test.
+    let contract = "state17-snapshot1-value4";
+    let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
+    store.claim_contract(contract).unwrap().unwrap();
+    let write = store.begin_write().unwrap();
+    write.set_meta_u64(b"db", b"revision", 37).unwrap();
+    write.commit().unwrap();
+    drop(store);
+    LogStore::open(&dir.path().join("raft.redb"))
+        .unwrap()
+        .claim_contract(contract)
+        .unwrap()
+        .unwrap();
+
+    let node = Node::open(
+        1,
+        dir.path(),
+        config(),
+        InProcessFactory::new(Registry::new()),
+        Arc::new(factory()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(node.reader().revision(b"db").unwrap(), 37);
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_ten_entries_cross_the_upgrade_only_as_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("n1");
+    let registry = Registry::new();
+    let node = open_single_node(dir.path(), &registry).await;
+    wait_leader(&[&node]).await;
+    let history = node.establish_incarnation().await.unwrap();
+    node.deploy(b"db", "app", [9; 32], b"wasm-v1", &app_manifest())
+        .await
+        .unwrap();
+    let old = node
+        .mutate(
+            b"db",
+            "app",
+            "put",
+            &put_args("old", "first"),
+            &MutationOptions::default(),
+        )
+        .await
+        .unwrap()
+        .position;
+    wait_applied(&node, old).await;
+    assert!(!node.sync_since(0, 100).unwrap().entries.is_empty());
+    // Keep the old bytes for backup even when the Raft prefix is purged.
+    node.logs().hold_purges(None).await.unwrap();
+    registry.unregister(1);
+    node.shutdown().await.unwrap();
+    {
+        // Wire 10 uses the same files without the sync upgrade marker.
+        let db = flower_engine::storage::database_builder()
+            .open(path.join("raft.redb"))
+            .unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("raft_meta"))
+            .unwrap()
+            .remove(b"sync_v2".as_slice())
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let reopen = || {
+        Node::open(
+            1,
+            &path,
+            config(),
+            InProcessFactory::new(registry.clone()),
+            Arc::new(factory()),
+        )
+    };
+    let node = reopen().await.unwrap();
+    registry.register(1, node.raft().clone());
+    wait_leader(&[&node]).await;
+    let batch = node.sync_since(old - 1, 1).unwrap();
+    assert_eq!(batch.incarnation, history);
+    assert!(batch.entries.is_empty());
+    let snapshot = batch.snapshot.unwrap();
+    assert_eq!(snapshot.last_index, old);
+    let device = GroupStore::create(dir.path().join("device.redb")).unwrap();
+    transport::visit::<std::io::Error>(&snapshot.bytes, old, |meta, payload| {
+        apply_snapshot_from(&device, meta, payload).map_err(std::io::Error::other)
+    })
+    .unwrap();
+    assert_eq!(
+        Engine::new(device).reader().revision(b"db").unwrap(),
+        node.reader().revision(b"db").unwrap()
+    );
+    assert!(node.logs().read_entries(old, old + 1).unwrap().is_empty());
+    assert_eq!(node.logs().read_retained(old, old + 1).unwrap().len(), 1);
+    let new = node
+        .mutate(
+            b"db",
+            "app",
+            "put",
+            &put_args("new", "second"),
+            &MutationOptions::default(),
+        )
+        .await
+        .unwrap()
+        .position;
+    registry.unregister(1);
+    node.shutdown().await.unwrap();
+
+    // A normal restart must preserve the new tail for incremental replay.
+    let node = reopen().await.unwrap();
+    wait_applied(&node, new).await;
+    let batch = node.sync_since(old, 100).unwrap();
+    assert!(batch.snapshot.is_none());
+    assert_eq!(batch.entries.len(), 1);
+    assert_eq!(batch.entries[0].index, new);
+    assert_eq!(
+        node.sync_since(0, 100)
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .last_index,
+        old
+    );
+    node.shutdown().await.unwrap();
+}
+
 /// A member's files record the storage contract they were written under
 /// and never open under another: an in-place upgrade across a contract
 /// bump fails at start, naming both, rather than reading old values or
@@ -303,7 +435,8 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        let other = "state0-snapshot0-value0";
+        // Different state machine, same snapshot and value formats.
+        let other = "state16-snapshot1-value4";
         let claimed = if file == "group.redb" {
             GroupStore::create(path.join(file))
                 .unwrap()
@@ -343,6 +476,29 @@ async fn wait_leader(nodes: &[&Node]) -> u64 {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no leader elected");
+}
+
+/// A local election result can precede the new leader's first
+/// successful quorum check. Wait for that fence before issuing a
+/// one-shot operation that must survive failover.
+async fn elected_survivor(survivors: &[Node]) -> &Node {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            for node in survivors {
+                if node.status().leader == Some(node.id()) {
+                    match node.ensure_leader().await {
+                        Ok(()) => return node,
+                        Err(NodeError::Forward { .. }) => {}
+                        Err(NodeError::Failure { code, .. }) if code == "quorum" => {}
+                        Err(error) => panic!("new leader failed its quorum fence: {error:?}"),
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no surviving leader confirmed a quorum")
 }
 
 /// Wait for a node to apply through an index.
@@ -961,6 +1117,17 @@ async fn sync_serves_entries_then_snapshot() {
     let snap = batch.snapshot.expect("snapshot fallback");
     assert_eq!(snap.last_index, last.index);
     assert_eq!(batch.current, last.index);
+    // The pinned file must survive deletion by a concurrent publication.
+    let pinned = flower_cluster::sync::open_since(&logs, 0, 100, applied, 0)
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let replacement = builder.build_snapshot().await.unwrap();
+    assert_ne!(replacement.snapshot.path(), snapshot.snapshot.path());
+    assert_eq!(pinned.last_index(), last.index);
+    let mut streamed = Vec::new();
+    pinned.write_to(&mut streamed).unwrap();
+    assert_eq!(streamed, snap.bytes);
     let raw = zstd::decode_all(snap.bytes.as_slice()).unwrap();
     assert!(raw.starts_with(b"FLDSNP02"));
     assert!(raw.windows(4).any(|window| window == b"PAR1"));
@@ -2017,17 +2184,7 @@ async fn queue_and_timer_state_replicates_and_survives_failover() {
             survivors.push(node);
         }
     }
-    eventually("a new leader", || {
-        let elected = survivors
-            .iter()
-            .any(|node| node.status().leader == Some(node.id()));
-        async move { elected }
-    })
-    .await;
-    let leader = survivors
-        .iter()
-        .find(|node| node.status().leader == Some(node.id()))
-        .unwrap();
+    let leader = elected_survivor(&survivors).await;
     // Claiming is new work, shed like any write; settling a claim is
     // admitted as settling, never shed early.
     let settling = || leader.admission().metrics().settling;
@@ -2199,7 +2356,8 @@ async fn receipt_purge_timing_never_changes_duplicate_verdicts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_snapshot_install_resumes_on_open() {
-    use flower_cluster::logstore::StoredSnapshot;
+    use tokio::io::AsyncWriteExt;
+
     let dir = tempfile::tempdir().unwrap();
     {
         let (_registry, node) = single_node(dir.path()).await;
@@ -2214,38 +2372,41 @@ async fn interrupted_snapshot_install_resumes_on_open() {
         .unwrap();
         node.shutdown().await.unwrap();
     }
-    let stored = {
+    let mut snapshot = {
         let path = dir.path().join("n1");
         let store = GroupStore::open(path.join("group.redb")).unwrap();
         let logs = LogStore::open(&path.join("raft.redb")).unwrap();
         let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
         let (commits, _) = tokio::sync::broadcast::channel(8);
         let mut machine = StateMachine::new(engine, logs, Arc::new(factory()), commits);
-        let mut snapshot = machine
+        machine
             .get_snapshot_builder()
             .await
             .build_snapshot()
             .await
-            .unwrap();
-        let mut bytes = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut snapshot.snapshot, &mut bytes)
-            .await
-            .unwrap();
-        StoredSnapshot {
-            meta: serde_json::to_vec(&snapshot.meta).unwrap(),
-            bytes,
-        }
+            .unwrap()
     };
     // A crash right after the install marker: the engine holds
     // nothing of the snapshot yet.
     let fresh = dir.path().join("fresh");
     std::fs::create_dir_all(&fresh).unwrap();
-    let logs = LogStore::open(&fresh.join("raft.redb")).unwrap();
-    logs.claim_contract(flower_cluster::compat::storage_contract())
-        .unwrap()
-        .unwrap();
-    logs.begin_install(&stored).unwrap();
-    drop(logs);
+    {
+        let logs = LogStore::open(&fresh.join("raft.redb")).unwrap();
+        logs.claim_contract(flower_cluster::compat::storage_contract())
+            .unwrap()
+            .unwrap();
+        let store = GroupStore::create(fresh.join("group.redb")).unwrap();
+        let engine = Arc::new(tokio::sync::Mutex::new(Engine::new(store)));
+        let (commits, _) = tokio::sync::broadcast::channel(8);
+        let mut machine = StateMachine::new(engine, logs.clone(), Arc::new(factory()), commits);
+        let mut receiving = machine.begin_receiving_snapshot().await.unwrap();
+        tokio::io::copy(&mut snapshot.snapshot, &mut receiving)
+            .await
+            .unwrap();
+        receiving.flush().await.unwrap();
+        logs.begin_install_image(&snapshot.meta, receiving.path())
+            .unwrap();
+    }
     let registry = Registry::new();
     let node = Node::open(
         1,
@@ -2664,17 +2825,7 @@ async fn a_purge_goes_page_by_page_on_every_member_across_a_leader_change() {
             survivors.push(node);
         }
     }
-    eventually("a new leader", || {
-        let elected = survivors
-            .iter()
-            .any(|node| node.status().leader == Some(node.id()));
-        async move { elected }
-    })
-    .await;
-    let leader = survivors
-        .iter()
-        .find(|node| node.status().leader == Some(node.id()))
-        .unwrap();
+    let leader = elected_survivor(&survivors).await;
     eventually("the purge to end", || async {
         leader.maintain_purges(Duration::from_millis(200)).await;
         purges_row(leader).await.is_none()

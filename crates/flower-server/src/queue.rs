@@ -13,9 +13,11 @@ use axum::response::Json;
 use axum::routing::{get, post};
 use flower_cluster::work::{NextClaim, QueueOp, QueueOutcome, Settle};
 use flower_engine::work_queue::JobRef;
+use flower_protocol::{Execution, Origin, Problem};
 use flower_sdk::Failure;
 
 use crate::api::{ApiError, AppState, engine_read, value_to_json};
+use crate::telemetry::TimedJson;
 
 /// Default claim lease: 30 s.
 const DEFAULT_LEASE_MS: u64 = 30_000;
@@ -52,6 +54,8 @@ pub(crate) struct Outcome {
     /// Failure message on business failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<Problem>,
 }
 
 impl Outcome {
@@ -66,6 +70,7 @@ impl Outcome {
             fields,
             code: None,
             message: None,
+            problem: None,
         })
     }
 
@@ -76,9 +81,25 @@ impl Outcome {
             serde_json::Value::Object(map) => map,
             _ => serde_json::Map::new(),
         };
+        let retryable = failure.code == flower_engine::purge::QUEUE_PURGING;
+        let (origin, execution) = if retryable {
+            (Origin::Host, Execution::NotStarted)
+        } else {
+            (Origin::Application, Execution::Decided)
+        };
         Json(Outcome {
             ok: false,
             fields,
+            problem: Some(Problem {
+                status: 200,
+                code: failure.code.clone(),
+                message: failure.message.clone(),
+                origin,
+                execution,
+                retryable,
+                details: None,
+                retry_after_ms: None,
+            }),
             code: Some(failure.code),
             message: Some(failure.message),
         })
@@ -202,7 +223,7 @@ struct ReportRequest {
     /// For complete: keep the item as completed with this result
     /// (checked against the queue's declared result contracts) instead
     /// of deleting it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flower_protocol::json::optional_value")]
     result: Option<serde_json::Value>,
     /// For complete, fail and kill: claim the reporter's next items
     /// over the state the report leaves, in the same commit, answered
@@ -275,7 +296,7 @@ async fn post_heartbeat(
 
 async fn post_complete(
     State(state): State<AppState>,
-    Json(body): Json<ReportRequest>,
+    TimedJson(body): TimedJson<ReportRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
     // A result keeps the item as completed with it; none deletes it.
     let result = match &body.result {
@@ -530,4 +551,39 @@ async fn get_item(
         ),
         Err(failure) => Outcome::failed(failure, serde_json::json!({})),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Execution, Failure, Origin, Outcome, ReportRequest};
+    use serde_json::json;
+
+    #[test]
+    fn a_purging_queue_returns_a_retryable_problem_without_inspecting_the_body() {
+        let refusal = Outcome::failed(
+            Failure::new(flower_engine::purge::QUEUE_PURGING, "purge in progress"),
+            json!({"items": []}),
+        );
+        let problem = refusal.0.problem.unwrap();
+        assert_eq!(problem.status, 200);
+        assert!(problem.retryable);
+        assert_eq!(problem.origin, Origin::Host);
+        assert_eq!(problem.execution, Execution::NotStarted);
+    }
+
+    #[test]
+    fn completion_results_keep_literal_json_keys() {
+        let mut body = json!({"db": "db", "queue": "jobs", "id": "job", "token": "lease"});
+        let decode = |body: &serde_json::Value| {
+            serde_json::from_slice::<ReportRequest>(&serde_json::to_vec(body).unwrap())
+                .unwrap()
+                .result
+        };
+        assert_eq!(decode(&body), None);
+        body["result"] = json!(null);
+        assert_eq!(decode(&body), None);
+        let result = json!({"$serde_json::private::RawValue": "null"});
+        body["result"] = result.clone();
+        assert_eq!(decode(&body), Some(result));
+    }
 }
