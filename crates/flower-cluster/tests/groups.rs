@@ -337,6 +337,72 @@ async fn one_listener_serves_every_group_and_refuses_groups_it_does_not_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_groups_use_configured_batch_and_buffer_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = HostSettings::new(config());
+    settings.limits.commit_buffer_events = 1;
+    settings.limits.writer_batch_items = 1;
+    settings.limits.sync_batch_bytes = 1;
+    settings.limits.receipt_purge_bytes = 1;
+    let host = Host::open(
+        1,
+        dir.path(),
+        Arc::new(Counters),
+        Transport::InProcess(Registry::new()),
+        settings,
+    )
+    .await
+    .unwrap();
+    let node = host.open_group(east()).await.unwrap();
+    assert_eq!(node.limits(), host.root().limits());
+    node.initialize(BTreeSet::from([1])).await.unwrap();
+    leader_of(std::slice::from_ref(&node)).await;
+    node.deploy(b"db", "app", [1; 32], b"wasm", &manifest())
+        .await
+        .unwrap();
+    let mut notices = node.subscribe_commits();
+    let before = node.status().last_log.unwrap();
+    let mut calls = Vec::new();
+    for index in 0u8..8 {
+        let node = node.clone();
+        calls.push(tokio::spawn(async move {
+            let options = MutationOptions {
+                idempotency_key: Some(vec![index + 1]),
+                call: CallOptions {
+                    timestamp_ms: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            node.mutate(b"db", "app", "incr", &key("a"), &options)
+                .await
+                .unwrap()
+        }));
+    }
+    for call in calls {
+        call.await.unwrap();
+    }
+    // Each call has its own entry. A slow reader gets only the newest notice.
+    caught_up(&node, before + 8).await;
+    assert!(matches!(
+        notices.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(7))
+    ));
+    assert_eq!(
+        node.sync_since(before, u64::MAX).unwrap().current,
+        before + 1
+    );
+    // Advance the expiry clock, then reclaim one oversized row per page.
+    assert_eq!(incr(&node, b"db", "a").await, 9.0);
+    for _ in 0..8 {
+        assert_eq!(node.purge_expired_idempotency().await.unwrap(), 1);
+    }
+    assert_eq!(node.purge_expired_idempotency().await.unwrap(), 0);
+    drop(node);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_group_admits_its_own_writes_while_reads_share_the_process() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = HostSettings::new(config());

@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
 <ul>
   <li>The client talks to one base URL. Any member works: followers forward writes. With <code>leader_routing(true)</code>, the client remembers the leader each answer names (<code>x-flower-leader-url</code>, per database) and sends writes there directly, falling back to the base URL when the leader stops answering.</li>
   <li><code>Credentials::token</code> sends <code>Authorization: Bearer …</code>. A token that is not one of the server's own tokens reaches the module's <a href="auth.html">authorization hook</a> as <code>{"bearer": token}</code>; the server's admin token makes the client a trusted gateway. <code>Credentials::from_fn</code> consults a closure on every attempt, for tokens that refresh.</li>
-  <li>Over <code>http://</code> the client speaks HTTP/2 without TLS (h2c) and multiplexes every call over one connection; <code>TransportOptions::new().protocol(Protocol::Http1)</code> switches to HTTP/1.1. Over <code>https://</code> it negotiates HTTP/2 by ALPN and trusts the platform's roots plus any added with <code>.ca_file(path)</code>.</li>
+  <li>Over <code>http://</code> the client speaks HTTP/2 without TLS (h2c) and multiplexes unary calls over one connection by default. <a href="#watch-connections">Watches use separate connections</a>. <code>TransportOptions::new().protocol(Protocol::Http1)</code> switches to HTTP/1.1. Over <code>https://</code> it negotiates HTTP/2 by ALPN and trusts the platform's roots plus any added with <code>.ca_file(path)</code>.</li>
   <li><strong>Retries are off by default.</strong> <code>.retry(Retry::Default)</code> turns them on for every call; individual calls can override it. See <a href="errors-retries.html">Errors and retries</a>.</li>
   <li><code>FlowerClient</code> is cheap to clone; clones share connections.</li>
 </ul>
@@ -105,11 +105,18 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
 
 <ul>
   <li>The client asks for deltas and applies them; you always receive whole values. A patch that does not apply makes it reconnect for a fresh snapshot.</li>
+  <li><code>FlowerClient::builder(url).max_watch_event_bytes(bytes)</code> sets the buffer limit per SSE event, including after reconnects. The default is 16 MiB. Use a positive value large enough for a full snapshot and its SSE fields. The parser reports an oversized event once as <code>FlowerError::Decode</code> and resumes at the next event.</li>
   <li>After a reconnect, the first update has <code>reset: true</code>. Changes in between may have been coalesced: a watch is the current value, not an event log.</li>
   <li><code>SubscribeOptions</code> sets the reconnect <code>retry</code> policy, <code>max_reconnects</code>, the <code>stall_timeout</code>, and <code>monotonic</code> to drop updates older than one already seen.</li>
   <li><code>watch</code>, <code>watch_deltas</code> and <code>typed_watch</code> are single connections without reconnects; <code>typed_subscribe</code> is <code>subscribe</code> with <code>FlowerType</code> codecs.</li>
   <li>A subscription that the server refuses for good — the method is gone or no longer exposed, the caller is no longer authorized — ends with that error.</li>
 </ul>
+
+<h3 id="watch-connections">Sizing watch connections</h3>
+
+<p>Over HTTP/2, the client starts with one watch connection per origin and opens another when all are full. Each carries up to 100 watches by default. To use 64, pass <code>.transport_options(TransportOptions::direct().watch_streams(64))</code> to the <code>FlowerClient</code> builder before <code>.build()</code>.</p>
+
+<p>Keep this count within the server's <a href="../reference/cli.html#serve-node"><code>--http2-max-streams</code></a> and any proxy's stream limit. Otherwise a new watch may wait for one to close. Also check <code>TransportOptions::watch_windows</code>. With the default 256 KiB per stream and 32 MiB per connection, 100 unread watches can use 25 MiB. Keep the combined stream windows within the connection window so slow readers leave room for the others.</p>
 
 <h2 id="transactions">Transactions</h2>
 <p><code>TypedTransaction::new().step(db, module, &amp;mutation, &amp;args)?</code> builds a typed result tuple. Persist the serialized batch before executing; redelivery reuses its request ID. Each database appears once. Compose multiple same-database actions inside a guest mutation. Failures retain the failing step and database, with the callee's details under <code>details.cause</code>.</p>
@@ -130,3 +137,5 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
 <h2 id="offline-replicas">Offline replicas</h2>
 
 <p>For devices, the client includes a sync-down replica (<code>SyncClient</code>) that follows a database's log into a local engine and serves reads offline, and an intent queue (<code>IntentQueue</code>) that stores mutations made offline and submits them, in order and under stable request IDs, when the device reconnects. These need the server's sync token.</p>
+
+<p><code>IntentQueue::new(client, engine).with_capacity(count)</code> sets the admission limit for the device log. The default is 4,096 entries across all databases, including finished work. At capacity, new work fails with <code>intent_queue_full</code>. Repeating an existing command still returns its handle, even at zero capacity. Use <code>prune_finished(keep)</code> to reclaim space.</p>

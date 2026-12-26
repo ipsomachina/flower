@@ -37,7 +37,6 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use flower_cluster::admission::Class;
 use flower_cluster::group::{GroupId, ROOT};
 use flower_cluster::host::{GroupEvent, Host};
 use flower_cluster::node::Node;
@@ -47,7 +46,7 @@ use flower_engine::placement::{PARTITION_MOVED, PARTITION_MOVING, PARTITION_RETI
 use tower::ServiceExt;
 
 use crate::api::{ApiError, AppState, router};
-use crate::forward::{CALL_LIMIT, FORWARDED_BY, RouterForwarder};
+use crate::forward::{FORWARDED_BY, RouterForwarder, buffer};
 
 /// Request and response header naming the group a request belongs to.
 pub const GROUP_HEADER: &str = "x-flower-group";
@@ -324,35 +323,6 @@ fn reads_body(method: &axum::http::Method, path: &str) -> bool {
         && !path.starts_with("/v1/admin/leadership")
 }
 
-/// The body limit and budget class of a route, as the forwarding layer
-/// sizes them.
-fn body_limits(state: &AppState, path: &str) -> (usize, Class) {
-    let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
-        state.deploy_limit
-    } else {
-        CALL_LIMIT
-    };
-    let class =
-        if path == "/v1/deploy" || path.starts_with("/v1/admin/") || path.starts_with("/v1/timer/")
-        {
-            Class::Control
-        } else {
-            Class::Query
-        };
-    (limit, class)
-}
-
-/// Read a body under a lease of the process's budget for its class.
-async fn read_body(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-    body: Body,
-    path: &str,
-) -> Result<(Bytes, flower_cluster::admission::Lease), Box<Response>> {
-    let (limit, class) = body_limits(state, path);
-    crate::forward::buffer(state, class, headers, body, limit).await
-}
-
 /// Marks a request whose body the dispatcher already read under a lease:
 /// the forwarding layer reads it again without leasing twice.
 #[derive(Clone, Copy, Debug)]
@@ -396,7 +366,7 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
     let mut untouched = Some(body);
     if !matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST {
         let body = untouched.take().expect("the body is still here");
-        match read_body(&root.state, &parts.headers, body, &path).await {
+        match buffer(&root.state, &parts, body).await {
             Ok((read, held)) => {
                 if matches!(target, Target::Root)
                     && reads_body(&parts.method, &path)
@@ -405,7 +375,7 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
                     target = found;
                 }
                 bytes = Some(read);
-                lease = Some(held);
+                lease = held;
             }
             Err(refused) => return *refused,
         }
@@ -439,13 +409,13 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
         Err(refused) => return *refused,
     };
     let forwarded = parts.headers.contains_key(FORWARDED_BY);
-    let first = serve(&api, &route, rebuild(body.clone()), forwarded).await;
+    let first = serve(&api, &root.state, &route, rebuild(body.clone()), forwarded).await;
     let response = match (&target, moved(&first)) {
         // The owner says the partition moved: this process's catalog was
         // behind. Read it fresh and try the new owner, once.
         (Target::Database(db), true) if !forwarded => match api.host.fresh_route(db).await {
             Ok(Some(fresh)) if fresh.group != route.group => {
-                let retried = serve(&api, &fresh, rebuild(body), forwarded).await;
+                let retried = serve(&api, &root.state, &fresh, rebuild(body), forwarded).await;
                 named_response(retried, &fresh)
             }
             _ => named_response(first, &route),
@@ -516,7 +486,13 @@ fn root_route() -> Route {
 
 /// Serve a request in `route`'s group: through its router when hosted
 /// here, else forwarded once to its leader.
-async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) -> Response {
+async fn serve(
+    api: &HostApi,
+    root: &AppState,
+    route: &Route,
+    request: Request,
+    forwarded: bool,
+) -> Response {
     if let Some(served) = api.served(&route.group.name)
         && served.state.node.group() == &route.group
     {
@@ -533,20 +509,19 @@ async fn serve(api: &HostApi, route: &Route, request: Request, forwarded: bool) 
         }
         .into_response();
     }
-    forward(api, route, request).await
+    forward(api, root, route, request).await
 }
 
 /// Forward a request to a group this process does not host.
-async fn forward(api: &HostApi, route: &Route, request: Request) -> Response {
+async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    // A request naming a remote group can still have an unread body.
-    let read = axum::body::to_bytes(body, usize::MAX);
-    let bytes = match crate::api::before_deadline(flower_cluster::deadline::current(), read).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => return (StatusCode::BAD_REQUEST, "request body failed").into_response(),
-        Err(error) => return error.into_response(),
+    // A named group can be remote. Its body has not yet been read by the
+    // dispatcher, so it still needs a local lease and size check here.
+    let (bytes, _lease) = match buffer(root, &parts, body).await {
+        Ok(buffered) => buffered,
+        Err(refused) => return *refused,
     };
-    let Ok(body) = String::from_utf8(bytes.to_vec()) else {
+    let Ok(body) = String::from_utf8(bytes.into()) else {
         return ApiError::BadRequest("request bodies are UTF-8 JSON".to_string()).into_response();
     };
     // The peer protocol carries text headers. Silently dropping a value

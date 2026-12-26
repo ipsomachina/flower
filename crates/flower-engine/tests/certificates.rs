@@ -15,6 +15,7 @@ use flower_crypto::catalog::apply_change;
 use flower_crypto::host::CryptoHost;
 use flower_crypto::replicated::{ManagedKeys, Prepared, WrappingKey};
 use flower_engine::batch::BatchItem;
+use flower_engine::certificate::{MAX_DEPENDENCIES, Validity};
 use flower_engine::engine::{CallOptions, Engine, MutationOptions, PrepareOutcome};
 use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall, NativeRuntime};
 use flower_engine::storage::GroupStore;
@@ -176,11 +177,11 @@ fn runtime(evaluated: Arc<AtomicUsize>) -> Box<dyn flower_engine::runtime::Runti
                 (CallKind::Query, "report") => derived(host, "top", args),
                 // The parity of row `x` or of row `y`, as row `branch` says.
                 (CallKind::Derived, "choose") => {
-                    let row = if cell(host, &k("branch"))? == n(1.0) {
-                        "x"
-                    } else {
-                        "y"
-                    };
+                    let branch = cell(host, &k("branch"))?;
+                    if branch == n(2.0) {
+                        cell(host, &k("extra"))?;
+                    }
+                    let row = if branch == n(1.0) { "x" } else { "y" };
                     match cell(host, &k(row))? {
                         Value::Number(v) => Ok(n(v % 2.0)),
                         _ => Ok(Value::Null),
@@ -354,6 +355,62 @@ fn key(name: &str) -> Value {
 }
 
 #[test]
+fn read_limit_counts_derived_edges_and_preserves_wakes() {
+    let fixture = Fixture::new("read-limit");
+    let reader = fixture.engine.reader();
+    assert_eq!(reader.certificate_max_dependencies(), MAX_DEPENDENCIES);
+    let query = |name| {
+        let view = fixture.engine.reader().view().unwrap();
+        let options = CallOptions::default();
+        let args = key("a");
+        let authorized = view.authorize(b"db", "app", name, &args, &options).unwrap();
+        view.query_certified(b"db", &authorized, &args, &options)
+            .unwrap()
+            .1
+    };
+    // Both calls read the same row. Only the second expands a derived handle.
+    reader.set_certificate_max_dependencies(2);
+    assert!(!query("via").is_broad());
+    reader.set_certificate_max_dependencies(1);
+    assert!(!query("get").is_broad());
+    let broad = query("via");
+    assert!(broad.is_broad());
+    assert_eq!(broad.dependencies(), 0);
+    assert_eq!(broad.validity(), Validity::Stable);
+    assert!(!broad.reads_keys());
+    let clock = query("read_stamp");
+    assert!(clock.is_broad());
+    assert_eq!(clock.validity(), Validity::Polled);
+    assert!(!clock.reads_keys());
+    // If even the handle cannot expand, it could hide either marker.
+    reader.set_certificate_max_dependencies(0);
+    let hidden = query("via");
+    assert!(hidden.is_broad() && hidden.reads_keys());
+    assert_eq!(hidden.validity(), Validity::Polled);
+}
+
+#[test]
+fn cached_graph_refresh_cannot_exceed_the_read_limit() {
+    let mut fixture = Fixture::new("graph-limit");
+    fixture.engine.reader().set_certificate_max_dependencies(3);
+    fixture.put("y", 4.0);
+    fixture.put("branch", 0.0);
+    // Exactly three dependencies: the derived handle, branch and y.
+    assert_eq!(fixture.query("chosen", Value::Null), n(0.0));
+    let mark = fixture.mark();
+    assert_eq!(fixture.query("chosen", Value::Null), n(0.0));
+    assert_eq!(fixture.since(mark), (0, 1));
+    // The value stays the same, but the new derivation reads a fourth
+    // dependency. Neither the old nor the new result can answer from cache.
+    fixture.put("branch", 2.0);
+    let mark = fixture.mark();
+    for _ in 0..2 {
+        assert_eq!(fixture.query("chosen", Value::Null), n(0.0));
+    }
+    assert_eq!(fixture.since(mark), (2, 0));
+}
+
+#[test]
 fn results_outlive_commits_to_rows_they_never_read() {
     let mut fixture = Fixture::new("unrelated");
     fixture.put("a", 1.0);
@@ -373,6 +430,29 @@ fn results_outlive_commits_to_rows_they_never_read() {
     assert_eq!(fixture.query("get", key("z")), Value::Null);
     fixture.put("z", 5.0);
     assert_eq!(fixture.query("get", key("z")), n(5.0));
+}
+
+#[test]
+fn disabling_the_journal_invalidates_cached_results_and_skips_reuse() {
+    let mut fixture = Fixture::new("journal-disabled");
+    let reader = fixture.engine.reader();
+    let budget = reader.change_journal_stats().budget;
+    fixture.put("a", 1.0);
+    assert_eq!(fixture.query("get", key("a")), n(1.0));
+    assert_eq!(reader.change_journal_stats().entries, 1);
+    reader.set_change_journal_bytes(0);
+    let mark = fixture.mark();
+    assert_eq!(fixture.query("get", key("a")), n(1.0));
+    fixture.put("a", 2.0);
+    assert_eq!(fixture.query("get", key("a")), n(2.0));
+    assert_eq!(fixture.since(mark), (2, 0));
+    assert_eq!(reader.change_journal_stats().bytes, 0);
+    reader.set_change_journal_bytes(budget);
+    let mark = fixture.mark();
+    for _ in 0..2 {
+        assert_eq!(fixture.query("get", key("a")), n(2.0));
+    }
+    assert_eq!(fixture.since(mark), (1, 1));
 }
 
 #[test]

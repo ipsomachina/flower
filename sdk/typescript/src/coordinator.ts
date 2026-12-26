@@ -1,9 +1,16 @@
 import { type CallError, transportError } from "./protocol.js";
+import { defaultMaxWatchEventBytes } from "./sse.js";
 import type { WatchSnapshot } from "./watch.js";
 
 /** true loads the bundled module alongside the SDK. Override the URL for a bundled application. */
 export type SharedWorkerOption = boolean | URL;
-export type WatchRequest = { type: "watch"; scope: string; url: string; payload: string };
+export type WatchRequest = {
+  type: "watch";
+  scope: string;
+  url: string;
+  payload: string;
+  maxWatchEventBytes: number;
+};
 export type ClientMessage =
   | WatchRequest
   | { type: "model"; url: string; maxBytes: number }
@@ -12,7 +19,7 @@ export type ClientMessage =
   | { type: "release" | "ping" | "close" | "ack" | "clearRoute" };
 
 export type CoordinatorMessage =
-  | { type: "ready"; models?: boolean; jsonInput?: boolean }
+  | { type: "ready"; models?: boolean; jsonInput?: boolean; watchEventLimit?: boolean }
   | { type: "loaded" | "unavailable" }
   | { type: "result"; id: number; value: unknown }
   | { type: "failed"; id: number; range: boolean; message: string }
@@ -140,6 +147,9 @@ export function sharedWatch<T, E>(
       pingSent = undefined;
       switch (message.type) {
         case "ready":
+          // A worker started by an older tab always uses the default limit.
+          if (!message.watchEventLimit && request.maxWatchEventBytes !== defaultMaxWatchEventBytes)
+            return fallback();
           clearTimeout(timeout);
           resolve({
             consume(deliver, denied) {

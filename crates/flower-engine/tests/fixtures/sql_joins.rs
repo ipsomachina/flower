@@ -1078,7 +1078,7 @@ fn deployment_rechecks_reference_and_required_left_index() {
 }
 
 #[test]
-fn excess_join_dependencies_use_the_existing_broad_certificate() {
+fn join_certificates_can_track_more_than_the_default_dependencies() {
     let mut manifest = NativeRuntime::new(&APP).manifest().unwrap();
     let Value::Object(root) = &mut manifest else {
         unreachable!()
@@ -1107,7 +1107,7 @@ fn excess_join_dependencies_use_the_existing_broad_certificate() {
     let mut f = Fixture::with_app("join-broad", manifest, &APP);
     permit(&mut f, "ada");
     // 2,048 left records plus 2,048 right records, the equality bucket and
-    // the permit record exceed the 4,096-dependency certificate limit.
+    // the permit record exceed the default 4,096-dependency limit.
     for start in (0..2048).step_by(128) {
         f.mutate(
             "seed_pairs",
@@ -1116,9 +1116,17 @@ fn excess_join_dependencies_use_the_existing_broad_certificate() {
         .unwrap();
     }
     let args = params(1).encode().unwrap();
-    let view = f.engine.reader().view().unwrap();
-    // At the same database revision, the access rule alone expires.
-    for (timestamp, expected) in [(199, vec!["pair-00000"]), (200, vec![])] {
+    let reader = f.engine.reader();
+    // At one revision the access rule alone expires. Raising the limit
+    // changes the precision of the certificate but preserves clock wakes.
+    let default = reader.certificate_max_dependencies();
+    for (limit, timestamp, expected) in [
+        (default, 199, vec!["pair-00000"]),
+        (default, 200, vec![]),
+        (8192, 199, vec!["pair-00000"]),
+    ] {
+        reader.set_certificate_max_dependencies(limit);
+        let view = reader.view().unwrap();
         let options = CallOptions {
             timestamp_ms: Some(timestamp),
             ..Fixture::who()
@@ -1128,7 +1136,10 @@ fn excess_join_dependencies_use_the_existing_broad_certificate() {
             .unwrap();
         let (answer, certificate) = view.query_certified(b"db", &auth, &args, &options).unwrap();
         assert_eq!(ids(&answer), expected);
-        assert!(certificate.is_broad());
+        assert_eq!(certificate.is_broad(), limit == default);
+        if limit > default {
+            assert!(certificate.dependencies() > default);
+        }
         assert_eq!(
             certificate.validity(),
             flower_engine::certificate::Validity::Polled

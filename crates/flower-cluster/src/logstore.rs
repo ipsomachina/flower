@@ -407,8 +407,23 @@ fn decode_row<T: DeserializeOwned>(
 fn entries_in<T, R>(
     table: &T,
     range: R,
-    mut remaining: Option<&mut u64>,
+    remaining: Option<&mut u64>,
 ) -> Result<Vec<Entry<TypeConfig>>, StorageIOError<NodeId>>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+    R: RangeBounds<u64>,
+{
+    let mut entries = Vec::new();
+    visit_entries(table, range, remaining, |entry| entries.push(entry))?;
+    Ok(entries)
+}
+
+fn visit_entries<T, R>(
+    table: &T,
+    range: R,
+    mut remaining: Option<&mut u64>,
+    mut visit: impl FnMut(Entry<TypeConfig>),
+) -> Result<(), StorageIOError<NodeId>>
 where
     T: ReadableTable<&'static [u8], &'static [u8]>,
     R: RangeBounds<u64>,
@@ -425,11 +440,10 @@ where
             upper.as_ref().map(|bytes| bytes.as_slice()),
         ))
         .map_err(read_logs)?;
-    let mut entries = Vec::new();
     for row in rows {
         let (_, value) = row.map_err(read_logs)?;
         let (entry, bytes) = entries::decode_sized(value.value()).map_err(read_logs)?;
-        entries.push(entry);
+        visit(entry);
         if let Some(left) = remaining.as_deref_mut() {
             *left = left.saturating_sub(bytes);
             if *left == 0 {
@@ -437,7 +451,7 @@ where
             }
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// The current snapshot's record in an open `SNAPSHOT` table.
@@ -1020,6 +1034,27 @@ impl LogStore {
         end: u64,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageIOError<NodeId>> {
         self.entries(start..end)
+    }
+
+    /// Recover the snapshot scheduler's count with only one decoded
+    /// entry live at a time, regardless of entry sizes or the backlog.
+    pub(crate) fn snapshot_bytes(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<u64, StorageIOError<NodeId>> {
+        if start >= end {
+            return Ok(0);
+        }
+        let read = self.inner.db.begin_read().map_err(read_logs)?;
+        let purged = purged_in(&read.open_table(META).map_err(read_logs)?)?;
+        let table = read.open_table(LOG).map_err(read_logs)?;
+        let start = above_purged(Bound::Included(&start), purged);
+        let mut bytes = 0u64;
+        visit_entries(&table, (start, Bound::Excluded(end)), None, |entry| {
+            bytes = bytes.saturating_add(crate::snapshot_policy::entry_bytes(&entry));
+        })?;
+        Ok(bytes)
     }
 
     /// One consistent view for sync-down serving after `since`: the

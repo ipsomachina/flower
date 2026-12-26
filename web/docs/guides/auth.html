@@ -72,7 +72,7 @@
 
 <h2 id="decision-expiry">Decision reuse and expiry</h2>
 
-<p>Running the hook on every call would be wasteful, so the engine keeps its decisions in a memo (4 MiB by default, <code>--decision-memo-bytes</code>). A kept decision answers a later call with the same credentials while all of these hold:</p>
+<p>The engine keeps authorization decisions and their argument index in a memo (<code>--decision-memo-bytes</code>, default 4 MiB per engine). If the hook reads the arguments, the engine stores only their digest and skips reuse when their canonical JSON exceeds the memo budget. A kept decision answers a later call with the same credentials under these conditions.</p>
 
 <ul>
   <li>the module's code has not changed;</li>

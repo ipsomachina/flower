@@ -1479,6 +1479,36 @@ test("a provider failure during offline admission clears the view without openin
   assert.equal(store.entry.snapshot.value, "private route");
 });
 
+test("offline watches retain the HTTP status when a refusal exceeds the watch budget", async (t) => {
+  const store = memoryStore();
+  for (const [name, method] of Object.entries(store)) {
+    if (typeof method === "function") t.mock.method(offlineStore, name, method.bind(store));
+  }
+  const app = createClient({
+    endpoint: "https://flower.test",
+    db: "db",
+    module: "test",
+    maxWatchEventBytes: 32,
+    fetch: async () =>
+      Response.json({ ok: false, code: "unauthorized", message: "denied" }, { status: 403 }),
+  });
+  const errors = [];
+  const sub = app.watchOffline(
+    "routes",
+    {},
+    {
+      scope: { account: "opaque-a" },
+      version: "v1",
+      onState() {},
+      onError: (error, retry) => errors.push([error.kind, error.status, retry]),
+    },
+  );
+  t.after(() => sub.cancel());
+  await settled();
+  assert.deepEqual(errors, [["invalid-response", 403, false]]);
+  assert.equal(sub.latest.kind, "empty");
+});
+
 test("offline watches clear private data together and report only the local provider diagnostic", async (t) => {
   const store = memoryStore();
   for (const [name, method] of Object.entries(store)) {

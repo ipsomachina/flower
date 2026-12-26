@@ -22,7 +22,7 @@ use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
 use flower_sdk::abi::HostOp;
 use flower_sdk::{Failure, Value, fail};
 use flower_server::api::{AppState, serve};
-use flower_server::watch::{Hub, HubEvent, HubMessage};
+use flower_server::watch::{Hub, HubEvent, HubMessage, WatchLimits};
 use tokio::sync::mpsc;
 
 fn n(num: f64) -> Value {
@@ -185,7 +185,7 @@ struct Served {
 
 /// Serve an initialized single node with the test module deployed and
 /// `hub` built from it as the watch hub.
-async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served) {
+async fn serve_node(hub: impl FnOnce(Arc<Node>) -> Hub) -> (tempfile::TempDir, Served) {
     serve_bundle(
         hub,
         Arc::new(TestFactory {
@@ -198,7 +198,7 @@ async fn serve_node(hub: impl FnOnce(Hub) -> Hub) -> (tempfile::TempDir, Served)
 }
 
 async fn serve_bundle(
-    hub: impl FnOnce(Hub) -> Hub,
+    hub: impl FnOnce(Arc<Node>) -> Hub,
     factory: Arc<dyn RuntimeFactory>,
     wasm_b64: String,
     manifest: serde_json::Value,
@@ -223,7 +223,7 @@ async fn serve_bundle(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let node = Arc::new(node);
-    let hub = Arc::new(hub(Hub::new(node.clone())));
+    let hub = Arc::new(hub(node.clone()));
     let mut state = AppState::new(node.clone()).with_admin_token("secret".to_string());
     state.hub = hub.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -313,7 +313,7 @@ async fn snapshot(rx: &mut mpsc::Receiver<HubMessage>) -> serde_json::Value {
 
 #[tokio::test]
 async fn commits_to_rows_a_watch_never_read_wake_nothing() {
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     served.put("a", "first").await;
     let (_, mut watch) = served.watch("get", key("a"), false).await;
     for other in ["b", "c", "d"] {
@@ -327,8 +327,46 @@ async fn commits_to_rows_a_watch_never_read_wake_nothing() {
 }
 
 #[tokio::test]
+async fn a_disabled_journal_rechecks_changes_and_then_idles() {
+    let (_dir, served) = serve_node(|node| {
+        node.reader().set_change_journal_bytes(0);
+        Hub::new(node)
+    })
+    .await;
+    served.put("a", "first").await;
+    let (_, mut watch) = served.watch("get", key("a"), false).await;
+    served.put("a", "second").await;
+    assert_eq!(snapshot(&mut watch).await, "second");
+    let evaluations = served.hub.evaluations();
+    assert_eq!(next(&mut watch, Duration::from_millis(200)).await, None);
+    assert_eq!(served.hub.evaluations(), evaluations);
+}
+
+#[tokio::test]
+async fn a_broad_watch_rechecks_unrelated_commits_but_only_sends_changes() {
+    let (_dir, served) = serve_node(|node| {
+        node.reader().set_certificate_max_dependencies(1);
+        Hub::new(node)
+    })
+    .await;
+    served.put("a", "first").await;
+    // The derived handle and the record it reads exceed the budget.
+    let (_, mut via) = served.watch("via", key("a"), false).await;
+    served.put("b", "unrelated").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while served.hub.evaluations() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an unrelated commit should wake a broad watch");
+    served.put("a", "second").await;
+    assert_eq!(snapshot(&mut via).await, "second");
+}
+
+#[tokio::test]
 async fn derived_reads_and_scans_wake_on_what_they_cover() {
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     served.put("a", "first").await;
     let (_, mut via) = served.watch("via", key("a"), false).await;
     let (_, mut list) = served.watch("list", Value::Null, false).await;
@@ -351,7 +389,7 @@ async fn derived_reads_and_scans_wake_on_what_they_cover() {
 
 #[tokio::test]
 async fn subscribers_that_ask_receive_patches_to_the_value_they_hold() {
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     let long = "a title long enough that a patch beats the whole list";
     served.put("a", long).await;
     served.put("b", long).await;
@@ -390,7 +428,7 @@ async fn subscribers_that_ask_receive_patches_to_the_value_they_hold() {
 
 #[tokio::test]
 async fn declared_instants_refresh_without_commits() {
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     let at = flower_cluster::exec::now_ms() + 500;
     let (first, mut watch) = served
         .watch("gate", obj(vec![("at", n(at as f64))]), false)
@@ -406,7 +444,8 @@ async fn declared_instants_refresh_without_commits() {
 
 #[tokio::test]
 async fn clock_polls_refresh_on_the_poll_interval() {
-    let (_dir, served) = serve_node(|hub| hub.with_poll_interval(Duration::from_millis(100))).await;
+    let (_dir, served) =
+        serve_node(|node| Hub::new(node).with_poll_interval(Duration::from_millis(100))).await;
     let (first, mut watch) = served.watch("now", Value::Null, false).await;
     let mut last: serde_json::Value = serde_json::from_slice(&first.value).unwrap();
     for _ in 0..3 {
@@ -421,7 +460,7 @@ async fn a_subscribers_deadline_bounds_its_first_snapshot_only() {
     // The request's deadline (`x-flower-timeout-ms`) is the subscribing
     // request's: refreshes after it, for this subscriber or any sharing
     // its entry, run without it.
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     served.put("a", "first").await;
     let options = CallOptions {
         external: true,
@@ -446,7 +485,8 @@ async fn watches_read_the_members_clock_not_a_pinned_one() {
     // A gateway may pin a call's clock; a watch outlives the call, so
     // it reads the member's clock, or a clock-reading query would never
     // change and a token never expire.
-    let (_dir, served) = serve_node(|hub| hub.with_poll_interval(Duration::from_millis(100))).await;
+    let (_dir, served) =
+        serve_node(|node| Hub::new(node).with_poll_interval(Duration::from_millis(100))).await;
     let pinned = 1_000u64;
     let options = CallOptions {
         external: true,
@@ -465,11 +505,66 @@ async fn watches_read_the_members_clock_not_a_pinned_one() {
 }
 
 #[tokio::test]
+async fn a_full_queue_ends_only_the_lagging_stream() {
+    let limits = WatchLimits::new(1, 8192).unwrap();
+    let (_dir, served) = serve_node(|node| Hub::new_with_limits(node, limits.clone())).await;
+    let (_, mut slow) = served.watch("get", key("a"), false).await;
+    let one = limits.retained_bytes();
+    let (_, mut fast) = served.watch("get", key("a"), false).await;
+    assert_eq!(slow.max_capacity(), 1);
+    assert_eq!(limits.retained_bytes(), 2 * one);
+
+    // Reading the fast stream witnesses each delivery without relying on sleeps.
+    served.put("a", "first").await;
+    assert_eq!(snapshot(&mut fast).await, "first");
+    assert_eq!(limits.retained_bytes(), 2 * one);
+    served.put("a", "second").await;
+    assert_eq!(snapshot(&mut fast).await, "second");
+    assert_eq!(snapshot(&mut slow).await, "first");
+    assert_eq!(
+        slow.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
+    assert_eq!(limits.retained_bytes(), one);
+}
+
+#[tokio::test]
+async fn hubs_on_one_member_share_the_retained_input_budget() {
+    let limits = WatchLimits::new(2, 2048).unwrap();
+    let serve = |node| Hub::new_with_limits(node, limits.clone());
+    let (_other_dir, other) = serve_node(serve).await;
+    let (_dir, first) = serve_node(|node| serve(node).with_max_retained_bytes(1024)).await;
+    assert_eq!(other.hub.limits().max_retained_bytes(), 1024);
+    let (_, watch) = first.watch("get", key("a"), false).await;
+    let response = other
+        .http
+        .post(format!("{}/v1/watch", other.base))
+        .json(
+            &serde_json::json!({"db": "db", "module": "app", "name": "get", "args": {"key": "a"}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+
+    // No writes to the first group are needed to reclaim its budget.
+    drop(watch);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limits.retained_bytes() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnected watch still charged");
+    let (_, _watch) = other.watch("get", key("a"), false).await;
+}
+
+#[tokio::test]
 async fn the_hub_bounds_what_its_watches_hold() {
     // Each watch holds its arguments and credentials (up to a request's
     // 2 MiB); the hub holds a bounded total and refuses past it, as an
     // overload to retry once watches end.
-    let (_dir, served) = serve_node(|hub| hub.with_max_retained_bytes(8 * 1024)).await;
+    let (_dir, served) = serve_node(|node| Hub::new(node).with_max_retained_bytes(8 * 1024)).await;
     served.put("a", "first").await;
     let heavy = CallOptions {
         external: true,
@@ -506,7 +601,7 @@ async fn the_hub_bounds_what_its_watches_hold() {
 
 #[tokio::test]
 async fn joining_before_a_commit_notice_cannot_hide_the_change_from_an_existing_watch() {
-    let (_dir, mut served) = serve_node(|hub| hub).await;
+    let (_dir, mut served) = serve_node(Hub::new).await;
     // Own the pump so the commit notice waits until both subscriptions
     // are registered. The server continues to handle the writes.
     served.hub = Arc::new(Hub::new(served.node.clone()));
@@ -532,7 +627,7 @@ async fn joining_before_a_commit_notice_cannot_hide_the_change_from_an_existing_
 
 #[tokio::test]
 async fn commits_handled_before_a_subscriber_registers_still_reach_it() {
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     served.put("a", "first").await;
     let hub = served.hub.clone();
     let subscribing = tokio::spawn(async move {
@@ -555,7 +650,7 @@ async fn commits_handled_before_a_subscriber_registers_still_reach_it() {
 
 #[tokio::test]
 async fn sse_streams_carry_identities_and_patches_when_asked() {
-    let (_dir, served) = serve_node(|hub| hub).await;
+    let (_dir, served) = serve_node(Hub::new).await;
     let long = "a title long enough that a patch beats the whole list";
     served.put("a", long).await;
     let args: serde_json::Value = serde_json::from_slice(b"null").unwrap();
@@ -622,7 +717,7 @@ async fn foreign_key_joins_follow_parents_and_rights() {
     let manifest = flower_engine::json::render(&guest.manifest("app").unwrap()).unwrap();
     drop(guest);
     let (_dir, served) = serve_bundle(
-        |hub| hub,
+        Hub::new,
         Arc::new(WasmFactory::default()),
         base64::engine::general_purpose::STANDARD.encode(wasm),
         serde_json::from_slice(&manifest).unwrap(),

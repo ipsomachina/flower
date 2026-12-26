@@ -17,7 +17,7 @@
 //!   retains their bytes anyway, and they wait as long as it takes.
 //! - [`Class::Writer`]: mutations, transactions, queue and timer
 //!   operations, from entering the writer's queue until answered (see
-//!   [`crate::writer`]). The class has [`WRITER_QUEUE`] places of its
+//!   [`crate::writer`]). The class has [`AdmissionConfig::writer_queue`] places of its
 //!   own outside the evaluation pool: writers never queue behind reads,
 //!   a group commit takes everything queued, and floods wait here,
 //!   bounded, instead of in the writer. Their bytes count against the
@@ -163,6 +163,8 @@ pub struct AdmissionConfig {
     pub query_workers: usize,
     /// Concurrent deployments.
     pub control_workers: usize,
+    /// Writes in the group's writer, preparing or committing.
+    pub writer_queue: usize,
     /// Bytes queries, refreshes and writers may hold, queued or running.
     pub queued_input_bytes: usize,
     /// Bytes deployments may hold, queued or running.
@@ -191,6 +193,7 @@ impl Default for AdmissionConfig {
         AdmissionConfig {
             query_workers: std::thread::available_parallelism().map_or(1, usize::from),
             control_workers: 1,
+            writer_queue: WRITER_QUEUE,
             queued_input_bytes: 64 * 1024 * 1024,
             // Two deployments at the server's 64 MiB body limit, each
             // charged its footprint (see `deploy_bytes`).
@@ -208,6 +211,9 @@ impl Default for AdmissionConfig {
 impl AdmissionConfig {
     /// Reject sizings that would refuse or stall everything.
     pub fn validate(&self) -> Result<(), String> {
+        if self.writer_queue == 0 {
+            return Err("--writer-queue must be positive".to_string());
+        }
         if self.query_workers == 0 || self.control_workers == 0 {
             return Err("admission needs at least one query and one control worker".to_string());
         }
@@ -252,7 +258,7 @@ impl AdmissionConfig {
             }
             // Places in the writer's queue, not evaluations: the writer
             // prepares one write at a time, outside the memory budget.
-            Class::Writer => WRITER_QUEUE,
+            Class::Writer => self.writer_queue,
             Class::Control => self.control_workers.max(1),
         }
     }
@@ -885,7 +891,10 @@ impl Default for Admission {
 
 impl Admission {
     /// An idle controller with `config`.
-    pub fn new(config: AdmissionConfig) -> Self {
+    pub fn new(mut config: AdmissionConfig) -> Self {
+        // Embedders can bypass validate(). Keep the minimum of one place
+        // visible to the writer, task scheduler and metrics as well.
+        config.writer_queue = config.writer_queue.max(1);
         Admission {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::new(&config)),
@@ -1532,11 +1541,26 @@ mod tests {
         assert_eq!(admission.metrics().shed.share, 0);
     }
 
+    #[test]
+    fn an_unvalidated_writer_queue_reports_its_effective_capacity() {
+        let config = AdmissionConfig {
+            writer_queue: 0,
+            ..config(1)
+        };
+        assert!(config.validate().is_err());
+        let admission = Admission::new(config);
+        assert_eq!(admission.config().writer_queue, 1);
+        assert_eq!(admission.config().slots(Class::Writer), 1);
+    }
+
     #[tokio::test]
     async fn writers_keep_to_their_lanes_share_once_every_place_is_taken() {
-        let admission = Admission::new(config(1));
+        let admission = Admission::new(AdmissionConfig {
+            writer_queue: 3,
+            ..config(1)
+        });
         let mut _places = Vec::new();
-        for _ in 0..WRITER_QUEUE {
+        for _ in 0..3 {
             _places.push(admission.acquire(Class::Writer, b"db", 0).await.unwrap());
         }
         let noisy: &[u8] = b"noisy";

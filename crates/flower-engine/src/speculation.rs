@@ -38,7 +38,7 @@
 //! mutation prepared again sees the instant its speculation saw, and
 //! clocks never go back along a batch.
 
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use flower_sdk::{Failure, Value};
 
@@ -48,7 +48,7 @@ use crate::engine::{
 };
 use crate::error::{HostResult, Result};
 use crate::patch::{decode_patch, encode_patch};
-use crate::retry::{Receipt, UnscopedDedup};
+use crate::retry::Receipt;
 use crate::storage::keys::{DEP_DERIVED, Reader};
 use crate::storage::{Overlay, ReadSet, ReadTxn, SnapshotTable, Write};
 
@@ -103,7 +103,6 @@ impl PrepareMutation for Engine {
 pub struct Speculation {
     pub(crate) shared: Arc<Shared>,
     pub(crate) catalog: Arc<Catalog>,
-    pub(crate) dedup: Arc<RwLock<UnscopedDedup>>,
     pub(crate) overlay: Arc<Overlay>,
     pub(crate) clock: Option<u64>,
 }
@@ -168,10 +167,7 @@ impl PrepareMutation for Speculator {
             .begin_overlay(speculation.overlay.clone(), Some(set.clone()))
             .map_err(Failure::from)?;
         let committed = store.begin_read().map_err(Failure::from)?;
-        let dedup = speculation
-            .dedup
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let dedup = speculation.shared.dedup();
         let on = PrepareOn {
             catalog: &speculation.catalog,
             dedup: &dedup,

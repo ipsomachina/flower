@@ -44,7 +44,7 @@ use flower_cluster::host::{
     DutyStarter, GroupDuties, Host, HostSettings, NodeConfigurer, RuntimesFor, Transport,
 };
 use flower_cluster::network::PeerConfig;
-use flower_cluster::node::Node;
+use flower_cluster::node::{Node, NodeLimits};
 use flower_cluster::read::ReadSettings;
 use flower_cluster::snapshot_policy::SnapshotPolicy;
 use flower_cluster::statemachine::RuntimeFactory;
@@ -55,9 +55,12 @@ use flower_crypto::replicated::ManagedKeys;
 use flower_engine::descriptors::ModuleDef;
 use flower_engine::runtime::wasm;
 use flower_engine::storage::compact::CompactionSettings;
-use flower_server::api::{AppState, decode_identity_hex, parse_members};
+use flower_server::api::{
+    ApiLimits, AppState, DEFAULT_CALL_LIMIT, OperatorLimits, decode_identity_hex, parse_members,
+};
 use flower_server::groups::{HostApi, StateFactory, serve_host};
 use flower_server::listener::{ApiTls, HttpOptions};
+use flower_server::watch::{DEFAULT_MAX_RETAINED_BYTES, DEFAULT_QUEUE_EVENTS, WatchLimits};
 
 mod artifact;
 mod codegen;
@@ -1350,6 +1353,152 @@ impl GuestArgs {
     }
 }
 
+#[derive(clap::Args, Debug)]
+struct ReadLimitArgs {
+    /// Change history bytes per group for checking cached reads and watches.
+    /// Zero forces reevaluation across revisions.
+    #[arg(long, env = "FLOWER_CHANGE_JOURNAL_BYTES", default_value_t = flower_engine::certificate::DEFAULT_CHANGE_JOURNAL_BYTES)]
+    change_journal_bytes: usize,
+    /// In-memory retry receipt cache bytes per group. Zero uses storage only.
+    #[arg(long, env = "FLOWER_DEDUP_CACHE_BYTES", default_value_t = flower_engine::retry::DEFAULT_DEDUP_CACHE_BYTES)]
+    dedup_cache_bytes: usize,
+    /// Dependencies tracked per query or authorization certificate before
+    /// any change to its database invalidates it.
+    #[arg(long, env = "FLOWER_CERTIFICATE_MAX_DEPENDENCIES", default_value_t = flower_engine::certificate::MAX_DEPENDENCIES)]
+    certificate_max_dependencies: usize,
+    /// Pending events per watch subscriber. Sending to a full queue ends the stream.
+    #[arg(long, env = "FLOWER_WATCH_QUEUE_EVENTS", default_value_t = DEFAULT_QUEUE_EVENTS)]
+    watch_queue_events: usize,
+    /// Budget for watch arguments and credentials across all groups on this
+    /// member, in bytes. Includes 512 bytes of overhead per subscriber.
+    #[arg(long, env = "FLOWER_WATCH_RETAINED_BYTES", default_value_t = DEFAULT_MAX_RETAINED_BYTES)]
+    watch_retained_bytes: usize,
+}
+
+impl ReadLimitArgs {
+    /// Check the certificate limit and create one budget for all hosted groups.
+    fn watch_limits(&self) -> Result<WatchLimits, String> {
+        if self.certificate_max_dependencies == 0 {
+            return Err("--certificate-max-dependencies must be positive".to_string());
+        }
+        WatchLimits::new(self.watch_queue_events, self.watch_retained_bytes)
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct ApiLimitArgs {
+    /// Maximum HTTP request body bytes, excluding deployments.
+    #[arg(long, env = "FLOWER_CALL_MAX_BYTES", default_value_t = DEFAULT_CALL_LIMIT)]
+    call_max_bytes: usize,
+    /// Concurrent admin event streams per group.
+    #[arg(long, env = "FLOWER_ADMIN_MAX_STREAMS", default_value_t = flower_server::admin_stream::MAX_STREAMS)]
+    admin_max_streams: usize,
+    /// Concurrent activity streams per group.
+    #[arg(long, env = "FLOWER_ACTIVITY_MAX_STREAMS", default_value_t = flower_server::activity::MAX_STREAMS)]
+    activity_max_streams: usize,
+    /// Admin events buffered per group, rounded up to a power of two.
+    #[arg(long, env = "FLOWER_ADMIN_BACKLOG", default_value_t = OperatorLimits::default().admin_backlog)]
+    admin_backlog: usize,
+    /// Recent Raft transitions kept per group.
+    #[arg(long, env = "FLOWER_ADMIN_TRANSITIONS", default_value_t = OperatorLimits::default().admin_transitions)]
+    admin_transitions: usize,
+    /// Queues each admin stream may request.
+    #[arg(long, env = "FLOWER_ADMIN_MAX_QUEUES", default_value_t = OperatorLimits::default().admin_max_queues)]
+    admin_max_queues: usize,
+    /// Recent writes detailed per group on the activity endpoint.
+    #[arg(long, env = "FLOWER_ACTIVITY_MAX_WRITES", default_value_t = OperatorLimits::default().activity_max_writes)]
+    activity_max_writes: usize,
+    /// Active watches detailed per group on the activity endpoint.
+    #[arg(long, env = "FLOWER_ACTIVITY_MAX_WATCHES", default_value_t = OperatorLimits::default().activity_max_watches)]
+    activity_max_watches: usize,
+    /// Bytes retained per activity label.
+    #[arg(long, env = "FLOWER_ACTIVITY_LABEL_BYTES", default_value_t = OperatorLimits::default().activity_label_bytes)]
+    activity_label_bytes: usize,
+}
+
+impl ApiLimitArgs {
+    fn api_limits(&self) -> Result<ApiLimits, String> {
+        ApiLimits::new(
+            self.call_max_bytes,
+            self.admin_max_streams,
+            self.activity_max_streams,
+        )?
+        .with_operator_limits(OperatorLimits {
+            admin_backlog: self.admin_backlog,
+            admin_transitions: self.admin_transitions,
+            admin_max_queues: self.admin_max_queues,
+            activity_max_writes: self.activity_max_writes,
+            activity_max_watches: self.activity_max_watches,
+            activity_label_bytes: self.activity_label_bytes,
+        })
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct NodeLimitArgs {
+    /// Encoded receipt bytes examined per cleanup step, at least one row.
+    #[arg(long, env = "FLOWER_RECEIPT_PURGE_BYTES", default_value_t = NodeLimits::default().receipt_purge_bytes)]
+    receipt_purge_bytes: usize,
+    /// Decoded log bytes per sync batch, at least one entry.
+    #[arg(long, env = "FLOWER_SYNC_BATCH_BYTES", default_value_t = NodeLimits::default().sync_batch_bytes)]
+    sync_batch_bytes: u64,
+    /// Commit notices buffered per group for local subscribers.
+    #[arg(long, env = "FLOWER_COMMIT_BUFFER_EVENTS", default_value_t = NodeLimits::default().commit_buffer_events)]
+    commit_buffer_events: usize,
+    /// Maximum writes in a writer batch.
+    #[arg(long, env = "FLOWER_WRITER_BATCH_ITEMS", default_value_t = NodeLimits::default().writer_batch_items)]
+    writer_batch_items: usize,
+    /// Stop adding preparation chunks after this many encoded bytes.
+    #[arg(long, env = "FLOWER_WRITER_BATCH_BYTES", default_value_t = NodeLimits::default().writer_batch_bytes)]
+    writer_batch_bytes: usize,
+    /// Maximum preparation chunks per writer batch.
+    #[arg(long, env = "FLOWER_WRITER_BATCH_CHUNKS", default_value_t = NodeLimits::default().writer_batch_chunks)]
+    writer_batch_chunks: usize,
+    /// Preparation attempts before refusing a repeatedly stale write.
+    #[arg(long, env = "FLOWER_WRITER_ATTEMPTS", default_value_t = NodeLimits::default().writer_attempts)]
+    writer_attempts: u32,
+    /// Due timers fired per database per maintenance sweep.
+    #[arg(long, env = "FLOWER_TIMER_SWEEP_LIMIT", default_value_t = NodeLimits::default().timer_sweep_limit)]
+    timer_sweep_limit: usize,
+    /// Time per database before yielding between task steps, in milliseconds.
+    #[arg(long, env = "FLOWER_TASK_BURST_MS", default_value_t = NodeLimits::default().task_burst_ms)]
+    task_burst_ms: u64,
+    /// Minimum interval between task passes, in milliseconds.
+    #[arg(long, env = "FLOWER_TASK_FLOOR_MS", default_value_t = NodeLimits::default().task_floor_ms)]
+    task_floor_ms: u64,
+    /// Units of one maintenance task submitted together, within the writer queue and batch limits.
+    #[arg(long, env = "FLOWER_TASK_UNITS", default_value_t = NodeLimits::default().task_units)]
+    task_units: usize,
+    /// Records drained between engine lock releases during a one-call deployment.
+    #[arg(long, env = "FLOWER_DEPLOY_DRAIN_RECORDS", default_value_t = NodeLimits::default().deploy_drain_records)]
+    deploy_drain_records: usize,
+    /// Delay after a complete receipt sweep, in milliseconds.
+    #[arg(long, env = "FLOWER_RECEIPT_PURGE_INTERVAL_MS", default_value_t = NodeLimits::default().receipt_purge_interval_ms)]
+    receipt_purge_interval_ms: u64,
+}
+
+impl NodeLimitArgs {
+    fn node_limits(&self) -> Result<NodeLimits, String> {
+        let limits = NodeLimits {
+            commit_buffer_events: self.commit_buffer_events,
+            sync_batch_bytes: self.sync_batch_bytes,
+            receipt_purge_bytes: self.receipt_purge_bytes,
+            timer_sweep_limit: self.timer_sweep_limit,
+            task_burst_ms: self.task_burst_ms,
+            task_floor_ms: self.task_floor_ms,
+            task_units: self.task_units,
+            deploy_drain_records: self.deploy_drain_records,
+            receipt_purge_interval_ms: self.receipt_purge_interval_ms,
+            writer_batch_items: self.writer_batch_items,
+            writer_batch_bytes: self.writer_batch_bytes,
+            writer_batch_chunks: self.writer_batch_chunks,
+            writer_attempts: self.writer_attempts,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
 /// `cargo-flower serve` settings. Every credential and tuning flag
 /// falls back to its environment variable.
 #[derive(clap::Args, Debug)]
@@ -1446,6 +1595,12 @@ struct ServeArgs {
     /// changes, in bytes; 0 runs every module's hook on every call.
     #[arg(long, env = "FLOWER_DECISION_MEMO_BYTES", default_value_t = flower_engine::decisions::DEFAULT_DECISION_MEMO_BYTES)]
     decision_memo_bytes: usize,
+    #[command(flatten)]
+    read_limits: ReadLimitArgs,
+    #[command(flatten)]
+    api: ApiLimitArgs,
+    #[command(flatten)]
+    group: NodeLimitArgs,
     /// Threads the leader's writer prepares a wave of mutations on
     /// speculatively, its own included, and the widest a wave gets; 1
     /// prepares every write serially on the staged state. Defaults to
@@ -1454,7 +1609,7 @@ struct ServeArgs {
         long,
         env = "FLOWER_WRITER_PREPARATION_WORKERS",
         default_value_t = flower_cluster::speculation::default_workers() as u16,
-        value_parser = clap::value_parser!(u16).range(1..=256)
+        value_parser = clap::value_parser!(u16).range(1..)
     )]
     writer_preparation_workers: u16,
     /// Conflict prediction: `1` places calls of methods (and records)
@@ -1686,7 +1841,7 @@ struct ServeArgs {
     #[arg(long, env = "FLOWER_KEY_CACHE_TTL_MS", default_value_t = 0)]
     key_cache_ttl_ms: u64,
     /// Timer sweep interval in milliseconds.
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, env = "FLOWER_TIMER_SWEEP_MS", default_value_t = 1000)]
     timer_sweep_ms: u64,
     /// How long a partition move may keep its partition unserved, or wait
     /// to freeze it, before it is given up, in milliseconds.
@@ -1724,6 +1879,15 @@ struct ServeArgs {
     /// into a disk with less fails again.
     #[arg(long, env = "FLOWER_STORAGE_RECOVERY_FREE_BYTES", default_value_t = flower_cluster::health::DEFAULT_RECOVERY_FREE_BYTES)]
     storage_recovery_free_bytes: u64,
+    #[command(flatten)]
+    admission: AdmissionArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct AdmissionArgs {
+    /// Admitted writes per group, also subject to the input byte budget.
+    #[arg(long, env = "FLOWER_WRITER_QUEUE", default_value_t = flower_cluster::admission::WRITER_QUEUE)]
+    writer_queue: usize,
     /// Concurrent query and watch-refresh evaluations; defaults to
     /// the CPU count.
     #[arg(long, env = "FLOWER_QUERY_WORKERS")]
@@ -1919,11 +2083,14 @@ impl ServeArgs {
             code_cache_bytes: self.code_cache_bytes,
         })
     }
+}
 
+impl AdmissionArgs {
     /// Admission sizing, validated.
-    fn admission(&self) -> Result<AdmissionConfig, String> {
+    fn config(&self) -> Result<AdmissionConfig, String> {
         let defaults = AdmissionConfig::default();
         let config = AdmissionConfig {
+            writer_queue: self.writer_queue,
             query_workers: self.query_workers.unwrap_or(defaults.query_workers),
             control_workers: self.control_workers,
             queued_input_bytes: self.queued_input_bytes,
@@ -3672,7 +3839,10 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
              can lose acknowledged writes, and this member then refuses to open its files"
         );
     }
-    let admission = args.admission()?;
+    let admission = args.admission.config()?;
+    let watch_limits = args.read_limits.watch_limits()?;
+    let api_limits = args.api.api_limits()?;
+    let limits = args.group.node_limits()?;
     let guest_limits = args.guest.limits()?;
     let entry_room = flower_engine::patch::frame_for_entry(args.max_transaction_bytes as u64);
     if args.max_transaction_bytes == 0 || entry_room > args.raft_max_frame_bytes {
@@ -3782,6 +3952,9 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
     let api_url = advertised_api(args.advertise_http, &http_addr, http_options.tls.is_some());
     let configure: NodeConfigurer = {
         let (catalogs, api_url) = (catalogs.clone(), api_url.clone());
+        let certificate_max_dependencies = args.read_limits.certificate_max_dependencies;
+        let change_journal_bytes = args.read_limits.change_journal_bytes;
+        let dedup_cache_bytes = args.read_limits.dedup_cache_bytes;
         let (query_cache_bytes, query_flight_bytes, decision_memo_bytes) = (
             args.query_cache_bytes,
             args.query_flight_bytes,
@@ -3794,7 +3967,11 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
             prediction: args.writer_conflict_prediction,
         };
         Arc::new(move |group: &GroupId, node: Node| {
+            node.reader()
+                .set_certificate_max_dependencies(certificate_max_dependencies);
             node.reader().set_query_cache_bytes(query_cache_bytes);
+            node.reader().set_change_journal_bytes(change_journal_bytes);
+            node.reader().set_dedup_cache_bytes(dedup_cache_bytes);
             node.set_query_flight_bytes(query_flight_bytes);
             node.reader().set_decision_memo_bytes(decision_memo_bytes);
             node.set_speculation(speculation);
@@ -3887,6 +4064,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         })
     };
     let settings = HostSettings {
+        limits,
         raft: Arc::new(config),
         durability,
         flush,
@@ -3957,7 +4135,7 @@ async fn serve_node(mut args: ServeArgs) -> Result<(), String> {
         let (deploy_limit, admin_ui) = (args.deploy_max_bytes, args.admin_ui);
         Arc::new(move |node: Arc<Node>| {
             let group = node.group().name.to_string();
-            let mut state = AppState::new(node)
+            let mut state = AppState::new_with_limits(node, watch_limits.clone(), api_limits)
                 .with_deploy_limit(deploy_limit)
                 .with_snapshot_policy(snapshot_policy)
                 .with_admin_ui(admin_ui)
@@ -5403,6 +5581,63 @@ mod tests {
     }
 
     #[test]
+    fn watch_limits_parse_and_validate() {
+        let serve = |extra: &[&str]| {
+            let mut argv = vec!["cargo-flower", "serve", "--dir", "d", "--id", "1"];
+            argv.extend_from_slice(extra);
+            let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected serve");
+            };
+            args
+        };
+        let defaults = serve(&[]);
+        let limits = defaults.read_limits.watch_limits().unwrap();
+        assert_eq!(limits.queue_events(), 32);
+        assert_eq!(limits.max_retained_bytes(), 64 * 1024 * 1024);
+        assert_eq!(defaults.read_limits.certificate_max_dependencies, 4096);
+        assert_eq!(defaults.group.node_limits().unwrap(), NodeLimits::default());
+        assert_eq!(defaults.api.api_limits().unwrap(), ApiLimits::default());
+        for flag in [
+            "--commit-buffer-events",
+            "--sync-batch-bytes",
+            "--receipt-purge-bytes",
+            "--timer-sweep-limit",
+            "--task-burst-ms",
+            "--task-floor-ms",
+            "--task-units",
+            "--deploy-drain-records",
+            "--receipt-purge-interval-ms",
+            "--writer-batch-items",
+            "--writer-batch-bytes",
+            "--writer-batch-chunks",
+            "--writer-attempts",
+        ] {
+            assert!(serve(&[flag, "0"]).group.node_limits().is_err(), "{flag}");
+        }
+        for flag in [
+            "--call-max-bytes",
+            "--admin-max-streams",
+            "--activity-max-streams",
+            "--admin-backlog",
+            "--admin-transitions",
+            "--admin-max-queues",
+            "--activity-max-writes",
+            "--activity-max-watches",
+            "--activity-label-bytes",
+        ] {
+            assert!(serve(&[flag, "0"]).api.api_limits().is_err(), "{flag}");
+        }
+        for bad in [
+            ["--watch-queue-events", "0"],
+            ["--watch-queue-events", &usize::MAX.to_string()],
+            ["--watch-retained-bytes", "0"],
+            ["--certificate-max-dependencies", "0"],
+        ] {
+            assert!(serve(&bad).read_limits.watch_limits().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn admission_flags_parse_and_validate() {
         let serve = |extra: &[&str]| {
             let mut argv = vec!["cargo-flower", "serve", "--dir", "d", "--id", "1"];
@@ -5412,8 +5647,13 @@ mod tests {
             };
             args
         };
-        assert_eq!(serve(&[]).admission().unwrap(), AdmissionConfig::default());
+        assert_eq!(
+            serve(&[]).admission.config().unwrap(),
+            AdmissionConfig::default()
+        );
         let set = serve(&[
+            "--writer-queue",
+            "7",
             "--query-workers",
             "3",
             "--control-workers",
@@ -5435,11 +5675,13 @@ mod tests {
             "--evaluation-memory-budget-bytes",
             "2500",
         ])
-        .admission()
+        .admission
+        .config()
         .unwrap();
         assert_eq!(
             set,
             AdmissionConfig {
+                writer_queue: 7,
                 query_workers: 3,
                 control_workers: 2,
                 queued_input_bytes: 1_048_576,
@@ -5453,6 +5695,7 @@ mod tests {
             }
         );
         for bad in [
+            ["--writer-queue", "0"],
             ["--query-workers", "0"],
             ["--queued-input-bytes", "10"],
             ["--admission-max-wait-ms", "0"],
@@ -5460,7 +5703,7 @@ mod tests {
             ["--admission-target-ms", "0"],
             ["--evaluation-memory-budget-bytes", "1"],
         ] {
-            assert!(serve(&bad).admission().is_err(), "{bad:?}");
+            assert!(serve(&bad).admission.config().is_err(), "{bad:?}");
         }
     }
 

@@ -552,7 +552,7 @@ impl<'a> Reader<'a> {
         Ok(self.sized_slice()?.to_vec())
     }
 
-    fn sized_slice(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn sized_slice(&mut self) -> Result<&'a [u8]> {
         let len = self.u32()? as usize;
         self.take(len)
     }

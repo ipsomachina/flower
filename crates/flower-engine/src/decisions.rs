@@ -26,8 +26,8 @@
 //! reports whether it read the call's arguments; one that did not (the
 //! SDK's typed and gateway authenticators with public or authenticated
 //! methods) decides once per credential and method, whatever the
-//! arguments; the others once per arguments as well, while those render
-//! within [`WHOLE_ARGS_MAX_BYTES`].
+//! arguments. For the others, hashing the arguments is bounded by the
+//! memo's byte budget too. Only their digest is retained.
 //!
 //! Decisions answer on committed snapshots only. A writer preparing on
 //! its staged state, or speculatively on an overlay, runs the hook, so a
@@ -37,7 +37,7 @@
 //! The memo is bounded in bytes and evicts in insertion order; lookups
 //! clone the entry out and validate outside the lock.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -46,21 +46,18 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::Authorized;
 use crate::certificate::{Anchor, Certificate, ChangeJournal, KeySequence, Validity};
-use crate::json::render;
+use crate::json::{key_fits, render};
 use crate::query_cache::CodeVersion;
 use crate::storage::keys::push_sized;
 
 /// Default byte budget.
 pub const DEFAULT_DECISION_MEMO_BYTES: usize = 4 * 1024 * 1024;
-/// Arguments rendering longer are not worth a digest on every call: a
-/// decision that read them is not kept, and the hook runs as before.
+/// Former argument cutoff, retained for source compatibility.
+#[deprecated(note = "argument rendering now uses the decision memo budget")]
 pub const WHOLE_ARGS_MAX_BYTES: usize = 16 * 1024;
 /// Fixed per-entry overhead charged on top of the decision and its
 /// certificate.
 const ENTRY_OVERHEAD: usize = 256;
-/// Most call keys remembered as having argument-reading decisions before
-/// the set starts over (forgetting costs one evaluation each).
-const SHAPES: usize = 4096;
 
 /// What a decision is for: a digest of the call's inputs.
 pub(crate) type Key = [u8; 32];
@@ -98,13 +95,12 @@ pub(crate) fn call_key(
     Some(Sha256::digest(&framed).into())
 }
 
-/// The call with its whole arguments, for decisions that read them;
-/// `None` past [`WHOLE_ARGS_MAX_BYTES`].
-fn args_key(call: &Key, args: &Value) -> Option<Key> {
-    let rendered = render(args).ok()?;
-    if rendered.len() > WHOLE_ARGS_MAX_BYTES {
+/// Bound temporary argument rendering before allocating it.
+fn args_key(call: &Key, args: &Value, budget: usize) -> Option<Key> {
+    if !key_fits(args, budget) {
         return None;
     }
+    let rendered = render(args).ok()?;
     let mut digest = Sha256::new();
     digest.update(b"args\0");
     digest.update(call);
@@ -129,6 +125,8 @@ pub(crate) struct Standing<'a> {
 /// One kept decision and what keeps it valid.
 #[derive(Debug)]
 struct Decision {
+    /// Call key to release from the argument index on eviction.
+    shape: Option<Key>,
     authorized: Authorized,
     certificate: Arc<Certificate>,
     code: CodeVersion,
@@ -195,8 +193,29 @@ struct Entries {
     /// Keys in first-insertion order, for eviction.
     order: VecDeque<Key>,
     bytes: usize,
-    /// Call keys whose kept decisions read the arguments.
-    shapes: HashSet<Key>,
+    /// Number of live argument-specific decisions per call.
+    shapes: HashMap<Key, usize>,
+}
+
+impl Entries {
+    fn remove(&mut self, key: &Key) {
+        let old = self.map.remove(key).expect("kept decision");
+        self.bytes -= old.bytes;
+        if let Some(call) = old.shape {
+            let count = self.shapes.get_mut(&call).expect("indexed decision");
+            *count -= 1;
+            if *count == 0 {
+                self.shapes.remove(&call);
+            }
+        }
+    }
+
+    fn trim(&mut self, budget: usize) {
+        while self.bytes > budget {
+            let key = self.order.pop_front().expect("oldest decision");
+            self.remove(&key);
+        }
+    }
 }
 
 /// Recent authorization decisions, bounded in bytes.
@@ -224,12 +243,14 @@ impl DecisionMemo {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replace the byte budget; zero disables the memo. Entries over a
-    /// smaller budget leave on the next insert.
+    /// Replace the byte budget and evict excess entries immediately.
     pub fn set_budget(&self, bytes: usize) {
+        let mut entries = self.lock();
         self.budget.store(bytes, Ordering::Release);
         if bytes == 0 {
-            *self.lock() = Entries::default();
+            *entries = Entries::default();
+        } else {
+            entries.trim(bytes);
         }
     }
 
@@ -250,11 +271,12 @@ impl DecisionMemo {
             let entries = self.lock();
             (
                 entries.map.get(call).cloned(),
-                entries.shapes.contains(call),
+                entries.shapes.contains_key(call),
             )
         };
         let with_args = if read_args {
-            args_key(call, args).and_then(|key| self.lock().map.get(&key).cloned())
+            args_key(call, args, self.budget.load(Ordering::Acquire))
+                .and_then(|key| self.lock().map.get(&key).cloned())
         } else {
             None
         };
@@ -302,7 +324,7 @@ impl DecisionMemo {
             return;
         };
         let key = if reads_args {
-            match args_key(&call, args) {
+            match args_key(&call, args, budget) {
                 Some(key) => key,
                 None => return,
             }
@@ -314,48 +336,42 @@ impl DecisionMemo {
             .and_then(|principal| principal.encode().ok())
             .and_then(|encoded| render(&encoded).ok())
             .map_or(0, |rendered| rendered.len());
+        // Charge an index slot per argument-specific decision even
+        // when several argument lists share one call key.
+        let shape = reads_args.then_some(call);
         let bytes = 2 * key.len()
+            + size_of::<Option<Key>>()
+            + usize::from(reads_args) * size_of::<(Key, usize)>()
+            + authorized.module().len()
             + principal
             + authorized.definition().len()
             + certificate.allocation_cost()
             + ENTRY_OVERHEAD;
+        let mut entries = self.lock();
+        let budget = self.budget.load(Ordering::Acquire);
         if bytes > budget {
             return;
         }
-        let mut entries = self.lock();
         if let Some(existing) = entries.map.get(&key)
             && existing.chain == anchor.chain
             && existing.revision.load(Ordering::Acquire) > anchor.revision
         {
             return;
         }
-        if reads_args {
-            if entries.shapes.len() >= SHAPES.max(2 * entries.map.len()) {
-                entries.shapes.clear();
-            }
-            entries.shapes.insert(call);
-        }
         // A replaced entry keeps its place in the eviction order.
-        match entries.map.remove(&key) {
-            Some(previous) => entries.bytes -= previous.bytes,
-            None => entries.order.push_back(key),
+        if entries.map.contains_key(&key) {
+            entries.remove(&key);
+        } else {
+            entries.order.push_back(key);
         }
-        while entries.bytes + bytes > budget {
-            let Some(oldest) = entries.order.pop_front() else {
-                break;
-            };
-            if oldest == key {
-                entries.order.push_back(oldest);
-                continue;
-            }
-            if let Some(evicted) = entries.map.remove(&oldest) {
-                entries.bytes -= evicted.bytes;
-            }
+        if let Some(call) = shape {
+            *entries.shapes.entry(call).or_default() += 1;
         }
         entries.bytes += bytes;
         entries.map.insert(
             key,
             Arc::new(Decision {
+                shape,
                 authorized: authorized.clone(),
                 certificate,
                 code: at.code.clone(),
@@ -366,6 +382,7 @@ impl DecisionMemo {
                 bytes,
             }),
         );
+        entries.trim(budget);
     }
 
     /// Counters and occupancy.
@@ -430,13 +447,12 @@ mod tests {
     fn argument_keys_are_bounded() {
         let call = [7u8; 32];
         // The JSON string's quotes count too.
-        let longest = Value::String("x".repeat(WHOLE_ARGS_MAX_BYTES - 2));
-        let longer = Value::String("x".repeat(WHOLE_ARGS_MAX_BYTES - 1));
-        assert!(args_key(&call, &longest).is_some());
-        assert!(args_key(&call, &longer).is_none());
+        let args = Value::String("x".repeat(32 * 1024));
+        assert!(args_key(&call, &args, 32 * 1024 + 2).is_some());
+        assert!(args_key(&call, &args, 32 * 1024 + 1).is_none());
         assert_ne!(
-            args_key(&call, &Value::Null),
-            args_key(&call, &Value::Object(Default::default()))
+            args_key(&call, &Value::Null, 4),
+            args_key(&call, &Value::Object(Default::default()), 4)
         );
     }
 }

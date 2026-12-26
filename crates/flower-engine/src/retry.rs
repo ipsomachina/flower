@@ -372,71 +372,163 @@ pub fn admit(
     }
 }
 
+/// Default budget for the in-memory unscoped receipt cache.
+pub const DEFAULT_DEDUP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Occupancy of the in-memory unscoped receipt cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DedupCacheStats {
+    /// Retained outcomes.
+    pub entries: usize,
+    /// Estimated retained bytes, including both copies of each key.
+    pub bytes: usize,
+    /// Byte budget. Zero disables the cache.
+    pub budget: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CachedResult {
+    result: Vec<u8>,
+    expires_at: u64,
+    sequence: u64,
+}
+
+impl CachedResult {
+    fn bytes(&self, id: &[u8]) -> usize {
+        // Both maps store the ID. Include their entry and allocator overhead.
+        2 * (size_of::<Vec<u8>>() + id.len()) + size_of::<Self>() + 64 + self.result.capacity()
+    }
+}
+
 /// Bounded in-memory deduplication for unscoped caller IDs: the fast
 /// path in front of the durable receipts table. Eviction is
 /// oldest-inserted-first, and entries expire at their stored horizon;
 /// work can execute again after collection, expiry or purge.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct UnscopedDedup {
     capacity: usize,
-    order: std::collections::VecDeque<Vec<u8>>,
-    results: std::collections::HashMap<Vec<u8>, (Vec<u8>, u64)>,
+    budget: usize,
+    bytes: usize,
+    sequence: u64,
+    // Removing an expired ID during a purge must not walk the whole cache.
+    order: std::collections::BTreeMap<u64, Vec<u8>>,
+    results: std::collections::HashMap<Vec<u8>, CachedResult>,
+}
+
+impl Clone for UnscopedDedup {
+    fn clone(&self) -> Self {
+        let results = self.results.clone();
+        // A cloned result Vec can have less spare capacity than the original.
+        // Eviction subtracts the clone's actual capacity from this total.
+        let bytes = results.iter().map(|(id, cached)| cached.bytes(id)).sum();
+        Self {
+            capacity: self.capacity,
+            budget: self.budget,
+            bytes,
+            sequence: self.sequence,
+            order: self.order.clone(),
+            results,
+        }
+    }
 }
 
 impl UnscopedDedup {
     /// Create a deduplicator retaining at most `capacity` results.
     /// Zero capacity retains nothing.
     pub fn new(capacity: usize) -> Self {
-        UnscopedDedup {
+        Self {
             capacity,
-            order: std::collections::VecDeque::new(),
-            results: std::collections::HashMap::new(),
+            budget: usize::MAX,
+            ..Default::default()
+        }
+    }
+
+    /// Retain the newest results fitting this byte budget.
+    pub fn with_budget(budget: usize) -> Self {
+        Self {
+            capacity: usize::MAX,
+            budget,
+            ..Default::default()
+        }
+    }
+
+    /// Apply a new budget immediately.
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes;
+        self.trim();
+        self.results.shrink_to_fit();
+    }
+
+    /// Current occupancy and budget.
+    pub fn stats(&self) -> DedupCacheStats {
+        DedupCacheStats {
+            entries: self.len(),
+            bytes: self.bytes,
+            budget: self.budget,
         }
     }
 
     /// Look up a retained result by caller ID, missing on expiry.
-    /// Expired rows stay until eviction reclaims their slots.
     pub fn get(&self, id: &[u8], now: u64) -> Option<&Vec<u8>> {
-        let (result, expires_at) = self.results.get(id)?;
-        if *expires_at != 0 && now >= *expires_at {
-            return None;
-        }
-        Some(result)
+        let cached = self.results.get(id)?;
+        (cached.expires_at == 0 || now < cached.expires_at).then_some(&cached.result)
     }
 
     /// Retain a result until `expires_at`, evicting oldest entries
-    /// beyond capacity. Re-inserting an ID refreshes its result
+    /// beyond budget. Re-inserting an ID refreshes its result
     /// without moving its slot.
     pub fn insert(&mut self, id: &[u8], result: Vec<u8>, expires_at: u64) {
-        if self.capacity == 0 {
+        let mut cached = CachedResult {
+            result,
+            expires_at,
+            sequence: 0,
+        };
+        let bytes = cached.bytes(id);
+        if self.capacity == 0 || bytes > self.budget {
+            self.remove(id);
             return;
         }
-        if !self.results.contains_key(id) {
-            self.order.push_back(id.to_vec());
+        if let Some(previous) = self.results.remove(id) {
+            self.bytes -= previous.bytes(id);
+            cached.sequence = previous.sequence;
+        } else {
+            self.sequence += 1;
+            cached.sequence = self.sequence;
+            self.order.insert(cached.sequence, id.to_vec());
         }
-        self.results.insert(id.to_vec(), (result, expires_at));
-        while self.results.len() > self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.results.remove(&oldest);
-            } else {
-                break;
-            }
+        self.bytes += bytes;
+        self.results.insert(id.to_vec(), cached);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.bytes > self.budget || self.len() > self.capacity {
+            let (_, id) = self.order.pop_first().expect("cached ID");
+            let cached = self.results.remove(&id).expect("retained result");
+            self.bytes -= cached.bytes(&id);
         }
     }
 
-    /// Drop one retained result, pruning its eviction slot so
-    /// insert/remove cycles cannot grow the queue without bound.
+    /// Drop one retained result and its eviction slot.
     pub fn remove(&mut self, id: &[u8]) {
-        if self.results.remove(id).is_some() {
-            self.order.retain(|queued| queued.as_slice() != id);
+        if let Some(cached) = self.results.remove(id) {
+            self.order.remove(&cached.sequence);
+            self.bytes -= cached.bytes(id);
         }
     }
 
     /// Drop every retained result whose ID starts with `scope`, with
     /// its eviction slot.
     pub fn forget_scope(&mut self, scope: &[u8]) {
-        self.results.retain(|id, _| !id.starts_with(scope));
-        self.order.retain(|id| !id.starts_with(scope));
+        self.results.retain(|id, cached| {
+            if id.starts_with(scope) {
+                self.bytes -= cached.bytes(id);
+                self.order.remove(&cached.sequence);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Retained entry count.
@@ -633,6 +725,43 @@ mod tests {
             admit(&at(3), 40, 100, true, &id, &[1u8; HASH_LEN], Some(&stored)),
             Admit::Reject(RejectReason::Conflict)
         );
+    }
+
+    #[test]
+    fn cloned_retry_cache_releases_its_own_allocations() {
+        let mut cache = UnscopedDedup::with_budget(DEFAULT_DEDUP_CACHE_BYTES);
+        let mut result = Vec::with_capacity(4096);
+        result.push(1);
+        cache.insert(b"one", result, 0);
+        let mut copy = cache.clone();
+        copy.remove(b"one");
+        assert_eq!(copy.stats().bytes, 0);
+        copy.set_budget(0);
+        assert_eq!(cache.get(b"one", 0), Some(&vec![1]));
+    }
+
+    #[test]
+    fn retry_cache_charges_keys_and_payloads_and_evicts_by_bytes() {
+        let mut cache = UnscopedDedup::with_budget(DEFAULT_DEDUP_CACHE_BYTES);
+        cache.insert(b"one", vec![1], 0);
+        let first = cache.stats().bytes;
+        cache.insert(b"one", vec![2; 101], 0);
+        assert_eq!(cache.stats().bytes, first + 100);
+        cache.insert(b"two", vec![3], 0);
+        cache.set_budget(first);
+        assert_eq!(cache.get(b"one", 0), None);
+        assert_eq!(cache.get(b"two", 0), Some(&vec![3]));
+        // An oversized key or value leaves other entries in place.
+        cache.insert(&vec![0; first], vec![0], 0);
+        cache.insert(b"big", vec![0; first], 0);
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().bytes, first);
+        cache.forget_scope(b"t");
+        assert_eq!(cache.stats().bytes, 0);
+        cache.insert(b"two", vec![3], 0);
+        cache.insert(b"two", vec![0; first], 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().bytes, 0);
     }
 
     #[test]

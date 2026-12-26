@@ -2,6 +2,7 @@ import type { ClientMessage, CoordinatorMessage, WatchRequest } from "./coordina
 import { subscribeModel } from "./offline-artifact.js";
 import { compileModel, loadModelInstance, type ModelInstance } from "./offline-model.js";
 import { type Journal, projectRoute, type Route, type RouteModel } from "./route-projection.js";
+import { defaultMaxWatchEventBytes } from "./sse.js";
 import { startWatch, type WatchSnapshot, type WatchSubscription, watchFailure } from "./watch.js";
 
 type Snapshot = WatchSnapshot<unknown>;
@@ -24,8 +25,9 @@ const subscriberTimeoutMs = 3 * 60_000;
 // One connection attempt. Each subscriber reconstructs its own credentials
 // and page guard on reconnect. Never merge different request bodies.
 function subscribe(request: WatchRequest, subscriber: Subscriber) {
-  const { scope, url, payload } = request;
-  const key = JSON.stringify([scope, url, payload]);
+  // Older tabs omit the limit and can share the default stream.
+  const { scope, url, payload, maxWatchEventBytes = defaultMaxWatchEventBytes } = request;
+  const key = JSON.stringify([scope, url, payload, maxWatchEventBytes]);
   let stream = streams.get(key);
   if (!stream) {
     const subscribers = new Set<Subscriber>();
@@ -59,6 +61,7 @@ function subscribe(request: WatchRequest, subscriber: Subscriber) {
         },
       },
       (status) => finish({ type: "denied", status }, false),
+      { maxWatchEventBytes },
     );
     const shared: Stream = { subscribers, watch };
     stream = shared;
@@ -215,7 +218,7 @@ function attach(port: MessagePort) {
         break;
     }
   };
-  subscriber.send({ type: "ready", models: true, jsonInput: true });
+  subscriber.send({ type: "ready", models: true, jsonInput: true, watchEventLimit: true });
 }
 
 // Keep DOM types on the public SDK. Only this entry runs in a shared worker.

@@ -29,6 +29,7 @@ import {
   unsupportedProtocol,
   type WriteResult,
 } from "./protocol.js";
+import { defaultMaxWatchEventBytes } from "./sse.js";
 import {
   credentialsChanged,
   credentialsUnavailable,
@@ -47,6 +48,8 @@ export interface ClientOptions {
   module: string;
   /** Synchronously read the current JSON credentials. */
   credentials?: () => Json | undefined;
+  /** Maximum bytes buffered per watch event or HTTP refusal. Defaults to 16 MiB. */
+  maxWatchEventBytes?: number;
   fetch?: typeof globalThis.fetch;
   /** Share identical watches within this browser origin. Custom fetch stays local. */
   sharedWorker?: SharedWorkerOption;
@@ -198,7 +201,9 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     options: OfflinePageOptions<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>,
   ): SavedViewSubscription<T>;
 } {
-  const { db, module, credentials } = options;
+  const { db, module, credentials, maxWatchEventBytes = defaultMaxWatchEventBytes } = options;
+  if (!Number.isSafeInteger(maxWatchEventBytes) || maxWatchEventBytes < 1)
+    throw new RangeError("maxWatchEventBytes must be a positive safe integer");
   const endpoint = normalizeEndpoint(options.endpoint);
   const request = options.fetch ?? globalThis.fetch.bind(globalThis);
   // Public operations capture this signal before an option getter can switch accounts.
@@ -465,7 +470,13 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       if (!shared || fresh) return local();
       return sharedWatch<T, E>(
         shared,
-        { type: "watch", scope, payload, url: new URL("v1/watch", endpoint).href },
+        {
+          type: "watch",
+          scope,
+          payload,
+          maxWatchEventBytes,
+          url: new URL("v1/watch", endpoint).href,
+        },
         signal,
         local,
         () => {
@@ -497,6 +508,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       request.owner,
       options,
       onAccessRefused,
+      { maxWatchEventBytes },
     );
   }
 
@@ -580,7 +592,11 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
                 session,
                 page,
                 denied,
-                options,
+                {
+                  retryDelayMs: options.retryDelayMs,
+                  maxRetryDelayMs: options.maxRetryDelayMs,
+                  maxWatchEventBytes,
+                },
               ),
             (next, signal, onHeaders) =>
               call<Q[K]["result"], Q[K]["errors"]>("query", body(name, next), signal, undefined, {

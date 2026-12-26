@@ -35,7 +35,8 @@
 //! snapshot install) or goes back starts a new chain, and certificates
 //! anchored to the old one never validate again.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -65,11 +66,16 @@ const VOLATILE_KEY: &[u8] = b"$volatile";
 const KEYS_KEY: &[u8] = b"$keys";
 /// Marker key prefix: the evaluation reached another module's surface.
 const MODULE_KEY: &[u8] = b"$module\0";
-/// Most dependencies one certificate keeps before it turns broad.
+/// Default number of dependencies a read certificate can expand before
+/// it turns broad. See [`crate::engine::EngineReader::set_certificate_max_dependencies`].
 pub const MAX_DEPENDENCIES: usize = 4096;
-/// Most change sets the journal retains, across databases.
+/// Default byte budget for recent changes, across this engine's databases.
+pub const DEFAULT_CHANGE_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+/// Former journal change count, retained for source compatibility.
+#[deprecated(note = "use DEFAULT_CHANGE_JOURNAL_BYTES for the journal budget")]
 pub const JOURNAL_CHANGES: usize = 4096;
-/// Most record and index changes the journal retains, across databases.
+/// Former journal key count, retained for source compatibility.
+#[deprecated(note = "use DEFAULT_CHANGE_JOURNAL_BYTES for the journal budget")]
 pub const JOURNAL_KEYS: usize = 1 << 16;
 
 /// The dependency a clock poll records.
@@ -192,6 +198,42 @@ impl Certificate {
         changes_at: Option<f64>,
         timestamp_ms: u64,
     ) -> Result<Self> {
+        Self::expand(read, staged, db, deps, changes_at, timestamp_ms, None)
+    }
+
+    /// [`Self::observe`] with the engine's limit for read certificates.
+    pub(crate) fn observe_with_limit(
+        read: &ReadTxn,
+        staged: &Staged,
+        db: &[u8],
+        deps: Vec<Vec<u8>>,
+        changes_at: Option<f64>,
+        timestamp_ms: u64,
+        max_dependencies: usize,
+    ) -> Result<Self> {
+        Self::expand(
+            read,
+            staged,
+            db,
+            deps,
+            changes_at,
+            timestamp_ms,
+            Some(max_dependencies),
+        )
+    }
+
+    /// Transaction proofs (no read limit) count the first MAX_DEPENDENCIES
+    /// even when broad. Compact reads can stop as soon as the pending work
+    /// exceeds their limit, before copying or expanding any more edges.
+    fn expand(
+        read: &ReadTxn,
+        staged: &Staged,
+        db: &[u8],
+        deps: Vec<Vec<u8>>,
+        changes_at: Option<f64>,
+        timestamp_ms: u64,
+        read_limit: Option<usize>,
+    ) -> Result<Self> {
         let time = time_dep();
         let volatile = volatile_dep();
         let keys = keys_dep();
@@ -199,24 +241,11 @@ impl Certificate {
         let mut polled = false;
         let mut expanded = HashSet::new();
         let mut queue: VecDeque<Vec<u8>> = deps.into();
-        let mut seen = 0usize;
-        while let Some(dep) = queue.pop_front() {
-            seen += 1;
-            if seen > MAX_DEPENDENCIES {
-                certificate.broad = true;
-                // Clock and key-catalog changes can wake a watch between commits.
-                // An unexpanded derived dependency may contain either kind.
-                for pending in std::iter::once(dep).chain(queue) {
-                    if pending.first() == Some(&DEP_DERIVED) && !expanded.contains(&pending) {
-                        polled = true;
-                        certificate.keys = true;
-                        break;
-                    }
-                    polled |= pending == time;
-                    certificate.keys |= pending == keys;
-                }
-                break;
-            }
+        let mut remaining = read_limit.unwrap_or(MAX_DEPENDENCIES);
+        let mut overflow: Cow<'_, [Vec<u8>]> = Cow::Borrowed(&[]);
+        while remaining > 0 && (read_limit.is_none() || queue.len() <= remaining) {
+            let Some(dep) = queue.pop_front() else { break };
+            remaining -= 1;
             if dep == time {
                 polled = true;
                 continue;
@@ -253,15 +282,52 @@ impl Certificate {
                         continue;
                     }
                     let key = encode_derived_key(db, definition, &args)?;
-                    match staged.staged_observed(&key) {
-                        Some(edges) => queue.extend(edges.iter().cloned()),
-                        None => queue.extend(read.dependent_edges(db, definition, &args)?),
+                    let edges = match staged.staged_observed(&key) {
+                        Some(edges) => Cow::Borrowed(edges),
+                        None => Cow::Owned(read.dependent_edges(db, definition, &args)?),
+                    };
+                    if read_limit.is_some() && edges.len() > remaining - queue.len() {
+                        overflow = edges;
+                        break;
+                    }
+                    match edges {
+                        Cow::Borrowed(edges) => queue.extend(edges.iter().cloned()),
+                        Cow::Owned(edges) => queue.extend(edges),
                     }
                 }
             }
         }
+        if !queue.is_empty() || !overflow.is_empty() {
+            certificate.broad = true;
+            // Clock and key-catalog changes can wake a watch between commits.
+            // An unexpanded derived dependency may contain either kind.
+            for pending in queue.iter().chain(overflow.iter()) {
+                if pending.first() == Some(&DEP_DERIVED) && !expanded.contains(pending) {
+                    polled = true;
+                    certificate.keys = true;
+                    break;
+                }
+                polled |= *pending == time;
+                certificate.keys |= *pending == keys;
+            }
+        }
         certificate.validity = Validity::declared(polled, changes_at, timestamp_ms);
         Ok(certificate)
+    }
+
+    /// Once every database change counts, a watch needs only the clock
+    /// and key-catalog markers. Transaction proofs still count their
+    /// dependencies, so only compact certificates used by readers.
+    pub(crate) fn compact(self) -> Self {
+        if self.broad {
+            Self {
+                keys: self.keys,
+                validity: self.validity,
+                ..Self::broad()
+            }
+        } else {
+            self
+        }
     }
 
     /// What one evaluation recorded itself, without expanding derived
@@ -454,9 +520,29 @@ impl ChangeSet {
         !self.everything && self.records.is_empty() && self.indexes.is_empty()
     }
 
-    /// Changed records and index entries, the journal's unit of size.
-    fn keys(&self) -> usize {
-        self.records.len() + self.indexes.len()
+    /// Retained change, including both encodings of each record key,
+    /// each index component, Arc counters and room in the deque.
+    fn journal_bytes(&self) -> usize {
+        size_of::<Self>()
+            + 2 * size_of::<usize>()
+            + 2 * size_of::<Change>()
+            + self.db.capacity()
+            + self.records.capacity() * size_of::<ChangedRecord>()
+            + self
+                .records
+                .iter()
+                .map(|record| record.dep.capacity() + record.full.capacity())
+                .sum::<usize>()
+            + self.indexes.capacity() * size_of::<IndexChange>()
+            + self
+                .indexes
+                .iter()
+                .map(|(_, components, primary)| {
+                    primary.capacity()
+                        + components.capacity() * size_of::<Vec<u8>>()
+                        + components.iter().map(Vec::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
     }
 }
 
@@ -470,87 +556,154 @@ pub struct Anchor {
     pub revision: u64,
 }
 
+/// Current journal occupancy across this engine's databases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeJournalStats {
+    /// Retained change sets.
+    pub entries: usize,
+    /// Estimated retained bytes, including chains with no changes yet.
+    pub bytes: usize,
+    /// Byte budget. Zero disables tracking.
+    pub budget: usize,
+}
+
+#[derive(Debug)]
+struct Change {
+    /// Insertion order across databases.
+    sequence: u64,
+    changes: Arc<ChangeSet>,
+    bytes: usize,
+}
+
 /// One database's contiguous run of recorded changes.
 #[derive(Debug)]
 struct Chain {
     id: u64,
     /// Every change after this revision, through `last`, is retained.
     from: u64,
-    /// The newest recorded revision.
     last: u64,
-    /// `(revision, changes)` for revisions in `(from, last]`.
-    changes: VecDeque<(u64, Arc<ChangeSet>)>,
+    changes: VecDeque<Change>,
+    bytes: usize,
+}
+
+impl Chain {
+    /// Include the database key in both maps, and their entry overhead.
+    fn base_bytes(db: &[u8]) -> usize {
+        size_of::<Self>() + 2 * (size_of::<Vec<u8>>() + db.len()) + 64
+    }
+
+    fn oldest(&self) -> u64 {
+        self.changes.front().map_or(self.id, |first| first.sequence)
+    }
 }
 
 #[derive(Debug, Default)]
 struct Journal {
     chains: HashMap<Vec<u8>, Chain>,
-    /// Retained change sets, oldest first, as `(database, revision)`.
-    order: VecDeque<(Vec<u8>, u64)>,
-    /// Retained record and index changes.
-    keys: usize,
+    /// One entry per chain, ordered by its oldest retained change or
+    /// the first anchor for a database with no recorded changes.
+    order: BTreeMap<u64, Vec<u8>>,
+    stats: ChangeJournalStats,
     /// Bumped whenever a chain breaks or the journal resets: an anchor
     /// whose mark predates the bump may straddle the break.
     epoch: u64,
-    /// The last chain identity handed out.
-    next_chain: u64,
+    /// Unique identities for chains and changes.
+    sequence: u64,
 }
 
 impl Journal {
-    /// Remove a database's changes from both retention bounds. A new
-    /// chain can reuse its revisions, so discard the old eviction order too.
-    fn break_chain(&mut self, db: &[u8]) {
+    fn start(&mut self, db: &[u8], revision: u64) {
+        self.sequence += 1;
+        let id = self.sequence;
+        let bytes = Chain::base_bytes(db);
+        self.stats.bytes += bytes;
+        self.order.insert(id, db.to_vec());
+        self.chains.insert(
+            db.to_vec(),
+            Chain {
+                id,
+                from: revision,
+                last: revision,
+                changes: VecDeque::new(),
+                bytes,
+            },
+        );
+    }
+
+    /// Preserve other databases' history when one jumps or doesn't fit.
+    fn forget(&mut self, db: &[u8]) {
+        if let Some(chain) = self.chains.remove(db) {
+            self.order.remove(&chain.oldest());
+            self.stats.bytes -= chain.bytes;
+            self.stats.entries -= chain.changes.len();
+        }
+        // Even a database with no anchor yet can have a reader between
+        // capturing its snapshot and anchoring its result.
         self.epoch += 1;
-        if let Some(old) = self.chains.remove(db)
-            && !old.changes.is_empty()
-        {
-            let dropped: usize = old.changes.iter().map(|(_, changes)| changes.keys()).sum();
-            self.keys -= dropped;
-            self.order.retain(|(name, _)| name != db);
-        }
     }
 
-    /// A fresh chain at `revision`.
-    fn chain(&mut self, revision: u64) -> Chain {
-        self.next_chain += 1;
-        Chain {
-            id: self.next_chain,
-            from: revision,
-            last: revision,
-            changes: VecDeque::new(),
-        }
-    }
-
-    /// Drop the oldest retained change sets past the bounds.
+    /// Retire the oldest changes across all chains. Charge and evict
+    /// read-only databases too, so anchor metadata stays bounded.
     fn trim(&mut self) {
-        while self.order.len() > JOURNAL_CHANGES || self.keys > JOURNAL_KEYS {
-            let Some((db, revision)) = self.order.pop_front() else {
-                break;
-            };
-            let Some(chain) = self.chains.get_mut(&db) else {
-                continue;
-            };
-            while let Some((at, _)) = chain.changes.front() {
-                if *at > revision {
-                    break;
+        while self.stats.bytes > self.stats.budget {
+            let (_, db) = self.order.pop_first().expect("charged chain");
+            let chain = self.chains.get_mut(&db).expect("ordered chain");
+            if let Some(change) = chain.changes.pop_front() {
+                chain.from += 1;
+                chain.bytes -= change.bytes;
+                self.stats.bytes -= change.bytes;
+                self.stats.entries -= 1;
+            }
+            if chain.changes.is_empty() {
+                self.stats.bytes -= chain.bytes;
+                self.chains.remove(&db);
+                self.epoch += 1;
+            } else {
+                if chain.changes.capacity() > 4 * chain.changes.len() {
+                    chain.changes.shrink_to_fit();
                 }
-                let (at, changes) = chain.changes.pop_front().expect("front exists");
-                self.keys = self.keys.saturating_sub(changes.keys());
-                chain.from = chain.from.max(at);
+                self.order.insert(chain.oldest(), db);
             }
         }
     }
 }
 
 /// Recent commits' change sets, per database, as contiguous chains.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ChangeJournal {
     inner: Mutex<Journal>,
+}
+
+impl Default for ChangeJournal {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Journal {
+                stats: ChangeJournalStats {
+                    budget: DEFAULT_CHANGE_JOURNAL_BYTES,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        }
+    }
 }
 
 impl ChangeJournal {
     fn lock(&self) -> std::sync::MutexGuard<'_, Journal> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bound retained changes and anchors, evicting old history at once.
+    pub fn set_budget(&self, bytes: usize) {
+        let mut journal = self.lock();
+        journal.stats.budget = bytes;
+        journal.trim();
+        journal.chains.shrink_to_fit();
+    }
+
+    /// Current occupancy and budget.
+    pub fn stats(&self) -> ChangeJournalStats {
+        self.lock().stats
     }
 
     /// Record a commit that moved `changes.db()` to `revision`. Callers
@@ -559,24 +712,40 @@ impl ChangeJournal {
     /// applies to the revision before it; one that does not continue
     /// its database's chain starts a new one.
     pub fn record(&self, revision: u64, changes: Arc<ChangeSet>) {
+        let bytes = changes.journal_bytes();
+        let db = changes.db();
         let mut journal = self.lock();
-        let db = changes.db.clone();
-        let continues = journal
-            .chains
-            .get(&db)
-            .is_some_and(|chain| chain.last.checked_add(1) == Some(revision));
-        if !continues {
-            if journal.chains.contains_key(&db) {
-                journal.break_chain(&db);
-            }
-            let chain = journal.chain(revision.saturating_sub(1));
-            journal.chains.insert(db.clone(), chain);
+        if revision == 0 || bytes + Chain::base_bytes(db) > journal.stats.budget {
+            journal.forget(db);
+            return;
         }
-        journal.keys += changes.keys();
-        journal.order.push_back((db.clone(), revision));
-        let chain = journal.chains.get_mut(&db).expect("chain exists");
+        if journal
+            .chains
+            .get(db)
+            .is_some_and(|chain| chain.last != revision - 1)
+        {
+            journal.forget(db);
+        }
+        if !journal.chains.contains_key(db) {
+            journal.start(db, revision - 1);
+        }
+        journal.sequence += 1;
+        let sequence = journal.sequence;
+        journal.stats.bytes += bytes;
+        journal.stats.entries += 1;
+        let chain = journal.chains.get_mut(db).expect("chain exists");
+        let first = chain.changes.is_empty().then_some(chain.id);
         chain.last = revision;
-        chain.changes.push_back((revision, changes));
+        chain.bytes += bytes;
+        chain.changes.push_back(Change {
+            sequence,
+            changes,
+            bytes,
+        });
+        if let Some(id) = first {
+            let key = journal.order.remove(&id).expect("new chain");
+            journal.order.insert(sequence, key);
+        }
         journal.trim();
     }
 
@@ -584,7 +753,7 @@ impl ChangeJournal {
     /// taken before the replacement even when no reader had anchored this
     /// database yet. Existing anchors in other databases remain valid.
     pub(crate) fn forget(&self, db: &[u8]) {
-        self.lock().break_chain(db);
+        self.lock().forget(db);
     }
 
     /// Forget every chain: the store was replaced wholesale.
@@ -592,7 +761,8 @@ impl ChangeJournal {
         let mut journal = self.lock();
         journal.chains.clear();
         journal.order.clear();
-        journal.keys = 0;
+        journal.stats.entries = 0;
+        journal.stats.bytes = 0;
         journal.epoch += 1;
     }
 
@@ -609,12 +779,12 @@ impl ChangeJournal {
     /// mark, so no change since that revision is missing.
     pub fn anchor(&self, db: &[u8], mark: u64, revision: u64) -> Option<Anchor> {
         let mut journal = self.lock();
-        if journal.epoch != mark {
+        if journal.epoch != mark || Chain::base_bytes(db) > journal.stats.budget {
             return None;
         }
         if !journal.chains.contains_key(db) {
-            let chain = journal.chain(revision);
-            journal.chains.insert(db.to_vec(), chain);
+            journal.start(db, revision);
+            journal.trim();
         }
         let chain = &journal.chains[db];
         (chain.from <= revision && revision <= chain.last).then_some(Anchor {
@@ -638,9 +808,8 @@ impl ChangeJournal {
         Some(
             chain
                 .changes
-                .iter()
-                .filter(|(at, _)| *at > anchor.revision && *at <= revision)
-                .map(|(_, changes)| changes.clone())
+                .range((anchor.revision - chain.from) as usize..(revision - chain.from) as usize)
+                .map(|entry| entry.changes.clone())
                 .collect(),
         )
     }
@@ -703,7 +872,7 @@ impl KeySequence {
 mod tests {
     use super::*;
     use crate::patch::{IndexWrite, RecordWrite};
-    use crate::storage::keys::{encode_collection_range_dep, encode_range_dep};
+    use crate::storage::keys::{encode_collection_range_dep, encode_derived_dep, encode_range_dep};
 
     fn patch(db: &[u8], records: &[(u32, &[u8])], indexes: Vec<IndexWrite>) -> Patch {
         Patch {
@@ -787,6 +956,53 @@ mod tests {
                 .collect(),
         );
         assert!(many.is_broad());
+        // Transaction proofs count the prefix even after overflow.
+        assert_eq!(many.dependencies(), MAX_DEPENDENCIES);
+    }
+
+    #[test]
+    fn reads_stop_expanding_as_soon_as_the_pending_edges_exceed_the_limit() {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let store = crate::storage::GroupStore::from_database(db, None).unwrap();
+        let read = store.begin_read().unwrap();
+        let mut staged = Staged::default();
+        let mut stage = |id, edges| {
+            let key = encode_derived_key(b"db", id, b"null").unwrap();
+            staged.stage_derived(key, Vec::new(), Some(edges));
+            encode_derived_dep(id, b"null").unwrap()
+        };
+        let a = encode_record_dep(1, b"a").unwrap();
+        let b = encode_record_dep(1, b"b").unwrap();
+        let first = stage(1, vec![a.clone(), b.clone()]);
+        let second = stage(2, vec![a.clone(), b]);
+        let timed = stage(3, vec![a, time_dep()]);
+        let observe = |deps, limit| {
+            Certificate::observe_with_limit(&read, &staged, b"db", deps, None, 0, limit)
+                .unwrap()
+                .compact()
+        };
+
+        // The first expansion plus the queued second handle already
+        // exceeds three. The second handle must remain unexpanded.
+        let roots = vec![first.clone(), second];
+        let over = observe(roots.clone(), 3);
+        assert!(over.is_broad() && over.reads_keys());
+        assert_eq!(over.validity(), Validity::Polled);
+        let fits = observe(roots, 6);
+        assert!(!fits.is_broad() && !fits.reads_keys());
+        assert_eq!(fits.validity(), Validity::Stable);
+        assert_eq!(fits.dependencies(), 2);
+
+        // The marker scan covers both the queued work and the edge list
+        // that did not fit. Plain records alone need neither wake.
+        let markers = observe(vec![timed, keys_dep()], 2);
+        assert!(markers.is_broad() && markers.reads_keys());
+        assert_eq!(markers.validity(), Validity::Polled);
+        let records = observe(vec![first], 2);
+        assert!(records.is_broad() && !records.reads_keys());
+        assert_eq!(records.validity(), Validity::Stable);
     }
 
     #[test]
@@ -794,7 +1010,7 @@ mod tests {
         let records = (0..MAX_DEPENDENCIES as u32)
             .map(|n| encode_record_dep(1, &n.to_be_bytes()).unwrap())
             .collect::<Vec<_>>();
-        let derived = crate::storage::keys::encode_derived_dep(7, b"null").unwrap();
+        let derived = encode_derived_dep(7, b"null").unwrap();
         for (tail, validity, reads_keys) in [
             (
                 vec![encode_record_dep(1, b"other").unwrap()],
@@ -883,23 +1099,89 @@ mod tests {
         journal.record(1, Arc::new(ChangeSet::none(b"other")));
         journal.forget(b"db");
         let inner = journal.lock();
-        assert_eq!(inner.keys, 0);
-        assert_eq!(inner.order, [(b"other".to_vec(), 1)]);
+        assert_eq!(inner.stats.entries, 1);
+        assert_eq!(inner.stats.bytes, inner.chains[b"other".as_slice()].bytes);
+        assert!(
+            inner
+                .order
+                .values()
+                .map(Vec::as_slice)
+                .eq([b"other".as_slice()])
+        );
     }
 
     #[test]
     fn journals_trim_old_changes_and_reset() {
         let journal = ChangeJournal::default();
         let anchor = journal.anchor(b"db", journal.mark(), 0).unwrap();
-        for revision in 1..=(JOURNAL_CHANGES as u64 + 1) {
-            journal.record(revision, changes(&[(1, b"x")]));
+        let small = changes(&[(1, b"x")]);
+        let budget = Chain::base_bytes(b"db") + 2 * small.journal_bytes();
+        journal.set_budget(budget);
+        for revision in 1..=3 {
+            journal.record(revision, small.clone());
         }
         let reads = certificate(vec![encode_record_dep(2, b"y").unwrap()]);
-        // The oldest change aged out: the anchor can no longer validate.
+        assert_eq!(
+            journal.stats(),
+            ChangeJournalStats {
+                entries: 2,
+                bytes: budget,
+                budget
+            }
+        );
+        // Only the first change aged out.
         assert!(!journal.unchanged(b"db", anchor, 2, &reads));
-        let recent = journal.anchor(b"db", journal.mark(), 2).unwrap();
-        assert!(journal.unchanged(b"db", recent, JOURNAL_CHANGES as u64 + 1, &reads));
+        let recent = journal.anchor(b"db", journal.mark(), 1).unwrap();
+        assert!(journal.unchanged(b"db", recent, 3, &reads));
         journal.reset();
-        assert!(!journal.unchanged(b"db", recent, JOURNAL_CHANGES as u64 + 1, &reads));
+        assert!(!journal.unchanged(b"db", recent, 3, &reads));
+        assert_eq!(journal.stats().bytes, 0);
+        assert_eq!(journal.stats().budget, budget);
+    }
+
+    #[test]
+    fn oversized_changes_break_only_their_own_chain() {
+        let journal = ChangeJournal::default();
+        let other = journal.anchor(b"other", journal.mark(), 0).unwrap();
+        journal.record(1, changes(&[(1, b"x")]));
+        let anchor = journal.anchor(b"db", journal.mark(), 1).unwrap();
+        let budget = journal.stats().bytes;
+        journal.set_budget(budget);
+        let before = journal.mark();
+        let large = vec![b'x'; budget];
+        let index = IndexWrite {
+            index: 1,
+            components: vec![large.clone(), large.clone()],
+            primary: large.clone(),
+            present: true,
+        };
+        let wide = ChangeSet::of_patch(&patch(b"db", &[(1, &large)], vec![index])).unwrap();
+        // Both record encodings, both components and the primary key.
+        assert!(wide.journal_bytes() >= 5 * large.len());
+        journal.record(2, Arc::new(wide));
+        assert!(journal.anchor(b"db", before, 1).is_none());
+        assert!(journal.since(b"db", anchor, 2).is_none());
+        assert!(journal.since(b"other", other, 0).is_some());
+        assert_eq!(journal.stats().entries, 0);
+        journal.record(3, changes(&[(1, b"z")]));
+        assert!(journal.since(b"db", anchor, 3).is_none());
+        let next = journal.anchor(b"db", journal.mark(), 2).unwrap();
+        assert_eq!(journal.since(b"db", next, 3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn journal_charges_idle_anchors_and_can_be_disabled() {
+        let journal = ChangeJournal::default();
+        journal.set_budget(Chain::base_bytes(b"a"));
+        let first = journal.anchor(b"a", journal.mark(), 7).unwrap();
+        let second = journal.anchor(b"b", journal.mark(), 1).unwrap();
+        assert!(journal.since(b"a", first, 7).is_none());
+        assert!(journal.since(b"b", second, 1).is_some());
+        assert_eq!(journal.stats().bytes, journal.stats().budget);
+        journal.set_budget(0);
+        journal.record(1, changes(&[]));
+        assert_eq!(journal.stats().bytes, 0);
+        assert!(journal.anchor(b"db", journal.mark(), 1).is_none());
+        assert!(journal.since(b"b", second, 1).is_none());
     }
 }

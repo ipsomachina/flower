@@ -1005,6 +1005,7 @@ pub struct FlowerClient {
     pub(crate) credentials: Option<Credentials>,
     pub(crate) retry: Retry,
     pub(crate) timeout: Duration,
+    pub(crate) max_watch_event_bytes: usize,
     /// Leader routing, when enabled.
     pub(crate) routing: Option<Arc<LeaderRouting>>,
     /// Replies refusing this client's calls for load, shared by clones.
@@ -1019,6 +1020,7 @@ pub struct Builder {
     credentials: Option<Credentials>,
     retry: Retry,
     timeout: Duration,
+    max_watch_event_bytes: usize,
     leader_routing: bool,
 }
 
@@ -1032,6 +1034,7 @@ impl FlowerClient {
             credentials: None,
             retry: Retry::Off,
             timeout: DEFAULT_TIMEOUT,
+            max_watch_event_bytes: crate::watch::DEFAULT_MAX_WATCH_EVENT_BYTES,
             leader_routing: false,
         }
     }
@@ -1572,6 +1575,14 @@ impl Builder {
         self
     }
 
+    /// Limit bytes buffered per watch event, including after reconnects.
+    /// Defaults to 16 MiB. Zero fails construction. A larger event yields
+    /// one [`FlowerError::Decode`] and the stream skips it.
+    pub fn max_watch_event_bytes(mut self, bytes: usize) -> Self {
+        self.max_watch_event_bytes = bytes;
+        self
+    }
+
     /// Use a custom transport instead of HTTP.
     pub fn transport(mut self, transport: Arc<dyn Transport>) -> Self {
         self.transport = Some(transport);
@@ -1609,6 +1620,11 @@ impl Builder {
 
     /// Build the client.
     pub fn build(self) -> Result<FlowerClient, FlowerError> {
+        if self.max_watch_event_bytes == 0 {
+            return Err(FlowerError::Unsupported(
+                "max_watch_event_bytes must be positive".into(),
+            ));
+        }
         let routable = self.transport.is_none();
         let transport = match (self.transport, self.base_url) {
             (Some(transport), _) => transport,
@@ -1627,6 +1643,7 @@ impl Builder {
             credentials: self.credentials,
             retry: self.retry,
             timeout: self.timeout,
+            max_watch_event_bytes: self.max_watch_event_bytes,
             routing,
             overloads: Arc::new(AtomicU64::new(0)),
         })

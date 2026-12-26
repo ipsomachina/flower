@@ -4,8 +4,9 @@
 //! - `GET /v1/admin/activity/stream`: server-sent events, a `snapshot`
 //!   event at once, then the latest snapshot after each change,
 //!   coalesced to at most one a second, with `: flower` comments every
-//!   15 seconds while idle. At most [`MAX_STREAMS`] streams at once; one
-//!   more answers 429 `resource_exhausted`. Shutdown ends every stream.
+//!   15 seconds while idle. By default up to [`MAX_STREAMS`] streams can
+//!   run at once. Further requests return 429 `resource_exhausted`.
+//!   Shutdown ends every stream.
 //!
 //! **Writes** are the applied writes this member's state machine
 //! announced (leader and followers alike, replays included): database,
@@ -14,13 +15,14 @@
 //! entries and derived values follow from them and are not counted),
 //! for writes that moved their database's revision. `writes.puts` and
 //! `writes.deletes` sum every write's, those past the detail window
-//! included. The last [`MAX_WRITES`] stay; older ones are counted as
+//! included. By default the last [`MAX_WRITES`] stay. Older ones count as
 //! evicted. Never sum members' counts into cluster writes: each member
 //! applies each write. **Watches** are this member's live `/v1/watch`
 //! streams after their first snapshot: database, module, alias, when
 //! each started and last updated, its updates (snapshots sent, the
-//! first included) and revision. At most [`MAX_WATCHES`] are detailed;
-//! the rest count as omitted. Labels are cut to [`MAX_LABEL_BYTES`].
+//! first included) and revision. By default up to [`MAX_WATCHES`] are
+//! detailed and labels are cut to [`MAX_LABEL_BYTES`]. Other watches
+//! count as omitted.
 //!
 //! No arguments, results, keys, values, principals or credentials enter
 //! it. Recording never waits for a reader: a busy snapshot costs a write
@@ -44,15 +46,15 @@ use flower_cluster::exec::now_ms;
 use flower_cluster::types::CommitNotice;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
-use crate::api::AppState;
+use crate::api::{ApiLimits, AppState, OperatorLimits};
 
-/// Applied writes kept in detail.
+/// Default number of applied writes kept in detail.
 pub const MAX_WRITES: usize = 256;
-/// Live watches kept in detail.
+/// Default number of live watches kept in detail.
 pub const MAX_WATCHES: usize = 256;
-/// Longest label kept, in UTF-8 bytes.
+/// Default label limit, in UTF-8 bytes.
 pub const MAX_LABEL_BYTES: usize = 192;
-/// Concurrent activity streams.
+/// Default concurrent activity streams per group.
 pub const MAX_STREAMS: usize = 16;
 /// The most often a stream sends a snapshot.
 const CADENCE: Duration = Duration::from_secs(1);
@@ -93,6 +95,7 @@ struct Window {
 
 /// A member's activity record.
 pub struct Activity {
+    limits: OperatorLimits,
     process_id: String,
     started_at_ms: u64,
     window: Mutex<Window>,
@@ -116,9 +119,16 @@ pub struct Activity {
 
 impl Default for Activity {
     fn default() -> Self {
+        Self::new(ApiLimits::default())
+    }
+}
+
+impl Activity {
+    pub(crate) fn new(limits: ApiLimits) -> Self {
         let mut random = std::collections::hash_map::RandomState::new().build_hasher();
         random.write_u64(now_ms());
         Activity {
+            limits: limits.operator_limits(),
             process_id: format!("{:016x}", random.finish()),
             started_at_ms: now_ms(),
             window: Mutex::default(),
@@ -136,26 +146,24 @@ impl Default for Activity {
             updates: AtomicU64::new(0),
             omitted: AtomicU64::new(0),
             changed: Notify::new(),
-            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+            streams: Arc::new(Semaphore::new(limits.activity_max_streams())),
             closed: watch::channel(false).0,
         }
     }
-}
 
-impl Activity {
     /// Note a change: streams send the next snapshot.
     fn signal(&self) {
         self.sequence.fetch_add(1, Ordering::Release);
         self.changed.notify_waiters();
     }
 
-    /// A label cut to [`MAX_LABEL_BYTES`] on a character boundary.
+    /// Cut a label to the configured byte limit on a character boundary.
     fn label(&self, text: &str) -> String {
-        if text.len() <= MAX_LABEL_BYTES {
+        let mut end = self.limits.activity_label_bytes;
+        if text.len() <= end {
             return text.to_string();
         }
         self.label_drops.fetch_add(1, Ordering::Relaxed);
-        let mut end = MAX_LABEL_BYTES;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -178,7 +186,7 @@ impl Activity {
         };
         match self.window.try_lock() {
             Ok(mut window) => {
-                if window.writes.len() == MAX_WRITES {
+                if window.writes.len() == self.limits.activity_max_writes {
                     window.writes.pop_front();
                     self.evicted.fetch_add(1, Ordering::Relaxed);
                 }
@@ -239,30 +247,29 @@ impl Activity {
         self.active.fetch_add(1, Ordering::Relaxed);
         self.started.fetch_add(1, Ordering::Relaxed);
         self.updates.fetch_add(1, Ordering::Relaxed);
-        let now = now_ms();
-        let watched = Arc::new(Watched {
-            id: self.ids.fetch_add(1, Ordering::Relaxed),
-            db: self.label(db),
-            module: self.label(module),
-            name: self.label(name),
-            started_at_ms: now,
-            updated_at_ms: AtomicU64::new(now),
-            updates: AtomicU64::new(1),
-            revision: AtomicU64::new(revision),
-        });
-        let kept = match self.window.try_lock() {
-            Ok(mut window) => {
-                window.watches.retain(|watched| watched.strong_count() > 0);
-                if window.watches.len() < MAX_WATCHES {
-                    window.watches.push(Arc::downgrade(&watched));
-                    true
-                } else {
-                    false
-                }
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        // A watch outside the detail window only needs aggregate counts.
+        // Do not retain its labels for the lifetime of the guard.
+        let watched = self.window.try_lock().ok().and_then(|mut window| {
+            window.watches.retain(|watched| watched.strong_count() > 0);
+            if window.watches.len() >= self.limits.activity_max_watches {
+                return None;
             }
-            Err(_) => false,
-        };
-        if !kept {
+            let now = now_ms();
+            let watched = Arc::new(Watched {
+                id,
+                db: self.label(db),
+                module: self.label(module),
+                name: self.label(name),
+                started_at_ms: now,
+                updated_at_ms: AtomicU64::new(now),
+                updates: AtomicU64::new(1),
+                revision: AtomicU64::new(revision),
+            });
+            window.watches.push(Arc::downgrade(&watched));
+            Some(watched)
+        });
+        if watched.is_none() {
             self.omitted.fetch_add(1, Ordering::Relaxed);
         }
         self.signal();
@@ -339,9 +346,9 @@ impl Activity {
             "sampled_at_ms": now_ms(),
             "sequence": sequence,
             "limits": {
-                "writes": MAX_WRITES,
-                "watches": MAX_WATCHES,
-                "label_bytes": MAX_LABEL_BYTES,
+                "writes": self.limits.activity_max_writes,
+                "watches": self.limits.activity_max_watches,
+                "label_bytes": self.limits.activity_label_bytes,
             },
             "writes": {
                 "total": count(&self.writes),
@@ -369,7 +376,7 @@ impl Activity {
 /// A live watch's registration; dropping it ends the watch.
 pub(crate) struct WatchGuard {
     activity: Arc<Activity>,
-    watched: Arc<Watched>,
+    watched: Option<Arc<Watched>>,
     alive: AtomicBool,
 }
 
@@ -377,11 +384,11 @@ impl WatchGuard {
     /// The watch sent a snapshot at `revision`.
     pub(crate) fn update(&self, revision: u64) {
         self.activity.updates.fetch_add(1, Ordering::Relaxed);
-        self.watched.updates.fetch_add(1, Ordering::Relaxed);
-        self.watched.revision.store(revision, Ordering::Relaxed);
-        self.watched
-            .updated_at_ms
-            .store(now_ms(), Ordering::Relaxed);
+        if let Some(watched) = &self.watched {
+            watched.updates.fetch_add(1, Ordering::Relaxed);
+            watched.revision.store(revision, Ordering::Relaxed);
+            watched.updated_at_ms.store(now_ms(), Ordering::Relaxed);
+        }
         self.activity.signal();
     }
 }
@@ -484,6 +491,38 @@ mod tests {
 
     fn commit(revision: u64, position: u64, puts: u64, deletes: u64) -> CommitNotice {
         CommitNotice::commit(b"db".to_vec(), revision, position).with_records(puts, deletes)
+    }
+
+    #[test]
+    fn configured_detail_windows_bound_storage_and_keep_totals() {
+        let limits = ApiLimits::default()
+            .with_operator_limits(OperatorLimits {
+                activity_max_writes: 2,
+                activity_max_watches: 1,
+                activity_label_bytes: 3,
+                ..OperatorLimits::default()
+            })
+            .unwrap();
+        let activity = Arc::new(Activity::new(limits));
+        for n in 1..=3 {
+            activity.write(&commit(n, n, 1, 0));
+        }
+        let _visible = activity.watch("dbé", "app", "get", 1);
+        let omitted = activity.watch("another", "app", "get", 1);
+        assert!(omitted.watched.is_none());
+        omitted.update(2);
+        let snapshot = activity.snapshot();
+        assert_eq!(
+            snapshot["limits"],
+            serde_json::json!({"writes":2,"watches":1,"label_bytes":3})
+        );
+        assert_eq!(snapshot["writes"]["evicted"], 1);
+        assert_eq!(snapshot["writes"]["entries"][0]["revision"], 2);
+        assert_eq!(snapshot["watches"]["active"], 2);
+        assert_eq!(snapshot["watches"]["updates"], 3);
+        assert_eq!(snapshot["watches"]["omitted"], 1);
+        assert_eq!(snapshot["watches"]["entries"][0]["db"], "db");
+        assert_eq!(snapshot["drops"]["labels"], 1);
     }
 
     #[test]

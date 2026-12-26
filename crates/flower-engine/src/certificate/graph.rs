@@ -67,6 +67,8 @@ pub struct Graph {
     nodes: Vec<Node>,
     /// The instances it read itself.
     roots: Vec<usize>,
+    /// Refreshes have the same expansion budget as the original query.
+    max_dependencies: usize,
     /// Approximate retained bytes.
     bytes: usize,
 }
@@ -134,6 +136,7 @@ struct Builder<'a> {
     nodes: Vec<Node>,
     index: HashMap<Instance, usize>,
     visiting: HashSet<Instance>,
+    max_dependencies: usize,
     dependencies: usize,
 }
 
@@ -170,8 +173,11 @@ impl Builder<'_> {
                 (direct, children, digest)
             }
         };
-        self.dependencies += direct.dependencies();
-        if self.dependencies > MAX_DEPENDENCIES {
+        // Count the derived handles as well as the records and ranges,
+        // just as a fresh certificate does. A rederived node may have
+        // picked up more children even if its output stayed the same.
+        self.dependencies += direct.dependencies() + children.len();
+        if self.dependencies > self.max_dependencies {
             return Ok(None);
         }
         let mut indexes = Vec::with_capacity(children.len());
@@ -217,6 +223,7 @@ impl Builder<'_> {
             body,
             nodes: self.nodes,
             roots: indexes,
+            max_dependencies: self.max_dependencies,
             bytes,
         }))
     }
@@ -232,6 +239,20 @@ impl Graph {
         db: &[u8],
         deps: &[Vec<u8>],
     ) -> Result<Option<Graph>> {
+        Self::observe_with_limit(read, staged, db, deps, MAX_DEPENDENCIES)
+    }
+
+    /// [`Self::observe`] with the same limit as the query's certificate.
+    pub(crate) fn observe_with_limit(
+        read: &ReadTxn,
+        staged: &Staged,
+        db: &[u8],
+        deps: &[Vec<u8>],
+        max_dependencies: usize,
+    ) -> Result<Option<Graph>> {
+        if deps.len() > max_dependencies {
+            return Ok(None);
+        }
         let (body, roots) = Certificate::direct(deps)?;
         if roots.is_empty() {
             return Ok(None);
@@ -244,7 +265,8 @@ impl Graph {
             nodes: Vec::new(),
             index: HashMap::new(),
             visiting: HashSet::new(),
-            dependencies: body.dependencies(),
+            max_dependencies,
+            dependencies: deps.len(),
         };
         builder.finish(body, roots)
     }
@@ -274,7 +296,8 @@ impl Graph {
             nodes: Vec::new(),
             index: HashMap::new(),
             visiting: HashSet::new(),
-            dependencies: self.body.dependencies(),
+            max_dependencies: self.max_dependencies,
+            dependencies: self.body.dependencies() + self.roots.len(),
         };
         let roots = self
             .roots
@@ -315,15 +338,12 @@ impl Graph {
         &self.roots
     }
 
-    /// Everything it read, flattened as [`Certificate::observe`] does;
-    /// broad past [`MAX_DEPENDENCIES`].
+    /// Everything it read, flattened as [`Certificate::observe`] does.
+    /// The builder already bounded the expanded dependencies.
     pub fn certificate(&self) -> Certificate {
         let mut certificate = self.body.clone();
         for node in &self.nodes {
             certificate.merge(&node.direct);
-        }
-        if certificate.dependencies() > MAX_DEPENDENCIES {
-            return Certificate::broad();
         }
         certificate
     }

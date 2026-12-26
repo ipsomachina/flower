@@ -697,19 +697,21 @@ async fn bodies_lease_their_bytes_before_they_are_read() {
     let metrics = node.admission().metrics();
     assert_eq!(metrics.ingress_bytes, 3000 + 512);
     // Another body that would not fit beside it is refused before it is
-    // read, though it alone would fit.
+    // read, though it alone would fit. A client claiming it came from
+    // another member still has to lease its body here.
     let http = reqwest::Client::new();
     let mut padded = call("put", "a");
     padded["args"]["title"] = serde_json::Value::String("x".repeat(700));
-    let refused = http
-        .post(format!("{}/v1/mutate", cluster.bases[0]))
-        .json(&padded)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 503);
-    let body: serde_json::Value = refused.json().await.unwrap();
-    assert_eq!(body["code"], "overloaded");
+    let post = || {
+        http.post(format!("{}/v1/mutate", cluster.bases[0]))
+            .json(&padded)
+    };
+    for request in [post(), post().header("x-flower-forwarded-by", "9")] {
+        let refused = request.send().await.unwrap();
+        assert_eq!(refused.status(), 503);
+        let body: serde_json::Value = refused.json().await.unwrap();
+        assert_eq!(body["code"], "overloaded");
+    }
     // The stalled client gives up: its lease goes, and the body fits.
     drop(stalled);
     for _ in 0..500 {
@@ -719,12 +721,7 @@ async fn bodies_lease_their_bytes_before_they_are_read() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(node.admission().metrics().ingress_bytes, 0);
-    let put = http
-        .post(format!("{}/v1/mutate", cluster.bases[0]))
-        .json(&padded)
-        .send()
-        .await
-        .unwrap();
+    let put = post().send().await.unwrap();
     assert_eq!(put.status(), 200);
     // Bodies past the call limit are refused unread.
     let mut huge = tokio::net::TcpStream::connect(&address).await.unwrap();

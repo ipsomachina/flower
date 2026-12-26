@@ -167,21 +167,25 @@ fn keyed_mutation_replays_from_disk_after_eviction() {
         .unwrap();
     assert_eq!(out, s("1"));
     assert!(has_unscoped(&engine, b"db", "k1"));
-    // Evict k1 from the 1024-entry memory cache: 1025 fresh keys push
-    // it out, so redelivery must serve from the durable receipt.
-    for index in 0..1025 {
-        let key = format!("fill-{index}");
-        engine
-            .invoke_mutation(b"db", "app", "put", &put_args("f", s("x")), &keyed(&key))
-            .unwrap();
-    }
-    assert_eq!(*runs.lock().unwrap(), 1026);
-    let replayed = engine
-        .invoke_mutation(b"db", "app", "put", &put_args("a", s("1")), &keyed("k1"))
+    // Make room for one such result. Another same-sized key evicts k1.
+    let reader = engine.reader();
+    let first = reader.dedup_cache_stats();
+    assert_eq!(first.entries, 1);
+    reader.set_dedup_cache_bytes(first.bytes);
+    engine
+        .invoke_mutation(b"db", "app", "put", &put_args("f", s("x")), &keyed("k2"))
         .unwrap();
-    assert_eq!(replayed, s("1"));
-    assert_eq!(*runs.lock().unwrap(), 1026);
-    assert_eq!(revision(&engine, b"db"), 1026);
+    assert_eq!(reader.dedup_cache_stats().entries, 1);
+    for (key, expected) in [("k1", "1"), ("k2", "x")] {
+        let replayed = engine
+            .invoke_mutation(b"db", "app", "put", &put_args("a", s("other")), &keyed(key))
+            .unwrap();
+        assert_eq!(replayed, s(expected));
+        reader.set_dedup_cache_bytes(0);
+    }
+    assert_eq!(reader.dedup_cache_stats().bytes, 0);
+    assert_eq!(*runs.lock().unwrap(), 2);
+    assert_eq!(revision(&engine, b"db"), 2);
     teardown(engine, path);
 }
 
@@ -274,6 +278,99 @@ fn purge_reclaims_expired_unscoped_only() {
 }
 
 #[test]
+fn purge_pages_charge_live_and_scoped_rows_and_resume_past_deleted_keys() {
+    use flower_engine::retry::unscoped_identity_key;
+    use flower_engine::storage::keys::encode_receipt_key;
+
+    let (mut engine, path) = setup("purge-pages", Arc::new(Mutex::new(0)));
+    let db = b"db";
+    // The table orders identities by length, then bytes.
+    let live = unscoped_identity_key(b"live");
+    let scoped = ScopedIdentity {
+        incarnation: 0,
+        epoch: 0,
+        intent: b"s".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    let first = unscoped_identity_key(b"expired-receipt-1");
+    let second = unscoped_identity_key(b"expired-receipt-2");
+    let receipt = |expires_at| {
+        Receipt {
+            result: None,
+            fingerprint: [0; 32],
+            floor: 0,
+            expires_at,
+            committed: None,
+        }
+        .encode()
+        .unwrap()
+    };
+    let write = engine.store().begin_write().unwrap();
+    write.put_receipt(db, &live, &receipt(20)).unwrap();
+    for identity in [&scoped, &first, &second] {
+        write.put_receipt(db, identity, &receipt(10)).unwrap();
+    }
+    write.commit().unwrap();
+
+    let key = |id| encode_receipt_key(db, id).unwrap();
+    let size = |id| key(id).len() + receipt(10).len();
+    // One byte short of reaching the first expired unscoped row.
+    let budget = size(&live) + size(&scoped) + size(&first) - 1;
+    let (count, next) = engine
+        .purge_expired_idempotency_page(db, 10, budget, None)
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(next, Some(key(&scoped)));
+    // A row larger than the budget still advances the cursor.
+    let (count, next) = engine
+        .purge_expired_idempotency_page(db, 10, 1, next.as_deref())
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(next, Some(key(&first)));
+    assert_eq!(
+        engine
+            .purge_expired_idempotency_page(db, 10, size(&second), next.as_deref())
+            .unwrap(),
+        (1, None)
+    );
+    let remaining = engine
+        .store()
+        .begin_read()
+        .unwrap()
+        .scan_receipts(db)
+        .unwrap();
+    assert_eq!(remaining, vec![(live, receipt(20)), (scoped, receipt(10))]);
+    teardown(engine, path);
+}
+
+#[test]
+fn legacy_purge_limits_deletions() {
+    let (mut engine, path) = setup("purge-limit", Arc::new(Mutex::new(0)));
+    for key in ["a", "b"] {
+        engine
+            .invoke_mutation(b"db", "app", "put", &put_args(key, s("1")), &keyed(key))
+            .unwrap();
+    }
+    assert_eq!(
+        engine
+            .purge_expired_idempotency(b"db", u64::MAX, 0)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        engine
+            .purge_expired_idempotency(b"db", u64::MAX, 1)
+            .unwrap(),
+        1
+    );
+    assert!(!has_unscoped(&engine, b"db", "a"));
+    assert!(has_unscoped(&engine, b"db", "b"));
+    assert_eq!(engine.reader().dedup_cache_stats().entries, 1);
+    teardown(engine, path);
+}
+
+#[test]
 fn failure_receipt_replays_from_disk_after_eviction() {
     let runs = Arc::new(Mutex::new(0u32));
     let (mut engine, path) = setup("fail", runs.clone());
@@ -282,19 +379,17 @@ fn failure_receipt_replays_from_disk_after_eviction() {
         .unwrap_err();
     assert_eq!(failure.code, "BOOM");
     assert!(has_unscoped(&engine, b"db", "k9"));
-    for index in 0..1025 {
-        let key = format!("fill-{index}");
-        engine
-            .invoke_mutation(b"db", "app", "put", &put_args("f", s("x")), &keyed(&key))
-            .unwrap();
-    }
-    assert_eq!(*runs.lock().unwrap(), 1026);
+    let reader = engine.reader();
+    assert_eq!(reader.dedup_cache_stats().entries, 1);
+    reader.set_dedup_cache_bytes(1);
+    assert_eq!(reader.dedup_cache_stats().entries, 0);
+    assert_eq!(*runs.lock().unwrap(), 1);
     let replayed = engine
         .invoke_mutation(b"db", "app", "boom", &Value::Null, &keyed("k9"))
         .unwrap_err();
     assert_eq!(replayed.code, "BOOM");
     assert_eq!(replayed.message, "step failure");
-    assert_eq!(*runs.lock().unwrap(), 1026);
+    assert_eq!(*runs.lock().unwrap(), 1);
     teardown(engine, path);
 }
 
@@ -562,17 +657,15 @@ fn multi_transaction_replays_from_disk_after_eviction() {
     // The batch receipt lives under the first step's database only.
     assert!(has_unscoped(&engine, b"db", "txn-1"));
     assert!(!has_unscoped(&engine, b"dbb", "txn-1"));
-    for index in 0..1025 {
-        let key = format!("fill-{index}");
-        engine
-            .invoke_mutation(b"db", "app", "put", &put_args("f", s("x")), &keyed(&key))
-            .unwrap();
-    }
+    let reader = engine.reader();
+    assert_eq!(reader.dedup_cache_stats().entries, 1);
+    reader.set_dedup_cache_bytes(1);
+    assert_eq!(reader.dedup_cache_stats().entries, 0);
     let replayed = engine
         .invoke_transaction_multi(&steps, &keyed("txn-1"))
         .unwrap();
     assert_eq!(replayed, arr(vec![s("1"), s("2")]));
-    assert_eq!(revision(&engine, b"db"), 1026);
+    assert_eq!(revision(&engine, b"db"), 1);
     assert_eq!(revision(&engine, b"dbb"), 1);
     teardown(engine, path);
 }

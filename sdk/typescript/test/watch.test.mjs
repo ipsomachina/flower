@@ -145,6 +145,41 @@ test("stops on a malformed frame, unexpected delta, bad utf-8, or overlong unter
   }
 });
 
+test("the configured watch event budget counts UTF-8 bytes across chunks and reconnects", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const options = { endpoint: "https://example.test/", db: "db", module: "test" };
+  for (const maxWatchEventBytes of [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => createClient({ ...options, maxWatchEventBytes }), /maxWatchEventBytes/);
+  }
+  const streams = [stream(), stream()];
+  let opens = 0;
+  const first = snapshot(1, "e");
+  // The blank dispatch line takes no space in the event buffer.
+  const maxWatchEventBytes = encoder.encode(first).length - 1;
+  const client = createClient({
+    ...options,
+    maxWatchEventBytes,
+    fetch: async () => streams[opens++].response,
+  });
+  const events = [];
+  client.watch(
+    "get",
+    {},
+    {
+      onSnapshot: (s) => events.push(s.value),
+      onError: (error, retry) => events.push([error.kind, retry]),
+    },
+  );
+  streams[0].send(first);
+  streams[0].close();
+  await settled();
+  t.mock.timers.tick(250);
+  for (const byte of encoder.encode(snapshot(2, "é"))) streams[1].send(Uint8Array.of(byte));
+  await settled();
+  assert.deepEqual(events, ["e", ["transport", true], ["invalid-response", false]]);
+  assert.equal(streams[1].canceled, true);
+});
+
 test("classifies a refusal on open and a declared error after opening", async () => {
   const denied = observe(async () => jsonError(403, "unauthorized"));
   await settled();

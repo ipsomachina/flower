@@ -14,9 +14,8 @@
 //!   stream fell too far behind to deliver every transition: `v` (the
 //!   schema version, [`VERSION`]), `interval_ms`, `node` (as
 //!   `/v1/status`), `readiness` (as `/health/ready`), `raft` (OpenRaft's
-//!   metrics), `transitions` (the last [`TRANSITIONS_KEPT`] Raft
-//!   transitions this member recorded, oldest first, so a page that
-//!   reconnects still sees the flips it missed), `membership`, `metrics`
+//!   metrics), `transitions` (this member's recent Raft transitions,
+//!   oldest first, up to [`TRANSITIONS_KEPT`] by default), `membership`, `metrics`
 //!   (one sample), `catalog`, `backup`, `work` and `activity` (null with
 //!   `activity=0`). A section that failed to read is `{"error": ...}`.
 //! - `raft`: one Raft transition: each distinct (term, role, leader,
@@ -46,7 +45,8 @@
 //!   every member; a one-call deployment's is the leader's own: `leads`
 //!   says whether this member leads.
 //! - `backup` and `work` (timer counts per database, the queues
-//!   `queue=db/name` names, repeatable, and the receipt expiry clock):
+//!   `queue=db/name` names, repeatable up to [`MAX_QUEUES`] by default,
+//!   and the receipt expiry clock):
 //!   sampled with metrics, at most once per [`WORK_EVERY`], sent when
 //!   they changed.
 //! - `activity`: the `/v1/admin/activity` snapshot after changes, at
@@ -61,8 +61,8 @@
 //!
 //! - snapshot `groups`: every group this process hosts besides the root,
 //!   each with `name`, `uid`, `node` (as `/v1/status`), `readiness` (as
-//!   `/health/ready?group=`) and the last [`TRANSITIONS_KEPT`]
-//!   `transitions` its replica recorded.
+//!   `/health/ready?group=`) and the recent `transitions` its replica
+//!   recorded, up to the same limit as the root's.
 //! - `group_raft`: one Raft transition of a hosted group, as `raft`,
 //!   tagged with `group` and `uid`. Transitions of every group share one
 //!   sequence, so a snapshot and the events after it never leave a gap.
@@ -86,14 +86,16 @@
 //! records read each group's applied state, metrics are in memory, and
 //! readiness asks the Raft core for its committed index. Transitions and
 //! readiness are recorded once per member, however many streams follow
-//! them; readiness is checked only while one does. At most [`MAX_STREAMS`] streams run at once (429
-//! `resource_exhausted` past them), idle ones carry `: flower` comments
-//! every 15 s, and shutdown ends them all.
+//! them. Readiness is checked only while one does. By default up to
+//! [`MAX_STREAMS`] streams can run at once. Further requests return 429
+//! `resource_exhausted`. Idle streams carry `: flower` comments every 15 s,
+//! and shutdown ends them all.
 //!
 //! A stream computes only while its client reads: a stalled reader
 //! costs no samples, never holds apply back, and the transitions it has
-//! not taken wait in a shared buffer of [`BACKLOG`]; past it, the stream
-//! resyncs with a fresh snapshot.
+//! not taken wait in a shared buffer of [`BACKLOG`] events by default.
+//! Tokio rounds the configured capacity up to a power of two. Past that
+//! capacity the stream resyncs with a fresh snapshot.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
@@ -117,15 +119,17 @@ use openraft::{BasicNode, LogId, RaftMetrics, ServerState};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
-use crate::api::{ApiError, AppState, StatusDto, backup_status, metrics, readiness_json};
+use crate::api::{
+    ApiError, ApiLimits, AppState, StatusDto, backup_status, metrics, readiness_json,
+};
 
 /// The event schema's version, in every snapshot's `v`.
 pub const VERSION: u64 = 1;
-/// Concurrent admin streams.
+/// Default concurrent admin streams per group.
 pub const MAX_STREAMS: usize = 16;
-/// Raft transitions a snapshot carries.
+/// Default number of Raft transitions a snapshot carries per group.
 pub const TRANSITIONS_KEPT: usize = 64;
-/// Pushed events a stream may leave unread before it resyncs.
+/// Default number of pushed events a stream may leave unread before it resyncs.
 pub const BACKLOG: usize = 256;
 /// Metrics sampling when the request names no interval.
 pub const DEFAULT_INTERVAL_MS: u64 = 2_000;
@@ -137,7 +141,7 @@ pub const MAX_INTERVAL_MS: u64 = 60_000;
 pub const REPLICATION_EVERY: Duration = Duration::from_millis(250);
 /// The most often backup status and timer and queue counts are read.
 pub const WORK_EVERY: Duration = Duration::from_secs(1);
-/// Queues one stream may follow.
+/// Default number of queues one stream may follow.
 pub const MAX_QUEUES: usize = 32;
 /// Every event name the stream sends.
 pub const EVENTS: [&str; 13] = [
@@ -184,6 +188,18 @@ struct Pushed {
     seq: Option<u64>,
 }
 
+/// Tokio allocates the ring up front. Account for rounding and room
+/// for each slot's lock, read count and position alongside its event.
+pub(crate) fn validate_backlog(capacity: usize) -> Result<(), String> {
+    if capacity
+        .checked_next_power_of_two()
+        .is_none_or(|slots| slots > isize::MAX as usize / (std::mem::size_of::<Pushed>() + 64))
+    {
+        return Err("--admin-backlog exceeds addressable memory".to_string());
+    }
+    Ok(())
+}
+
 /// What makes a Raft transition: term, role, leader and membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RaftKey {
@@ -215,6 +231,7 @@ struct Kept {
 /// admin streams.
 pub struct AdminEvents {
     transitions: Mutex<Kept>,
+    transitions_kept: usize,
     /// The last transition's number, of any group: taken under the
     /// `transitions` lock.
     seq: AtomicU64,
@@ -231,27 +248,36 @@ pub struct AdminEvents {
     committed: AtomicU64,
     nudge: Notify,
     streams: Arc<Semaphore>,
+    max_streams: usize,
     closed: watch::Sender<bool>,
 }
 
 impl Default for AdminEvents {
     fn default() -> Self {
+        Self::new(ApiLimits::default())
+    }
+}
+
+impl AdminEvents {
+    pub(crate) fn new(limits: ApiLimits) -> Self {
+        let max_streams = limits.admin_max_streams();
+        let operator = limits.operator_limits();
         AdminEvents {
             transitions: Mutex::new(Kept::default()),
+            transitions_kept: operator.admin_transitions,
             seq: AtomicU64::new(0),
-            pushed: broadcast::channel(BACKLOG).0,
+            pushed: broadcast::channel(operator.admin_backlog).0,
             readiness: Mutex::new(None),
             groups: Mutex::new(None),
             group_changes: watch::channel(0).0,
             committed: AtomicU64::new(0),
             nudge: Notify::new(),
-            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+            streams: Arc::new(Semaphore::new(max_streams)),
+            max_streams,
             closed: watch::channel(false).0,
         }
     }
-}
 
-impl AdminEvents {
     /// Record `node`'s Raft transitions, and its readiness while a stream
     /// follows it, until `stop` turns true; with the `host` it serves the
     /// root of, every other hosted group's too.
@@ -348,7 +374,7 @@ impl AdminEvents {
                 )
             }
         };
-        if ring.len() == TRANSITIONS_KEPT {
+        if ring.len() == self.transitions_kept {
             ring.pop_front();
         }
         ring.push_back(value.clone());
@@ -512,7 +538,7 @@ impl AdminEvents {
 
     /// Whether a stream follows this member.
     fn watched(&self) -> bool {
-        self.streams.available_permits() < MAX_STREAMS
+        self.streams.available_permits() < self.max_streams
     }
 
     /// Check readiness every [`READINESS_EVERY`], and at once after a
@@ -636,7 +662,7 @@ struct StreamOptions {
 
 impl StreamOptions {
     /// Parse `interval_ms`, repeated `queue=db/name` and `activity`.
-    fn parse(query: Option<&str>) -> Result<Self, String> {
+    fn parse(query: Option<&str>, max_queues: usize) -> Result<Self, String> {
         let mut options = StreamOptions {
             interval_ms: DEFAULT_INTERVAL_MS,
             queues: Vec::new(),
@@ -660,8 +686,8 @@ impl StreamOptions {
                     let Some((db, queue)) = value.split_once('/') else {
                         return Err("queue takes db/name".to_string());
                     };
-                    if options.queues.len() >= MAX_QUEUES {
-                        return Err(format!("at most {MAX_QUEUES} queues"));
+                    if options.queues.len() >= max_queues {
+                        return Err(format!("at most {max_queues} queues"));
                     }
                     options.queues.push((db.to_string(), queue.to_string()));
                 }
@@ -699,7 +725,8 @@ fn percent_decode(text: &str) -> Result<String, String> {
 
 /// One stream: the snapshot first, then events as they come.
 async fn get_stream(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
-    let options = match StreamOptions::parse(query.as_deref()) {
+    let max_queues = state.limits().operator_limits().admin_max_queues;
+    let options = match StreamOptions::parse(query.as_deref(), max_queues) {
         Ok(options) => options,
         Err(message) => return ApiError::BadRequest(message).into_response(),
     };
@@ -1275,10 +1302,24 @@ fn replication(metrics: &Metrics, committed: Option<u64>) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::OperatorLimits;
+
+    #[test]
+    fn readiness_tracks_the_configured_stream_capacity() {
+        for capacity in [1, MAX_STREAMS + 1] {
+            let events = AdminEvents::new(ApiLimits::new(1, capacity, 1).unwrap());
+            assert!(!events.watched());
+            let permit = events.streams.try_acquire().unwrap();
+            assert!(events.watched());
+            drop(permit);
+            assert!(!events.watched());
+        }
+    }
 
     #[test]
     fn options_parse_and_clamp() {
-        let parsed = StreamOptions::parse(Some(
+        let parse = |query| StreamOptions::parse(query, MAX_QUEUES);
+        let parsed = parse(Some(
             "interval_ms=10&queue=demo%2Femail&queue=a/b+c&activity=0&other=1",
         ))
         .unwrap();
@@ -1291,22 +1332,20 @@ mod tests {
             ]
         );
         assert!(!parsed.activity);
-        let defaults = StreamOptions::parse(None).unwrap();
+        let defaults = parse(None).unwrap();
         assert_eq!(defaults.interval_ms, DEFAULT_INTERVAL_MS);
         assert!(defaults.activity);
         assert_eq!(
-            StreamOptions::parse(Some("interval_ms=99999999"))
-                .unwrap()
-                .interval_ms,
+            parse(Some("interval_ms=99999999")).unwrap().interval_ms,
             MAX_INTERVAL_MS
         );
-        assert!(StreamOptions::parse(Some("interval_ms=soon")).is_err());
-        assert!(StreamOptions::parse(Some("queue=nodb")).is_err());
-        assert!(StreamOptions::parse(Some("queue=%zz")).is_err());
+        assert!(parse(Some("interval_ms=soon")).is_err());
+        assert!(parse(Some("queue=nodb")).is_err());
+        assert!(parse(Some("queue=%zz")).is_err());
     }
 
     /// A one-member cluster's API state.
-    async fn single_member() -> (tempfile::TempDir, AppState) {
+    async fn single_member(limits: ApiLimits) -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
         let registry = flower_cluster::network::Registry::new();
         let node = Node::open(
@@ -1328,26 +1367,48 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        (dir, AppState::new(Arc::new(node)))
+        (
+            dir,
+            AppState::new_with_limits(Arc::new(node), Default::default(), limits),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stream_too_far_behind_resyncs_from_a_bounded_backlog() {
-        let (_dir, state) = single_member().await;
-        let options = StreamOptions::parse(Some("activity=0")).unwrap();
+        let operator = OperatorLimits {
+            admin_backlog: 3,
+            admin_transitions: 2,
+            admin_max_queues: 1,
+            ..OperatorLimits::default()
+        };
+        let limits = ApiLimits::default().with_operator_limits(operator).unwrap();
+        let (_dir, state) = single_member(limits).await;
+        let refused = get_stream(
+            State(state.clone()),
+            RawQuery(Some("queue=db/a&queue=db/b".to_string())),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let options =
+            StreamOptions::parse(Some("activity=0&queue=db/a"), operator.admin_max_queues).unwrap();
         let mut streaming = open(state.clone(), options).await.ok().unwrap();
         let first = streaming.next().await.unwrap();
         assert_eq!(first.name, "snapshot");
         assert!(first.data.contains("\"reason\":\"connect\""));
-        // Far more pushed events than the backlog holds, none read.
-        for index in 0..BACKLOG * 4 {
-            let _ = state.admin_events.pushed.send(Pushed {
-                event: "readiness",
-                data: format!("{{\"n\":{index}}}").into(),
-                seq: None,
-            });
+        // The root and each hosted group have separate transition histories,
+        // but the same stream receives all six events.
+        let metrics = state.node.raft().metrics().borrow().clone();
+        let group = GroupId::new("east", 2).unwrap();
+        for _ in 0..3 {
+            state.admin_events.transition(&metrics, None, None);
+            state.admin_events.transition(&metrics, None, Some(&group));
         }
-        assert!(state.admin_events.pushed.len() <= BACKLOG);
+        let (root, groups, _) = state.admin_events.kept();
+        assert_eq!(root.len(), 2);
+        assert_eq!(root[0]["seq"], 3);
+        assert_eq!(groups["east"].len(), 2);
+        assert_eq!(groups["east"][0]["seq"], 4);
+        assert_eq!(state.admin_events.pushed.len(), 4);
         // The stream does not pretend to have delivered them: it starts
         // over from a fresh snapshot.
         let next = streaming.next().await.unwrap();
@@ -1357,8 +1418,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stalled_reader_gets_the_latest_sample_not_a_backlog() {
-        let (_dir, state) = single_member().await;
-        let options = StreamOptions::parse(Some("interval_ms=1000&activity=0")).unwrap();
+        let (_dir, state) = single_member(ApiLimits::default()).await;
+        let options =
+            StreamOptions::parse(Some("interval_ms=1000&activity=0"), MAX_QUEUES).unwrap();
         // The metrics interval starts after the opening snapshot, so its
         // ticks fall at or after `opened` plus 1 s, 2 s, and so on.
         let opened = Instant::now();

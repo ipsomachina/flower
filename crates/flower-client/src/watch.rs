@@ -28,9 +28,9 @@ use crate::error::FlowerError;
 use crate::retry::{Retry, reconnect_delay};
 use crate::transport::{ByteStream, Credentials, Refusal, StreamResponse, next_chunk};
 
-/// Bound on one buffered SSE event (field lines plus data) in bytes.
-/// Larger events are discarded and surface as one decode error.
-const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Default bytes buffered per SSE event (field lines plus data).
+/// See [`crate::client::Builder::max_watch_event_bytes`].
+pub const DEFAULT_MAX_WATCH_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// Consecutive gaps after which a stream stops asking for deltas.
 pub const MAX_GAPS: u32 = 3;
 
@@ -594,7 +594,7 @@ impl Reopen {
         let request = open_stream(
             headers,
             remaining,
-            Some(MAX_EVENT_BYTES),
+            Some(self.client.max_watch_event_bytes),
             &mut self.interrupted,
         );
         let result = if let Some(cancel) = &self.options.cancel {
@@ -652,9 +652,14 @@ impl std::fmt::Debug for DeltaStream {
 impl DeltaStream {
     /// Parse a connected body stream.
     fn new(stream: ByteStream, reopen: Option<Reopen>, deltas: bool) -> Self {
+        let limit = reopen
+            .as_ref()
+            .map_or(DEFAULT_MAX_WATCH_EVENT_BYTES, |source| {
+                source.client.max_watch_event_bytes
+            });
         DeltaStream {
             connection: Connection::Open(stream),
-            parser: SseParser::new(MAX_EVENT_BYTES),
+            parser: SseParser::new(limit),
             history: None,
             current: None,
             reopen,
@@ -668,7 +673,7 @@ impl DeltaStream {
         self.connection = next;
         self.current = None;
         self.history = None;
-        self.parser = SseParser::new(MAX_EVENT_BYTES);
+        self.parser = SseParser::new(self.parser.limit);
     }
 
     fn finish(&mut self) {
@@ -1521,6 +1526,49 @@ mod tests {
         assert!(matches!(parser.pop(), Some(Err(FlowerError::Decode(_)))));
         assert_eq!(revision(&parser.pop().unwrap()), 9);
         assert!(parser.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn watch_event_limit_survives_eof_and_patch_resync() {
+        use crate::testing::{MockReply, MockTransport};
+
+        assert!(
+            FlowerClient::builder("http://mock")
+                .max_watch_event_bytes(0)
+                .build()
+                .is_err()
+        );
+        let large = format!(
+            "event: snapshot\ndata: {{\"revision\":1,\"value\":\"{}\"}}\n\n",
+            "x".repeat(100)
+        );
+        let small = "event: snapshot\ndata: {\"revision\":2,\"value\":42}\n\n";
+        let gap = "event: patch\ndata: {\"revision\":3,\"base\":8,\"id\":9,\"patch\":[]}\n\n";
+        let transport = MockTransport::scripted([
+            MockReply::events(&large),
+            MockReply::events(&format!("{large}{gap}")),
+            MockReply::events(&format!("{large}{small}")),
+        ]);
+        let client = FlowerClient::builder("http://mock")
+            .transport(transport.clone())
+            .max_watch_event_bytes(80)
+            .build()
+            .unwrap();
+        let mut subscription = client.subscribe::<u64>(
+            "db",
+            "app",
+            "get",
+            &serde_json::Value::Null,
+            &SubscribeOptions::default(),
+        );
+        for connections in 1..=3 {
+            assert!(matches!(
+                subscription.next().await,
+                Some(Err(FlowerError::Decode(message))) if message.contains("80 bytes")
+            ));
+            assert_eq!(transport.requests().len(), connections);
+        }
+        assert_eq!(subscription.next().await.unwrap().unwrap().value, 42);
     }
 
     #[test]
