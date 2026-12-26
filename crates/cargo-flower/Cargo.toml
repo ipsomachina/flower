@@ -1,6 +1,6 @@
 [package]
 name = "cargo-flower"
-version = "0.0.20261226"
+version = "0.0.20261227"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,14 +13,14 @@ name = "cargo-flower"
 path = "src/main.rs"
 
 [dependencies]
-flower-server = { version = "0.0.20261226", path = "../flower-server" }
-flower-client = { version = "0.0.20261226", path = "../flower-client" }
-flower-cluster = { version = "0.0.20261226", path = "../flower-cluster" }
-flower-engine = { version = "0.0.20261226", path = "../flower-engine" }
-flower-protocol = { version = "0.0.20261226", path = "../flower-protocol" }
-flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
-flower-crypto = { version = "0.0.20261226", path = "../flower-crypto" }
-flower-backup = { version = "0.0.20261226", path = "../flower-backup", features = ["s3"] }
+flower-server = { version = "0.0.20261227", path = "../flower-server" }
+flower-client = { version = "0.0.20261227", path = "../flower-client" }
+flower-cluster = { version = "0.0.20261227", path = "../flower-cluster" }
+flower-engine = { version = "0.0.20261227", path = "../flower-engine" }
+flower-protocol = { version = "0.0.20261227", path = "../flower-protocol" }
+flower-sdk = { version = "0.0.20261227", path = "../flower-sdk" }
+flower-crypto = { version = "0.0.20261227", path = "../flower-crypto" }
+flower-backup = { version = "0.0.20261227", path = "../flower-backup", features = ["s3"] }
 object_store = "0.14"
 clap = { version = "4", features = ["derive", "env"] }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1" }

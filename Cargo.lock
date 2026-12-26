@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-flower"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "clap",
  "flower-backup",
@@ -1336,7 +1336,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flower-backup"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "flower-client"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "async-trait",
  "axum",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "flower-cluster"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "arc-swap",
  "ciborium",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "flower-crypto"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "flower-engine"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "bytes",
  "ciborium",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "flower-protocol"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "base64 0.23.1",
  "flower-sdk",
@@ -1570,14 +1570,14 @@ dependencies = [
 
 [[package]]
 name = "flower-sdk"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "flower-sdk-macros",
 ]
 
 [[package]]
 name = "flower-sdk-macros"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "flower-server"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "async-trait",
  "axum",
@@ -1625,14 +1625,14 @@ dependencies = [
 
 [[package]]
 name = "flower-sql"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "flower-sdk",
 ]
 
 [[package]]
 name = "flower-worker"
-version = "0.0.20261226"
+version = "0.0.20261227"
 dependencies = [
  "async-trait",
  "flower-client",

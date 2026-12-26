@@ -14,10 +14,10 @@ name = "flower-bench"
 path = "src/main.rs"
 
 [dependencies]
-flower-client = { version = "0.0.20261226", path = "../flower-client" }
-flower-worker = { version = "0.0.20261226", path = "../flower-worker" }
+flower-client = { version = "0.0.20261227", path = "../flower-client" }
+flower-worker = { version = "0.0.20261227", path = "../flower-worker" }
 # Reads the guest's manifest for deployment, as the worker's pizza test.
-flower-engine = { version = "0.0.20261226", path = "../flower-engine" }
+flower-engine = { version = "0.0.20261227", path = "../flower-engine" }
 # The live view: a read-only page and its event stream on loopback.
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
@@ -38,7 +38,7 @@ getrandom = "0.4"
 rustc-demangle = "0.1"
 
 [dev-dependencies]
-flower-client = { version = "0.0.20261226", path = "../flower-client", features = ["conformance"] }
+flower-client = { version = "0.0.20261227", path = "../flower-client", features = ["conformance"] }
 reqwest = { version = "0.13", default-features = false }
 # The server's own JWT verifier checks the bench's tokens.
 flower-crypto = { path = "../flower-crypto" }

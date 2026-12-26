@@ -1,6 +1,6 @@
 [package]
 name = "flower-backup"
-version = "0.0.20261226"
+version = "0.0.20261227"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,10 +13,10 @@ default = []
 s3 = ["object_store/aws"]
 
 [dependencies]
-flower-crypto = { version = "0.0.20261226", path = "../flower-crypto" }
-flower-cluster = { version = "0.0.20261226", path = "../flower-cluster" }
-flower-engine = { version = "0.0.20261226", path = "../flower-engine" }
-flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
+flower-crypto = { version = "0.0.20261227", path = "../flower-crypto" }
+flower-cluster = { version = "0.0.20261227", path = "../flower-cluster" }
+flower-engine = { version = "0.0.20261227", path = "../flower-engine" }
+flower-sdk = { version = "0.0.20261227", path = "../flower-sdk" }
 redb = { package = "flower-redb", version = "=4.4.0-flower.1" }
 openraft = { package = "flower-openraft", version = "=0.9.25-flower.1", default-features = false, features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
 object_store = "0.14"

@@ -16,7 +16,7 @@ description = "A real Flower guest exercising guest crypto: compiled to wasm32 a
 crate-type = ["cdylib"]
 
 [dependencies]
-flower-sdk = { version = "0.0.20261226", path = "../flower-sdk" }
+flower-sdk = { version = "0.0.20261227", path = "../flower-sdk" }
 
 [lints]
 workspace = true
