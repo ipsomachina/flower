@@ -27,10 +27,21 @@ try {
     await writeFile(join(dir, "package.json"), '{"private":true,"type":"module"}');
     execFileSync(
       "npm",
-      ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", resolve(archive)],
+      [
+        "install",
+        "--save",
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        resolve(archive),
+      ],
       { cwd: dir, stdio: "ignore" },
     );
-    sources[label] = join(dir, "node_modules/@flower-local/browser/dist");
+    const { dependencies } = JSON.parse(await readFile(join(dir, "package.json"), "utf8"));
+    const names = Object.keys(dependencies);
+    assert.equal(names.length, 1);
+    sources[label] = join(dir, "node_modules", names[0], "dist");
     builds[label] = {
       tarballBytes: (await stat(archive)).size,
       sha256: createHash("sha256")

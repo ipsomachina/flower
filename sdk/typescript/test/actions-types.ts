@@ -1,9 +1,9 @@
-import type { OfflineSubscription } from "@flower-local/browser";
-import { createActionQueue, type ListedAction } from "@flower-local/browser/actions";
+import type { OfflineSubscription } from "@ipsomachina/flower-browser";
+import { createActionQueue, type ListedAction } from "@ipsomachina/flower-browser/actions";
 import type {
   DeliveryMutations,
   DeliveryQueries,
-} from "@flower-local/browser/examples/mark-delivered";
+} from "@ipsomachina/flower-browser/examples/mark-delivered";
 import type { Mutations, Queries } from "./routes.js";
 
 type Matches<T extends true> = T;

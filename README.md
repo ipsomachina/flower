@@ -26,7 +26,7 @@ server and guest, run this from the extracted directory (add `.exe` on Windows).
 ```
 
 You can also install released packages with `cargo install --locked cargo-flower`
-and `pnpm add @flower-local/browser`. See the [quickstart](web/docs/quickstart.html)
+and `pnpm add @ipsomachina/flower-browser`. See the [quickstart](web/docs/quickstart.html)
 to build from a checkout.
 
 ## SQL

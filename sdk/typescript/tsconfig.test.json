@@ -4,9 +4,9 @@
     "rootDir": ".",
     "noEmit": true,
     "paths": {
-      "@flower-local/browser": ["./src/index.ts"],
-      "@flower-local/browser/actions": ["./src/actions.ts"],
-      "@flower-local/browser/examples/mark-delivered": [
+      "@ipsomachina/flower-browser": ["./src/index.ts"],
+      "@ipsomachina/flower-browser/actions": ["./src/actions.ts"],
+      "@ipsomachina/flower-browser/examples/mark-delivered": [
         "./src/mark-delivered.ts"
       ]
     }

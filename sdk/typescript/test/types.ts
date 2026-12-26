@@ -1,4 +1,4 @@
-import { createClient, type OfflineView } from "@flower-local/browser";
+import { createClient, type OfflineView } from "@ipsomachina/flower-browser";
 import type { Json, Mutations, Queries } from "./goblin-pizza.js";
 import type { Mutations as TaskMutations, Queries as TaskQueries } from "./provider.js";
 

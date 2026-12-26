@@ -1,5 +1,5 @@
 // ANCHOR: browser_client
-import { createClient, type OfflineScope } from "@flower-local/browser";
+import { createClient, type OfflineScope } from "@ipsomachina/flower-browser";
 import type { Mutations, Queries } from "./goblin-pizza.js";
 
 export function kitchen(endpoint: string, userToken: () => string) {

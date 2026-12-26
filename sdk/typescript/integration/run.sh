@@ -100,7 +100,7 @@ if [[ ${#nodes[@]} == 2 ]]; then
   endpoints+=("$FLOWER_SECONDARY_ENDPOINT")
 fi
 export FLOWER_TEST_ENTRY
-FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@flower-local/browser"))')
+FLOWER_TEST_ENTRY=$(cd "$temp/consumer" && node --input-type=module -e 'console.log(import.meta.resolve("@ipsomachina/flower-browser"))')
 if [[ "$test_suite" == "--sql" || ( "$test_suite" == "integration" && -z "${FLOWER_BENCH_FILE:-}" ) ]]; then
   "$cli" build --locked --package sql-queries --out-dir "$temp"
   "$cli" contract typescript --manifest "$temp/sql-queries.manifest.json" --out "$temp/consumer/sql-queries.ts"

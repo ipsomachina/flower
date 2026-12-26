@@ -1,5 +1,5 @@
 // run.sh compiles this consumer against the installed package and the deployed JOIN example.
-import { createClient, type ReadToken, type WatchSnapshot } from "@flower-local/browser";
+import { createClient, type ReadToken, type WatchSnapshot } from "@ipsomachina/flower-browser";
 import type { Mutations, Queries } from "./sql-queries.js";
 
 const endpoint = new URL("/flower", location.origin).href;

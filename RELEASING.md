@@ -40,7 +40,7 @@ build the [authenticated guest](crates/flower-bench/README.md) separately.
   A repository secret also works. Confirm the publisher owns the existing
   crates and can create any new ones.
 - Create an `npm` environment. Confirm publishing rights for
-  `@flower-local/browser`. For the first publish, if needed, set its
+  `@ipsomachina/flower-browser`. For the first publish, if needed, set its
   `NPM_TOKEN` secret to a granular npm token authorized to publish to the
   scope from CI. Once the package exists, configure
   [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)

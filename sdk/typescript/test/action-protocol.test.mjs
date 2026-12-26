@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createActionQueue } from "@flower-local/browser/actions";
+import { createActionQueue } from "@ipsomachina/flower-browser/actions";
 import {
   actionBody,
   classifyReply,

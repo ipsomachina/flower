@@ -7,14 +7,14 @@ Use the public HTTP aliases and wire types from your deployed Rust module in a b
 Install the Flower CLI with `cargo install cargo-flower` if needed. In your application, install the SDK and generate the TypeScript contract from the manifest you deployed.
 
 ```sh
-npm install @flower-local/browser
+npm install @ipsomachina/flower-browser
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
 Import the ESM package through your bundler or browser import map. Use TypeScript 5.4 or newer with `strict` and `exactOptionalPropertyTypes`. This example uses the generated `goblin-pizza` contract and a `userToken(): string` function from the application's sign-in flow.
 
 ```ts
-import { createClient } from "@flower-local/browser";
+import { createClient } from "@ipsomachina/flower-browser";
 import type { Queries, Mutations } from "./goblin-pizza.js";
 
 const app = createClient<Queries, Mutations>({
@@ -161,7 +161,7 @@ Use `queue.forget(alias, id, { coveredBy: subscription })` with the active offli
 
 ## Coordinate tabs with a SharedWorker
 
-Set `sharedWorker: true` on `createClient` and `createActionQueue`, or once on `mountDeliveryScreen` to coordinate both and run the Rust model in the worker. The tasks demo enables it. Without this option, clients and queues run locally. The asynchronous `loadWorkerModel` loader uses the worker by default. Serve the installed ESM files together, including `shared-worker.js`, or pass a same-origin URL for your worker module. Bundlers can use `@flower-local/browser/shared-worker.js` as a separate module entry point. Include the worker and its imports in your offline shell.
+Set `sharedWorker: true` on `createClient` and `createActionQueue`, or once on `mountDeliveryScreen` to coordinate both and run the Rust model in the worker. The tasks demo enables it. Without this option, clients and queues run locally. The asynchronous `loadWorkerModel` loader uses the worker by default. Serve the installed ESM files together, including `shared-worker.js`, or pass a same-origin URL for your worker module. Bundlers can use `@ipsomachina/flower-browser/shared-worker.js` as a separate module entry point. Include the worker and its imports in your offline shell.
 
 - The worker opens one event stream for watches with the same scope, URL, event byte limit and serialized request, including credentials and page arguments. Tabs with a custom event limit open a local stream if the running worker predates that setting. A joining tab receives the latest full result as a reset. Each tab checks its login again on reconnect, follows its own cursors and applies its own download budget. Cancelling one watch leaves other subscribers connected. If a delivery proof is newer than the displayed route, the delivery screen opens a separate stream to get a fresh revision from Flower.
 - If a route watch opens before Flower establishes its history, the tab retries directly after the usual delay. When an offline watch lags a saved revision or an earlier stream in the same history, the tab gives the stream one retry interval to catch up before opening a fresh stream. This also applies to paged routes and evicted views. Other tabs keep their shared connection.
@@ -183,7 +183,7 @@ Use the generated contract for the routes guest. Create one instance per login. 
 Use `loadWorkerModel` to fetch, compile and run the Rust model in the SharedWorker. Pass the login's abort signal and await each evaluation. The worker shares simultaneous downloads and compiled code across tabs, but gives each login its own instance, byte budget and memory. It caches up to four compiled models of at most 2 MiB each and checks the fetched bytes on every load. The delivery screen keeps the route in the worker across searches and ignores results superseded by a new prefix, route or journal.
 
 ```ts
-import { loadWorkerModel } from "@flower-local/browser";
+import { loadWorkerModel } from "@ipsomachina/flower-browser";
 import type { Queries, Mutations } from "./routes.js";
 
 type Route = Queries["route_snapshot"]["result"];
@@ -227,7 +227,7 @@ A plain key identifies one intent. The server accepts different content under th
 Import the optional action queue in the part of the application that handles offline writes. Use the generated mutation contract from the deployed manifest. Creating a queue activates its journal, scheduler, retention requests and inter-tab notifications. Importing the ordinary client or using its existing methods leaves these facilities inactive.
 
 ```ts
-import { createActionQueue, type ActionSession } from "@flower-local/browser/actions";
+import { createActionQueue, type ActionSession } from "@ipsomachina/flower-browser/actions";
 import type { Mutations } from "./routes.js";
 
 // The sign-in flow owns both the provider and the signal for this login.
@@ -357,7 +357,7 @@ Inspect the old version under its own contract, cancel a never-sent action or re
 The package includes the compiled UI for the `routes` example module. Pass its address and the same login provider used for the queue.
 
 ```ts
-import { mountDeliveryScreen } from "@flower-local/browser/examples/mark-delivered";
+import { mountDeliveryScreen } from "@ipsomachina/flower-browser/examples/mark-delivered";
 
 const screen = mountDeliveryScreen(document.getElementById("routes")!, {
   endpoint: new URL("/flower/", location.origin),

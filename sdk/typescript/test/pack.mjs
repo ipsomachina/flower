@@ -23,7 +23,7 @@ try {
   if (!process.env.FLOWER_TEST_ARCHIVE) runPnpm(["pack", "--out", archive], sdk);
   writeFileSync(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
   runPnpm(["add", "--offline", "--ignore-scripts", archive]);
-  const installed = join(consumer, "node_modules/@flower-local/browser");
+  const installed = join(consumer, "node_modules/@ipsomachina/flower-browser");
   const source = JSON.parse(readFileSync(join(sdk, "package.json"), "utf8"));
   const packed = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
   assert.equal(packed.name, source.name);
@@ -84,7 +84,7 @@ try {
   writeFileSync(
     join(consumer, "queue-examples.ts"),
     [
-      'import type { FlowerClient } from "@flower-local/browser";',
+      'import type { FlowerClient } from "@ipsomachina/flower-browser";',
       'import type { Queries } from "./routes.js";',
       "declare const app: FlowerClient<Queries,Mutations>;",
       'declare function showDelivery(value:Mutations["mark_delivered"]["result"]):void;',
@@ -124,13 +124,13 @@ try {
     "--input-type=module",
     "-e",
     [
-      'import { createActionQueue } from "@flower-local/browser/actions";',
-      'import { mountDeliveryScreen } from "@flower-local/browser/examples/mark-delivered";',
+      'import { createActionQueue } from "@ipsomachina/flower-browser/actions";',
+      'import { mountDeliveryScreen } from "@ipsomachina/flower-browser/examples/mark-delivered";',
       'if (typeof createActionQueue !== "function" || typeof mountDeliveryScreen !== "function") throw new Error("Missing packaged action API or screen");',
       'import { kitchen } from "./nodenext/example.js";',
-      'import { createClient, loadWorkerModel } from "@flower-local/browser";',
+      'import { createClient, loadWorkerModel } from "@ipsomachina/flower-browser";',
       'import { accessSync } from "node:fs";',
-      'accessSync(new URL(import.meta.resolve("@flower-local/browser/shared-worker.js")));',
+      'accessSync(new URL(import.meta.resolve("@ipsomachina/flower-browser/shared-worker.js")));',
       'if (typeof loadWorkerModel !== "function") throw new Error("Missing packaged worker loader");',
       'if (typeof createClient !== "function") throw new Error("Missing packaged createClient");',
       'const app = kitchen("http://localhost", () => "user");',

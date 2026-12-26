@@ -41,7 +41,9 @@ test("the packed client respects JOIN visibility and resets on a change of histo
   await page.evaluate(async () => {
     const map = document.createElement("script");
     map.type = "importmap";
-    map.textContent = JSON.stringify({ imports: { "@flower-local/browser": "/sdk/index.js" } });
+    map.textContent = JSON.stringify({
+      imports: { "@ipsomachina/flower-browser": "/sdk/index.js" },
+    });
     document.head.append(map);
     window.tasks = await import("/sql-client.js");
     window.subscription = window.tasks.watchTasks();

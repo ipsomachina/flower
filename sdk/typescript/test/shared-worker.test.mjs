@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createClient } from "@flower-local/browser";
+import { createClient } from "@ipsomachina/flower-browser";
 import { createPagingClient } from "../dist/client.js";
 import { sharedWatch } from "../dist/coordinator.js";
 import { defaultMaxWatchEventBytes } from "../dist/sse.js";

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as settled } from "node:timers/promises";
-import { createClient } from "@flower-local/browser";
+import { createClient } from "@ipsomachina/flower-browser";
 import { prepareErasure, withScopeLock } from "../dist/offline-admission.js";
 import { markRevocation, refreshProjectedViews } from "../dist/offline-invalidation.js";
 import { newerInHistory, offlineStore, StaleView } from "../dist/offline-store.js";

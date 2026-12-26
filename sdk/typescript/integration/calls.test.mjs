@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
 import test from "node:test";
-import { createClient } from "@flower-local/browser";
+import { createClient } from "@ipsomachina/flower-browser";
 
 test("a stale database revision prevents both immediate and prepared writes", async () => {
   const app = createClient({
