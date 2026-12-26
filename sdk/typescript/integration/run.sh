@@ -24,8 +24,8 @@ trap 'exit 1' INT TERM
 # dependencies and resolves the SDK by its public package name.
 mkdir "$temp/consumer"
 if [[ -z "$archive" ]]; then
-  name=$(cd sdk/typescript && npm pack --silent --pack-destination "$temp")
-  archive="$temp/$name"
+  archive="$temp/sdk.tgz"
+  pnpm --dir sdk/typescript pack --out "$archive"
 else
   cp "$archive" "$temp/sdk.tgz"
   archive="$temp/sdk.tgz"

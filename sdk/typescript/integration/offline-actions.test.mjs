@@ -224,24 +224,24 @@ for (const incident of ["expired", "revoked"]) {
     });
     await screen.context().setOffline(false);
     await mountExample(screen, renewed);
-    await screen.getByText("Tournée confirmée par Flower").waitFor();
+    await screen.getByText("Route confirmed by Flower").waitFor();
     // The parcel was reassigned before this proof lookup. An unrelated write
     // advances the proof query's revision without changing Alice's watch.
     await assign(randomUUID(), "archive");
-    await screen.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
-    await screen.getByText(/Livraison vérifiée/).waitFor();
+    await screen.getByRole("button", { name: "Check proof of delivery" }).click();
+    await screen.getByText(/Delivery verified/).waitFor();
     const reconciled = await until(screen, action.id, ["confirmed"]);
     assert.equal(reconciled.proof, `routes.delivery_evidence/${intent}`);
     assert.equal(reconciled.proofToken.database, "sdk");
     assert.equal(BigInt(reconciled.proofToken.incarnation), BigInt(`0x${key.split(":")[1]}`));
     assert.deepEqual(reconciled.receipt.value, { parcel, driver, intent, assigned_here: true });
-    await screen.getByRole("button", { name: "Effacer du journal" }).waitFor();
+    await screen.getByRole("button", { name: "Remove from journal" }).waitFor();
     await screen
       .locator("main > ul")
       .first()
       .getByRole("listitem")
       .filter({ hasText: parcel })
-      .getByRole("button", { name: "Marquer livré" })
+      .getByRole("button", { name: "Mark delivered" })
       .waitFor();
     assert.equal(proxy.mutationCount, before);
     assert.equal(await count(parcel), 1);
@@ -255,25 +255,25 @@ test("a verified delivery can be cleared while another tab watches the unchanged
   const page = await browser.open();
   const mount = (tab) => mountExample(tab, sessionAlice, "/a", { sharedWorker: true });
   await mount(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByText(/epoch_retired/).waitFor();
   // Both tabs now know the driver. Keep the matching guarded stream open
   // while the first tab refreshes after checking the proof.
   const peer = await page.context().newPage();
   await peer.goto(proxy.url);
   await mount(peer);
-  await peer.getByText("Tournée confirmée par Flower").waitFor();
+  await peer.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
-  await page.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  await page.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
 
   // The lookup now sees a newer revision, but Alice's route stays unchanged.
   await assign(randomUUID(), "archive");
   const watches = proxy.attempts;
-  await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
-  await page.getByText(/Livraison vérifiée/).waitFor();
+  await page.getByRole("button", { name: "Check proof of delivery" }).click();
+  await page.getByText(/Delivery verified/).waitFor();
   page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "Effacer du journal" }).click();
-  await page.getByText(/Action effacée du journal local/).waitFor();
+  await page.getByRole("button", { name: "Remove from journal" }).click();
+  await page.getByText(/Action removed from the local journal/).waitFor();
   assert.equal(proxy.attempts, watches + 1);
   assert.equal(await count(parcel), 1);
 });
@@ -443,10 +443,10 @@ test("changing the server history under the same mount cannot rebind the pinned 
   assert.deepEqual(otherDelivery, { parcel, intent, driver });
   const before = proxy.mutationCount;
   await mountExample(page, renewed);
-  await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
-  await page.getByText("La preuve provient d’un autre historique Flower.").waitFor();
+  await page.getByRole("button", { name: "Check proof of delivery" }).click();
+  await page.getByText("The proof comes from a different Flower database history.").waitFor();
   assert.equal((await until(page, action.id, ["verify"])).reason, "wrong_history");
-  assert.equal(await page.getByText("Livraison vérifiée").count(), 0);
+  assert.equal(await page.getByText("Delivery verified").count(), 0);
   assert.equal(proxy.mutationCount, before);
   assert.equal(await count(parcel), 1);
 });
@@ -485,29 +485,29 @@ test("a known history replaced before first send needs a new gesture to adopt th
   assert.ok(proxy.mutationCount >= 1);
 });
 
-test("the installed Marquer livré screen keeps a pending gesture next to the cached parcel and shows Flower's refusal", {
+test("the installed Mark delivered screen keeps a pending gesture next to the cached parcel and shows Flower's refusal", {
   timeout: 60_000,
 }, async (t) => {
   const { browser, parcel } = await fixture(t);
   let page = browser.page;
   // Both the watched route and its actions belong to the deployment at mount.
   assert.equal(await mountExample(page, sessionAlice, "/b"), 1);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   const item = (p) =>
     p.locator("main > ul").first().getByRole("listitem").filter({ hasText: parcel });
-  await item(page).getByRole("button", { name: "Marquer livré" }).waitFor();
+  await item(page).getByRole("button", { name: "Mark delivered" }).waitFor();
   await page.context().setOffline(true);
-  await item(page).getByRole("button", { name: "Marquer livré" }).click();
-  await item(page).getByText("En attente de confirmation").waitFor();
+  await item(page).getByRole("button", { name: "Mark delivered" }).click();
+  await item(page).getByText("Awaiting confirmation").waitFor();
   page = await browser.open(true);
   await mountExample(page);
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
-  await item(page).getByText("En attente de confirmation").waitFor();
+  await page.getByText(/Last saved route/).waitFor();
+  await item(page).getByText("Awaiting confirmation").waitFor();
   assert.equal(await count(parcel), 0);
   await assign(parcel, "Karim");
   await page.context().setOffline(false);
-  await page.getByText(/Refusé · colis réaffecté/).waitFor();
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText(/Rejected · parcel reassigned/).waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   assert.equal(await item(page).count(), 0);
   assert.equal(await count(parcel), 0);
 });
@@ -555,20 +555,20 @@ async function missedReceipt(t, evict) {
   const { browser, proxy, parcel } = await fixture(t);
   const page = browser.page;
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   const idle = await disconnectedRouteTab(page, proxy);
   await mountExample(idle);
   await idle.getByRole("searchbox").fill(parcel);
-  const button = idle.getByRole("button", { name: "Marquer livré" });
+  const button = idle.getByRole("button", { name: "Mark delivered" });
   await button.waitFor();
   // Hold the next projection read until the journal looks identical to the
   // previous poll. No broadcast or back/forward cache event prompts a reload.
   const resume = await pauseProjection(idle);
-  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByRole("button", { name: "Mark delivered" }).click();
   page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "Effacer du journal" }).click();
-  await page.getByText(/Action effacée du journal local/).waitFor();
+  await page.getByRole("button", { name: "Remove from journal" }).click();
+  await page.getByText(/Action removed from the local journal/).waitFor();
   assert.equal(await button.count(), 1);
   if (evict) {
     // The limit is shared by all scopes. Eviction removes the updated payload
@@ -591,16 +591,16 @@ async function missedReceipt(t, evict) {
   }
   await resume();
   if (evict) {
-    await idle.getByText("Aucune tournée enregistrée.").waitFor();
+    await idle.getByText("No saved route.").waitFor();
     assert.equal(await button.count(), 0);
     // Refill the cache without another mutation or reconnecting the idle tab.
     await page.reload();
     await mountExample(page);
-    await page.getByText("Tournée confirmée par Flower").waitFor();
+    await page.getByText("Route confirmed by Flower").waitFor();
     await idle.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await idle.getByText(/Dernière tournée enregistrée/).waitFor();
+    await idle.getByText(/Last saved route/).waitFor();
   }
-  await idle.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  await idle.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
   assert.equal(await button.count(), 0);
   assert.equal(proxy.mutationCount, 1);
 }
@@ -625,7 +625,7 @@ test("an offline tab on the old history cannot discard a new delivery confirmati
   const { browser, mounts, proxy, parcel } = await fixture(t);
   const old = browser.page;
   await mountExample(old);
-  await old.getByText("Tournée confirmée par Flower").waitFor();
+  await old.getByText("Route confirmed by Flower").waitFor();
   // Keep the old history on screen while the same URL starts serving
   // another database. Only the new tab has credentials for delivery.
   const closed = proxy.closed();
@@ -634,7 +634,7 @@ test("an offline tab on the old history cannot discard a new delivery confirmati
     await window.screenHandle.credentialsChanged();
   });
   await closed;
-  await old.getByText(/Dernière tournée enregistrée/).waitFor();
+  await old.getByText(/Last saved route/).waitFor();
 
   const other = routes(tokens.dispatcher, mounts["/b"]);
   await call(other, "mutate", "assign", { parcel, driver });
@@ -642,21 +642,21 @@ test("an offline tab on the old history cannot discard a new delivery confirmati
   const page = await old.context().newPage();
   await page.goto(proxy.url);
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   proxy.disconnect();
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
-  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByText(/Last saved route/).waitFor();
+  await page.getByRole("button", { name: "Mark delivered" }).click();
   for (const tab of [page, old]) {
-    await tab.getByText(/Livraison confirmée/).waitFor();
-    assert.equal(await tab.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+    await tab.getByText(/Delivery confirmed/).waitFor();
+    assert.equal(await tab.getByRole("button", { name: "Remove from journal" }).count(), 0);
   }
   assert.equal(await call(other, "query", "delivery_count", { parcel, driver }), 1);
   const offline = await browser.open(true);
   await mountExample(offline);
   await offline.getByRole("searchbox").fill(parcel);
-  await offline.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
-  assert.equal(await offline.getByRole("button", { name: "Marquer livré" }).count(), 0);
+  await offline.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
+  assert.equal(await offline.getByRole("button", { name: "Mark delivered" }).count(), 0);
 });
 
 async function acceptAtDestination(page, reconnect = false) {
@@ -702,16 +702,16 @@ test("a moved partition's receipt hides a delivery on the disconnected source ro
   const page = browser.page;
   await acceptAtDestination(page);
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   proxy.disconnect();
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
-  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByText(/Last saved route/).waitFor();
+  await page.getByRole("button", { name: "Mark delivered" }).click();
   const hidden = async (tab) => {
-    await tab.getByText(/Livraison confirmée/).waitFor();
-    await tab.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
-    assert.equal(await tab.getByRole("button", { name: "Marquer livré" }).count(), 0);
-    assert.equal(await tab.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+    await tab.getByText(/Delivery confirmed/).waitFor();
+    await tab.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
+    assert.equal(await tab.getByRole("button", { name: "Mark delivered" }).count(), 0);
+    assert.equal(await tab.getByRole("button", { name: "Remove from journal" }).count(), 0);
   };
   await hidden(page);
   const offline = await browser.open(true);
@@ -722,9 +722,9 @@ test("a moved partition's receipt hides a delivery on the disconnected source ro
   proxy.reconnect();
   const source = await browser.open();
   await mountExample(source);
-  await source.getByText("Tournée confirmée par Flower").waitFor();
-  await source.getByText(/Livraison confirmée/).waitFor();
-  assert.equal(await source.getByRole("button", { name: "Effacer du journal" }).count(), 0);
+  await source.getByText("Route confirmed by Flower").waitFor();
+  await source.getByText(/Delivery confirmed/).waitFor();
+  assert.equal(await source.getByRole("button", { name: "Remove from journal" }).count(), 0);
   assert.equal(await count(parcel), 1);
 });
 
@@ -742,42 +742,42 @@ async function checkMovedReceiptRemoval(t, failFirstSave) {
     await failNextRouteSave(idle);
     await mountExample(idle);
     await idle.waitForFunction(() => window.failedSave);
-    await idle.getByText("Tournée confirmée par Flower").waitFor();
+    await idle.getByText("Route confirmed by Flower").waitFor();
     proxy.disconnect();
-    await idle.getByText(/Dernière tournée enregistrée/).waitFor();
+    await idle.getByText(/Last saved route/).waitFor();
     proxy.reconnect();
   }
   await acceptAtDestination(page, true);
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   if (!failFirstSave) await mountExample(idle, { ...sessionAlice, credentials: undefined });
   await idle.getByRole("searchbox").fill(parcel);
-  const deliver = idle.getByRole("button", { name: "Marquer livré" });
+  const deliver = idle.getByRole("button", { name: "Mark delivered" });
   await deliver.waitFor();
   proxy.disconnect();
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByText(/Last saved route/).waitFor();
   const held = proxy.delayNextMutation(tokens.actionAlice);
-  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByRole("button", { name: "Mark delivered" }).click();
   await held.arrived;
   await idle.evaluate(() => window.dispatchEvent(new Event("focus")));
   const pending = idle
     .locator("main > ul")
     .first()
-    .getByText(/En attente de confirmation/);
+    .getByText(/Awaiting confirmation/);
   await pending.waitFor();
   const resume = await pauseProjection(idle);
   held.release();
-  await page.getByText(/Livraison confirmée/).waitFor();
+  await page.getByText(/Delivery confirmed/).waitFor();
   // Reconnect to the destination after the delivery. Only the source tab
   // still holds the old route, with the original pending action.
   await page.evaluate(() => window.screenHandle.credentialsChanged());
   page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "Effacer du journal" }).click();
-  await page.getByText(/Action effacée du journal local/).waitFor();
+  await page.getByRole("button", { name: "Remove from journal" }).click();
+  await page.getByText(/Action removed from the local journal/).waitFor();
   assert.equal(await pending.count(), 1);
   await resume();
-  await idle.getByText("Aucune tournée enregistrée.").waitFor();
+  await idle.getByText("No saved route.").waitFor();
   assert.equal(await deliver.count(), 0);
   assert.equal(await count(parcel), 1);
 }
@@ -807,20 +807,20 @@ test("a failed route save protects receipts only until a later snapshot is saved
   const { browser, parcel } = await fixture(t);
   const page = browser.page;
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   await failNextRouteSave(page);
-  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByRole("button", { name: "Mark delivered" }).click();
   await page.waitForFunction(() => window.failedSave);
-  await page.getByText(/Livraison confirmée/).waitFor();
-  const forget = page.getByRole("button", { name: "Effacer du journal" });
+  await page.getByText(/Delivery confirmed/).waitFor();
+  const forget = page.getByRole("button", { name: "Remove from journal" });
   page.on("dialog", (dialog) => dialog.accept());
   await forget.click();
-  await page.getByText(/Actualisez la tournée/).waitFor();
+  await page.getByText(/Refresh the route/).waitFor();
   await assign(parcel);
-  await page.getByRole("button", { name: "Marquer livré" }).waitFor();
+  await page.getByRole("button", { name: "Mark delivered" }).waitFor();
   await forget.click();
-  await page.getByText(/Action effacée du journal local/).waitFor();
+  await page.getByText(/Action removed from the local journal/).waitFor();
   assert.equal(await forget.count(), 0);
 });
 
@@ -839,13 +839,12 @@ async function checkReceiptBudget(t, lagging) {
   t.after(() => batch("archive"));
   await batch(driver);
   await mountExample(page, sessionAlice, "/a", { maxModelBytes: 1024, sharedWorker: true });
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(prefix);
-  const preview = (n) =>
-    page.getByText(`À livrer : ${n} · En attente : 0`, { exact: true }).waitFor();
+  const preview = (n) => page.getByText(`${n} to deliver · 0 pending`, { exact: true }).waitFor();
   await preview(parcels.length);
   proxy.disconnect();
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByText(/Last saved route/).waitFor();
   // The watch can lag behind both a reassignment and subsequent deliveries.
   // Save the intermediate route to play back after all receipts have arrived.
   let delayed;
@@ -864,12 +863,12 @@ async function checkReceiptBudget(t, lagging) {
     const { group, incarnation, revision } = delayed.readToken;
     replay = { value: delayed.value, history: { group, incarnation }, revision: Number(revision) };
   } else proxy.reconnect();
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("searchbox").fill(parcel);
   await preview(1);
   await page.getByRole("searchbox").fill(prefix);
   await preview(0);
-  assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "Mark delivered" }).count(), 0);
 }
 
 test("a route refresh frees the Wasm budget used by earlier confirmations", (t) =>
@@ -884,22 +883,22 @@ test("receipts ahead of the watch survive journal paging and offline restart unt
   await assign(other);
   t.after(() => assign(other, "archive"));
   const mount = (page) => mountExample(page, sessionAlice, "/a", { journalPageSize: 1 });
-  const deliver = (page) => page.getByRole("button", { name: "Marquer livré" });
-  const forget = (page) => page.getByRole("button", { name: "Effacer du journal" });
+  const deliver = (page) => page.getByRole("button", { name: "Mark delivered" });
+  const forget = (page) => page.getByRole("button", { name: "Remove from journal" });
   const filtered = async (page, n) => {
     await page.getByRole("searchbox").fill(parcel);
-    await page.getByText(`À livrer : ${n} · En attente : 0`, { exact: true }).waitFor();
+    await page.getByText(`${n} to deliver · 0 pending`, { exact: true }).waitFor();
     assert.equal(await deliver(page).count(), n);
   };
   let page = browser.page;
   await mount(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await filtered(page, 2);
   // Hold back only the watch. The real server can still confirm both mutations.
   proxy.disconnect();
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByText(/Last saved route/).waitFor();
   await deliver(page).first().click();
-  await page.getByText(/Livraison confirmée/).waitFor();
+  await page.getByText(/Delivery confirmed/).waitFor();
   await filtered(page, 1);
   await deliver(page).click();
   await filtered(page, 0);
@@ -918,13 +917,13 @@ test("receipts ahead of the watch survive journal paging and offline restart unt
     };
   });
   await mount(page);
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
-  await page.getByText(/Lecture du journal local/).waitFor();
+  await page.getByText(/Last saved route/).waitFor();
+  await page.getByText(/Reading the local journal/).waitFor();
   assert.equal(await page.locator("main > ul").first().getByRole("listitem").count(), 0);
   await page.evaluate(() => window.readHeads());
   await filtered(page, 0);
-  await page.getByRole("button", { name: "Actions suivantes" }).click();
-  await page.getByText(new RegExp(`${other} · Livraison confirmée`)).waitFor();
+  await page.getByRole("button", { name: "Next page" }).click();
+  await page.getByText(new RegExp(`${other} · Delivery confirmed`)).waitFor();
   assert.equal(await forget(page).count(), 0);
   const idle = await disconnectedRouteTab(page, proxy);
   await mount(idle);
@@ -933,11 +932,11 @@ test("receipts ahead of the watch survive journal paging and offline restart unt
   proxy.reconnect();
   await page.context().setOffline(false);
   await page.evaluate(() => window.screenHandle.credentialsChanged());
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await filtered(page, 1);
   page.once("dialog", (dialog) => dialog.accept());
   await forget(page).click();
-  await page.getByText(/Action effacée du journal local/).waitFor();
+  await page.getByText(/Action removed from the local journal/).waitFor();
   // A normal poll adopts the saved reassignment, even without broadcasts.
   await filtered(idle, 1);
   assert.equal(proxy.mutationCount, 2);
@@ -966,7 +965,7 @@ test("a first epoch refusal can be retired and a full journal reused without los
     };
   });
   await mount(page);
-  await page.getByRole("button", { name: "Marquer livré" }).click();
+  await page.getByRole("button", { name: "Mark delivered" }).click();
   await page
     .locator("main > ul")
     .last()
@@ -974,20 +973,20 @@ test("a first epoch refusal can be retired and a full journal reused without los
     .waitFor();
   page = await browser.open();
   await mount(page);
-  const forget = page.getByRole("button", { name: "Effacer du journal" });
-  await page.getByRole("button", { name: "Classer sans livraison" }).waitFor();
+  const forget = page.getByRole("button", { name: "Remove from journal" });
+  await page.getByRole("button", { name: "Close without delivery" }).waitFor();
   assert.equal(await forget.count(), 0);
-  assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
-  await page.getByRole("button", { name: "Classer sans livraison" }).click();
-  await page.getByText(/Classée sans livraison/).waitFor();
-  const deliver = page.getByRole("button", { name: "Marquer livré" });
+  assert.equal(await page.getByRole("button", { name: "Mark delivered" }).count(), 0);
+  await page.getByRole("button", { name: "Close without delivery" }).click();
+  await page.getByText(/Closed without delivery/).waitFor();
+  const deliver = page.getByRole("button", { name: "Mark delivered" });
   await deliver.click();
-  await page.getByText(/Journal plein/).waitFor();
+  await page.getByText(/Journal full/).waitFor();
   page.once("dialog", (dialog) => dialog.accept());
   await forget.click();
-  await page.getByText(/Action effacée du journal local/).waitFor();
+  await page.getByText(/Action removed from the local journal/).waitFor();
   await deliver.click();
-  await page.getByText(/Livraison confirmée/).waitFor();
+  await page.getByText(/Delivery confirmed/).waitFor();
   assert.equal(await count(parcel), 1);
 });
 
@@ -999,17 +998,17 @@ test("reassigning both the parcel and the same login cannot transfer an offline 
   const session = { account: randomUUID(), credentials };
   const page = browser.page;
   await mountExample(page, session);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   const item = page.getByRole("listitem").filter({ hasText: parcel });
   await page.context().setOffline(true);
-  await item.getByRole("button", { name: "Marquer livré" }).click();
-  await page.getByText(/Geste enregistré sur cet appareil/).waitFor();
+  await item.getByRole("button", { name: "Mark delivered" }).click();
+  await page.getByText(/Saved on this device/).waitFor();
   await browser.close();
   await assign(parcel, "Karim");
   await auth(credentials, "Karim");
   const resumed = await browser.open();
   await mountExample(resumed, session);
-  await resumed.getByText(/Refusé · changement de livreur/).waitFor();
+  await resumed.getByText(/Rejected · driver changed/).waitFor();
   assert.equal(await count(parcel), 0);
   assert.equal(await call(dispatch, "query", "delivery_count", { parcel, driver: "Karim" }), 0);
   assert.ok((await call(routes(credentials), "query", "my_route", {})).includes(parcel));
@@ -1023,11 +1022,11 @@ for (const reassigned of [false, true]) {
     const { browser, proxy, parcel } = await fixture(t);
     const first = browser.page;
     await mountExample(first);
-    await first.getByText("Tournée confirmée par Flower").waitFor();
+    await first.getByText("Route confirmed by Flower").waitFor();
     await first.getByRole("searchbox").fill(parcel);
     proxy.disconnect();
     const lost = proxy.dropNextMutation(tokens.actionAlice);
-    await first.getByRole("button", { name: "Marquer livré" }).click();
+    await first.getByRole("button", { name: "Mark delivered" }).click();
     assert.ok((await lost).reply.ok);
     proxy.offline(true);
     await browser.close();
@@ -1042,10 +1041,10 @@ for (const reassigned of [false, true]) {
     await mountExample(page);
     if (reassigned) {
       // Save the real reassignment, then lose the stream before the proof.
-      await page.getByText("Tournée confirmée par Flower").waitFor();
+      await page.getByText("Route confirmed by Flower").waitFor();
       proxy.disconnect();
     }
-    await page.getByText(/Dernière tournée enregistrée/).waitFor();
+    await page.getByText(/Last saved route/).waitFor();
     await page
       .locator("main > ul")
       .last()
@@ -1054,15 +1053,15 @@ for (const reassigned of [false, true]) {
     // Both saved routes now contain the parcel. The proof lookup is newer
     // than either route, even when the delivery predates the reassignment.
     await assign(randomUUID(), "archive");
-    await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
+    await page.getByRole("button", { name: "Check proof of delivery" }).click();
     const check = async (tab) => {
-      await tab.getByText(/Livraison vérifiée/).waitFor();
+      await tab.getByText(/Delivery verified/).waitFor();
       await tab.getByRole("searchbox").fill(parcel);
       await tab
-        .getByText(`À livrer : ${Number(reassigned)} · En attente : 0`, { exact: true })
+        .getByText(`${Number(reassigned)} to deliver · 0 pending`, { exact: true })
         .waitFor();
       assert.equal(
-        await tab.getByRole("button", { name: "Marquer livré" }).count(),
+        await tab.getByRole("button", { name: "Mark delivered" }).count(),
         Number(reassigned),
       );
     };
@@ -1074,8 +1073,8 @@ for (const reassigned of [false, true]) {
     proxy.reconnect();
     await offline.context().setOffline(false);
     await offline.evaluate(() => window.screenHandle.credentialsChanged());
-    await offline.getByText("Tournée confirmée par Flower").waitFor();
-    await offline.getByRole("button", { name: "Marquer livré" }).waitFor();
+    await offline.getByText("Route confirmed by Flower").waitFor();
+    await offline.getByRole("button", { name: "Mark delivered" }).waitFor();
     assert.equal(await count(parcel), 1);
   });
 }
@@ -1095,8 +1094,8 @@ test("delivery proof lookup waits for credentials and sends the checked snapshot
   });
   const { account, organization } = sessionAlice;
   await mountExample(page, { account, organization });
-  const verify = page.getByRole("button", { name: "Rechercher la preuve de livraison" });
-  const login = page.getByText("Reconnectez-vous pour vérifier la preuve de livraison.");
+  const verify = page.getByRole("button", { name: "Check proof of delivery" });
+  const login = page.getByText("Sign in again to check proof of delivery.");
   const renew = () =>
     page.evaluate(async (session) => {
       window.screenSession = session;
@@ -1106,7 +1105,7 @@ test("delivery proof lookup waits for credentials and sends the checked snapshot
   await login.waitFor();
   assert.deepEqual(queries, []);
   await renew();
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   // Credentials can disappear after the button was rendered but before a renewal notification.
   await page.evaluate(() => {
     delete window.screenSession.credentials;
@@ -1131,7 +1130,7 @@ test("delivery proof lookup waits for credentials and sends the checked snapshot
     return reads;
   });
   assert.equal(reads, 1);
-  await page.getByText(/Livraison vérifiée/).waitFor();
+  await page.getByText(/Delivery verified/).waitFor();
   assert.deepEqual(queries, [true]);
 });
 
@@ -1145,8 +1144,8 @@ test("a proof for the same parcel and intent under a different driver leaves the
   await startQueue(page, { session });
   assert.equal((await until(page, action.id, ["verify"])).reason, "identity_conflict");
   await mountExample(page, session);
-  await page.getByRole("button", { name: "Rechercher la preuve de livraison" }).click();
-  await page.getByText("Aucune preuve de livraison disponible pour ce geste.").waitFor();
+  await page.getByRole("button", { name: "Check proof of delivery" }).click();
+  await page.getByText("No proof of delivery is available for this action.").waitFor();
   assert.equal((await until(page, action.id, ["verify"])).certainty, "unknown");
 });
 
@@ -1172,13 +1171,13 @@ test("a driver can retry an exhausted delivery under the original request ID", {
   await page
     .getByRole("listitem")
     .filter({ hasText: parcel })
-    .getByRole("button", { name: "Marquer livré" })
+    .getByRole("button", { name: "Mark delivered" })
     .click();
-  const retry = page.getByRole("button", { name: "Réessayer la livraison" });
+  const retry = page.getByRole("button", { name: "Retry delivery" });
   await retry.waitFor({ timeout: 25_000 });
   assert.equal(await count(parcel), 0);
   await retry.click();
-  await page.getByText(/Livraison confirmée/).waitFor();
+  await page.getByText(/Delivery confirmed/).waitFor();
   const keys = await page.evaluate(() => window.keys);
   assert.equal(keys.length, 6);
   assert.equal(new Set(keys).size, 1);
@@ -1193,16 +1192,16 @@ test("the delivery screen keeps incompatible actions opaque and reserved", async
   await page.waitForFunction(() => window.boundary);
   await page.evaluate(() => window.q.lock());
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   const entry = page
     .locator("main > ul")
     .nth(1)
-    .getByText(`${action.id} · À vérifier · action incompatible`);
+    .getByText(`${action.id} · Needs review · incompatible action`);
   await entry.waitFor();
   assert.equal(await entry.getByRole("button").count(), 0);
   await page.getByRole("searchbox").fill(parcel);
-  await page.getByText("À livrer : 1 · En attente : 0", { exact: true }).waitFor();
-  assert.equal(await page.getByRole("button", { name: "Marquer livré" }).count(), 0);
+  await page.getByText("1 to deliver · 0 pending", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Mark delivered" }).count(), 0);
   assert.equal(proxy.mutationCount, 0);
 });
 
@@ -1223,15 +1222,12 @@ test("a delivery from another history stays out of the preview until explicitly 
   );
   assert.equal((await until(page, saved.id, ["blocked"])).certainty, "never-sent");
   await mountExample(page);
-  await page.getByText(/historique différent ou inconnu/).waitFor();
+  await page.getByText(/different or unknown database history/).waitFor();
   await page.getByRole("searchbox").fill(parcel);
-  await page
-    .getByTestId("route-preview")
-    .filter({ hasText: "À livrer : 1 · En attente : 0" })
-    .waitFor();
-  const deliver = page.getByRole("button", { name: "Marquer livré" });
+  await page.getByTestId("route-preview").filter({ hasText: "1 to deliver · 0 pending" }).waitFor();
+  const deliver = page.getByRole("button", { name: "Mark delivered" });
   assert.equal(await deliver.count(), 0);
-  await page.getByRole("button", { name: "Classer sans livraison" }).click();
+  await page.getByRole("button", { name: "Close without delivery" }).click();
   await deliver.waitFor();
   assert.equal((await until(page, saved.id, ["cancelled"])).reason, "cancelled_locally");
   assert.equal(proxy.mutationCount, 0);
@@ -1252,8 +1248,8 @@ test("the offline preview spans route and action pages after a cold restart", as
   const settings = { maxModelBytes: 1024, journalPageSize: 33 };
   await mountExample(page, session, "/a", settings);
   const preview = (counts) => page.getByText(counts, { exact: true }).waitFor();
-  await preview("À livrer : 101 · En attente : 0");
-  await page.getByRole("button", { name: "Afficher plus de colis" }).click();
+  await preview("101 to deliver · 0 pending");
+  await page.getByRole("button", { name: "Show more parcels" }).click();
   await page.locator("main > ul").first().getByText(parcels[100]).waitFor();
   await page.context().setOffline(true);
   await startQueue(page, { session });
@@ -1269,23 +1265,23 @@ test("the offline preview spans route and action pages after a cold restart", as
     },
     { parcels: parcels.slice(0, 34), expectedIncarnation },
   );
-  await preview("À livrer : 67 · En attente : 34");
+  await preview("67 to deliver · 34 pending");
   const filter = page.getByRole("searchbox");
   await filter.fill(parcels[33]);
-  await preview("À livrer : 0 · En attente : 1");
-  await page.getByRole("button", { name: "Actions suivantes" }).click();
+  await preview("0 to deliver · 1 pending");
+  await page.getByRole("button", { name: "Next page" }).click();
   await page.locator("main > ul").nth(1).getByText(parcels[33], { exact: false }).waitFor();
-  await preview("À livrer : 0 · En attente : 1");
+  await preview("0 to deliver · 1 pending");
   await filter.fill(parcels[100]);
-  await preview("À livrer : 1 · En attente : 0");
-  await page.getByRole("button", { name: "Marquer livré" }).click();
-  await preview("À livrer : 0 · En attente : 1");
+  await preview("1 to deliver · 0 pending");
+  await page.getByRole("button", { name: "Mark delivered" }).click();
+  await preview("0 to deliver · 1 pending");
   const resumed = await browser.open(true);
   // Changing the batch size does not change the identity of the saved route.
   await mountExample(resumed, session, "/a", { ...settings, pageSize: 7 });
-  await resumed.getByText("À livrer : 66 · En attente : 35", { exact: true }).waitFor();
+  await resumed.getByText("66 to deliver · 35 pending", { exact: true }).waitFor();
   await resumed.getByRole("searchbox").fill(parcels[100]);
-  await resumed.getByText("À livrer : 0 · En attente : 1", { exact: true }).waitFor();
+  await resumed.getByText("0 to deliver · 1 pending", { exact: true }).waitFor();
   assert.equal(proxy.mutationCount, 0);
 });
 
@@ -1293,7 +1289,7 @@ test("the delivery screen retries a failed logout erase before the login ends", 
   const { browser, parcel } = await fixture(t);
   const page = browser.page;
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("listitem").filter({ hasText: parcel }).waitFor();
   const failed = await page.evaluate(async () => {
     const remove = IDBObjectStore.prototype.delete;
@@ -1316,7 +1312,7 @@ test("the delivery screen retries a failed logout erase before the login ends", 
   await page.evaluate(() => window.screenHandle.logout());
   const reopened = await browser.open(true);
   await mountExample(reopened);
-  await reopened.getByText("Aucune tournée enregistrée.").waitFor();
+  await reopened.getByText("No saved route.").waitFor();
   assert.equal(await reopened.getByRole("listitem").filter({ hasText: parcel }).count(), 0);
 });
 
@@ -1324,7 +1320,7 @@ test("a retired delivery screen cannot reopen a watch or clear its successor", a
   const { browser, parcel } = await fixture(t);
   const page = browser.page;
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.getByRole("listitem").filter({ hasText: parcel }).waitFor();
   await page.evaluate(async (next) => {
     window.oldScreen = window.screenHandle;
@@ -1334,23 +1330,23 @@ test("a retired delivery screen cannot reopen a watch or clear its successor", a
   }, karim);
   assert.equal(await page.locator("main").textContent(), "");
   await mountExample(page, karim);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.evaluate(async () => {
     await window.oldScreen.credentialsChanged();
     window.oldScreen.close();
   });
-  assert.equal(await page.getByText("Tournée confirmée par Flower").count(), 1);
+  assert.equal(await page.getByText("Route confirmed by Flower").count(), 1);
   assert.equal(await page.getByRole("listitem").filter({ hasText: parcel }).count(), 0);
   await page.evaluate(() => window.screenLogin.abort());
   assert.equal(await page.locator("main").textContent(), "");
 
   // A stale logout must also leave a later login of the same account's cached route intact.
   await mountExample(page);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   await page.evaluate(() => window.oldScreen.logout());
   const reopened = await browser.open(true);
   await mountExample(reopened);
-  await reopened.getByText(/Dernière tournée enregistrée/).waitFor();
+  await reopened.getByText(/Last saved route/).waitFor();
   await reopened.getByRole("listitem").filter({ hasText: parcel }).waitFor();
 });
 
@@ -1470,7 +1466,7 @@ test("the delivery screen shows the business reason when a refusal is reconciled
     { id: row.id, code: reply.code, message: reply.message },
   );
   await mountExample(page);
-  await page.getByText("Refusé · colis réaffecté", { exact: false }).waitFor();
+  await page.getByText("Rejected · parcel reassigned", { exact: false }).waitFor();
   assert.equal(await count(parcel), 0);
   assert.equal(proxy.mutationCount, 1);
 });

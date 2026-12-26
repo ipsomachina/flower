@@ -63,7 +63,7 @@ async function main() {
     if (!target.contains(hit)) throw new Error("Delivery button does not receive pointer input");
     target.click();
     await until(
-      () => item()?.textContent.includes("En attente de confirmation"),
+      () => item()?.textContent.includes("Awaiting confirmation"),
       "pending parcel after local commit",
     );
     const filter = root.querySelector('input[type="search"]');
@@ -73,7 +73,7 @@ async function main() {
       () =>
         root
           .querySelector('[data-testid="route-preview"]')
-          .textContent.includes("À livrer : 0 · En attente : 1"),
+          .textContent.includes("0 to deliver · 1 pending"),
       "offline Rust preview of the saved delivery",
     );
     const [saved] = (await queue.page()).items;
@@ -105,7 +105,10 @@ async function main() {
     if (scenario === "reassigned") {
       const root = document.querySelector("main");
       const screen = mountDeliveryScreen(root, options);
-      await until(() => root.textContent.includes("Refusé · colis réaffecté"), "visible refusal");
+      await until(
+        () => root.textContent.includes("Rejected · parcel reassigned"),
+        "visible refusal",
+      );
       screen.close();
     }
     await report("done", {

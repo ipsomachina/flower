@@ -10,9 +10,9 @@ form.addEventListener("submit", async event => {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     });
     if (!response.ok || !(await response.json()).ok) throw new Error();
-    status.textContent = "Colis affecté à " + driver + ".";
+    status.textContent = "Parcel assigned to " + driver + ".";
   } catch {
-    status.textContent = "Affectation impossible. Vérifiez la connexion.";
+    status.textContent = "Couldn’t assign the parcel. Check your connection.";
   } finally {
     button.disabled = false;
   }

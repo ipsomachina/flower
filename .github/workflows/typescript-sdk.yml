@@ -2,6 +2,7 @@ name: TypeScript SDK
 
 on:
   push:
+    branches: ["**"]
     paths: &sdk-paths
       - "sdk/typescript/**"
       - "crates/**"
@@ -12,6 +13,7 @@ on:
       - "scripts/build-tasks-demo.sh"
       - "web/docs/examples/quickstart/**"
       - "flake.lock"
+      - "flake.nix"
       - "examples/typed-modules-*/**"
       - "web/docs/examples/Cargo.*"
       - "web/docs/assets/protocol/**"
@@ -20,6 +22,10 @@ on:
   pull_request:
     paths: *sdk-paths
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
 
 permissions:
   contents: read
@@ -43,23 +49,23 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 24
-          package-manager-cache: false
       - uses: cachix/install-nix-action@d9186cbdca7adedf113a159fa91f725a27866771 # v31
         with:
           extra_nix_config: experimental-features = nix-command flakes
-      - name: Install Process Compose and Caddy from the repository lock file
+      - name: Install Node, pnpm and demo tools from the repository lock file
         working-directory: .
         run: |
-          nix build --inputs-from . --no-link --print-out-paths --no-update-lock-file nixpkgs#process-compose nixpkgs#caddy |
+          nix build --inputs-from . --no-link --print-out-paths --no-update-lock-file \
+            nixpkgs#nodejs_24 nixpkgs#pnpm nixpkgs#process-compose nixpkgs#caddy |
             sed 's|$|/bin|' >> "$GITHUB_PATH"
-      - name: Install SDK development dependencies
-        run: npm ci
-      - run: npm test
-      - run: npm run check
-      - run: npm run test:pack
+      - name: Build and verify the browser package
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm run check
+          pnpm pack --out "$RUNNER_TEMP/flower-sdk.tgz"
+          echo "FLOWER_TEST_ARCHIVE=$RUNNER_TEMP/flower-sdk.tgz" >> "$GITHUB_ENV"
+      - run: pnpm run test:pack
       - name: Install Flower build tools
         run: |
           sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libssl-dev
@@ -70,19 +76,27 @@ jobs:
         run: |
           cargo test --locked -p flower-server --lib
           cargo test --locked -p flower-server --test api a_watch_
-      - name: Install pinned Firefox and WebKit engines with Linux dependencies
-        run: node node_modules/playwright-core/cli.js install --with-deps firefox webkit
+      - name: Install pinned Chromium, Firefox and WebKit engines with Linux dependencies
+        run: node node_modules/playwright-core/cli.js install --with-deps chromium firefox webkit
       - name: Test the installed SDK against Flower in desktop and touch profiles
         env:
-          CHROME_BIN: /usr/bin/google-chrome
           FLOWER_MATRIX_TARGETS: chrome,firefox,webkit,chrome-android-emulated,firefox-android-emulated,webkit-ios-emulated
         run: |
-          archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
-          export FLOWER_TEST_ARCHIVE="$RUNNER_TEMP/$archive"
-          npm run test:integration
-          npm run test:browsers
+          pnpm run test:integration
+          pnpm run test:browsers
       - name: Check the Process Compose demo across restarts
         working-directory: .
-        env:
-          CHROME_BIN: /usr/bin/google-chrome
         run: PATH="$PWD/target/debug:$PATH" node sdk/typescript/integration/demo/demo.mjs
+      - name: Check npm registry and rehearse publication
+        if: inputs.release_tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node ../../scripts/release-sdk.mjs --dry-run "$RELEASE_TAG" "$FLOWER_TEST_ARCHIVE"
+      - name: Save the tested archive for publication
+        if: inputs.release_tag
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: flower-sdk
+          path: ${{ runner.temp }}/flower-sdk.tgz
+          if-no-files-found: error
+          overwrite: true

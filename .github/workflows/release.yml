@@ -4,18 +4,26 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify everything without publishing (any branch or version tag)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 # Never cancel a release part way through uploading immutable versions.
 concurrency:
-  group: flower-release
+  group: flower-release-${{ inputs.dry_run && github.run_id || 'publish' }}
   cancel-in-progress: false
 
 jobs:
   version:
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.publication.outputs.publish }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -23,26 +31,144 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - name: Require a matching version tag
+      - name: Require a matching tag for publication
+        id: version
         env:
-          RELEASE_REF_TYPE: ${{ github.ref_type }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          test "$RELEASE_REF_TYPE" = tag
-          bun scripts/release.mjs --check --tag "$RELEASE_TAG"
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            [[ "$DRY_RUN" == true ]] || { echo "Publication requires a tag"; exit 1; }
+            tag=$(bun -e 'console.log("v" + Bun.TOML.parse(await Bun.file("crates/cargo-flower/Cargo.toml").text()).package.version)')
+          fi
+          bun scripts/release.mjs --check --tag "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Skip publication for completed releases
+        id: publication
+        if: github.repository == 'ipsomachina/flower' && github.ref_type == 'tag' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A rerun of an old release must not move the image's latest tag.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Release $GITHUB_REF_NAME is already public."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
 
   checks:
     needs: version
     uses: ./.github/workflows/ci.yml
 
+  tls:
+    needs: version
+    uses: ./.github/workflows/macos-tls.yml
+
+  sdk:
+    needs: version
+    uses: ./.github/workflows/typescript-sdk.yml
+    with:
+      release_tag: ${{ needs.version.outputs.tag }}
+
+  binaries:
+    name: Build and exercise ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.99.1-${{ matrix.target }}
+      CARGO_BUILD_JOBS: 2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Use the runner's native linker so downloads don't depend on /nix/store.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang cmake pkg-config libssl-dev
+      - if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: '"C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH'
+      - name: Install native Rust toolchain
+        run: |
+          clang --version
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          rustc -vV | tr -d '\r' | grep -Fx "host: $TARGET"
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Build server, benchmark and guest
+        run: |
+          # Keep the benchmark's dependency features out of the server.
+          cargo build --locked --release -p cargo-flower
+          cargo build --locked --release -p flower-bench
+          # SDK integration builds the authenticated guest in the default target directory.
+          cargo build --locked --release --target wasm32-unknown-unknown -p goblin-pizza --target-dir target/release-guest
+      - name: Package and run the extracted benchmark against the bundled server
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" scripts/release-binaries.py pack "$RELEASE_TAG" "$TARGET"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: flower-binary-${{ matrix.target }}
+          path: dist/flower-*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  checksums:
+    needs: [version, binaries]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: flower-binary-*
+          merge-multiple: true
+          path: dist
+      - name: Require the complete matrix and generate SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: python3 scripts/release-binaries.py checksums "$RELEASE_TAG"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: flower-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
   crates:
     name: Publish crates.io packages
-    needs: checks
-    if: github.repository == 'ipsomachina/flower'
+    needs: [version, checks, tls, sdk, checksums]
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     environment: crates-io
     env:
+      RELEASE_TAG: ${{ github.ref_name }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: 2
@@ -51,26 +177,47 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: cachix/install-nix-action@d9186cbdca7adedf113a159fa91f725a27866771 # v31
         with:
-          bun-version: 1.4.4
-      - name: Install build tools and Rust
-        run: |
-          sudo apt-get update && sudo apt-get install -y clang cmake pkg-config
-          rustup toolchain install 1.99.1 --profile minimal
-          rustup default 1.99.1
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          workspaces: '. -> target/release-packages'
+          extra_nix_config: experimental-features = nix-command flakes
       - name: Publish in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: bun scripts/release.mjs --publish --tag "$RELEASE_TAG"
+        run: nix develop --no-update-lock-file --command bun scripts/release.mjs --publish --tag "$RELEASE_TAG"
+
+  npm:
+    name: Publish the tested browser SDK
+    needs: crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: flower-sdk
+          path: ${{ runner.temp }}
+      - uses: cachix/install-nix-action@d9186cbdca7adedf113a159fa91f725a27866771 # v31
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+      - name: Publish via npm trusted publishing or a bootstrap token
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -n "$NPM_TOKEN" ]]; then
+            echo '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "$HOME/.npmrc"
+          fi
+          nix shell --inputs-from . --no-update-lock-file nixpkgs#nodejs_24 nixpkgs#pnpm \
+            --command node scripts/release-sdk.mjs --publish "$GITHUB_REF_NAME" "$RUNNER_TEMP/flower-sdk.tgz"
 
   image:
     name: Publish GHCR image
-    needs: [checks, crates]
+    needs: npm
     if: github.repository == 'ipsomachina/flower'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -108,3 +255,40 @@ jobs:
           sbom: true
           cache-from: type=gha,scope=flower-image
           cache-to: type=gha,mode=max,scope=flower-image
+
+  github:
+    name: Publish GitHub release
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: flower-binary-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: flower-checksums
+          path: dist
+      - name: Verify assets and publish a complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum --strict --check SHA256SUMS
+          tag="$GITHUB_REF_NAME"
+          flags=()
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              echo "Release $tag is already public."
+              exit 0
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --generate-notes --title "Flower $tag" "${flags[@]}"
+          fi
+          gh release upload "$tag" --clobber SHA256SUMS flower-*
+          gh release edit "$tag" --draft=false "${flags[@]}"

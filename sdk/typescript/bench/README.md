@@ -50,12 +50,12 @@ The first page requested 16 items and examined at most 17 rows, including the co
 Run the following from the SDK directory on a machine with Chromium, Rust, the Wasm target and the BASE checkout. Set `CHROME_BIN` to the browser executable.
 
 ```sh
-npm ci
-archive=$(npm pack --silent --pack-destination "$ARTIFACTS")
+pnpm install --frozen-lockfile
+pnpm pack --out "$ARTIFACTS/sdk.tgz"
 for series in 1 2; do
-  BENCH_PASSES=10 node bench/inactive.mjs "$BASE_TGZ" "$ARTIFACTS/$archive" > "$ARTIFACTS/inactive-$series.json"
+  BENCH_PASSES=10 node bench/inactive.mjs "$BASE_TGZ" "$ARTIFACTS/sdk.tgz" > "$ARTIFACTS/inactive-$series.json"
 done
-BENCH_PASSES=3 BENCH_JSON="$ARTIFACTS/active.json" FLOWER_BENCH_FILE="$PWD/integration/action-benchmark.mjs" npm run test:integration
+BENCH_PASSES=3 BENCH_JSON="$ARTIFACTS/active.json" FLOWER_BENCH_FILE="$PWD/integration/action-benchmark.mjs" FLOWER_TEST_ARCHIVE="$ARTIFACTS/sdk.tgz" pnpm run test:integration
 ```
 
 Build BASE with `npm ci && npm pack` in its SDK directory. Set `BASE_TGZ` to that archive and `ARTIFACTS` to an existing output directory. Both benchmark harnesses install the archives in temporary clean consumers. The active harness provisions two isolated Flower nodes and removes their state on exit.

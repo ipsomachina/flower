@@ -6,8 +6,7 @@
       "!!node_modules",
       "!!test/goblin-pizza.ts",
       "!!test/provider.ts",
-      "!!test/routes.ts",
-      "!!package-lock.json"
+      "!!test/routes.ts"
     ]
   },
   "formatter": {

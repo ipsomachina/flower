@@ -15,6 +15,7 @@ process-compose version
 caddy version
 node --version
 npm --version
+pnpm --version
 bun --version
 xmit --help
 

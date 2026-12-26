@@ -3,15 +3,15 @@
 
 <h2 id="compose-demo">Try the tasks demo</h2>
 
-<p>On Linux or macOS, <code>nix develop</code> provides the build tools and demo dependencies. For manual setup, follow the <a href="#prerequisites">prerequisites</a> and install <a href="https://github.com/F1bonacc1/process-compose">Process Compose</a>, Caddy 2.11 or newer, Bash and Node.js 24 with npm. <a href="#install">Install the Flower CLI</a>, then from the root of the checkout, build the demo in a new directory and start it.</p>
+<p>On Linux or macOS, <code>nix develop</code> provides the build tools and demo dependencies. For manual setup, follow the <a href="#prerequisites">prerequisites</a> and install <a href="https://github.com/F1bonacc1/process-compose">Process Compose</a>, Caddy 2.11 or newer, Bash and Node.js 24 and pnpm 11. <a href="#install">Install the Flower CLI</a>, then from the root of the checkout, build the demo in a new directory and start it.</p>
 
-<pre><code class="language-bash">npm ci --prefix sdk/typescript
+<pre><code class="language-bash">pnpm --dir sdk/typescript install --frozen-lockfile
 bash scripts/build-tasks-demo.sh ../flower-tasks-demo
 cd ../flower-tasks-demo
 process-compose up --no-server</code></pre>
 
 <p>Open <code>http://127.0.0.1:8080</code> in two tabs. When both say <strong>Live</strong>, add a task in one tab and check it off in the other. Press Ctrl-C to stop. Tasks persist when you restart from the same directory.</p>
-<p>For offline delivery, follow <strong>Tournées et livraisons hors ligne</strong> and select Alice. Wait for the confirmed route and the offline-ready message. Set that tab offline in developer tools, mark the parcel delivered and reload. The saved route and pending delivery reappear. In <strong>Filtrer les colis</strong>, try <code>OLIS</code> and then <code>COLIS-0</code>. The <a href="guides/browser-client.html#local-queries">local Wasm model</a> finds the pending parcel only for the second prefix.</p>
+<p>For offline delivery, open <strong>Routes and offline deliveries</strong> and select Alice. Wait for the confirmed route and the offline-ready message. Set that tab offline in developer tools, mark the parcel delivered and reload. The saved route and pending delivery reappear. In <strong>Filter parcels</strong>, try <code>OLIS</code> and then <code>COLIS-0</code>. The <a href="guides/browser-client.html#local-queries">local Wasm model</a> finds the pending parcel only for the second prefix.</p>
 <p>Open <code>/dispatch.html</code> in an online window, assign the parcel to Karim, then reconnect Alice. Flower rejects her pending delivery. Select Karim to finish it.</p>
 
 <h2 id="prerequisites">Prerequisites</h2>
@@ -19,7 +19,7 @@ process-compose up --no-server</code></pre>
 <ul>
   <li><strong>Rust 1.96 or newer</strong> with the WebAssembly target: <code>rustup target add wasm32-unknown-unknown</code>.</li>
   <li><strong>A C compiler</strong>, for the zstd codec the server links. On Windows on ARM64, also install LLVM (<code>winget install LLVM.LLVM</code>) and put its <code>bin</code> directory on <code>PATH</code> before building: the TLS library's assembly needs <code>clang</code>.</li>
-  <li><strong>A checkout of the Flower repository.</strong> The crates are not published to crates.io; your guest depends on <code>flower-sdk</code> by path.</li>
+  <li><strong>A checkout of the Flower repository.</strong> The guest in this guide depends on <code>flower-sdk</code> by path.</li>
 </ul>
 
 <h2 id="install">1. Install <code>cargo flower</code></h2>

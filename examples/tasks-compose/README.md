@@ -3,14 +3,14 @@
 ## Build and run
 
 On Linux or macOS, enter `nix develop` at the repository root or install [Process Compose](https://github.com/F1bonacc1/process-compose),
-[Caddy](https://caddyserver.com/) 2.11 or newer, Bash, Node.js 24 with npm,
+[Caddy](https://caddyserver.com/) 2.11 or newer, Bash, Node.js 24 and pnpm 11,
 a C compiler and Rust with the `wasm32-unknown-unknown` target.
 Run these commands from a Flower checkout. The build creates a new directory
 with two server modules, the browser SDK, a WebAssembly route model and the demo pages.
 
 ```sh
 cargo install --locked --path crates/cargo-flower
-npm ci --prefix sdk/typescript
+pnpm --dir sdk/typescript install --frozen-lockfile
 bash scripts/build-tasks-demo.sh ../flower-tasks-demo
 cd ../flower-tasks-demo
 process-compose up --no-server
@@ -26,23 +26,23 @@ Open <http://127.0.0.1:8080> in two tabs. Wait for **Live** in both, add a task 
 
 ## Record a delivery offline
 
-1. Follow **Tournées et livraisons hors ligne** and choose **Alice**. The first launch assigns **COLIS-001** to her. Wait for the confirmed route and the offline-ready message.
-2. Switch the tab offline in developer tools. Select **Marquer livré**. The preview changes from one remaining parcel to one pending delivery. Reload the page while offline.
-3. Enter `OLIS` in **Filtrer les colis**. Both counts drop to zero. Enter `COLIS-0` to see the pending delivery again. The browser runs each prefix query locally using the cached WebAssembly model, the saved route and the action journal.
-4. Open **Affectations** at `/dispatch.html` in a second, online window. Assign the parcel to **Karim**. Reconnect Alice's tab. Flower rejects her pending delivery because it checks the current assignment.
-5. Choose **Karim** and mark the parcel delivered. Flower confirms it and removes the parcel from Karim's route. Use **Affectations** to reassign the parcel and repeat.
+1. Open **Routes and offline deliveries** and choose **Alice**. The first launch assigns **COLIS-001** to her. Wait for the confirmed route and the offline-ready message.
+2. Switch the tab offline in developer tools. Select **Mark delivered**. The preview changes from one remaining parcel to one pending delivery. Reload the page while offline.
+3. Enter `OLIS` in **Filter parcels**. Both counts drop to zero. Enter `COLIS-0` to see the pending delivery again. The browser runs each prefix query locally using the cached WebAssembly model, the saved route and the action journal.
+4. Open `/dispatch.html` in a second, online window. Assign the parcel to **Karim**. Reconnect Alice's tab. Flower rejects her pending delivery because it checks the current assignment.
+5. Choose **Karim** and mark the parcel delivered. Flower confirms it and removes the parcel from Karim's route. Use the dispatch page to reassign the parcel and repeat.
 
 Alice and Karim are intentionally selectable identities for this loopback demo. Switching profiles clears the outgoing profile’s saved views and locks its action journal. Returning to that profile reopens its journal, including pending and decided actions. The service worker caches the route page and SDK assets. Flower responses stay outside that cache. Only the server and deployment processes read the operator credential.
 
 The demo enables a SharedWorker for open tabs. Open the saved route in two tabs with the same driver to share the live watch. Either tab can record a delivery. One tab sends queued requests and a peer can take over if it closes. Each login has its own Rust/Wasm instance for search, receipt reconciliation and delivery previews. When a SharedWorker is unavailable, tabs coordinate through IndexedDB. The separate service worker keeps the application shell available offline.
 
-The app records the original driver with every delivery. Flower refuses the gesture if the login now belongs to another driver, even when that driver has the parcel. If five submissions fail, choose **Réessayer la livraison** to retry with the same request ID.
+The app records the original driver with every delivery. Flower refuses the gesture if the login now belongs to another driver, even when that driver has the parcel. If five submissions fail, choose **Retry delivery** to retry with the same request ID.
 
-A confirmed delivery disappears from the route even if the watch disconnects before sending the new route. A later reassignment can bring the parcel back. Under **Mes actions**, choose **Effacer du journal** to free space by removing a settled entry from this device. A confirmed delivery can be removed once the displayed and saved routes catch up in the same database history. A restored database starts a new history, so earlier confirmations stay protected. The journal rejects new actions that would exceed 4,096 entries or 32 MiB per profile. Existing actions can still finish and save larger receipts.
+A confirmed delivery disappears from the route even if the watch disconnects before sending the new route. A later reassignment can bring the parcel back. Under **My actions**, choose **Remove from journal** to free space by removing a settled entry from this device. A confirmed delivery can be removed once the displayed and saved routes catch up in the same database history. A restored database starts a new history, so earlier confirmations stay protected. The journal rejects new actions that would exceed 4,096 entries or 32 MiB per profile. Existing actions can still finish and save larger receipts.
 
-Before upgrading, resolve any outstanding deliveries with the build that recorded them. The new screen cannot retry or reconcile older deliveries without a recorded driver. They appear as **À vérifier · action incompatible** and continue to hold their place in the queue. Rebuild the guest, app and browser model together.
+Before upgrading, resolve any outstanding deliveries with the build that recorded them. The new screen cannot retry or reconcile older deliveries without a recorded driver. They appear as **Needs review · incompatible action** and continue to hold their place in the queue. Rebuild the guest, app and browser model together.
 
-For a blocked delivery recorded with the current build, use **Classer sans livraison** when the gesture is known to have had no effect. If a submission may have succeeded, use **Rechercher la preuve de livraison**. The app checks the driver, parcel, intent and database history before confirming.
+For a blocked delivery recorded with the current build, use **Close without delivery** when the gesture is known to have had no effect. If a submission may have succeeded, use **Check proof of delivery**. The app checks the driver, parcel, intent and database history before confirming.
 
 ## Change the demo
 

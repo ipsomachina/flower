@@ -27,7 +27,11 @@
     if (event.key === "Escape" && document.body.classList.contains("nav-open")) setNav(false);
   });
   var current = document.querySelector('.sidebar a[aria-current="page"]');
-  if (current && current.scrollIntoView) current.scrollIntoView({ block: "center" });
+  if (current) {
+    // Keep the chapter visible without scrolling the article past its title.
+    var sidebar = document.getElementById("sidebar");
+    sidebar.scrollTop = current.offsetTop - (sidebar.clientHeight - current.offsetHeight) / 2;
+  }
 
   // ---------- Heading anchors ----------
 
@@ -212,6 +216,7 @@
     var pre = block.parentNode;
     var wrap = document.createElement("div");
     wrap.className = "pre-wrap";
+    if (match) wrap.dataset.language = match[1];
     pre.parentNode.insertBefore(wrap, pre);
     wrap.appendChild(pre);
     var button = document.createElement("button");

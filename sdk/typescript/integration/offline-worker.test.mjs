@@ -207,9 +207,9 @@ test("the delivery screen shares a saved route and retires a receipt across two 
         sharedWorker: true,
       });
     }, sessionAlice);
-    await page.getByText("Tournée confirmée par Flower").waitFor();
+    await page.getByText("Route confirmed by Flower").waitFor();
     await page.getByRole("searchbox").fill(parcel);
-    await page.getByText("À livrer : 1 · En attente : 0", { exact: true }).waitFor();
+    await page.getByText("1 to deliver · 0 pending", { exact: true }).waitFor();
   }
   // The initial request learns the driver. Subsequent requests carry the
   // same saved driver, so the complete wire requests are interchangeable.
@@ -220,14 +220,14 @@ test("the delivery screen shares a saved route and retires a receipt across two 
   await mount(a);
   await mount(b);
   assert.equal(proxy.attempts, 2);
-  await b.getByRole("button", { name: "Marquer livré" }).click();
-  await a.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
-  await b.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  await b.getByRole("button", { name: "Mark delivered" }).click();
+  await a.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
+  await b.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
   a.once("dialog", (dialog) => dialog.accept());
-  await a.getByRole("button", { name: "Effacer du journal" }).click();
-  await a.getByText(/Action effacée du journal local/).waitFor();
+  await a.getByRole("button", { name: "Remove from journal" }).click();
+  await a.getByText(/Action removed from the local journal/).waitFor();
   assert.equal(proxy.mutationCount, 1);
-  assert.equal(await b.getByRole("button", { name: "Marquer livré" }).count(), 0);
+  assert.equal(await b.getByRole("button", { name: "Mark delivered" }).count(), 0);
 });
 
 test("late Rust projections cannot restore superseded search results or a closed screen", {
@@ -264,10 +264,10 @@ test("late Rust projections cannot restore superseded search results or a closed
       sharedWorker: true,
     });
   }, sessionAlice);
-  await page.getByText("Tournée confirmée par Flower").waitFor();
+  await page.getByText("Route confirmed by Flower").waitFor();
   const search = page.getByRole("searchbox");
-  const button = page.getByRole("button", { name: "Marquer livré" });
-  await page.getByTestId("route-preview").filter({ hasText: "À livrer" }).waitFor();
+  const button = page.getByRole("button", { name: "Mark delivered" });
+  await page.getByTestId("route-preview").filter({ hasText: "to deliver" }).waitFor();
   const hold = async () => {
     await page.evaluate(() => {
       window.hold = true;
@@ -279,7 +279,7 @@ test("late Rust projections cannot restore superseded search results or a closed
   await hold();
   await search.fill(`${parcel}-different`);
   await page.evaluate(() => window.resumeProjection());
-  await page.getByText("À livrer : 0 · En attente : 0", { exact: true }).waitFor();
+  await page.getByText("0 to deliver · 0 pending", { exact: true }).waitFor();
   assert.equal(await button.count(), 0);
   await hold();
   await page.evaluate(() => {
