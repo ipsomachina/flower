@@ -1,148 +1,58 @@
 @font-face {
-  font-family: "Bodoni Moda";
-  src: url("fonts/bodoni-moda.ttf") format("truetype");
-  font-style: normal;
-  font-weight: 400;
+  font-family: Bodoni;
+  src: url("fonts/bodoni-moda.ttf");
+  font-display: swap;
+}
+@font-face {
+  font-family: DM Sans;
+  src: url("fonts/dm-sans.woff2");
+  font-weight: 400 750;
   font-display: swap;
 }
 
 :root {
-  --accent: #00f;
-  --page-background: #fff;
   color-scheme: light dark;
-  color: #000;
-  background-color: #fff;
-  font-family: Georgia, "Times New Roman", serif;
+  --paper: light-dark(#fcfaf3, #1c1b19);
+  --ink: light-dark(#211e1a, #faf7ed);
+  --red: light-dark(#b13210, #ff9979);
+  background: var(--paper);
+  color: var(--ink);
+  font: 1.15rem/1.55 "DM Sans", sans-serif;
 }
-
-a:link,
-a:visited {
-  color: #00f;
+body { width: min(88%, 1220px); margin: auto }
+a { color: inherit; text-underline-offset: .2em; text-decoration-thickness: 1px }
+a:hover, button:hover { color: var(--red) }
+header, footer, nav, .brand { display: flex; align-items: center; justify-content: space-between }
+header { padding: 1.1rem 0; font-size: .9rem; font-weight: 550 }
+header a { text-decoration: none }
+.brand { gap: .45rem; font-size: 1.75rem; font-weight: 720; letter-spacing: -.065em }
+nav { gap: 2rem }
+section, footer { border-top: 1px solid; padding: 2rem 0 }
+section { display: grid; grid-template-columns: 2fr 3fr; gap: 1rem }
+section:first-child { grid-template-columns: 1fr 1fr; align-items: center; padding: 2vw 0 }
+h1, h2 { font: 400 min(5.15vw, 4rem)/1.1 Bodoni, Georgia, serif; letter-spacing: -.035em; margin: 0 }
+h2 { font-size: clamp(1.7rem, 3vw, 2.45rem) }
+p { margin: 0; text-wrap: pretty }
+section p + p { margin-top: .75rem }
+section h1 + p { max-width: 39ch; margin: 1.5rem 0 1rem }
+p + a { font-weight: 650 }
+section figure { margin: 0; position: relative; color: light-dark(#db360e, #ff734a) }
+figure > svg, figure img { width: 100%; display: block }
+figure:has(noscript img) svg { display: none }
+figure button {
+  position: absolute; bottom: -.5em; right: 0;
+  font: inherit; font-size: .78rem;
+  padding: .5em 0; color: var(--ink);
+  background: none; border: 0; cursor: pointer;
 }
+footer { flex-wrap: wrap; gap: .5em; font-size: .75rem }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --accent: #80c0ff;
-    --page-background: #000;
-    color: #fff;
-    background-color: #000;
-  }
-
-  a:link,
-  a:visited {
-    color: #80c0ff;
-  }
-}
-
-* {
-  box-sizing: border-box;
-}
-
-body {
-  min-height: 100vh;
-  min-height: 100svh;
-  margin: 0;
-  padding: 64px 24px;
-  display: grid;
-  place-items: center;
-}
-
-.page {
-  width: 100%;
-  max-width: 40em;
-  display: flex;
-  flex-direction: column;
-  gap: 3em;
-}
-
-header {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-}
-
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-
-h1 {
-  margin-top: 0.3em;
-  padding-left: 0.25em;
-  font: 400 clamp(1.75em, 7vw, 2.5em) "Bodoni Moda", Didot, "Times New Roman", serif;
-  font-kerning: normal;
-  letter-spacing: 0.25em;
-}
-
-.subtitle {
-  margin-top: 0.5em;
-}
-
-.introduction {
-  font-size: 1.5em;
-}
-
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75em;
-  margin-top: 1.5em;
-}
-
-.actions a {
-  display: inline-block;
-  padding: 0.7em 1em;
-  border: 1px solid currentColor;
-  border-radius: 3px;
-  text-decoration: none;
-}
-
-.actions a.primary {
-  color: var(--page-background);
-  background: var(--accent);
-  border-color: var(--accent);
-}
-
-.actions a:hover {
-  text-decoration: underline;
-}
-
-a:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 4px;
-}
-
-p + p {
-  margin-top: 0.5em;
-}
-
-main > section {
-  margin-top: 2em;
-}
-
-main > section:first-child {
-  margin-top: 0;
-}
-
-section + .introduction {
-  margin-top: 2em;
-}
-
-h2 {
-  font-size: 1em;
-}
-
-h2 + p {
-  margin-top: 0.5em;
-}
-
-footer {
-  font-size: 0.85em;
-}
-
-section#availability {
-  font-style: italic;
+@media (max-width: 780px) {
+  :root { font-size: 1rem }
+  header { gap: .75rem; flex-wrap: wrap }
+  nav { flex: 1 1 20rem; max-width: 24rem; gap: .5rem }
+  section, section:first-child { grid-template-columns: 1fr; padding: 1.5rem 0 }
+  section:first-child { padding: 2rem 0 1rem }
+  h1 { font-size: min(10.2vw, 4rem) }
+  section figure { width: min(100%, 27rem); margin: auto }
 }

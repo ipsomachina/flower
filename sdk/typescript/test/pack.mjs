@@ -1,41 +1,36 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const sdk = fileURLToPath(new URL("../", import.meta.url));
 const consumer = mkdtempSync(join(tmpdir(), "flower-sdk-consumer-"));
-function runNpm(args, cwd = consumer) {
+function runPnpm(args, cwd = consumer) {
   const cli = process.env.npm_execpath;
   if (cli) run(process.execPath, [cli, ...args], cwd);
-  else run("npm", args, cwd);
+  else run("pnpm", args, cwd);
 }
 function run(cmd, args, cwd = consumer) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
 
 try {
-  runNpm(["pack", "--pack-destination", consumer], sdk);
+  const archive = process.env.FLOWER_TEST_ARCHIVE
+    ? resolve(process.env.FLOWER_TEST_ARCHIVE)
+    : join(consumer, "sdk.tgz");
+  if (!process.env.FLOWER_TEST_ARCHIVE) runPnpm(["pack", "--out", archive], sdk);
   writeFileSync(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  runNpm([
-    "install",
-    "--offline",
-    "--ignore-scripts",
-    "--no-audit",
-    "--no-fund",
-    join(
-      consumer,
-      readdirSync(consumer).find((name) => name.endsWith(".tgz")),
-    ),
-  ]);
+  runPnpm(["add", "--offline", "--ignore-scripts", archive]);
+  const installed = join(consumer, "node_modules/@flower-local/browser");
+  const source = JSON.parse(readFileSync(join(sdk, "package.json"), "utf8"));
+  const packed = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+  assert.equal(packed.name, source.name);
+  assert.equal(packed.version, source.version);
+  assert.ok(!packed.private);
+  assert.equal(packed.publishConfig.access, "public");
+  assert.deepEqual(readFileSync(join(installed, "LICENSE")), readFileSync(join(sdk, "LICENSE")));
   for (const file of [
     "example.ts",
     "types.ts",
@@ -47,10 +42,7 @@ try {
     copyFileSync(join(sdk, "test", file), join(consumer, file));
   }
   // Compile the actual example shipped in the README, with its host UI bindings.
-  const readme = readFileSync(
-    join(consumer, "node_modules/@flower-local/browser/README.md"),
-    "utf8",
-  );
+  const readme = readFileSync(join(installed, "README.md"), "utf8");
   const onlineExamples = [
     ...readme.split("## Watch a query")[0].matchAll(/```ts\n([\s\S]*?)\n```/g),
   ];

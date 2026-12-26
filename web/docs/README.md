@@ -6,7 +6,7 @@ them with the [website's Build Awesome commands](../README.md). Deploy
 
 The pages and examples are MIT-licensed. The build copies the repository's
 root license to `web/_site/LICENSE`, linked from every documentation footer.
-The bundled font retains its OFL notice in `web/fonts/`.
+The DM Sans license is in [dm-sans-OFL.txt](../fonts/dm-sans-OFL.txt).
 
 ## Editing
 
@@ -52,5 +52,5 @@ outputs (HTTP exchanges, CLI output) are pasted from a release
 
 The browser guide includes TypeScript from the SDK's
 [compiled example](../../sdk/typescript/test/example.ts). From
-`sdk/typescript/`, run `npm ci` and `npm run test:pack` to check the guide
+`sdk/typescript/`, run `pnpm install --frozen-lockfile` and `pnpm run test:pack` to check the guide
 and README examples against the installed package.

@@ -1,15 +1,10 @@
 import { NAV, PAGES, escape, rootOf, hrefFrom, addIds, fillIncludes } from "../_lib/docs.mjs";
 
-// The landing page's flower.
-const LOGO =
-  '<svg viewBox="0 0 80 80" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">' +
-  [0, 60, 120, 180, 240, 300]
-    .map((angle) => `<ellipse cx="40" cy="25" rx="10" ry="18" transform="rotate(${angle} 40 40)"/>`)
-    .join("") +
-  "</svg>";
-
 const ICON_MENU =
   '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg>';
+
+const ICON_SEARCH =
+  '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.75"/><path d="m13 13 4.5 4.5"/></svg>';
 
 function sidebar(page) {
   return NAV.map((group) => {
@@ -37,9 +32,9 @@ function pageNav(page) {
   const prev = PAGES[at - 1];
   const next = PAGES[at + 1];
   const link = (other, cls, label) =>
-    other ? `<a class="${cls}" href="${hrefFrom(page.path, other.path)}" rel="${cls}">${label}</a>` : "";
-  const prevLink = link(prev, "prev", prev && `← ${escape(prev.title)}`);
-  const nextLink = link(next, "next", next && `${escape(next.title)} →`);
+    other ? `<a class="${cls}" href="${hrefFrom(page.path, other.path)}" rel="${cls}"><span>${label}</span>${escape(other.title)}</a>` : "";
+  const prevLink = link(prev, "prev", "← Previous");
+  const nextLink = link(next, "next", "Next →");
   return `      <nav class="page-nav" aria-label="Previous and next">\n        ${prevLink}\n        ${nextLink}\n      </nav>`;
 }
 
@@ -69,15 +64,20 @@ function layout(page, content, toc) {
 <body data-root="${root}">
   <a class="skip-link" href="#content">Skip to content</a>
   <header class="site-header">
-    <button class="menu-button" id="menu-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">${ICON_MENU}</button>
-    <a class="brand" href="${root}index.html">${LOGO}<span class="brand-name">FLOWER</span><span class="brand-docs">Documentation</span></a>
-    <div class="header-spacer"></div>
-    <div class="search" role="search">
-      <input id="search-input" type="search" placeholder="Search" autocomplete="off" spellcheck="false" aria-label="Search the documentation" aria-controls="search-results" aria-expanded="false" role="combobox">
-      <div class="search-results" id="search-results" role="listbox" hidden></div>
+    <div class="header-inner">
+      <button class="menu-button" id="menu-toggle" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">${ICON_MENU}</button>
+      <div class="identity">
+        <a class="brand" href="${root}../index.html"><img src="${root}../favicon.svg" width="34" height="34" alt="">Flower</a>
+        <a class="brand-docs" href="${root}index.html">Docs</a>
+      </div>
+      <div class="search" role="search">
+        ${ICON_SEARCH}
+        <input id="search-input" type="search" placeholder="Search docs" autocomplete="off" spellcheck="false" aria-label="Search the documentation" aria-keyshortcuts="/" aria-controls="search-results" aria-expanded="false" role="combobox">
+        <kbd aria-hidden="true">/</kbd>
+        <div class="search-results" id="search-results" role="listbox" hidden></div>
+      </div>
+      <a class="header-link" href="https://github.com/ipsomachina/flower">GitHub <span aria-hidden="true">↗</span></a>
     </div>
-    <a class="header-link" href="${root}../index.html">Home</a>
-    <a class="header-link" href="https://github.com/ipsomachina/flower">GitHub</a>
   </header>
   <div class="scrim" id="scrim" hidden></div>
   <div class="layout">

@@ -69,13 +69,13 @@ async function mount(page, session, maxRouteBytes, sharedWorker = false) {
 }
 
 async function displayed(page, parcels, partial = false) {
-  const suffix = partial ? " · Tournée partielle" : "";
-  const summary = `À livrer : ${parcels.length} · En attente : 0${suffix}`;
+  const suffix = partial ? " · Partial route" : "";
+  const summary = `${parcels.length} to deliver · 0 pending${suffix}`;
   await page.waitForFunction(
     (expected) => document.querySelector('[data-testid="route-preview"]').textContent === expected,
     summary,
   );
-  const more = page.getByRole("button", { name: "Afficher plus de colis" });
+  const more = page.getByRole("button", { name: "Show more parcels" });
   for (let visible = 2; visible < parcels.length && (await more.isVisible()); visible += 2)
     await more.click();
   assert.deepEqual(await page.evaluate(() => window.stops()), parcels);
@@ -107,7 +107,7 @@ test("a driver can keep typing a parcel prefix as the route goes offline", async
   const search = page.getByRole("searchbox");
   await search.fill(stops[1].slice(0, -1));
   proxy.disconnect();
-  await page.getByText(/Dernière tournée enregistrée/).waitFor();
+  await page.getByText(/Last saved route/).waitFor();
   // Continue typing without clicking or otherwise refocusing the field.
   await page.keyboard.type("1");
   assert.equal(await search.inputValue(), stops[1]);
@@ -123,7 +123,7 @@ test("a cached route regains filtering when the missing model comes back online"
     window.missingModel = true;
   });
   await mount(page, { account: session.account });
-  await page.getByText("Aperçu hors ligne indisponible.", { exact: true }).waitFor();
+  await page.getByText("Offline preview unavailable.", { exact: true }).waitFor();
   const filter = page.getByRole("searchbox");
   assert.ok(await filter.isDisabled());
   assert.deepEqual(await page.evaluate(() => window.stops()), stops.slice(0, 2));
@@ -187,7 +187,9 @@ test("reconnecting retries the current search after the worker and local fallbac
     window.modelWorker.dispatchEvent(new ErrorEvent("error", { cancelable: true })),
   );
   await page.getByRole("searchbox").fill(stops[1]);
-  await page.getByText("Aperçu indisponible. Tournée sans filtre.", { exact: true }).waitFor();
+  await page
+    .getByText("Preview unavailable. Showing the unfiltered route.", { exact: true })
+    .waitFor();
   await page.context().setOffline(false);
   await displayed(page, [stops[1]]);
 });
@@ -203,7 +205,7 @@ test("a locally signed-in tab can read the cache without revoking an authenticat
     if (new URL(req.url()).pathname === "/v1/watch") watches.push(req);
   });
   await mount(peer, { account: session.account });
-  await peer.getByText(/Dernière tournée enregistrée/).waitFor();
+  await peer.getByText(/Last saved route/).waitFor();
   await displayed(peer, stops.slice(0, 2));
   assert.equal(watches.length, 0);
   await extend();
@@ -212,7 +214,7 @@ test("a locally signed-in tab can read the cache without revoking an authenticat
     window.routeSession = session;
     await window.screenHandle.credentialsChanged();
   }, session);
-  await peer.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await peer.getByText("Route confirmed by Flower", { exact: true }).waitFor();
   await displayed(peer, stops);
   assert.ok(watches.length > 0);
 });
@@ -225,7 +227,7 @@ test("a cache-only tab picks up the first saved route and wider coverage at the 
     if (new URL(req.url()).pathname === "/v1/watch") watches.push(req);
   });
   await mount(idle, { account: session.account });
-  await idle.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+  await idle.getByText("No saved route.", { exact: true }).waitFor();
 
   const peer = await idle.context().newPage();
   await peer.goto(idle.url());
@@ -244,7 +246,7 @@ test("a cache-only tab picks up the first saved route and wider coverage at the 
   // A smaller download at this revision must leave the wider route on disk.
   await peer.reload();
   await mount(peer, session, Buffer.byteLength(JSON.stringify(subset)));
-  await peer.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await peer.getByText("Route confirmed by Flower", { exact: true }).waitFor();
   await displayed(peer, subset, true);
   const offline = await browser.open(true);
   await mount(offline, session);
@@ -262,11 +264,11 @@ test("a smaller download keeps later pages across unrelated writes but drops the
   const limitedRefresh = async () => {
     const limited = await browser.open();
     await mount(limited, session, Buffer.byteLength(JSON.stringify(subset)));
-    await limited.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+    await limited.getByText("Route confirmed by Flower", { exact: true }).waitFor();
     await displayed(limited, subset, true);
     const offline = await browser.open(true);
     await mount(offline, { account: session.account });
-    await offline.getByText(/Dernière tournée enregistrée/).waitFor();
+    await offline.getByText(/Last saved route/).waitFor();
     return offline;
   };
   // Only another driver's route advances. The last page should still be searchable.
@@ -348,9 +350,9 @@ async function changeDriverDuringWatch(t, peerPolls) {
   if (peerPolls) await displayed(peer, stops.slice(0, 2));
   await peer.evaluate(() => window.sendWatch());
   const rejecting = peerPolls ? peer : page;
-  await rejecting.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+  await rejecting.getByText("Sync interrupted.", { exact: true }).waitFor();
   for (const tab of [page, peer]) {
-    await tab.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+    await tab.getByText("No saved route.", { exact: true }).waitFor();
     assert.deepEqual(await tab.evaluate(() => window.stops()), []);
   }
   assert.equal(await page.evaluate((id) => window.renders.flat().includes(id), stops[2]), false);
@@ -391,7 +393,7 @@ for (const mode of ["reconnect", "restart"]) {
     await displayed(page, stops.slice(0, 2));
     if (mode === "reconnect") {
       proxy.disconnect();
-      await page.getByText(/Dernière tournée enregistrée/).waitFor();
+      await page.getByText(/Last saved route/).waitFor();
     } else await browser.close();
     const replacement = randomUUID();
     await call(routes(), "mutate", "assign_batch", { parcels: stops, driver: replacement });
@@ -405,13 +407,13 @@ for (const mode of ["reconnect", "restart"]) {
     });
     if (mode === "restart") await mount(page, session);
     else proxy.reconnect();
-    await page.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+    await page.getByText("Sync interrupted.", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.expectedDriver), session.account);
     assert.equal(await page.evaluate(() => window.continuations), 0);
     assert.deepEqual(await page.evaluate(() => window.stops()), []);
     const offline = await browser.open(true);
     await mount(offline, session);
-    await offline.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+    await offline.getByText("No saved route.", { exact: true }).waitFor();
     assert.deepEqual(await offline.evaluate(() => window.stops()), []);
   });
 }
@@ -456,7 +458,7 @@ for (const first of ["continuation", "watch"]) {
     await page.waitForFunction(() => !!window.sendPage);
     await grant(randomUUID());
     if (first === "continuation") await page.evaluate(() => window.sendPage());
-    await page.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+    await page.getByText("Sync interrupted.", { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.stops()), []);
     await page.evaluate(() => {
       window.holdStream.resolve();
@@ -465,7 +467,7 @@ for (const first of ["continuation", "watch"]) {
     if (first === "watch") assert.equal(await page.evaluate(() => window.pageSignal.aborted), true);
     const offline = await browser.open(true);
     await mount(offline, session);
-    await offline.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+    await offline.getByText("No saved route.", { exact: true }).waitFor();
     assert.deepEqual(await offline.evaluate(() => window.stops()), []);
   });
 }
@@ -528,7 +530,7 @@ test("the delivery screen replaces a whole route when only a later page changes"
 
   const offline = await browser.open(true);
   await mount(offline, session);
-  await offline.getByText(/Dernière tournée enregistrée/).waitFor();
+  await offline.getByText(/Last saved route/).waitFor();
   await displayed(offline, current);
 
   // The byte budget ends in the middle of page two. Four IDs fit by JS
@@ -540,11 +542,11 @@ test("the delivery screen replaces a whole route when only a later page changes"
   await displayed(smaller, subset, true);
   const limited = await browser.open();
   await mount(limited, session, maxRouteBytes);
-  await limited.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await limited.getByText("Route confirmed by Flower", { exact: true }).waitFor();
   await displayed(limited, subset, true);
   const cached = await browser.open(true);
   await mount(cached, session, maxRouteBytes);
-  await cached.getByText(/Dernière tournée enregistrée/).waitFor();
+  await cached.getByText(/Last saved route/).waitFor();
   await displayed(cached, subset, true);
   await cached.getByRole("searchbox").fill(current[3]);
   await displayed(cached, [], true);
@@ -553,16 +555,16 @@ test("the delivery screen replaces a whole route when only a later page changes"
   // including when the error body never arrives.
   const denied = await browser.open();
   await mount(denied, session);
-  await denied.getByText("Tournée confirmée par Flower", { exact: true }).waitFor();
+  await denied.getByText("Route confirmed by Flower", { exact: true }).waitFor();
   await displayed(denied, current);
   await denied.evaluate(() => {
     window.denyNextPage = true;
   });
   await assign("archive", [current[3]]);
-  await denied.getByText("Synchronisation interrompue.", { exact: true }).waitFor();
+  await denied.getByText("Sync interrupted.", { exact: true }).waitFor();
   assert.deepEqual(await denied.evaluate(() => window.stops()), []);
   const reopened = await browser.open(true);
   await mount(reopened, session, maxRouteBytes);
-  await reopened.getByText("Aucune tournée enregistrée.", { exact: true }).waitFor();
+  await reopened.getByText("No saved route.", { exact: true }).waitFor();
   assert.deepEqual(await reopened.evaluate(() => window.stops()), []);
 });

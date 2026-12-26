@@ -38,7 +38,7 @@ profile.addEventListener("change", async () => {
     open(name);
   } catch {
     profile.value = current?.name ?? "";
-    notice.textContent = "Le changement de profil a échoué. Réessayez.";
+    notice.textContent = "Couldn’t switch profiles. Try again.";
   } finally {
     profile.disabled = false;
     switching = false;
@@ -48,8 +48,8 @@ profile.addEventListener("change", async () => {
 async function prepareOffline() {
   await navigator.serviceWorker.register("/sw.js");
   await navigator.serviceWorker.ready;
-  const controlled = () => { notice.textContent = "Disponible hors ligne sur cet appareil."; };
+  const controlled = () => { notice.textContent = "Available offline on this device."; };
   if (navigator.serviceWorker.controller) controlled();
   else navigator.serviceWorker.addEventListener("controllerchange", controlled, { once: true });
 }
-prepareOffline().catch(() => { notice.textContent = "Ouverture hors ligne indisponible."; });
+prepareOffline().catch(() => { notice.textContent = "This page is unavailable offline."; });

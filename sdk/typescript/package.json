@@ -1,7 +1,14 @@
 {
   "name": "@flower-local/browser",
   "version": "0.4.1",
-  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ipsomachina/flower.git",
+    "directory": "sdk/typescript"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Typed Flower queries, mutations, watches and offline storage for the browser",
   "type": "module",
   "license": "MIT",
@@ -30,11 +37,11 @@
     "prebuild": "node -e \"require('node:fs').rmSync('dist', {recursive:true, force:true})\"",
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json --removeComments && node node_modules/typescript/bin/tsc -p tsconfig.json --emitDeclarationOnly",
     "check": "biome check . && node node_modules/typescript/bin/tsc -p tsconfig.test.json",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "test": "pnpm run build && node --test test/*.test.mjs",
     "test:pack": "node test/pack.mjs",
     "test:integration": "bash integration/run.sh",
     "test:browsers": "bash integration/run.sh --browsers",
-    "prepack": "npm run build"
+    "prepack": "pnpm run build"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

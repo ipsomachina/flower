@@ -4,12 +4,12 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
-    <meta name="description" content="Build applications that stay in sync. Flower combines transactional data, reactive computations, live queries and durable workflows. Open source under MIT.">
-    <title>Flower — Build applications that stay in sync</title>
+    <meta name="description" content="A database that runs your code. Flower combines Rust business logic, ACID transactions, automatic failover and live queries. Open source under MIT.">
+    <title>Flower — The database with your application built in</title>
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://flower.ipsomachina.com/">
-    <meta property="og:title" content="Flower — Build applications that stay in sync">
-    <meta property="og:description" content="Store the facts. Keep their consequences in sync. Transactional data, reactive computations, live queries, and durable workflows — with Rust application logic, open source under MIT.">
+    <meta property="og:title" content="Flower — The database with your application built in">
+    <meta property="og:description" content="Write your business logic in Rust. Flower gives you ACID transactions, automatic failover and live queries you can subscribe to from the browser.">
     <meta property="og:image" content="https://flower.ipsomachina.com/social.png">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
@@ -19,75 +19,129 @@
     <link rel="stylesheet" href="styles.css">
   </head>
   <body>
-    <div class="page">
-      <header>
-        <svg class="flower" viewBox="0 0 80 80" width="64" height="64" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-          <ellipse cx="40" cy="25" rx="10" ry="18"/>
-          <ellipse cx="40" cy="25" rx="10" ry="18" transform="rotate(60 40 40)"/>
-          <ellipse cx="40" cy="25" rx="10" ry="18" transform="rotate(120 40 40)"/>
-          <ellipse cx="40" cy="25" rx="10" ry="18" transform="rotate(180 40 40)"/>
-          <ellipse cx="40" cy="25" rx="10" ry="18" transform="rotate(240 40 40)"/>
-          <ellipse cx="40" cy="25" rx="10" ry="18" transform="rotate(300 40 40)"/>
-        </svg>
-        <h1>FLOWER</h1>
-        <p class="subtitle">The database with your application built in.</p>
-      </header>
-      <main>
-        <p class="introduction">Build applications that stay in sync.</p>
-        <p>An order changes. Totals update. A dashboard refreshes. A delivery job becomes ready. Flower gives those moving parts a common foundation: transactional records, reactive computations, live queries, and durable workflows in one replicated engine.</p>
-        <p>Write your application logic in Rust. Define what changes and what depends on it. Flower tracks the connections and keeps the resulting state coherent.</p>
-        <nav class="actions" aria-label="Get started with Flower">
-          <a class="primary" href="docs/quickstart.html">Build your first module →</a>
-          <a href="docs/index.html">Explore the docs</a>
-          <a href="https://github.com/ipsomachina/flower">Flower on GitHub</a>
-        </nav>
-        <p>Flower is open source under the <a href="LICENSE">MIT license</a>. Build with it, modify it, and ship it.</p>
-        <section aria-labelledby="state-heading">
-          <h2 id="state-heading">Store the facts. Keep the consequences correct.</h2>
-          <p>Define a customer’s balance, an order summary, or an inventory total as a computation over your data. Flower tracks what it reads and invalidates cached results when those dependencies change. Mutations publish source changes, indexes, and required derived values atomically; queries see one coherent snapshot.</p>
-          <p><a href="docs/concepts/derived.html">See how reactive state works →</a></p>
-        </section>
-        <section aria-labelledby="live-heading">
-          <h2 id="live-heading">Turn a query into a live view.</h2>
-          <p>The same query that answers a request can power a live dashboard. Subscribe to its result and receive fresh snapshots as its dependencies change. Authorization is checked on delivery, and reconnecting clients get a fresh view.</p>
-          <p><a href="docs/concepts/watches.html">Build with live queries →</a></p>
-        </section>
-        <section aria-labelledby="rust-heading">
-          <h2 id="rust-heading">Your types, all the way to the client.</h2>
-          <p>Declare collections, queries, mutations, and errors in Rust. Run application logic in isolated WebAssembly guests. Share interface contracts with native clients and generate methods that carry your argument, result, and error types through the call.</p>
-          <p><a href="docs/guides/rust-client.html">Meet the Rust client →</a></p>
-        </section>
-        <section aria-labelledby="sql-heading">
-          <h2 id="sql-heading">Reach for SQL when it fits.</h2>
-          <p>Use a typed, deployment-checked SQL plan for a query you know, or expose a scoped endpoint for request-time statements. Read-only SQL runs through ordinary module queries, with the same snapshot, access policies, and explicit resource budgets. Explain shows the access path before you read the rows.</p>
-          <p><a href="docs/guides/sql.html">Explore SQL support →</a></p>
-        </section>
-        <section aria-labelledby="work-heading">
-          <h2 id="work-heading">Give background work a durable home.</h2>
-          <p>Schedule a timer, enqueue a job, and let a native Rust worker handle the outside world. Durable queues, renewable leases, and fencing make ownership explicit. Persisted commands keep their identity through retries, and the client preserves uncertain outcomes so your application can recover deliberately.</p>
-          <p><a href="docs/guides/workers.html">Put workers to work →</a></p>
-        </section>
-        <section aria-labelledby="replication-heading">
-          <h2 id="replication-heading">A serious foundation beneath the convenience.</h2>
-          <p>The engine validates tracked reads and writes before accepting a mutation. Raft replicates accepted changes and results; followers apply those consequences without rerunning your callbacks. Staged deployments, encrypted backups, and restore tooling support the application beyond its first successful request.</p>
-          <p><a href="docs/guides/operations.html">Look inside the operational model →</a></p>
-        </section>
-        <section aria-labelledby="start-heading">
-          <h2 id="start-heading">Start small. Follow the possibilities.</h2>
-          <p><a href="data-flow/index.html">Follow a parcel through Flower</a> in an animated guide to live queries and offline delivery.</p>
-          <p>The <a href="docs/quickstart.html">quickstart</a> walks through a working Rust module, a local server, and your first calls. The <a href="docs/index.html">documentation</a> takes you from there into live queries, authorization, workers, SQL, and cluster operations, with compiled Rust examples.</p>
-        </section>
-        <section id="availability" aria-labelledby="availability-heading">
-          <h2 id="availability-heading">Built at Ipso Machina. Open to everyone.</h2>
-          <p>We’re building Flower for our own applications. Explore the source, examples, and development on <a href="https://github.com/ipsomachina/flower">GitHub</a>, or start building with the <a href="docs/index.html">documentation</a>.</p>
-          <p>The <a href="LICENSE">MIT license</a> lets you use Flower in personal and commercial projects, modify it, and redistribute it. Explore the code, try the examples, and make it yours. For questions and ideas, <a href="mailto:contact@ipsomachina.com">get in touch</a>.</p>
-          <p>Bundled dependencies and the <a href="fonts/OFL.txt">Bodoni Moda font</a> retain their original licenses.</p>
-        </section>
-      </main>
-      <footer>
-        <p><a href="docs/index.html">Documentation</a> · <a href="https://github.com/ipsomachina/flower">GitHub</a> · <a href="LICENSE">MIT license</a> · <a href="https://ipsomachina.com/privacy">Privacy &amp; legal notice</a></p>
-        <p>© 2026 <a href="https://ipsomachina.com">Ipso Machina</a> · Avenue de Chamonix 3 · 1207 Genève · Switzerland</p>
-      </footer>
-    </div>
+    <header>
+      <a class="brand" href="index.html"><img src="favicon.svg" width="36" height="36" alt="">Flower</a>
+      <nav aria-label="Main">
+        <a href="docs/index.html">Docs</a>
+        <a href="https://github.com/ipsomachina/flower/releases">Releases</a>
+        <a href="https://github.com/ipsomachina/flower">GitHub ↗</a>
+      </nav>
+    </header>
+    <main>
+      <section>
+        <div>
+          <h1>A database that<br>runs your code.</h1>
+          <p>Write your business logic in Rust. Flower gives you ACID transactions, automatic failover and live queries you can subscribe to from the browser.</p>
+          <a href="docs/quickstart.html">Build your first module →</a>
+        </div>
+        <figure>
+          <svg viewBox="-270 -270 540 540" role="img" aria-label="A flower drawn with fine vermilion curves around a spiral of seeds">
+            <defs>
+              <radialGradient id="wash" r="245" cx="0" cy="0" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#d9310e"/><stop offset=".75" stop-color="#ff9970" stop-opacity=".48"/><stop offset="1" stop-color="#ff9970" stop-opacity=".08"/>
+              </radialGradient>
+              <g id="petal"></g>
+            </defs>
+            <g id="bloom"></g>
+            <g id="seeds"></g>
+          </svg>
+          <button type="button" hidden>↻ Another flower</button>
+          <noscript><img src="flower.svg" alt="" width="500"></noscript>
+        </figure>
+      </section>
+      <section id="state-heading">
+        <h2>ACID transactions</h2>
+        <div>
+          <p>Two customers try to book the last seat. Your <a href="docs/concepts/methods.html">Rust mutation</a> checks availability, reserves the seat and queues a confirmation. Only one booking can succeed. If any step fails, the whole change rolls back.</p>
+          <p>Flower validates reads and writes in commit order. Records, indexes, derived values and queued jobs commit together. To <a href="docs/concepts/consistency.html#optimistic-concurrency">reject a stale edit</a>, send the database revision you saw when you opened the form.</p>
+        </div>
+      </section>
+      <section id="replication-heading">
+        <h2>High availability</h2>
+        <div>
+          <p>A <a href="docs/guides/operations.html#a-three-node-cluster">three-node Raft cluster</a> can lose one server and keep taking writes. If the leader fails, the other two elect a replacement. Clients can send requests to any member.</p>
+          <p>By default, a majority stores each write on disk before Flower acknowledges it. <a href="docs/concepts/consistency.html#query-consistency">Reads are linearizable</a>, so a query on any member sees the writes that finished before it began.</p>
+        </div>
+      </section>
+      <section id="live-heading">
+        <h2>Reactive queries</h2>
+        <div>
+          <p>Subscribe to the list of available seats. As bookings come in, Flower sends the updated result over <a href="docs/concepts/watches.html">server-sent events</a>. It tracks the rows and index ranges your query reads, even when the first result is empty.</p>
+          <p>Define <a href="docs/concepts/derived.html">computed values and aggregates</a> in Rust. Flower can cache a seating plan, update ticket totals incrementally and <a href="docs/concepts/time.html#changes-at">refresh a view at a deadline</a> even when nobody writes.</p>
+        </div>
+      </section>
+      <section id="rust-heading">
+        <h2>Your business logic</h2>
+        <div>
+          <p>Write ordinary Rust functions for queries and mutations. Flower runs them in isolated <a href="docs/concepts/modules.html">WebAssembly modules</a> alongside the data. Modules can call one another in the same transaction. You choose which methods clients can call over <a href="docs/reference/http.html">HTTP</a>.</p>
+          <p>Generate <a href="docs/guides/browser-client.html#connect">TypeScript contracts</a> from the module manifest or use the <a href="docs/guides/rust-client.html#typed-calls">Rust client</a>. Both give you typed arguments, results and business errors.</p>
+        </div>
+      </section>
+      <section id="sql-heading">
+        <h2>Records and SQL</h2>
+        <div>
+          <p>Define <a href="docs/concepts/collections.html">collections, indexes and references</a> with Rust types. Flower checks the schema on every write and maintains the indexes for you.</p>
+          <p>Use range scans or <a href="docs/guides/sql.html">read-only SQL</a> against the same snapshot. Typed plans support <code>INNER JOIN</code> and <code>LEFT JOIN</code> along declared foreign keys. You can watch the results just like any other query.</p>
+        </div>
+      </section>
+      <section>
+        <h2>Access control</h2>
+        <div>
+          <p>Let an usher see who has a ticket while keeping payment details private. Set <a href="docs/guides/auth.html#access-policies">permissions on methods, rows and fields</a>. Flower enforces them on the server and rechecks access as live queries update.</p>
+          <p>Verify JWTs, support <a href="docs/guides/crypto.html#webauthn">passkeys</a> and sign data with <a href="docs/guides/crypto.html#managed-keys">managed keys</a> that stay outside your module’s memory.</p>
+        </div>
+      </section>
+      <section>
+        <h2>Safe retries</h2>
+        <div>
+          <p>The connection drops just as a customer books a seat. Did the booking go through? <a href="docs/concepts/retries.html">Retry with the same request ID</a>. Flower stores a receipt with the write and returns the recorded outcome, even after a restart or a change of leader.</p>
+          <p>You set <a href="docs/concepts/retries.html#how-long">how long to keep receipts</a>. The Rust client can <a href="docs/guides/rust-client.html#durable-commands">save a command</a> before sending it so the app can recover the same request after a crash.</p>
+        </div>
+      </section>
+      <section id="work-heading">
+        <h2>Background work</h2>
+        <div>
+          <p>Set a <a href="docs/concepts/queues-timers.html#timers">timer</a> to release an unpaid reservation. Use a <a href="docs/concepts/derived.html#triggers-and-retention">trigger</a> to react to a record change in the same transaction. Timers and queued jobs survive a restart.</p>
+          <p><a href="docs/guides/workers.html">Workers</a> claim jobs under a lease. If a worker crashes, another can pick up the job after the lease expires. For <a href="docs/guides/workers.html#external-values">external calculations</a> such as a shipping quote, Flower rejects a late result if the inputs have changed.</p>
+        </div>
+      </section>
+      <section>
+        <h2>Offline use</h2>
+        <div>
+          <p>Save a personal view in the browser, <a href="docs/guides/browser-client.html#local-queries">search it with the same Rust rules</a> and queue changes without a connection. Pending work survives a reload. When the device reconnects, the server checks each action against the current data and permissions.</p>
+          <p>Native apps can keep a <a href="docs/guides/rust-client.html#offline-replicas">local replica</a>, read it offline and preview the effects of pending changes before they sync.</p>
+        </div>
+      </section>
+      <section>
+        <h2>Data placement</h2>
+        <div>
+          <p>Give each tenant a <a href="docs/concepts/databases.html">logical database</a>. Place partitions on different Raft groups and <a href="docs/concepts/transactions.html#partitions">move them</a> as load changes. For nearby reads, you can choose a local replica and set a <a href="docs/concepts/consistency.html#query-consistency">staleness limit</a>.</p>
+          <p>A <a href="docs/concepts/transactions.html">transaction across databases</a> commits all its steps or none. Within one group they become visible together. Across groups, readers can briefly see one side of a transfer first.</p>
+        </div>
+      </section>
+      <section>
+        <h2>Testing and deployment</h2>
+        <div>
+          <p><a href="docs/guides/testing.html">Run tests against the real engine</a> in your Rust test process. Exercise business rules without starting a server, script client failures and test workers with an in-memory queue.</p>
+          <p>Use <a href="docs/reference/cli.html">cargo flower</a> to build a module, compare API contracts and plan a deployment. <a href="docs/guides/deployments.html#staged-deployments">Stage a change</a> while Flower builds its indexes and derived values, then activate it.</p>
+        </div>
+      </section>
+      <section id="availability">
+        <h2>Operations and recovery</h2>
+        <div>
+          <p>One binary runs a standalone node or a cluster member. Monitor replication, queues and load in the <a href="docs/guides/operations.html#dashboard">admin dashboard</a>. Connect your own tools to health checks, metrics and <a href="docs/guides/operations.html#observability">OpenTelemetry</a>.</p>
+          <p>Continuously archive encrypted <a href="docs/guides/backups.html">backups</a> to S3 or a local directory. Restore a group to a point in time or an exact log position covered by the archive.</p>
+        </div>
+      </section>
+      <section id="start-heading">
+        <h2>Try it locally</h2>
+        <p><a href="https://github.com/ipsomachina/flower/releases">Download a release</a> or <a href="docs/quickstart.html#install">build from source</a>. Open the <a href="docs/quickstart.html#compose-demo">demo</a> in two tabs and try adding a task. Flower is open source under the <a href="LICENSE">MIT license</a>.</p>
+      </section>
+    </main>
+    <footer>
+      <p>© 2026 <a href="https://ipsomachina.com">Ipso Machina</a> · Avenue de Chamonix 3 · 1207 Genève · Switzerland</p>
+      <p><a href="LICENSE">MIT license</a> · <a href="fonts/OFL.txt">Bodoni Moda</a> · <a href="fonts/dm-sans-OFL.txt">DM Sans</a> · <a href="mailto:contact@ipsomachina.com">Contact</a> · <a href="https://ipsomachina.com/privacy">Privacy &amp; legal notice</a></p>
+    </footer>
+    <script src="home.js"></script>
   </body>
 </html>

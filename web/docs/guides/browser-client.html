@@ -2,7 +2,7 @@
 <p class="lede">A shopkeeper can close a page, reopen it without a connection and see the tips Flower last confirmed. Use <code>watchOffline</code> for a query whose complete result belongs on that device. The page can show when the result was last confirmed and replace it when Flower responds again.</p>
 
 <h2 id="connect">Connect a typed client</h2>
-<p>Use Node.js 24 with npm and <a href="../quickstart.html#install">install the Flower CLI</a>. In the Flower checkout, run <code>npm ci</code> and <code>npm pack</code> in <code>sdk/typescript/</code>. In your frontend project, install the archive with <code>npm install /path/to/archive.tgz</code>. Generate the types from the same manifest you deployed. For the authenticated Goblin Pizza example, run the following command next to the client source.</p>
+<p>Use Node.js 24 and <a href="../quickstart.html#install">install the Flower CLI</a>. Install <code>@flower-local/browser</code> from npm for a released version. To try the current checkout, run <code>pnpm install --frozen-lockfile</code> and <code>pnpm pack</code> in <code>sdk/typescript/</code> with pnpm 11. In your frontend project, install the archive with <code>npm install /path/to/archive.tgz</code>. Generate the types from the same manifest you deployed. For the authenticated Goblin Pizza example, run the following command next to the client source.</p>
 
 <pre><code class="language-bash">cargo flower contract typescript --manifest /path/to/goblin-pizza.manifest.json --out goblin-pizza.ts</code></pre>
 
@@ -14,8 +14,8 @@
 <p>Generate each TypeScript contract from the Rust manifest you deployed. Watch <code>all_project_tasks</code> to receive updates when a parent project or its visibility changes. A hidden project name is omitted from a result row. A LEFT JOIN returns <code>null</code> for an unmatched project. See <a href="sql.html#contracts">Parameters and result contracts</a>.</p>
 <p>To run the example from the repository root, enter <code>nix develop</code> or install Process Compose and the <a href="../quickstart.html#prerequisites">Rust prerequisites</a>. Set <code>CHROME_BIN</code> to an installed Chrome executable or install Chromium as shown. The test compiles a consumer against the generated contract, runs it in a browser and checks that a watch resets and an old read token is refused when the server changes history.</p>
 <pre><code class="language-bash">cd sdk/typescript
-npm ci
-npx --no-install playwright-core install chromium
+pnpm install --frozen-lockfile
+pnpm exec playwright-core install chromium
 bash integration/run.sh --sql</code></pre>
 
 <h2 id="open-a-view">Display a saved query</h2>

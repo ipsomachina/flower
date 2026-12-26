@@ -12,7 +12,7 @@ cargo build --locked --package sdk-test-routes --lib --release \
   --target wasm32-unknown-unknown --target-dir "$target"
 cargo build --locked --package flower-route-model --features browser --lib --release \
   --target wasm32-unknown-unknown --target-dir "$target"
-npm run build --prefix sdk/typescript
+pnpm --dir sdk/typescript run build
 
 cp -R examples/tasks-compose/public "$demo/"
 cp examples/tasks-compose/{Caddyfile,README.md,provision.mjs,native.sh,process-compose.yaml} LICENSE "$demo/"

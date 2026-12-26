@@ -1,13 +1,13 @@
 # Flower browser client
 
-Use the public HTTP aliases and wire types from your deployed Rust module in a browser or another Fetch runtime. The ESM package has no runtime dependencies. The development package name is `@flower-local/browser`.
+Use the public HTTP aliases and wire types from your deployed Rust module in a browser or another Fetch runtime. The ESM package has no runtime dependencies.
 
 ## Install and generate a contract
 
-In a Flower checkout, run `npm ci && npm pack` in `sdk/typescript` to build the SDK archive. Install the Flower CLI with `cargo install --path crates/cargo-flower` from the repository root if needed. In your application, install the archive and generate the TypeScript contract from the manifest you deployed.
+Install the Flower CLI with `cargo install cargo-flower` if needed. In your application, install the SDK and generate the TypeScript contract from the manifest you deployed.
 
 ```sh
-npm install /path/to/flower-local-browser-0.4.1.tgz
+npm install @flower-local/browser
 cargo flower contract typescript --manifest goblin-pizza.manifest.json --out goblin-pizza.ts
 ```
 
@@ -263,7 +263,7 @@ const stop = queue.observe("mark_delivered", saved.id, (row) => {
   }
   if (row?.status === "verify" || row?.status === "blocked") showReason(row.reason);
   if (row && ["queued", "sending", "retry", "auth"].includes(row.status)) {
-    showPending("En attente de confirmation");
+    showPending("Awaiting confirmation");
   }
 });
 ```
@@ -282,7 +282,7 @@ Each gesture gets a random local `id`. An optional application `intentId` allows
 | `sending`                | An ongoing or interrupted dispatch has a durable key and lease. Its effect is already uncertain.                            |
 | `auth` / `retry`         | Wait for the session or the next eligible attempt. The `certainty` field preserves any uncertainty from an earlier attempt. |
 | `confirmed` / `rejected` | A recorded decision. Read the typed receipt. `proof` identifies an explicit business reconciliation.                        |
-| `verify`                 | “À vérifier”. Automatic delivery has stopped. Consult an authorized business record for this exact gesture.                 |
+| `verify`                 | Automatic delivery has stopped. Consult an authorized business record for this exact gesture.                               |
 | `blocked`                | Inspect `reason` and `certainty`. A changed contract, invalid envelope or exhausted retry budget needs attention.           |
 | `cancelled` / `retired`  | The user closed a never-sent gesture, or explicitly retired a blocked action whose nonexecution was established.            |
 
@@ -350,7 +350,7 @@ Pages, head observers and projections return `ListedAction<M>` entries. Check `r
 
 Inspect the old version under its own contract, cancel a never-sent action or reconcile an unknown effect before replacing it. Restore the matching decoders to read decided outcomes. Unknown or invalid journal formats are exposed for inspection under an opaque ID. A migration must preserve content, scope, possible execution and key. Changing any of these requires an explicit new gesture.
 
-### Run the “Marquer livré” screen
+### Run the delivery screen
 
 The package includes the compiled UI for the `routes` example module. Pass its address and the same login provider used for the queue.
 
@@ -388,11 +388,11 @@ The example exports `deliveryDefaults` and `deliverySettings(overrides)`. Pass a
 | `retryDelayMs`    |       250 | Initial delay before reconnecting the route watch or restarting an interrupted traversal.                                            |
 | `maxRetryDelayMs` |     5,000 | Backoff ceiling. The initial delay and server retry advice take precedence.                                                          |
 
-Changing the page size preserves the saved view. A smaller route budget also applies to previously saved data. When the next stop would exceed the budget the screen marks the route **Tournée partielle**. The model can evaluate independent stops in smaller groups and reassemble them in order. If even one stop and its action cannot fit, the screen shows the unfiltered saved route with a warning.
+Changing the page size preserves the saved view. A smaller route budget also applies to previously saved data. When the next stop would exceed the budget the screen marks the route **Partial route**. The model can evaluate independent stops in smaller groups and reassemble them in order. If even one stop and its action cannot fit, the screen shows the unfiltered saved route with a warning.
 
-The action list displays local gestures and “En attente de confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks that the original driver matches both the current principal and the current assignment. A reassignment displays “Refusé · colis réaffecté”. If the same credential now identifies another driver, the guest returns `DRIVER_CHANGED`. After five unsuccessful submissions, “Réessayer la livraison” starts another bounded set of attempts with the original request ID.
+The action list displays local gestures and “Awaiting confirmation” beside a pending parcel. A parcel can leave a route through reassignment or delivery. Only the server decision or an authorized `delivery_proof` for the gesture establishes the outcome. The guest checks that the original driver matches both the current principal and the current assignment. A reassignment displays “Rejected · parcel reassigned”. If the same credential now identifies another driver, the guest returns `DRIVER_CHANGED`. After five unsuccessful submissions, “Retry delivery” starts another bounded set of attempts with the original request ID.
 
-If the receipt arrives before the route refresh, the screen hides the confirmed parcel even on an offline restart. A later assignment can put it back on the route. Use “Classer sans livraison” to release a blocked parcel when the gesture was never sent or Flower established that it did not execute. “Effacer du journal” frees space by deleting a selected settled entry after confirmation. For successful deliveries, the screen checks that the displayed and saved routes cover the receipt’s revision in the same database history. A restore starts a new history, so receipts from the previous history stay protected. If a tab misses both a confirmation and its removal, the next journal poll checks for a newer saved route in the same history. If the cache has evicted that route, the tab hides its older copy. It remembers the saved revision across reloads and can display the route again when a tab or the server supplies that revision or a newer one. The poll also checks the history in IndexedDB even if this tab failed to save its first route. When a peer saves a new history after a partition move, the tab clears the old route until its watch receives a fresh snapshot. Pending and uncertain actions remain protected.
+If the receipt arrives before the route refresh, the screen hides the confirmed parcel even on an offline restart. A later assignment can put it back on the route. Use “Close without delivery” to release a blocked parcel when the gesture was never sent or Flower established that it did not execute. “Remove from journal” frees space by deleting a selected settled entry after confirmation. For successful deliveries, the screen checks that the displayed and saved routes cover the receipt’s revision in the same database history. A restore starts a new history, so receipts from the previous history stay protected. If a tab misses both a confirmation and its removal, the next journal poll checks for a newer saved route in the same history. If the cache has evicted that route, the tab hides its older copy. It remembers the saved revision across reloads and can display the route again when a tab or the server supplies that revision or a newer one. The poll also checks the history in IndexedDB even if this tab failed to save its first route. When a peer saves a new history after a partition move, the tab clears the old route until its watch receives a fresh snapshot. Pending and uncertain actions remain protected.
 
 Deploy the routes guest, screen and browser model together. To resolve an uncertain delivery, sign in and look up its proof. The screen checks the driver, parcel, intent and database history before accepting the proof.
 
@@ -402,7 +402,7 @@ A locally signed-in tab without credentials can reopen the saved route without m
 
 If the browser cannot erase the cached route, `screen.logout()` rejects. The screen is already blank and its queue is locked. Retry `screen.logout()` after storage recovers, while the original login is still active. A successful retry completes the physical erase.
 
-For a cold start offline the application shell must also be available. The integration harness installs a service worker while online and caches the shell and installed ESM modules. API traffic, credentials and the connectivity probe use the network. The browser tests reopen the same Chromium profile with network access disabled, recover the queued gesture and then reconnect. The harness's drop-after-commit proxy and dispatcher's independent effect counter distinguish a missing reply from a missing write. Run `npm run test:integration` with the prerequisites below to reproduce these cases.
+For a cold start offline the application shell must also be available. The integration harness installs a service worker while online and caches the shell and installed ESM modules. API traffic, credentials and the connectivity probe use the network. The browser tests reopen the same Chromium profile with network access disabled, recover the queued gesture and then reconnect. The harness's drop-after-commit proxy and dispatcher's independent effect counter distinguish a missing reply from a missing write. Run `pnpm run test:integration` with the prerequisites below to reproduce these cases.
 
 ## Contracts and diagnostics
 
@@ -416,18 +416,20 @@ Numeric protocol counters (including revision and position) are `bigint`. Decima
 
 The SDK development checks run on Node.js 24 in CI.
 
-Run `npm ci`, `npm test`, `npm run check` and `npm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and imports the ESM client.
+Use `nix develop` at the repository root for the pinned pnpm and Node.js tools. In `sdk/typescript`, run `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm run check` and `pnpm run test:pack`. The packaging test installs the archive in an empty consumer, compiles the examples from the packaged README and `test/example.ts`, checks strict consumer types with both the minimum and development TypeScript versions under NodeNext and Bundler resolution, and imports the ESM client.
 
-For `npm run test:integration`, use `nix develop` or install Process Compose, the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `FLOWER_TEST_ARCHIVE` to an existing SDK tarball to test those exact bytes. Set `CHROME_BIN` to an installed Chrome executable or run `npx playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and runs temporary local nodes under Process Compose. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+Run `pnpm pack` to build a local SDK archive. You can install it with `npm install /path/to/archive.tgz` or set `FLOWER_TEST_ARCHIVE` to its path for `pnpm run test:pack`, `pnpm run test:integration` and `pnpm run test:browsers` to test those exact bytes.
 
-Run `bash integration/run.sh --sql` from `sdk/typescript` to test the SQL joins example on its own. The harness compiles a consumer against the generated `sql-queries` contract and runs it in Chrome against the installed package. The browser checks row and field visibility through INNER and LEFT JOIN, then reconnects a live watch after switching the same URL to a database with a different history. This scenario also runs in `npm run test:integration`.
+For `pnpm run test:integration`, use `nix develop` or install Process Compose, the workspace Rust build tools and the `wasm32-unknown-unknown` target. Set `CHROME_BIN` to an installed Chrome executable or run `pnpm exec playwright-core install chromium` first. The harness installs the tarball in a fresh consumer, builds Flower and the example modules, checks the generated contracts and runs temporary local nodes under Process Compose. Browser pages import the installed ESM and exercise live updates, reconnection, cancellation, offline reloads, reassignment, access refusal and cross-tab account changes through a same-origin proxy. Playwright is a development dependency used only to drive the browser.
+
+Run `bash integration/run.sh --sql` from `sdk/typescript` to test the SQL joins example on its own. The harness compiles a consumer against the generated `sql-queries` contract and runs it in Chrome against the installed package. The browser checks row and field visibility through INNER and LEFT JOIN, then reconnects a live watch after switching the same URL to a database with a different history. This scenario also runs in `pnpm run test:integration`.
 
 ### Desktop and mobile browser checks
 
-`npm run test:browsers` runs the reassignment, lost response and expired receipt scenarios against the installed package and a live Flower node. Choose drivers with `FLOWER_MATRIX_TARGETS`, a comma-separated list. For desktop and emulated mobile coverage of online calls and watches, pass the same portable targets to `npm run test:integration`. Install the pinned Firefox and WebKit builds with `npx playwright-core install firefox webkit`. For example, on macOS with Safari WebDriver and an Xcode iPhone simulator available:
+`pnpm run test:browsers` runs the reassignment, lost response and expired receipt scenarios against the installed package and a live Flower node. Choose drivers with `FLOWER_MATRIX_TARGETS`, a comma-separated list. For desktop and emulated mobile coverage of online calls and watches, pass the same portable targets to `pnpm run test:integration`. Install the pinned Firefox and WebKit builds with `pnpm exec playwright-core install firefox webkit`. For example, on macOS with Safari WebDriver and an Xcode iPhone simulator available:
 
 ```sh
-FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,firefox-android-emulated npm run test:browsers
+FLOWER_MATRIX_TARGETS=chrome,firefox,safari,safari-ios,chrome-android-emulated,firefox-android-emulated pnpm run test:browsers
 ```
 
 The portable targets are `chrome`, `firefox`, `webkit`, `chrome-android-emulated`, `firefox-android-emulated` and `webkit-ios-emulated`. The emulated profiles exercise phone dimensions and touch input on desktop engines. The Safari iOS target terminates and relaunches Mobile Safari on a disposable iPhone simulator. On macOS, Safari WebDriver closes all application tabs and opens fresh ones in the same isolated session so IndexedDB survives. Chrome and Firefox restart with the same temporary profile. Set `CHROME_BIN` or `FIREFOX_BIN` to select an installed executable. The test output reports the browser identity and the independent server counters for each target.

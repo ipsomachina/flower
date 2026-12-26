@@ -62,6 +62,8 @@
             pkgs.process-compose
             pkgs.caddy
             pkgs.nodejs_24
+            pkgs.pnpm
+            pkgs.python3
             (import ./nix/bun.nix { inherit pkgs; })
             pkgs.git
             pkgs.actionlint

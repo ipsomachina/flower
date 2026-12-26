@@ -9,10 +9,27 @@ devices follow as synced replicas with offline intent queues.
 [Run the tasks and delivery demo](examples/tasks-compose/README.md) with Process Compose
 to try live queries, offline delivery and reconnects. While disconnected, search
 the saved route and see pending deliveries. The browser and server run the same
-[Rust rules](sdk/typescript/integration/route-model/src/lib.rs). The [interactive guide](web/data-flow/index.html)
-traces a parcel through the same application.
+[Rust rules](sdk/typescript/integration/route-model/src/lib.rs).
 
 See [the specification](spec.md) for the architecture and API.
+
+## Install
+
+Download a [GitHub Release](https://github.com/ipsomachina/flower/releases)
+for Linux, macOS or Windows on x86-64 or ARM64. Verify the archive against
+`SHA256SUMS`, extract it, and put `cargo-flower` on your PATH. Run
+`cargo-flower --help` or `cargo flower --help`. To exercise the included
+server and guest, run this from the extracted directory (add `.exe` on Windows).
+
+```sh
+./flower-bench --preset smoke --server-binary ./cargo-flower --guest-wasm ./goblin_pizza.wasm
+```
+
+You can also install released packages with `cargo install --locked cargo-flower`
+and `pnpm add @flower-local/browser`. See the [quickstart](web/docs/quickstart.html)
+to build from a checkout.
+
+## SQL
 
 Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from
 a declared foreign key to a local collection's primary key. Scoped SDK
@@ -20,10 +37,12 @@ endpoints accept single-collection SQL through ordinary module queries.
 See [SQL semantics and limits](SQL.md) and the
 [working example](examples/sql-queries/src/lib.rs).
 
+## License
+
 Flower's code and documentation are open source under the [MIT license](LICENSE).
 Bundled third-party components retain their own licenses, including the
-[dependency forks](vendor/), the [Bodoni Moda font](web/fonts/OFL.txt) and the
-[interactive guide fonts](web/data-flow/assets/OFL.txt).
+[dependency forks](vendor/), [Bodoni Moda](web/fonts/OFL.txt) and
+[DM Sans](web/fonts/dm-sans-OFL.txt).
 
 ## Layout
 
@@ -92,15 +111,15 @@ With Nix flakes enabled, run `nix develop`, or run `direnv allow` once if
 direnv is hooked into your shell. The locked development shell supports
 Linux and macOS on x86-64 and ARM64; on Windows, use it inside WSL. It supplies
 Rust 1.99.1 with Clippy, rustfmt, rust-analyzer, Rust sources and the Wasm
-target, plus the C/Clang build tools, OpenSSL, Bun 1.4.4, Node.js 24 and
-actionlint. The local demo uses the included Process Compose and Caddy.
+target, plus the C/Clang build tools, OpenSSL, Bun 1.4.4, Node.js 24, pnpm,
+Python 3 and actionlint. The local demo uses the included Process Compose and Caddy.
 Use `nix fmt flake.nix nix/bun.nix` to format the flake. Commit `flake.lock` updates
 when intentionally upgrading its inputs.
 
 GitHub Actions run tests and package checks on pull requests and `main`.
-Version tags publish the production crates to crates.io and a server image
-to `ghcr.io/ipsomachina/flower` after the checks pass. See
-[CI and releases](RELEASING.md) for setup, versioning and Docker usage.
+Matching version tags publish the production crates, browser SDK, server
+image and native binaries after the checks pass. See
+[CI and releases](RELEASING.md) for setup, dry runs, versioning and Docker usage.
 
 The [website and documentation](web/README.md) use Build Awesome. Run
 `bun install --cwd web --frozen-lockfile` and `bun run --cwd web dev` to preview
