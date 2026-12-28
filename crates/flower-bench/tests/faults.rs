@@ -141,12 +141,23 @@ async fn a_data_group_keeps_serving_during_a_catalog_quorum_outage() {
     cluster.kill(0).await.unwrap();
     cluster.kill(1).await.unwrap();
     // Node 3 still owns a one-member data group but root lacks a quorum.
-    assert!(
-        client(&cluster, 2)
+    // A leader can still answer briefly from its already-established lease.
+    // Wait for that lease to lapse before asserting behavior during the outage.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client(&cluster, 2)
             .groups(&RequestOptions::new().timeout(Duration::from_secs(2)))
             .await
             .is_err()
-    );
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "root still reads without a quorum"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let result = client(&cluster, 2)
         .mutate_value(
             "independent",

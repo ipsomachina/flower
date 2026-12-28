@@ -8,6 +8,11 @@ use flower_sdk::Failure;
 pub enum BackupError {
     /// Envelope or keystore failure.
     Crypto(CryptoError),
+    /// The named component could not be opened or verified.
+    Component {
+        name: String,
+        cause: Box<BackupError>,
+    },
     /// Object storage failure.
     Store(String),
     /// Engine failure as `code: message`.
@@ -28,6 +33,7 @@ impl std::fmt::Display for BackupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BackupError::Crypto(error) => write!(f, "crypto: {error}"),
+            BackupError::Component { name, cause } => write!(f, "component {name}: {cause}"),
             BackupError::Store(error) => write!(f, "store: {error}"),
             BackupError::Engine(error) => write!(f, "engine: {error}"),
             BackupError::Format(error) => write!(f, "format: {error}"),
@@ -39,9 +45,23 @@ impl std::fmt::Display for BackupError {
     }
 }
 
-impl std::error::Error for BackupError {}
+impl std::error::Error for BackupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Component { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl BackupError {
+    pub(crate) fn component(self, name: &str) -> Self {
+        Self::Component {
+            name: name.into(),
+            cause: Box::new(self),
+        }
+    }
+
     /// Wrap an engine-typed error.
     pub(crate) fn engine<E>(error: E) -> Self
     where

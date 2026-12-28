@@ -18,6 +18,21 @@ pub const ROOT: &str = "root";
 /// Longest group name, in bytes.
 pub const MAX_NAME: usize = 63;
 
+/// Private group metadata binding retained data to a restore operation. Checked
+/// before Raft opens its log, publishes a peer or elects a leader. It travels
+/// in Raft snapshots; distributed restore writes a fresh binding in each image.
+pub use flower_engine::txn::RESTORE_ORIGIN;
+
+/// Expected restore generation and whether the plan installs this group. A
+/// group created later starts empty in the same generation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpectedOrigin {
+    pub digest: [u8; 32],
+    pub installed: bool,
+    /// An opened member must also hold the committed activation in its root.
+    pub require_open: bool,
+}
+
 /// A group's identity: its name and the uid the catalog gave it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GroupId {
@@ -48,6 +63,20 @@ impl GroupId {
             name: name.into(),
             uid,
         })
+    }
+
+    /// Bind an installed group image to both the sealed operation and the
+    /// catalog identity. Root uses the operation origin for its opening record.
+    pub fn restore_origin(&self, deployment: [u8; 32]) -> [u8; 32] {
+        if self.is_root() {
+            return deployment;
+        }
+        let mut hash = flower_crypto::hash::Hasher::default();
+        hash.update(b"flower:restore:group:v1");
+        hash.update(&deployment);
+        hash.update(&self.uid.to_be_bytes());
+        hash.update(self.name.as_bytes());
+        hash.finish()
     }
 
     /// Whether this is the bootstrap group.

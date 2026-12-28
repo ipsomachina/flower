@@ -736,6 +736,69 @@ impl FlowerClient {
         decode_ok(&body)
     }
 
+    /// Linearizable applied prefix and stable membership of one group.
+    pub async fn recovery_probe(
+        &self,
+        group: &str,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "probe", None, false, options)
+            .await
+    }
+
+    /// Probe the leader and request its positive attestation of every group member.
+    /// Recovery-aware clients check the response's protocol and attestation fields.
+    pub async fn recovery_attest(
+        &self,
+        group: &str,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "probe", None, true, options)
+            .await
+    }
+
+    /// Take one group component for a coordinated base.
+    pub async fn recovery_base(
+        &self,
+        group: &str,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "base", None, false, options)
+            .await
+    }
+
+    /// Seal the applied log interval named in the group capture request.
+    pub async fn recovery_archive(
+        &self,
+        group: &str,
+        range: serde_json::Value,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        self.recovery_request(group, "archive", Some(&range), false, options)
+            .await
+    }
+
+    async fn recovery_request(
+        &self,
+        group: &str,
+        operation: &str,
+        body: Option<&serde_json::Value>,
+        attest_members: bool,
+        options: &RequestOptions,
+    ) -> Result<serde_json::Value, FlowerError> {
+        let path = format!(
+            "/v1/admin/recovery/{operation}?group={}",
+            encode_query(group)
+        );
+        let path = if attest_members {
+            format!("{path}&attest_members=true")
+        } else {
+            path
+        };
+        let body = self.send(Method::Post, &path, body, options).await?;
+        serde_json::from_slice(&body).map_err(|error| FlowerError::Decode(error.to_string()))
+    }
+
     /// One staged-deployment step.
     async fn deployment_step(
         &self,

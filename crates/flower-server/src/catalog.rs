@@ -299,10 +299,12 @@ async fn post_partitions(
         .unwrap_or_else(|| format!("{}-{}", body.operation, body.partition));
     let change = match body.operation.as_str() {
         "resize" => CatalogChange::Resize {
+            bind_group_uids: false,
             groups: body.groups,
             op,
         },
         "move" => CatalogChange::BeginMove {
+            bind_group_uids: false,
             partition: body.partition,
             destination: body
                 .group

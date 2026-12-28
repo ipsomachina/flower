@@ -25,6 +25,12 @@ struct WrappedKey {
     sealed: Vec<u8>,
 }
 
+impl WrappedKey {
+    fn open(&self, kek: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
+        kek_from_slice(&open_raw(kek, &self.nonce, &self.sealed)?)
+    }
+}
+
 /// Persisted keystore state.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 struct KeystoreState {
@@ -35,6 +41,18 @@ struct KeystoreState {
 }
 
 impl KeystoreState {
+    /// Ensure a stale KEK cannot change the contents of a populated escrow.
+    fn authenticate(&self, kek: &[u8; 32]) -> Result<(), CryptoError> {
+        if self.versions.is_empty() && self.current == 0 {
+            return Ok(());
+        }
+        self.versions
+            .get(&self.current)
+            .ok_or(CryptoError::UnknownVersion(self.current))?
+            .open(kek)?;
+        Ok(())
+    }
+
     /// Whether a usable current version exists.
     fn has_current(&self) -> bool {
         self.current != 0 && self.versions.contains_key(&self.current)
@@ -223,8 +241,7 @@ impl Keystore {
         let Some(wrapped) = state.versions.get(&version) else {
             return Err(CryptoError::UnknownVersion(version));
         };
-        let bytes = open_raw(&self.kek, &wrapped.nonce, &wrapped.sealed)?;
-        kek_from_slice(&bytes)
+        wrapped.open(&self.kek)
     }
 
     /// Rotate: generate a fresh version and make it current.
@@ -237,6 +254,7 @@ impl Keystore {
 
     /// Append a fresh version to state loaded under the lock.
     fn rotate_locked(&self, mut state: KeystoreState) -> Result<u32, CryptoError> {
+        state.authenticate(&self.kek)?;
         let version = state
             .versions
             .keys()
@@ -269,6 +287,7 @@ impl Keystore {
         if version == state.current || !state.versions.contains_key(&version) {
             return Ok(false);
         }
+        state.authenticate(&self.kek)?;
         state.versions.remove(&version);
         self.save(&state)?;
         Ok(true)

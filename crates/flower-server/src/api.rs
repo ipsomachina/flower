@@ -254,6 +254,8 @@ pub struct AppState {
     pub hub: Arc<Hub>,
     /// Backup driver for admin-triggered backups, if configured.
     pub backup: Option<Arc<BackupDriver>>,
+    /// Whether this replica participates in distributed recovery capture.
+    pub recovery_capture: bool,
     /// Admin bearer token; admin endpoints 403 without one.
     pub admin_token: Option<Arc<str>>,
     /// Worker bearer token for the queue protocol.
@@ -297,6 +299,7 @@ impl AppState {
             hub: Arc::new(Hub::new_with_limits(node.clone(), watches)),
             node,
             backup: None,
+            recovery_capture: false,
             admin_token: None,
             worker_token: None,
             sync_token: None,
@@ -338,6 +341,12 @@ impl AppState {
     /// Attach a backup driver.
     pub fn with_backup(mut self, backup: Arc<BackupDriver>) -> Self {
         self.backup = Some(backup);
+        self
+    }
+
+    /// Enable the distributed recovery admin routes on this source.
+    pub fn with_recovery_capture(mut self, enabled: bool) -> Self {
+        self.recovery_capture = enabled;
         self
     }
 
@@ -483,6 +492,13 @@ impl Trust {
 /// there from a follower ([`crate::forward`]), after their credential
 /// checks.
 pub fn router(state: AppState) -> Router {
+    state.node.member_desk().set_recovery_ready(
+        state.recovery_capture
+            && state
+                .backup
+                .as_ref()
+                .is_some_and(|d| d.captures_replica(state.node.group(), state.node.engine())),
+    );
     let forward = || middleware::from_fn_with_state(state.clone(), crate::forward::layer);
     let admin = Router::new()
         .route(
@@ -496,6 +512,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/admin/leadership", post(post_leadership))
         .route("/v1/admin/backup", get(get_backup).post(post_backup))
         .route("/v1/admin/keys", get(get_keys).post(post_keys))
+        .merge(if state.recovery_capture {
+            crate::recovery::routes()
+        } else {
+            Router::new()
+        })
         .merge(crate::retention::admin_routes())
         .route("/v1/metrics", get(get_metrics))
         .merge(crate::timer::routes())

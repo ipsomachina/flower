@@ -248,7 +248,7 @@ pub fn mark(file: &Path, boot: Option<&str>) -> io::Result<()> {
         out.sync_all()?;
     }
     std::fs::rename(&temporary, &marker)?;
-    sync_directory(&marker)
+    sync_parent_directory(&marker)
 }
 
 /// Sync `file`, through a handle of its own: what any handle wrote
@@ -269,7 +269,7 @@ pub fn settle(file: &Path) -> io::Result<()> {
     sync(file)?;
     let marker = marker(file);
     match std::fs::remove_file(&marker) {
-        Ok(()) => sync_directory(&marker),
+        Ok(()) => sync_parent_directory(&marker),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -277,7 +277,7 @@ pub fn settle(file: &Path) -> io::Result<()> {
 
 /// Make a rename or removal in a file's directory durable. Windows has
 /// no directory handle to sync; NTFS journals the metadata.
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path
         .parent()

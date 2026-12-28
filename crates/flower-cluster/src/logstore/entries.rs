@@ -218,6 +218,7 @@ mod tests {
                         change: CatalogChange::Resize {
                             groups: vec!["east".into()],
                             op: "move".into(),
+                            bind_group_uids: true,
                         },
                     },
                 ],

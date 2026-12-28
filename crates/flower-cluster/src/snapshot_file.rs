@@ -168,11 +168,12 @@ pub(crate) struct Images {
 }
 
 impl Images {
-    /// Once the recorded image is validated, remove abandoned parts and
+    /// Collect abandoned parts for removal after ownership checks, plus
     /// superseded images, including wire 10's uncompressed files.
-    pub(crate) fn open(dir: PathBuf, keep: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn open(dir: PathBuf, keep: Option<&str>) -> io::Result<(Self, Vec<PathBuf>)> {
         std::fs::create_dir_all(&dir)?;
         let mut next = 0;
+        let mut obsolete = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -181,15 +182,18 @@ impl Images {
             {
                 next = next.max(index.saturating_add(1));
                 if Some(name) != keep {
-                    let _ = std::fs::remove_file(entry.path());
+                    obsolete.push(entry.path());
                 }
             }
         }
-        Ok(Images {
-            dir,
-            next: AtomicU64::new(next),
-            sync: AtomicBool::new(true),
-        })
+        Ok((
+            Images {
+                dir,
+                next: AtomicU64::new(next),
+                sync: AtomicBool::new(true),
+            },
+            obsolete,
+        ))
     }
 
     /// Whether image files and their directory are synced.

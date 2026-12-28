@@ -58,6 +58,19 @@ pub enum GroupStatus {
     Removed,
 }
 
+/// Root's reservation for draining one coordinator, and the certified
+/// group-log position once removal commits. Old catalog rows have no proof.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptDrain {
+    #[serde(with = "uid")]
+    pub uid: u64,
+    #[serde(with = "uid")]
+    pub revision: u64,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<u64>,
+}
+
 /// One group, as the catalog lists it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GroupEntry {
@@ -77,6 +90,22 @@ pub struct GroupEntry {
     pub op: String,
     /// When it was created, ms since the epoch.
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_drain: Option<ReceiptDrain>,
+}
+
+impl GroupEntry {
+    /// This group's terminal log certified that no coordinator outcome or
+    /// preparation remained. An older unchecked removal cannot prove a miss.
+    pub fn receipt_drain_proven(&self) -> bool {
+        self.status == GroupStatus::Removed
+            && self.receipt_drain.as_ref().is_some_and(|proof| {
+                proof.uid == self.uid
+                    && proof.op == self.op
+                    && proof.revision > 0
+                    && proof.terminal.is_some_and(|index| index > 0)
+            })
+    }
 }
 
 /// A partition's lifecycle in the catalog.
@@ -152,6 +181,10 @@ impl MovePhase {
 /// One move of a partition between groups.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Movement {
+    /// The group identities at move admission. Older catalog images kept
+    /// only names, which remain permanently reserved in this catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_uids: Option<MovementGroupIds>,
     /// The operation that began it.
     pub op: String,
     /// The partition.
@@ -172,6 +205,32 @@ pub struct Movement {
     pub started_ms: u64,
     /// When it last changed phase, ms since the epoch.
     pub updated_ms: u64,
+}
+
+/// Immutable Raft identities of the two groups in a partition move.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MovementGroupIds {
+    #[serde(with = "uid")]
+    pub source: u64,
+    #[serde(with = "uid")]
+    pub destination: u64,
+}
+
+impl MovementGroupIds {
+    fn read(write: &WriteTxn, source: &str, destination: &str) -> Result<Self> {
+        let uid = |name| -> Result<u64> {
+            if name == ROOT_GROUP {
+                return Ok(0);
+            }
+            read_group(write, name)?
+                .map(|g| g.uid)
+                .ok_or_else(|| Error::corrupt(format!("move references unknown group {name}")))
+        };
+        Ok(Self {
+            source: uid(source)?,
+            destination: uid(destination)?,
+        })
+    }
 }
 
 /// One named partition, as the catalog lists it.
@@ -198,7 +257,12 @@ pub struct PartitionEntry {
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum CatalogChange {
     /// Balance partition counts over these active groups using durable moves.
-    Resize { groups: Vec<String>, op: String },
+    Resize {
+        groups: Vec<String>,
+        op: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bind_group_uids: bool,
+    },
     /// Set or clear a group's preferred leader. Clearing disables placement.
     PreferLeader {
         group: String,
@@ -242,6 +306,17 @@ pub enum CatalogChange {
         /// The operation.
         op: String,
     },
+    /// Reserve an empty group's placement before its coordinator drain.
+    ReserveReceiptDrain { group: String, op: String },
+    /// Compare and release the reservation, or commit removal after a seal.
+    FinishReceiptDrain {
+        group: String,
+        op: String,
+        #[serde(with = "uid")]
+        uid: u64,
+        revision: u64,
+        terminal: Option<u64>,
+    },
     /// List a new partition owned by `group` at epoch 1.
     CreatePartition {
         /// Its name.
@@ -274,6 +349,9 @@ pub enum CatalogChange {
     },
     /// Begin moving a partition to `destination`.
     BeginMove {
+        /// Recovery-mode writers request persisted coordinator provenance.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bind_group_uids: bool,
         /// The partition.
         partition: String,
         /// The group it moves to.
@@ -428,7 +506,22 @@ fn usable_group(write: &WriteTxn, name: &str) -> Result<bool> {
     if name == ROOT_GROUP {
         return Ok(true);
     }
-    Ok(read_group(write, name)?.is_some_and(|group| group.status == GroupStatus::Active))
+    Ok(read_group(write, name)?
+        .is_some_and(|group| group.status == GroupStatus::Active && group.receipt_drain.is_none()))
+}
+
+/// Discard unfinished removal reservations in new offline root history.
+pub fn reset_receipt_drains(write: &WriteTxn, catalog: &Catalog) -> Result<()> {
+    for active in catalog
+        .groups
+        .values()
+        .filter(|g| g.status == GroupStatus::Active && g.receipt_drain.is_some())
+    {
+        let mut group = active.clone();
+        group.receipt_drain = None;
+        put(write, &key(GROUP_PREFIX, &group.name), &group)?;
+    }
+    Ok(())
 }
 
 /// Whether `name` may name a partition: a database name, not empty,
@@ -455,7 +548,11 @@ pub fn apply(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Ho
 
 fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
     match change {
-        CatalogChange::Resize { groups, op } => management::resize(write, groups, op, now_ms),
+        CatalogChange::Resize {
+            groups,
+            op,
+            bind_group_uids,
+        } => management::resize(write, groups, op, now_ms, *bind_group_uids),
         CatalogChange::PreferLeader { group, node, op } => {
             management::prefer(write, group, *node, op)
         }
@@ -488,6 +585,7 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                 founder: None,
                 op: op.clone(),
                 created_ms: now_ms,
+                receipt_drain: None,
             };
             put(write, &key(GROUP_PREFIX, group), &entry)?;
             management::spread(write, &entry)?;
@@ -532,7 +630,9 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                 GroupStatus::Removed => conflict(format!("group `{group}` was removed")),
             }
         }
-        CatalogChange::RemoveGroup { group, op } => {
+        CatalogChange::RemoveGroup { group, op }
+        | CatalogChange::ReserveReceiptDrain { group, op }
+        | CatalogChange::FinishReceiptDrain { group, op, .. } => {
             if group == ROOT_GROUP {
                 return conflict(format!("`{ROOT_GROUP}` is never removed"));
             }
@@ -559,6 +659,59 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                         partition.name
                     ));
                 }
+            }
+            match change {
+                CatalogChange::ReserveReceiptDrain { .. } => {
+                    if entry.status != GroupStatus::Active {
+                        return conflict(format!("group `{group}` is not active"));
+                    }
+                    if let Some(reserved) = &entry.receipt_drain {
+                        return if reserved.op == *op {
+                            Ok(Step::Replayed(to_value(&entry)))
+                        } else {
+                            conflict(format!(
+                                "resume removal of group `{group}` with operation `{}`",
+                                reserved.op
+                            ))
+                        };
+                    }
+                    entry.receipt_drain = Some(ReceiptDrain {
+                        uid: entry.uid,
+                        op: op.clone(),
+                        revision: write.meta_u64(CATALOG_DB, REVISION_ROW)? + 1,
+                        terminal: None,
+                    });
+                    put(write, &key(GROUP_PREFIX, group), &entry)?;
+                    return Ok(Step::Changed(to_value(&entry)));
+                }
+                CatalogChange::FinishReceiptDrain {
+                    uid,
+                    revision,
+                    terminal,
+                    ..
+                } => {
+                    let Some(reserved) = &mut entry.receipt_drain else {
+                        return conflict("no matching receipt drain reservation");
+                    };
+                    if reserved.uid != *uid
+                        || reserved.revision != *revision
+                        || reserved.op != *op
+                        || reserved.terminal.is_some()
+                        || terminal == &Some(0)
+                    {
+                        return conflict("receipt drain reservation changed");
+                    }
+                    if terminal.is_none() {
+                        entry.receipt_drain = None;
+                        put(write, &key(GROUP_PREFIX, group), &entry)?;
+                        return Ok(Step::Changed(to_value(&entry)));
+                    }
+                    reserved.terminal = *terminal;
+                }
+                _ if entry.receipt_drain.is_some() => {
+                    return conflict("group has a reserved receipt drain");
+                }
+                _ => {}
             }
             entry.status = GroupStatus::Removed;
             entry.op = op.clone();
@@ -654,6 +807,7 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
             }
         }
         CatalogChange::BeginMove {
+            bind_group_uids,
             partition,
             destination,
             op,
@@ -690,6 +844,9 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
                 return conflict(format!("partition `{partition}` ran out of epochs"));
             };
             entry.movement = Some(Movement {
+                group_uids: bind_group_uids
+                    .then(|| MovementGroupIds::read(write, &entry.owner, destination))
+                    .transpose()?,
                 op: op.clone(),
                 partition: partition.clone(),
                 source: entry.owner.clone(),
@@ -801,6 +958,36 @@ fn step(write: &WriteTxn, change: &CatalogChange, now_ms: u64) -> Result<Step> {
     }
 }
 
+/// Finish an in-flight move in a private restore image. The catalog cutover
+/// fixes the owner and epoch. The restore has activated that owner and removed
+/// the temporary copy, so there is no live operation to drive in the new
+/// history. Keep its audit record at this revision.
+pub fn settle_restored_move(write: &WriteTxn, partition: &str) -> Result<()> {
+    let Some(mut entry) = read_partition(write, partition)? else {
+        return Err(Error::corrupt("missing restored partition"));
+    };
+    let Some(mut movement) = entry.movement.take() else {
+        return Ok(());
+    };
+    let cut_over = matches!(movement.phase, MovePhase::Activating | MovePhase::Retiring);
+    movement.phase = if cut_over {
+        MovePhase::Complete
+    } else {
+        MovePhase::Aborted
+    };
+    if !cut_over {
+        movement.reason = Some("cancelled by coordinated restore before catalog cutover".into());
+    }
+    entry.status = PartitionStatus::Active;
+    record_finished(write, &movement)?;
+    put(write, &key(PARTITION_PREFIX, partition), &entry)?;
+    let revision = write
+        .meta_u64(CATALOG_DB, REVISION_ROW)?
+        .checked_add(1)
+        .ok_or_else(|| Error::corrupt("catalog revision overflow"))?;
+    write.set_meta_u64(CATALOG_DB, REVISION_ROW, revision)
+}
+
 /// A finished move of `partition` under `op`, from history.
 fn finished_move(write: &WriteTxn, partition: &str, op: &str) -> Result<Option<Movement>> {
     for (_, value) in write.scan_meta_prefix(CATALOG_DB, MOVE_PREFIX)? {
@@ -902,6 +1089,7 @@ mod tests {
                 .unwrap();
         }
         let resize = CatalogChange::Resize {
+            bind_group_uids: false,
             groups: vec!["west".into(), "east".into()],
             op: "balance".into(),
         };
@@ -921,6 +1109,7 @@ mod tests {
         assert!(
             fixture
                 .apply(CatalogChange::Resize {
+                    bind_group_uids: false,
                     groups: vec!["east".into()],
                     op: "balance".into()
                 })
@@ -929,6 +1118,7 @@ mod tests {
         assert!(
             fixture
                 .apply(CatalogChange::Resize {
+                    bind_group_uids: false,
                     groups: vec!["east".into()],
                     op: "another".into()
                 })
@@ -1083,6 +1273,7 @@ mod tests {
             })
             .unwrap();
         let begin = |op: &str| CatalogChange::BeginMove {
+            bind_group_uids: false,
             partition: "acme".into(),
             destination: "west".into(),
             op: op.into(),
@@ -1143,6 +1334,7 @@ mod tests {
         // Moving back, then giving up: the source serves at the epoch
         // after the transfer's.
         let back = CatalogChange::BeginMove {
+            bind_group_uids: true,
             partition: "acme".into(),
             destination: "east".into(),
             op: "m3".into(),
@@ -1159,6 +1351,14 @@ mod tests {
         let state = catalog.catalog();
         assert_eq!(state.moves.len(), 2);
         assert_eq!(state.moves[1].phase, MovePhase::Aborted);
+        assert!(state.moves[0].group_uids.is_none());
+        assert_eq!(
+            state.moves[1].group_uids,
+            Some(MovementGroupIds {
+                source: 7,
+                destination: 7
+            })
+        );
         assert_eq!(state.partitions["acme"].movement, None);
     }
 }

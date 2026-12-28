@@ -399,9 +399,16 @@ async fn point_in_time_recovery_replays_catalog_changes() {
         .await
         .unwrap();
     let expected = sign(&node, b"m").unwrap();
-    // The applied write can reply before OpenRaft publishes its metrics.
-    // Restore through the archive cut taken from the state machine.
-    let target = driver.archive_now().await.unwrap().to;
+    // Raft may acknowledge the binding before publishing its status metrics.
+    let target = StateMachine::group_applied(&*node.engine().lock().await)
+        .unwrap()
+        .unwrap()
+        .index;
+    let archive = driver.archive_now().await.unwrap();
+    assert!(
+        archive.from < target && target <= archive.to,
+        "{archive:?}, target {target}"
+    );
     registry.unregister(1);
     node.shutdown().await.unwrap();
 
@@ -678,9 +685,15 @@ async fn point_in_time_recovery_drops_derived_values_with_key_changes() {
     .await
     .unwrap();
     assert_eq!(key_readers(&*node.engine().lock().await), 0);
-    // The applied write can reply before OpenRaft publishes its metrics.
-    // Restore through the archive cut taken from the state machine.
-    let target = driver.archive_now().await.unwrap().to;
+    let target = StateMachine::group_applied(&*node.engine().lock().await)
+        .unwrap()
+        .unwrap()
+        .index;
+    let archive = driver.archive_now().await.unwrap();
+    assert!(
+        archive.from < target && target <= archive.to,
+        "{archive:?}, target {target}"
+    );
     registry.unregister(1);
     node.shutdown().await.unwrap();
 

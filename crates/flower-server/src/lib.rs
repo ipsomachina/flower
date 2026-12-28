@@ -73,6 +73,7 @@ pub mod json_patch;
 pub mod listener;
 mod protocol;
 pub mod queue;
+mod recovery;
 pub mod retention;
 mod sync_body;
 pub mod telemetry;

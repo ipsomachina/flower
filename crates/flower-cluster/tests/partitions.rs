@@ -158,6 +158,7 @@ async fn resize_moves_surplus_and_preferred_leaders_converge() {
         })
         .await;
     let resize = CatalogChange::Resize {
+        bind_group_uids: false,
         groups: vec!["east".into(), "west".into()],
         op: "balance".into(),
     };
@@ -191,6 +192,7 @@ async fn resize_moves_surplus_and_preferred_leaders_converge() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     host.change_catalog(CatalogChange::Resize {
+        bind_group_uids: false,
         groups: vec!["east".into()],
         op: "shrink".into(),
     })

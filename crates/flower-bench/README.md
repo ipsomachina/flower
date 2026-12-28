@@ -12,6 +12,8 @@ sample a server's stacks, compare a run with a baseline (failing past a
 regression threshold) and publish results. Any failed audit check makes it
 exit nonzero. Throughput has no pass threshold.
 
+For recovery after losing every server, use the [multi-group recovery drills](recovery/README.md). They recreate three independent members from sealed archives, check transactions and placement through the public API, and measure archive lag, write latency and time to the first new transfer.
+
 ## Run it
 
 The fun one: three replicas, a leader kill one minute in, and the live

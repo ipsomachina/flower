@@ -85,7 +85,13 @@ pub(super) fn spread(write: &WriteTxn, group: &GroupEntry) -> Result<()> {
     )
 }
 
-pub(super) fn resize(write: &WriteTxn, groups: &[String], op: &str, now: u64) -> Result<Step> {
+pub(super) fn resize(
+    write: &WriteTxn,
+    groups: &[String],
+    op: &str,
+    now: u64,
+    bind_group_uids: bool,
+) -> Result<Step> {
     let unique: BTreeSet<_> = groups.iter().cloned().collect();
     if unique.is_empty() || unique.len() != groups.len() || op.is_empty() {
         return conflict("resize needs distinct groups and a nonempty operation identity");
@@ -145,6 +151,9 @@ pub(super) fn resize(write: &WriteTxn, groups: &[String], op: &str, now: u64) ->
     // Everything that can refuse is checked before the first write.
     for (mut owner, destination) in surplus.into_iter().zip(destinations) {
         let movement = Movement {
+            group_uids: bind_group_uids
+                .then(|| super::MovementGroupIds::read(write, &owner.owner, &destination))
+                .transpose()?,
             op: format!("resize:{}:{op}:{}", op.len(), owner.name),
             partition: owner.name.clone(),
             source: owner.owner.clone(),
