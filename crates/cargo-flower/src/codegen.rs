@@ -1,9 +1,25 @@
 //! Deterministic TypeScript application contracts from the validated manifest.
+use flower_engine::access::{FieldPolicy, Rule};
 use flower_engine::descriptors::{DefKind, ModuleDef};
-use flower_sdk::schema::Schema;
+use flower_sdk::schema::{Field, Schema};
 
 fn quoted(value: &str) -> String {
     serde_json::to_string(value).expect("string serializes")
+}
+
+fn object<'a>(fields: impl Iterator<Item = &'a Field>, masks: &[FieldPolicy]) -> String {
+    let members = fields
+        .map(|field| {
+            let optional = field.optional
+                || masks.iter().any(|mask| {
+                    mask.name == field.name && !matches!(mask.read, None | Some(Rule::Const(true)))
+                });
+            let suffix = if optional { "?" } else { "" };
+            format!("{}{suffix}: {};", quoted(field.name), ty(field.schema))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{{ {members} }}")
 }
 
 fn ty(schema: Schema) -> String {
@@ -34,19 +50,7 @@ fn ty(schema: Schema) -> String {
                     .join(" | ")
             }
         }
-        Schema::Object { fields } => format!(
-            "{{ {} }}",
-            fields
-                .iter()
-                .map(|f| format!(
-                    "{}{}: {};",
-                    quoted(f.name),
-                    if f.optional { "?" } else { "" },
-                    ty(f.schema)
-                ))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
+        Schema::Object { fields } => object(fields.iter(), &[]),
     }
 }
 
@@ -72,6 +76,26 @@ pub fn typescript(module: &ModuleDef) -> String {
                 ty(args),
                 ty(result),
                 ty(errors)
+            ));
+        }
+        output.push_str("}\n");
+    }
+    if !module.projections.is_empty() {
+        output.push_str("export interface Projections {\n");
+        for (name, plan) in &module.projections {
+            let source = module
+                .collection(&plan.collection)
+                .expect("bound projection");
+            let Schema::Object { fields } = source.value_schema else {
+                unreachable!("projection sources are objects")
+            };
+            let selected = fields.iter().filter(|f| plan.fields.contains(f.name));
+            let masks = source.access.as_ref().map_or(&[][..], |p| &p.fields);
+            let name = quoted(name);
+            output.push_str(&format!(
+                "  {name}: {{ version: {}; args: Queries[{name}][\"args\"]; row: {} }};\n",
+                plan.version,
+                object(selected, masks)
             ));
         }
         output.push_str("}\n");
@@ -111,7 +135,7 @@ pub fn validate_call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flower_sdk::schema::{Field, v};
+    use flower_sdk::schema::v;
     #[test]
     fn preserves_omission_null_exact_integer_and_escaped_names() {
         let schema = Schema::Object {
@@ -125,6 +149,25 @@ mod tests {
         };
         assert_eq!(ty(schema), "{ \"a\\\"b\"?: (string | null); }");
         assert_eq!(ty(v::boolean()), "boolean");
+    }
+    #[test]
+    fn a_read_mask_makes_a_required_field_omittable_without_changing_its_type() {
+        let fields = [Field {
+            name: "count",
+            optional: false,
+            schema: Schema::DecimalU64,
+        }];
+        let mut policy = FieldPolicy {
+            name: "count".into(),
+            read: None,
+            write: Some(Rule::Const(false)),
+        };
+        assert_eq!(
+            object(fields.iter(), std::slice::from_ref(&policy)),
+            "{ \"count\": string; }"
+        );
+        policy.read = Some(Rule::Const(false));
+        assert_eq!(object(fields.iter(), &[policy]), "{ \"count\"?: string; }");
     }
     #[test]
     fn exports_only_public_aliases_and_validates_kind_before_delivery() {

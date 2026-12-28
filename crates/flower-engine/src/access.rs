@@ -382,6 +382,41 @@ impl Rule {
         }
     }
 
+    /// Row and index visibility must be decidable for the entire bucket
+    /// before seeking it. Other field masks may also use the row and key.
+    pub(crate) fn projection_inputs(
+        &self,
+        paths: &mut BTreeSet<Vec<String>>,
+        bucket: Option<&[String]>,
+    ) -> bool {
+        let mut valid = true;
+        self.each(&mut |rule| {
+            let mut check = |operand: &Operand| match operand {
+                Operand::Value(_) => {}
+                Operand::Ref(Root::Principal, path) => {
+                    paths.insert(path.clone());
+                }
+                Operand::Ref(Root::Key, _) if bucket.is_none() => {}
+                Operand::Ref(Root::Row, path) => {
+                    if let Some(fields) = bucket {
+                        valid &= matches!(path.as_slice(), [name] if fields.contains(name));
+                    }
+                }
+                _ => valid = false,
+            };
+            match rule {
+                Rule::Readable(..) | Rule::Stored(..) => valid = false,
+                Rule::Exists(op) => check(op),
+                Rule::Compare(_, left, right) => {
+                    check(left);
+                    check(right);
+                }
+                _ => {}
+            }
+        });
+        valid
+    }
+
     /// The collections its `readable`s name.
     fn readable_targets(&self) -> Vec<&str> {
         let mut targets = Vec::new();
@@ -485,7 +520,7 @@ pub(crate) fn caller_view(principal: Option<&Principal>) -> Value {
     Value::Object(map)
 }
 
-fn lookup<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+pub(crate) fn lookup<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     path.iter().try_fold(value, |value, segment| match value {
         Value::Object(fields) => fields.get(segment),
         Value::Array(items) => segment
@@ -928,7 +963,7 @@ impl Folded {
     /// Whether the caller sees a stored row. `fields` are the index
     /// fields that selected it: finding a row through a field the caller
     /// can't read would reveal that field, so such rows stay hidden too.
-    fn visible(
+    pub(crate) fn visible(
         &self,
         key: &Value,
         row: &Value,
@@ -971,7 +1006,7 @@ impl Folded {
     }
 
     /// The row without the fields the caller can't read.
-    fn redact(
+    pub(crate) fn redact(
         &self,
         key: &Value,
         row: Value,

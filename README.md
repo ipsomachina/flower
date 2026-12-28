@@ -13,6 +13,10 @@ the saved route and see pending deliveries. The browser and server run the same
 
 See [the specification](spec.md) for the architecture and API.
 
+[Resumable projections](PROJECTIONS.md) synchronize an authorized indexed
+slice across disconnects and member changes. See the
+[two-account test guest](examples/offline-projections).
+
 ## Install
 
 Download a [GitHub Release](https://github.com/ipsomachina/flower/releases)

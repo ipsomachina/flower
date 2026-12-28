@@ -165,12 +165,7 @@ pub(super) trait Fields {
 
     fn unpack_record(&self, db: &[u8], packed: &[u8]) -> Result<Vec<u8>> {
         // One-off reads do not need a cache allocation.
-        Decoder {
-            fields: self,
-            db,
-            names: None,
-        }
-        .unpack(packed)
+        Decoder::new(self, db, false).unpack(packed)
     }
 
     fn portable(&self, table: SnapshotTable, key: &[u8], value: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -197,10 +192,14 @@ pub(super) struct Decoder<'a, F: ?Sized> {
 
 impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
     pub(super) fn for_scan(fields: &'a F, db: &'a [u8]) -> Self {
+        Self::new(fields, db, true)
+    }
+
+    pub(super) fn new(fields: &'a F, db: &'a [u8], cache: bool) -> Self {
         Self {
             fields,
             db,
-            names: Some(Vec::new()),
+            names: cache.then(Vec::new),
         }
     }
 

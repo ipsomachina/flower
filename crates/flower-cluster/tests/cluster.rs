@@ -268,11 +268,9 @@ async fn open_single_node(dir: &std::path::Path, registry: &Registry) -> Node {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn literal_json_fix_reopens_existing_state_17_files() {
+async fn reopens_populated_preview_files() {
     let dir = tempfile::tempdir().unwrap();
-    // Pin the contract written by the previous build independently of
-    // the version reported by the reader under test.
-    let contract = "state17-snapshot1-value4";
+    let contract = flower_cluster::compat::storage_contract();
     let store = GroupStore::create(dir.path().join("group.redb")).unwrap();
     store.claim_contract(contract).unwrap().unwrap();
     let write = store.begin_write().unwrap();
@@ -435,20 +433,24 @@ async fn files_written_under_another_contract_never_open() {
     for (name, file) in [("group", "group.redb"), ("raft", "raft.redb")] {
         let path = dir.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
-        // Different state machine, same snapshot and value formats.
-        let other = "state16-snapshot1-value4";
-        let claimed = if file == "group.redb" {
-            GroupStore::create(path.join(file))
+        let other = "state17-snapshot1-value4";
+        if file == "group.redb" {
+            let db = redb::Database::create(path.join(file)).unwrap();
+            let write = db.begin_write().unwrap();
+            let table = redb::TableDefinition::<&[u8], &[u8]>::new("store");
+            write
+                .open_table(table)
                 .unwrap()
-                .claim_contract(other)
-                .unwrap()
+                .insert(b"contract".as_slice(), other.as_bytes())
+                .unwrap();
+            write.commit().unwrap();
         } else {
             LogStore::open(&path.join(file))
                 .unwrap()
                 .claim_contract(other)
                 .unwrap()
-        };
-        claimed.unwrap();
+                .unwrap();
+        }
         refused(open(name).await.err().unwrap(), other);
     }
 

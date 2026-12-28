@@ -1019,6 +1019,7 @@ async fn sleep_until_ms(at: Option<u64>) {
 
 /// The watch hub over a node.
 pub struct Hub {
+    pub(crate) projections: std::sync::OnceLock<Arc<crate::projection::Listeners>>,
     node: Arc<Node>,
     entries: Mutex<HashMap<QueryKey, Entry>>,
     next_id: AtomicU64,
@@ -1054,6 +1055,7 @@ impl Hub {
             entries: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             next_event: AtomicU64::new(0),
+            projections: std::sync::OnceLock::new(),
             behind: std::sync::Mutex::new(HashSet::new()),
             noticed: std::sync::Mutex::new(HashMap::new()),
             due: std::sync::Mutex::new(None),
@@ -1391,6 +1393,11 @@ impl Hub {
             let due = self.next_due();
             tokio::select! {
                 notice = notices.recv() => {
+                    if matches!(&notice, Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
+                        && let Some(listeners) = self.projections.get()
+                    {
+                        listeners.wake(&self.node, None);
+                    }
                     match notice {
                         Ok(notice) if notice.keys => self.keys_changed(&notice.db).await,
                         Ok(notice) => {
@@ -1436,6 +1443,7 @@ impl Hub {
         for (_, entry) in self.entries.lock().await.drain() {
             entry.fail(&stopped);
         }
+        self.projections.get_or_init(Arc::default).close();
     }
 
     /// Handle a commit notice: refresh the entries on `db` whose result
@@ -1445,6 +1453,9 @@ impl Hub {
         let woken = std::time::Instant::now();
         let reader = self.node.reader();
         let code = reader.code_version(db);
+        if let Some(listeners) = self.projections.get() {
+            listeners.wake(&self.node, Some((db, revision, &code)));
+        }
         let woken_keys: HashMap<QueryKey, Mode> = {
             let mut entries = self.entries.lock().await;
             {

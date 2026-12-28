@@ -332,7 +332,8 @@
       "type": "object",
       "properties": {
         "version": {
-          "enum": [1, 2]
+          "enum": [23041, 23042, 23043, 23044, 23045, 23046, 23047],
+          "description": "A peer accepts only its exact compiled state machine version."
         },
         "since": {
           "type": "integer",
@@ -394,21 +395,7 @@
         "current",
         "incarnation",
         "entries"
-      ],
-      "if": {
-        "properties": {
-          "version": {
-            "const": 1
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "entries": {
-            "maxItems": 0
-          }
-        }
-      }
+      ]
     },
     "WatchSnapshot": {
       "type": "object",

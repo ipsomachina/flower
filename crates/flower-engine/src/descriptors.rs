@@ -248,9 +248,113 @@ pub struct ImportDef {
     pub definitions: Vec<ImportedDef>,
 }
 
+/// The deploy-time proof for a projection. Index order also fixes the
+/// mapping from named arguments to equality components.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectionDef {
+    pub version: u32,
+    pub collection: String,
+    pub index: IndexDescriptor,
+    pub fields: BTreeSet<String>,
+    pub(crate) visibility: BTreeSet<Vec<String>>,
+}
+
+fn load_projection(module: &mut ModuleDef, item: &Value) -> Result<()> {
+    let def = as_object(item, "projection must be an object")?;
+    let text = |name| as_str(get(def, name)?, "projection name must be text");
+    let name = text("name")?;
+    // The SDK handles these names outside ordinary method dispatch and access checks.
+    if name == flower_sdk::auth::AUTHORIZE || name.starts_with(flower_sdk::auth::SESSION_METHODS) {
+        return Err(manifest_error("reserved projection method name"));
+    }
+    let version = as_u32(get(def, "version")?, "invalid projection version")?;
+    let collection = text("collection")?;
+    let index = text("index")?;
+    let invalid = || {
+        manifest_error(
+            "projection requires a unique versioned HTTP query, string key and matching string equality index",
+        )
+    };
+    let source = module.collection(collection).ok_or_else(invalid)?;
+    let mut matching = source.indexes.iter().filter(|i| i.name == index);
+    let index = matching.next().ok_or_else(invalid)?;
+    let Some(Schema::Object { fields: args }) = module.args.get(name) else {
+        return Err(invalid());
+    };
+    let Schema::Object { fields: row } = source.value_schema else {
+        return Err(invalid());
+    };
+    let required = |fields: &[SchemaField], name: &str| {
+        let mut named = fields.iter().filter(|f| f.name == name);
+        named
+            .next()
+            .is_some_and(|f| !f.optional && matches!(f.schema, Schema::String { .. }))
+            && named.next().is_none()
+    };
+    if def.len() != 5
+        || version == 0
+        || matching.next().is_some()
+        || collection.contains('\0')
+        || index.name.contains('\0')
+        || module.projections.contains_key(name)
+        || module.http.get(name).map(String::as_str) != Some(name)
+        || module.def_kinds.get(name) != Some(&DefKind::Query)
+        || !matches!(source.key_schema, Schema::String { .. })
+        || args.len() != index.fields.len()
+        || args.len() > 8
+        || !index
+            .fields
+            .iter()
+            .enumerate()
+            .all(|(i, f)| !index.fields[..i].contains(f) && required(args, f) && required(row, f))
+    {
+        return Err(invalid());
+    }
+    let mut visibility = BTreeSet::from([vec!["subject".into()], vec!["tenant".into()]]);
+    if let Some(policy) = &source.access {
+        let mut allowed = |rule: &Rule, bucket: bool| {
+            rule.projection_inputs(&mut visibility, bucket.then_some(index.fields.as_slice()))
+        };
+        if !allowed(&policy.read, true)
+            || policy.fields.iter().any(|field| {
+                field
+                    .read
+                    .as_ref()
+                    .is_some_and(|rule| !allowed(rule, index.fields.contains(&field.name)))
+            })
+        {
+            return Err(manifest_error(
+                "projection row and index access require principal and equality fields only; other masks may also use row and key",
+            ));
+        }
+    }
+    let mut fields = BTreeSet::new();
+    for field in as_array(get(def, "fields")?, "projection fields must be an array")? {
+        let field = as_str(field, "projection field must be text")?;
+        if row.iter().filter(|f| f.name == field).count() != 1 || !fields.insert(field.to_owned()) {
+            return Err(manifest_error("unknown or duplicate projection field"));
+        }
+    }
+    if fields.is_empty() || fields.len() > 64 {
+        return Err(manifest_error("a projection selects 1 to 64 fields"));
+    }
+    module.projections.insert(
+        name.to_owned(),
+        ProjectionDef {
+            version,
+            collection: collection.to_owned(),
+            index: index.clone(),
+            fields,
+            visibility,
+        },
+    );
+    Ok(())
+}
+
 /// One module's deployed descriptors.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModuleDef {
+    pub projections: BTreeMap<String, ProjectionDef>,
     /// Collection-scoped capabilities for request-time SQL.
     pub sql_endpoints: HashMap<String, SqlEndpointDef>,
     /// Collection descriptors.
@@ -667,7 +771,13 @@ pub fn load_module(manifest: &Value) -> Result<ModuleDef> {
         queues,
         sql: HashMap::new(),
         sql_endpoints: HashMap::new(),
+        projections: BTreeMap::new(),
     };
+    if let Some(plans) = root.get("projections") {
+        for plan in as_array(plans, "projections must be an array")? {
+            load_projection(&mut module, plan)?;
+        }
+    }
     if let Some(plans) = root.get("sql") {
         for enc in as_array(plans, "sql must be an array")? {
             let def = as_object(enc, "SQL declaration must be an object")?;

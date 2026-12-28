@@ -26,6 +26,7 @@ members = [
     "examples/typed-modules-provider",
     "examples/typed-modules-consumer",
     "examples/sql-queries",
+    "examples/offline-projections",
     "sdk/typescript/integration/route-model",
     "sdk/typescript/integration/routes",
 ]

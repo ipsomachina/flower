@@ -148,7 +148,7 @@ pub fn compatibility() -> &'static Compatibility {
         // 11: exclude peers that can fail to apply literal JSON results
         // or build different indexes from the same rows. Require checksummed
         // FLRSNP03 snapshots, the wire 10 default.
-        raft_wire: 11,
+        raft_wire: flower_protocol::RAFT_WIRE,
         // 2: `ClusterWrite::Batch` entries, and every data entry records
         // the group head batches check (`flower_engine::batch`);
         // `ClusterWrite::Keys` catalog entries; manifests with exports,
@@ -233,7 +233,7 @@ pub fn compatibility() -> &'static Compatibility {
         // and fuel charges are bounded, and SQL equality probes both signed zeros.
         // 17: SQL bounds driving selectors before encoding their addresses.
         // Indexed equality covers signed zeros inside legacy JSON records.
-        state_machine: 17,
+        state_machine: flower_protocol::STATE_MACHINE_VERSION,
         snapshot_format: SYNC_SNAPSHOT_VERSION,
         // 2: `$queue` rows split into ready (scope, priority, turn,
         // due), waiting, claimed, dead and completed classes under a
@@ -245,7 +245,7 @@ pub fn compatibility() -> &'static Compatibility {
         // (`flower_engine::storage::codec::OutcomeTime`) behind a flag.
         // 4: the time follows the code identity with no flag, and the
         // decoder refuses format 3's flag as corrupt.
-        value_format: 4,
+        value_format: u32::from(flower_protocol::VALUE_FORMAT),
         guest_runtime: "wasmtime-49.0.7".to_string(),
         build: env!("CARGO_PKG_VERSION").to_string(),
     })
@@ -298,11 +298,10 @@ mod tests {
     }
 
     #[test]
-    fn literal_json_requires_new_peers_but_reopens_state_17_stores() {
+    fn previous_wire_cannot_join_even_with_matching_storage() {
         let current = compatibility();
-        assert_eq!(current.contract(), "wire11-state17-snapshot1-value4");
         let previous = Compatibility {
-            raft_wire: 10,
+            raft_wire: current.raft_wire - 1,
             ..current.clone()
         };
         assert!(!current.compatible_with(&previous));
@@ -310,15 +309,25 @@ mod tests {
     }
 
     #[test]
-    fn join_manifests_require_homogeneous_members_and_a_fresh_store() {
+    fn only_identical_apply_contracts_can_share_data_or_sync() {
         let current = compatibility();
-        for older in [12, 13, 14, 15, 16] {
-            let previous = Compatibility {
-                state_machine: older,
+        let mask = current.state_machine & 7;
+        assert_eq!(current.state_machine, flower_protocol::SYNC_VERSION);
+        assert_eq!(current.state_machine, 0x5a00 + mask);
+        assert_eq!(current.raft_wire, [11, 13, 12, 14][(mask & 3) as usize]);
+        assert_eq!(current.value_format, if mask == 4 { 4 } else { 32 + mask });
+        assert_eq!(current.snapshot_format, 1);
+        for state_machine in [12, 13, 14, 15, 16, 17, 18, 0x5926, 0x5927, 0x5937]
+            .into_iter()
+            .chain(0x5a01..=0x5a07)
+        {
+            let other = Compatibility {
+                state_machine,
                 ..current.clone()
             };
-            assert!(!current.compatible_with(&previous));
-            assert_ne!(current.stored(), previous.stored());
+            let matches = state_machine == current.state_machine;
+            assert_eq!(current.compatible_with(&other), matches);
+            assert_eq!(current.stored() == other.stored(), matches);
         }
     }
 
@@ -341,10 +350,7 @@ mod tests {
         layout.push(0x02);
         layout.extend_from_slice(&5u64.to_be_bytes());
         layout.extend_from_slice(b"v");
-        assert_eq!(
-            (compatibility().value_format, encode_outcome(&outcome)),
-            (4, layout)
-        );
+        assert_eq!(encode_outcome(&outcome), layout);
     }
 
     #[test]

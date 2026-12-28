@@ -436,12 +436,27 @@ executes reads; the engine manifest loader rebinds at deployment.
 ## Compatibility and deployment
 
 Host operations 35/36, named plans, scoped SDK endpoints and decimal schemas
-were introduced in **state_machine 10**. Named INNER and LEFT JOINs use **state_machine 17**.
-Every cluster member validates and executes plans and must use the same
-state-machine version. The peer protocol is **raft_wire 11**, the stored
-value format is **4**, and the snapshot format is **1**. To upgrade across
-a storage-contract change, back up the database and restore it into a fresh
-directory as described in the [CLI guide](web/docs/reference/cli.html#serve).
+arrived in state machine 10. Named INNER and LEFT JOINs arrived in 17.
+The preview contract depends on the features compiled into the binary.
+Check the full tuple in the startup log on every member. A disabled endpoint
+does not change the stored format. Snapshot framing stays at version 1.
+
+| Compiled features | State machine and sync | Raft wire | Value format |
+| --- | ---: | ---: | ---: |
+| Ranked pages | 23041 | 13 | 33 |
+| Entity preconditions | 23042 | 12 | 34 |
+| Pages and preconditions | 23043 | 14 | 35 |
+| Projections | 23044 | 11 | 4 |
+| Pages and projections | 23045 | 13 | 37 |
+| Preconditions and projections | 23046 | 12 | 38 |
+| All three | 23047 | 14 | 39 |
+
+Upgrade members and native replicas together. Keep the original binary, files
+and backups for rollback. Use fresh directories and a new backup location
+when the storage contract changes. With ranked pages, crossing contracts
+requires a logical export and import. For the supported offline migration
+from state 17 without ranked pages, see the
+[upgrade procedure](web/docs/guides/operations.html#upgrades).
 
 ## Next increments and acceptance conditions
 

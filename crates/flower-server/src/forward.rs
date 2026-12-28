@@ -92,9 +92,19 @@ pub(crate) async fn deadline(request: Request, next: Next) -> Response {
         ))
         .into_response();
     };
-    // A local group router can run inside an already timed dispatch.
     let at = deadline::bounded(budget);
-    deadline::scoped(Some(at), next.run(request)).await
+    let projection = request.uri().path() == crate::projection::PATH;
+    let response = deadline::scoped(Some(at), next.run(request));
+    if !projection {
+        return response.await;
+    }
+    // Include the initial read barrier but leave an established SSE body alone.
+    if !budget.is_zero()
+        && let Ok(response) = tokio::time::timeout_at(at, response).await
+    {
+        return response;
+    }
+    ApiError::deadline_exceeded().into_response()
 }
 
 /// Forward requests this member answered with a forward, and name the
@@ -125,6 +135,13 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             )
             .into_response();
         }
+        return name_leader(&state.node, response);
+    }
+    // A projection already fences its local read. Do not relay a live stream.
+    if parts.uri.path() == crate::projection::PATH {
+        let response = next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
         return name_leader(&state.node, response);
     }
     // Kept for a forward: the body is shared, not copied.
@@ -201,6 +218,11 @@ pub(crate) async fn buffer(
     let path = parts.uri.path();
     let limit = if matches!(path, "/v1/deploy" | "/v1/admin/deployments") {
         state.deploy_limit
+    } else if path == crate::projection::PATH {
+        state
+            .limits()
+            .call_max_bytes()
+            .min(crate::projection::BODY_LIMIT)
     } else {
         state.limits().call_max_bytes()
     };
@@ -300,6 +322,18 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 
 /// The leader's answer, as the client gets it.
 pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
+    relay_with(forwarded, plain)
+}
+
+pub(crate) fn plain(status: StatusCode, body: Vec<u8>) -> Response {
+    (status, body).into_response()
+}
+
+/// Decode refusal metadata before handing ownership to the route's output budget.
+pub(crate) fn relay_with(
+    forwarded: ForwardedResponse,
+    render: impl FnOnce(StatusCode, Vec<u8>) -> Response,
+) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
     // Peer RPCs carry no response extensions. Restore the owner's refusal
     // marker for a retry through either a local follower or a remote group.
@@ -317,7 +351,7 @@ pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
     } else {
         None
     };
-    let mut response = (status, forwarded.body).into_response();
+    let mut response = render(status, forwarded.body);
     if let Some(failure) = failure {
         response.extensions_mut().insert(failure);
     }

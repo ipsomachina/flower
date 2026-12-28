@@ -252,6 +252,7 @@ pub struct AppState {
     pub node: Arc<Node>,
     /// Watch hub sharing query evaluation across subscribers.
     pub hub: Arc<Hub>,
+    pub projections: Option<Arc<crate::projection::Service>>,
     /// Backup driver for admin-triggered backups, if configured.
     pub backup: Option<Arc<BackupDriver>>,
     /// Admin bearer token; admin endpoints 403 without one.
@@ -296,6 +297,7 @@ impl AppState {
         AppState {
             hub: Arc::new(Hub::new_with_limits(node.clone(), watches)),
             node,
+            projections: None,
             backup: None,
             admin_token: None,
             worker_token: None,
@@ -526,6 +528,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/mutate", post(post_mutate))
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
+        .route(
+            crate::projection::PATH,
+            post(crate::projection::post)
+                .route_layer(DefaultBodyLimit::max(crate::projection::BODY_LIMIT)),
+        )
         .merge(crate::retention::routes())
         .layer(forward())
         .layer(middleware::from_fn_with_state(
@@ -535,11 +542,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/status", get(get_status))
         .route(
             "/v1/protocol",
-            get(|| async {
+            get(|State(state): State<AppState>| async move {
                 Json(flower_protocol::Discovery {
                     version: flower_protocol::VERSION,
                     capabilities: flower_protocol::CAPABILITIES
                         .iter()
+                        .filter(|&&c| {
+                            c != flower_protocol::Capability::ProjectionV1.as_str()
+                                || state.projections.is_some()
+                        })
                         .map(|capability| (*capability).to_owned())
                         .collect(),
                 })
@@ -852,10 +863,17 @@ fn failure_status(code: &str) -> StatusCode {
     if code == "invalid_read_token" {
         return StatusCode::BAD_REQUEST;
     }
+    if code == "projection_args" {
+        return StatusCode::BAD_REQUEST;
+    }
+    if code == "projection_row_limit" {
+        return StatusCode::UNPROCESSABLE_ENTITY;
+    }
     if code == "wrong_history" {
         return StatusCode::CONFLICT;
     }
     if code == RECEIPT_COMMIT_TIMEOUT
+        || code == "projection_history"
         || code == flower_cluster::partitions::GROUP_UNREACHABLE
         || code == RECOVERING
         || code == STALE_REPLICA

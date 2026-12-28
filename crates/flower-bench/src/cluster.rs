@@ -159,6 +159,7 @@ pub struct Cluster {
     worker_token: String,
     /// What members present to each other: never the admin token.
     peer_token: String,
+    projection_key: Option<String>,
     binary: PathBuf,
     root: Mutex<Option<Root>>,
     /// The key-wrapping file every server mounts, with `crypto`.
@@ -227,6 +228,15 @@ impl Cluster {
     /// Start the replicas and wait until every one is ready and agrees
     /// on a leader.
     pub async fn start(spec: &ClusterSpec) -> Result<Cluster, String> {
+        Self::start_with_projections(spec, false).await
+    }
+
+    /// Projection fault tests share a cursor key across restarts and
+    /// truncate the Raft tail aggressively to exercise snapshot installs.
+    pub async fn start_with_projections(
+        spec: &ClusterSpec,
+        projections: bool,
+    ) -> Result<Cluster, String> {
         if spec.replicas != 1 && spec.replicas != 3 {
             return Err("--replicas must be 1 or 3".to_string());
         }
@@ -277,6 +287,7 @@ impl Cluster {
             admin_token: random_hex(16),
             worker_token: random_hex(16),
             peer_token: random_hex(16),
+            projection_key: projections.then(|| random_hex(32)),
             binary: spec.binary.clone(),
             root: Mutex::new(Some(root)),
             wrapping,
@@ -369,10 +380,21 @@ impl Cluster {
             .env("FLOWER_ADMIN_TOKEN", &self.admin_token)
             .env("FLOWER_WORKER_TOKEN", &self.worker_token)
             .env("FLOWER_PEER_TOKEN", &self.peer_token)
+            .env_remove("FLOWER_PROJECTION_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr))
             .kill_on_drop(true);
+        if let Some(key) = &self.projection_key {
+            command
+                .env_remove("FLOWER_BACKUP_DIR")
+                .env_remove("FLOWER_BACKUP_URL")
+                .env_remove("FLOWER_BACKUP_KEYSTORE")
+                .env_remove("FLOWER_BACKUP_KEK_FILE")
+                .env("FLOWER_PROJECTION_KEY", key)
+                .env("FLOWER_RAFT_SNAPSHOT_LOGS", "4")
+                .env("FLOWER_RAFT_KEEP_LOGS", "1");
+        }
         if let Some(tls) = &self.tls {
             command
                 .arg("--tls-cert")

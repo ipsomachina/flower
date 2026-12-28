@@ -358,13 +358,13 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
         (None, Some(db)) => Target::Database(db),
         (None, None) => Target::Root,
     };
-    // A body is read here, under the process's lease, whenever the
-    // request may need routing by it or a second attempt; one that names
-    // its group passes through untouched.
+    // Check route-specific body caps even when a group was named explicitly.
+    let inspect = !matches!(target, Target::Named(_));
     let mut bytes = None;
+    let inspect = inspect || path == crate::projection::PATH;
     let mut lease = None;
     let mut untouched = Some(body);
-    if !matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST {
+    if inspect && parts.method == axum::http::Method::POST {
         let body = untouched.take().expect("the body is still here");
         match buffer(&root.state, &parts, body).await {
             Ok((read, held)) => {
@@ -514,6 +514,19 @@ async fn serve(
 
 /// Forward a request to a group this process does not host.
 async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request) -> Response {
+    // The owner protects its copy. Keep the relay bounded independently
+    // while this member waits on its own client.
+    let permit = if request.uri().path() == crate::projection::PATH {
+        let Some(service) = &root.projections else {
+            return ApiError::Unavailable("projections disabled".into()).into_response();
+        };
+        match service.reserve(false) {
+            Ok(permit) => Some(permit),
+            Err(error) => return error.into_response(),
+        }
+    } else {
+        None
+    };
     let (parts, body) = request.into_parts();
     // A named group can be remote. Its body has not yet been read by the
     // dispatcher, so it still needs a local lease and size check here.
@@ -526,6 +539,7 @@ async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request
     };
     // The peer protocol carries text headers. Silently dropping a value
     // it cannot represent could turn a bounded query into an unbounded one.
+    let render = crate::forward::plain;
     let mut headers = Vec::new();
     for name in FORWARD_HEADERS {
         if let Some(value) = parts.headers.get(name) {
@@ -535,6 +549,10 @@ async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request
             headers.push((name.to_string(), value.to_string()));
         }
     }
+    let render = |status, bytes| match permit {
+        Some(permit) => (status, crate::projection::pull_body(bytes, permit)).into_response(),
+        None => render(status, bytes),
+    };
     headers.push((GROUP_HEADER.to_string(), route.group.name.to_string()));
     headers.push((FORWARDED_BY.to_string(), api.host.id().to_string()));
     if let Some(left) = flower_cluster::deadline::remaining() {
@@ -560,7 +578,7 @@ async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request
         .send(&route.group, MemberRequest::Forward(request), true)
         .await
     {
-        Ok(MemberResponse::Forward(response)) => crate::forward::relay(response),
+        Ok(MemberResponse::Forward(response)) => crate::forward::relay_with(response, render),
         Ok(_) => ApiError::Fatal("a group's leader answered a forward with another kind".into())
             .into_response(),
         Err(error) => ApiError::node(error).into_response(),

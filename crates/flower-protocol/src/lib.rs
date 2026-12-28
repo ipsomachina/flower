@@ -1,5 +1,7 @@
 //! Runtime-independent wire contracts shared by clients and servers.
 //! Additive fields are allowed; versions and required fields are validated.
+pub mod projection;
+
 pub mod json;
 pub mod request;
 
@@ -7,9 +9,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u32 = 1;
-/// Device sync has its own apply contract. Version 2 requires literal JSON
-/// keys and round-tripping floats, including in patch results and indexes.
-pub const SYNC_VERSION: u32 = 2;
+/// Framing of the group's sync snapshot, independent of the database payloads.
+pub const SYNC_SNAPSHOT_VERSION: u32 = 1;
+
+// These are compile-time properties of the implementation, never capabilities
+// received from a peer. Assign a bit only to a change in replicated semantics.
+// A subset cannot replay the full set, or vice versa, even on an empty device.
+const RANKS: u8 = 1;
+const ENTITY: u8 = 2;
+const PROJECTIONS: u8 = 4;
+const fn apply_features() -> u8 {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < CAPABILITIES.len() {
+        bits |= match CAPABILITIES[i].as_bytes() {
+            b"sql_pagination" => RANKS,
+            b"entity_preconditions" => ENTITY,
+            b"projection_v1" => PROJECTIONS,
+            _ => 0,
+        };
+        i += 1;
+    }
+    bits
+}
+const APPLY: u8 = apply_features();
+/// Reserve a fresh generation for incompatible changes to any of these formats.
+pub const STATE_MACHINE_VERSION: u32 = 0x5a00 | APPLY as u32;
+pub const SYNC_VERSION: u32 = STATE_MACHINE_VERSION;
+/// Counted indexes require a logical migration from pre-ranking backups.
+pub const RANKED_PAGES: bool = APPLY & RANKS != 0;
+/// Entity establishment and SQL page routing each change peer messages.
+pub const RAFT_WIRE: u32 = match (RANKED_PAGES, APPLY & ENTITY != 0) {
+    (false, false) => 11,
+    (false, true) => 12,
+    (true, false) => 13,
+    (true, true) => 14,
+};
+/// Projections alone use ordinary records. Ranked and stamped images require
+/// their own decoder, including on offline restore and partition moves.
+pub const VALUE_FORMAT: u8 = if APPLY == PROJECTIONS { 4 } else { 32 | APPLY };
 pub const TOKEN_HEADER: &str = "x-flower-read-token";
 pub const AT_LEAST_HEADER: &str = "x-flower-at-least";
 pub const CONSISTENCY_HEADER: &str = "x-flower-consistency";
@@ -18,6 +56,7 @@ pub const CAPABILITIES: &[&str] = &[
     "scoped_commands",
     "watch_history",
     "sync_since",
+    "projection_v1",
     "causal_read_ack",
 ];
 pub const ACK_LIMIT: u64 = 256;
@@ -30,6 +69,7 @@ pub enum Capability {
     ScopedCommands,
     WatchHistory,
     SyncSince,
+    ProjectionV1,
     /// Successful queries echo the exact validated `x-flower-at-least` bound.
     CausalReadAck,
 }
@@ -40,6 +80,7 @@ impl Capability {
             Self::ScopedCommands => "scoped_commands",
             Self::WatchHistory => "watch_history",
             Self::SyncSince => "sync_since",
+            Self::ProjectionV1 => "projection_v1",
             Self::CausalReadAck => "causal_read_ack",
         }
     }
@@ -48,6 +89,7 @@ impl Capability {
         Self::ScopedCommands,
         Self::WatchHistory,
         Self::SyncSince,
+        Self::ProjectionV1,
         Self::CausalReadAck,
     ];
 }
@@ -345,6 +387,7 @@ impl Problem {
 /// Stable pagination coverage, shared even when a sync payload is opaque.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncBatch<W> {
+    /// State machine required to install this snapshot or replay these entries.
     pub version: u32,
     pub since: u64,
     pub entries: Vec<SyncEntry<W>>,
@@ -365,11 +408,9 @@ pub struct SyncSnapshot {
     pub bytes: Vec<u8>,
 }
 impl<W> SyncBatch<W> {
-    /// Version 1 snapshots and empty ranges require no entry replay.
-    /// Replaying version 1 writes under the current JSON rules can build
-    /// different indexes from the same rows.
+    /// Only this preview implements the required snapshot and delta semantics.
     pub fn supported_version(&self) -> bool {
-        self.version == SYNC_VERSION || (self.version == 1 && self.entries.is_empty())
+        self.version == SYNC_VERSION
     }
 
     pub fn validate(&self, position: u64) -> Result<(), String> {

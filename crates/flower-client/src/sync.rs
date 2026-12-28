@@ -462,16 +462,10 @@ impl SyncClient {
             snapshot: false,
         };
         if !batch.supported_version() {
-            if batch.version == 1 {
-                return Err(FlowerError::Unsupported(
-                    "version 1 sync writes require the old JSON decoder. Retry from the saved \
-                     position after the server upgrades to wire 11"
-                        .into(),
-                ));
-            }
             return Err(FlowerError::Unsupported(format!(
-                "sync version {}",
-                batch.version
+                "sync state machine version {}, expected {}",
+                batch.version,
+                flower_protocol::SYNC_VERSION
             )));
         }
         let mut position = read_position(engine)?;
@@ -525,7 +519,7 @@ impl SyncClient {
                 snapshot.last_index,
                 adopt.unwrap_or(0),
                 image,
-                batch.version == 1,
+                false,
             )?;
             return Ok(SyncProgress {
                 applied: 0,
@@ -796,7 +790,8 @@ impl SyncClient {
                 })?;
                 read.with_code(db, &hash, |wasm, manifest| -> Result<(), FlowerError> {
                     let value = parse_value(manifest).map_err(engine_err)?;
-                    let plan = PreparedReload::new(db, &module, &value).map_err(engine_err)?;
+                    let plan =
+                        PreparedReload::new(db, &module, &value, read).map_err(engine_err)?;
                     // A marker commits every view. Even if one builder fails,
                     // validate the remaining code before allowing recovery.
                     if failed.is_none() {

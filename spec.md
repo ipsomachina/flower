@@ -531,7 +531,7 @@ Guest ABI/value contracts are explicit: key encoding, number rendering, request 
 
 ## Values, schemas and errors
 
-Flower treats every JSON field name literally, including `$serde_json::private::RawValue`. It also preserves distinct finite `f64` values across JSON round trips. Both fixes keep the state machine 17 storage contract. Older builds can fail to apply a committed mutation result or build different indexes from the same rows. Peer wire 11 excludes those builds. Pause device sync, check that any current Raft snapshot is in the default binary format, stop writes and let every member apply its full log. Then [restart the group together](web/docs/guides/operations.html#upgrades) on its existing files. Upgrade all device clients before resuming sync.
+Flower treats every JSON field name literally, including `$serde_json::private::RawValue`. It also preserves distinct finite `f64` values across JSON round trips. Older builds can fail to apply a committed mutation result or build different indexes from the same rows. The preview requires checksummed binary Raft snapshots and a coordinated [offline upgrade](web/docs/guides/operations.html#upgrades).
 
 ### `FlowerType`: the typed wire contract
 
@@ -753,10 +753,12 @@ one-row bound. Numeric keys can have several physical matches, and equality
 buckets have no proven cardinality.
 
 Host operation 35 and decimal schemas were introduced in state machine
-contract 10. Named INNER and LEFT JOINs use contract 17. The stored value
-format is 4. Indexed equality checks driving selectors against the encoded-byte
+contract 10. Named INNER and LEFT JOINs arrived in contract 17. See the
+[compatibility table](SQL.md#compatibility-and-deployment) for the contract
+of each build. Indexed equality checks driving selectors against the encoded-byte
 budget and accounts for signed zeros in JSON records written under an earlier
-schema. Members must share the same compatibility contract. A storage contract change requires restoring a backup into a fresh directory.
+schema. Members must share the same compatibility contract. Use a fresh directory
+and a supported migration when the storage contract changes.
 A wire-only change requires a coordinated restart on the existing files.
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -2023,7 +2025,7 @@ By default `FLOWER_RAFT_KEEP_LOGS` keeps 10,000 entries behind a snapshot, plus 
 
 Each collection batch holds up to 8,192 rows or 2 MiB of keys, packed and decoded values. A larger single row uses raw frames. Each Parquet file has one row group, level-1 Zstandard, no dictionaries, `DELTA_BYTE_ARRAY` keys and byte columns and `DELTA_BINARY_PACKED` integer columns. A batch of objects with the same fields uses one column per field when the canonical JSON and packed bytes round-trip exactly. Values outside signed 64-bit integers keep their original JSON tokens. Other batches retain a packed value column. This preserves nulls, missing fields, nested values, escaping and number spelling. Restoration yields the existing binary engine stream including indexes, staged work and receipts.
 
-Wire 11 carries snapshot requests as a zero byte, a Postcard tuple of vote, metadata, offset and final-segment flag, then the raw segment up to the existing frame limit. Offsets and retries refer to the compressed file. Raft builds, transfers and installs stream with bounded payload buffers. Device sync uses the binary format below.
+The peer protocol carries snapshot requests as a zero byte, a Postcard tuple of vote, metadata, offset and final-segment flag, then the raw segment up to the existing frame limit. Offsets and retries refer to the compressed file. Raft builds, transfers and installs stream with bounded payload buffers. Device sync uses the binary format below.
 
 A nonempty `AppendEntries` request starts with byte 1 and the exact CBOR length as a big-endian u64. A single checksummed level-1 Zstandard frame carries the CBOR request with binary payloads. Both the wire frame and decoded CBOR must fit the frame cap. The receiver limits the decoder window to 8 MiB and rejects a length mismatch, truncation or trailing data. Empty heartbeats and control requests keep their JSON encoding.
 
@@ -2146,7 +2148,7 @@ A synced replica is a device deployment running the engine core without the repl
 
 ### Sync position and sync-down
 
-Successful `GET /v1/sync` replies use `application/vnd.flower.sync.v2`. The eight bytes `FLSYNC02` precede one checksummed Zstandard frame containing a version 2 CBOR batch with coverage fields and typed writes. This batch version requires literal JSON keys and round-tripping floats. It is independent of HTTP discovery. Devices accept version 2, plus version 1 snapshots and ranges without data entries. They reject version 1 writes and unknown versions before applying anything. When the batch announces a snapshot, a second checksummed Zstandard frame follows immediately. It contains `FLDSNP02`, a CBOR pair of covered index and database metadata, then the same raw and Parquet frames used by Raft. The device header omits Raft membership.
+Successful `GET /v1/sync` replies use `application/vnd.flower.sync.v2`. Upgrade the server and device client together. The eight bytes `FLSYNC02` precede one checksummed Zstandard frame containing a CBOR batch with coverage fields and typed writes. Its `version` is the state machine version. A device rejects a mismatch before adopting a history, applying a delta or installing a snapshot. Devices built for versions 1 or 2 reject these batches. HTTP discovery remains at version 1. When the batch announces a snapshot, a second checksummed Zstandard frame follows immediately. It contains `FLDSNP02`, a CBOR pair of covered index and database metadata, then the same raw and Parquet frames used by Raft. The device header omits Raft membership.
 
 A member serving a locally hosted group opens the Raft image from the same view that established coverage. It keeps that file open while streaming the device image, even if a newer snapshot replaces it. The HTTP producer queues one 256 KiB chunk and withholds the final chunk until the source checksum passes. A late error fails the response body. Each download has a dedicated encoder thread. At most as many threads as the available parallelism encode at once, and a thread gives up its turn while it waits for a slow reader. A process serves up to 64 snapshot downloads. Further requests get a retryable 503 with a one-second retry hint, which `SyncClient::run_forever` waits out. Each download may spend up to 15 minutes in total waiting for the HTTP consumer. Reading and compressing the image do not count against this allowance. Each blocked send expires after 60 seconds, when the allowance runs out, or at the request deadline, whichever comes first. An image ahead of the applied position also gets a retryable 503. TCP forwarding buffers the response in a single peer frame. The serving peer subtracts the encoded header from its frame limit and stops reading an oversized sync body with a 502 (`sync_too_large`). Contact a member hosting the group directly for large images. The receiving peer enforces its own frame limit.
 
