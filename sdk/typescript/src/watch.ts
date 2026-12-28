@@ -1,4 +1,5 @@
 import type { RemoteWatch } from "./coordinator.js";
+import type { Json } from "./json.js";
 import {
   type CallError,
   counter,
@@ -12,6 +13,7 @@ import {
   unsupportedProtocol,
 } from "./protocol.js";
 import { defaultMaxWatchEventBytes, InvalidEventStream, readErrorText, readEvents } from "./sse.js";
+import { applyWatchPatch, materializedBytes, patchSizeBound } from "./watch-patch.js";
 
 export const credentialsChanged = Symbol("credentialsChanged");
 export const credentialsUnavailable = Symbol("credentialsUnavailable");
@@ -26,6 +28,8 @@ export interface WatchSnapshot<T> {
 }
 
 export interface WatchOptions<T, E> {
+  /** Apply per-connection patches privately and deliver complete results. */
+  deltas?: boolean;
   onSnapshot: (snapshot: WatchSnapshot<T>) => void;
   onError?: (error: CallError<E>, reconnecting: boolean) => void;
   signal?: AbortSignal;
@@ -66,8 +70,10 @@ export function watchFailure<E>(error: CallError<E>) {
   return { revoked, retry: !revoked && (error.retryable || gatewayFailure) };
 }
 
-function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
-  const body = parseWireObject(text);
+function snapshot<T>(text: string, reset: boolean, deltas: boolean): WatchSnapshot<T> {
+  const body = parseWireObject(text, "snapshot");
+  if (deltas && (body.id === undefined || body.history === undefined))
+    throw new TypeError("A delta watch needs a frame ID and history");
   if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
   let history: WatchSnapshot<T>["history"];
   if (body.history === null) history = null;
@@ -131,8 +137,10 @@ async function consume<T, E>(
   response: Response,
   signal: AbortSignal,
   maxWatchEventBytes: number,
-  deliver: (update: WatchSnapshot<T>) => void,
-): Promise<CallError<E>> {
+  deltas: boolean,
+  clearView: () => void,
+  deliver: (update: WatchSnapshot<T>, patched: boolean) => void,
+): Promise<CallError<E> | { gap: CallError<E> }> {
   try {
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
       return invalidResponse("Watch fetch did not return an HTTP response");
@@ -158,7 +166,10 @@ async function consume<T, E>(
       return invalidResponse("Watch requires a text/event-stream body", response);
     }
     let first = true;
-    let history: WatchSnapshot<T>["history"];
+    let baseline: WatchSnapshot<T> | undefined;
+    let byteBound = 0;
+    let group: string | undefined;
+    let incarnation: string | undefined;
     for await (const frame of readEvents(response.body, signal, maxWatchEventBytes)) {
       let update: WatchSnapshot<T>;
       try {
@@ -166,35 +177,54 @@ async function consume<T, E>(
           case "error":
             return eventError<E>(frame.data, response.headers);
           case "patch":
-            return invalidResponse("Unexpected patch on a snapshot-only watch", response);
-          case "snapshot":
+            if (!deltas)
+              return invalidResponse("Unexpected patch on a snapshot-only watch", response);
+            update = applyWatchPatch(frame.data, baseline);
+            byteBound += patchSizeBound(frame.data);
+            if (byteBound > maxWatchEventBytes) {
+              byteBound = materializedBytes(update.value as Json);
+              if (byteBound > maxWatchEventBytes)
+                throw new TypeError("Patched watch result exceeds maxWatchEventBytes");
+            }
+            break;
           case "reset":
-            update = snapshot<T>(frame.data, first || frame.type === "reset");
+          case "snapshot":
+            update = snapshot<T>(frame.data, first || frame.type === "reset", deltas);
+            if (deltas) byteBound = Math.min(maxWatchEventBytes, patchSizeBound(frame.data));
             break;
           default:
             continue; // Ignore future SSE event types.
         }
+        const current = update.history;
+        if (current?.group !== group || current?.incarnation !== incarnation) {
+          update = { ...update, reset: true };
+          group = current?.group;
+          incarnation = current?.incarnation;
+        }
+        first = false;
+        // The app may mutate every field of its callback argument. Keep exactly
+        // one private tree on a delta stream and copy once at delivery.
+        baseline = deltas ? update : undefined;
+        if (baseline) update = structuredClone(update);
       } catch (cause) {
-        return invalidResponse(
+        // A malformed terminal refusal cannot establish continued access.
+        if (frame.type === "error") clearView();
+        const error = invalidResponse(
           cause instanceof Error ? cause.message : "Invalid watch event",
           response,
         );
+        return deltas && frame.type === "patch" ? { gap: { ...error, retryable: true } } : error;
       }
-      // Missing and null both mean unidentified. Revisions on either side
-      // of a gap cannot be compared to the values inside it.
-      if (
-        update.history?.group !== history?.group ||
-        update.history?.incarnation !== history?.incarnation
-      ) {
-        update = { ...update, reset: true };
-        history = update.history && { ...update.history };
-      }
-      first = false;
-      deliver(update);
+      deliver(update, frame.type === "patch");
     }
     return transportError(new Error("Watch stream ended"), "unknown", response);
   } catch (cause) {
-    if (cause instanceof InvalidEventStream) return invalidResponse(cause.message, response);
+    if (cause instanceof InvalidEventStream) {
+      const error = invalidResponse(cause.message, response);
+      // A broken SSE block can hide a patch before its event type is decoded.
+      // Refusal bodies and snapshot-only streams keep their terminal semantics.
+      return deltas && response.status === 200 ? { gap: { ...error, retryable: true } } : error;
+    }
     return transportError(cause, "unknown", response);
   }
 }
@@ -263,15 +293,25 @@ export function unavailableCredentialsError(): CallError<never> {
 }
 
 export function startWatch<T, E>(
-  open: (signal: AbortSignal, fresh: boolean) => Promise<Response | RemoteWatch<T, E>>,
+  open: (
+    signal: AbortSignal,
+    fresh: boolean,
+    deltas: boolean,
+  ) => Promise<Response | RemoteWatch<T, E>>,
   identity: AbortSignal,
   options: WatchObserver<T, E>,
   onAccessRefused?: (status: 401 | 403) => void,
   {
+    pageBackoff = false,
     retryDelayMs = 250,
     maxRetryDelayMs = 10_000,
     maxWatchEventBytes = defaultMaxWatchEventBytes,
-  }: { retryDelayMs?: number; maxRetryDelayMs?: number; maxWatchEventBytes?: number } = {},
+  }: {
+    pageBackoff?: boolean;
+    retryDelayMs?: number;
+    maxRetryDelayMs?: number;
+    maxWatchEventBytes?: number;
+  } = {},
 ): LiveWatch<T> {
   let latest: WatchSnapshot<T> | undefined;
   let catchUp: (() => void) | undefined;
@@ -332,6 +372,8 @@ export function startWatch<T, E>(
     const ceiling = Math.max(retryDelayMs, maxRetryDelayMs);
     let delay = retryDelayMs;
     let fresh = false;
+    let deltas = options.deltas === true;
+    let gaps = 0;
     while (!signal.aborted && connect) {
       let error: CallError<E>;
       // Fetch can hang before a response body exists. Flower's native client
@@ -343,7 +385,7 @@ export function startWatch<T, E>(
       const abort = () => request.abort(signal.reason);
       signal.addEventListener("abort", abort, { once: true });
       try {
-        const response = await waitForHeaders(connect(request.signal, fresh), request);
+        const response = await waitForHeaders(connect(request.signal, fresh, deltas), request);
         if (request.signal.aborted) {
           if (response && "body" in response) void response.body?.cancel().catch(() => {});
           throw request.signal.reason;
@@ -385,7 +427,25 @@ export function startWatch<T, E>(
           error = await response.consume(deliver, denied);
         } else {
           if (response?.status === 401 || response?.status === 403) denied(response.status);
-          error = await consume<T, E>(response, request.signal, maxWatchEventBytes, deliver);
+          const result = await consume<T, E>(
+            response,
+            request.signal,
+            maxWatchEventBytes,
+            deltas,
+            () => denied(403),
+            (update, patched) => {
+              if (patched) gaps = 0;
+              deliver(update);
+            },
+          );
+          if ("gap" in result) {
+            if (++gaps >= 3) deltas = false;
+            if (!pageBackoff) {
+              notify((listener) => listener.onError?.(result.gap, true));
+              continue;
+            }
+            error = result.gap;
+          } else error = result;
         }
       } catch (cause) {
         error = transportError(cause);

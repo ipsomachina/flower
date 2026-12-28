@@ -132,7 +132,7 @@ export interface FlowerClient<Q extends Contract<Q>, M extends Contract<M>> {
   watchOffline<K extends Alias<Q>>(
     name: K,
     args: NoInfer<Args<Q, K>>,
-    options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
+    options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]> & { deltas?: boolean },
   ): OfflineSubscription<Q[K]["result"]>;
   invalidateOfflineScope(scope: OfflineScope): Promise<void>;
   query<K extends Alias<Q>>(
@@ -166,6 +166,8 @@ export function createClient<Q extends Contract<Q>, M extends Contract<M>>(
 
 type OfflinePageOptions<P, A, T, E> = OfflineWatchOptions<T, E> &
   PagePlan<P, A, T> & {
+    /** Only the live first page can use a connection-local patch. */
+    deltas?: boolean;
     /** Open the saved view without sending anonymous requests. */
     requireCredentials?: boolean;
     /** Ask the server for a fresh revision even if a matching stream is open. */
@@ -258,18 +260,12 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     }
   }
 
-  function body(
-    name: string,
-    args: unknown,
-    extra: Record<string, unknown> = {},
-    { credential, owner } = currentCredentials(),
-  ) {
+  function body(name: string, args: unknown, { credential, owner } = currentCredentials()) {
     const payload = serialize({
       db,
       module,
       name,
       args,
-      ...extra,
       ...(credential === undefined ? {} : { credentials: credential }),
     });
     return { payload, owner };
@@ -465,9 +461,11 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
   const coordinator = !options.fetch && options.sharedWorker;
   function watchTransport<T, E>(scope: string) {
     let shared = coordinator;
-    return (payload: string, signal: AbortSignal, fresh = false) => {
+    return (body: string, signal: AbortSignal, fresh: boolean | undefined, deltas: boolean) => {
+      // A patch base belongs to a single connection. Existing workers consume snapshots.
+      const payload = `${body.slice(0, -1)},"deltas":${deltas}}`;
       const local = () => post("watch", payload, signal);
-      if (!shared || fresh) return local();
+      if (!shared || fresh || deltas) return local();
       return sharedWatch<T, E>(
         shared,
         {
@@ -499,11 +497,11 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     let checkCredentials = onAccessRefused !== undefined;
     const open = watchTransport<T, E>(scope);
     return startWatch(
-      (signal, fresh) => {
+      (signal, fresh, deltas) => {
         if (checkCredentials) currentCredentials();
         checkCredentials = true;
         signal.throwIfAborted();
-        return open(request.payload, signal, fresh);
+        return open(request.payload, signal, fresh, deltas);
       },
       request.owner,
       options,
@@ -522,9 +520,10 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       const owner = identity.signal;
       const signal = options.signal;
       if (signal?.aborted || owner.aborted) return { latest: undefined, cancel() {} };
-      const request = body(name, args, { deltas: false });
+      const request = body(name, args);
       return watchPayload<Q[K]["result"], Q[K]["errors"]>(request, {
         ...(signal && { signal }),
+        deltas: options.deltas === true,
         onSnapshot: (snapshot) => options.onSnapshot(snapshot),
         onError: (error, reconnecting) => options.onError?.(error, reconnecting),
       });
@@ -532,7 +531,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
     watchOffline<K extends Alias<Q>>(
       name: K,
       args: NoInfer<Args<Q, K>>,
-      options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]>,
+      options: OfflineWatchOptions<Q[K]["result"], Q[K]["errors"]> & { deltas?: boolean },
     ) {
       const owner = identity.signal;
       const signal = options.signal;
@@ -540,7 +539,8 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       const scope = scopeKey(endpoint, db, module, options.scope);
       // A scope accessor can sign out or close the view while supplying its address.
       if (owner.aborted || signal?.aborted) return { latest: undefined, cancel() {} };
-      const request = body(name, args, { deltas: false });
+      const request = body(name, args);
+      const deltas = options.deltas === true;
       const key = viewKey(options.version, name, request.payload);
       return startOfflineWatch<Q[K]["result"], Q[K]["errors"]>(
         scope,
@@ -548,7 +548,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
         request.owner,
         canRestore,
         (observer, onAccessRefused, behindView) =>
-          watchPayload(request, { ...observer, behindView }, onAccessRefused, scope),
+          watchPayload(request, { ...observer, behindView, deltas }, onAccessRefused, scope),
         options,
         signal,
       );
@@ -582,17 +582,18 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
           return watchPages<Q[K]["result"], Args<Q, K>, T, Q[K]["errors"]>(
             (page, retryFresh) =>
               startWatch(
-                (signal) => {
+                (signal, catchUp, deltas) => {
                   // Rebuild the first-page guard on every SSE reconnect, even
                   // when the original request predated the first saved view.
-                  const { payload } = body(name, firstPage(), { deltas: false });
+                  const { payload } = body(name, firstPage());
                   signal.throwIfAborted();
-                  return open(payload, signal, fresh || retryFresh);
+                  return open(payload, signal, fresh || retryFresh || catchUp, deltas);
                 },
                 session,
-                page,
+                { ...page, deltas: options.deltas === true },
                 denied,
                 {
+                  pageBackoff: true,
                   retryDelayMs: options.retryDelayMs,
                   maxRetryDelayMs: options.maxRetryDelayMs,
                   maxWatchEventBytes,
@@ -624,7 +625,7 @@ export function createPagingClient<Q extends Contract<Q>, M extends Contract<M>>
       // Check the same snapshot that goes on the wire, even for a rotating provider.
       const session = currentCredentials();
       if (session.credential == null) return { ok: false, error: unavailableCredentialsError() };
-      return call("query", body(name, args, {}, session), signal);
+      return call("query", body(name, args, session), signal);
     },
     async query<K extends Alias<Q>>(
       name: K,
