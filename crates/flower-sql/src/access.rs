@@ -56,7 +56,7 @@ fn equality<'a>(
 ) -> Option<&'a Expr> {
     fn side<'a>(left: &Expr, right: &'a Expr, field: &str) -> Option<&'a Expr> {
         if matches!(left, Expr::Path(parts) if matches!(parts.as_slice(), [Part::Field(name)] if name == field))
-            && matches!(right, Expr::Param(_) | Expr::Literal(_))
+            && matches!(right, Expr::Param(_) | Expr::Literal { .. })
         {
             Some(right)
         } else {
@@ -83,7 +83,10 @@ fn equality<'a>(
     }
 }
 
-fn indexed_equality(schema: Schema, tuple_key: bool) -> bool {
+// These schemas use structural Value equality (including the two equal
+// numeric zeros), so the host can enumerate every matching physical key.
+// Decimal comparisons intentionally have their own logical equality.
+pub(super) fn indexed_equality(schema: Schema, tuple_key: bool) -> bool {
     match schema {
         Schema::Nullable { inner } => indexed_equality(*inner, tuple_key),
         Schema::String { .. }
@@ -125,7 +128,7 @@ fn schema_encodings(schema: Schema) -> u32 {
 
 fn value<'a>(expr: &'a Expr, params: &'a Value) -> Result<&'a Value> {
     match expr {
-        Expr::Literal(value) => Ok(value),
+        Expr::Literal { value, .. } => Ok(value),
         Expr::Param(name) => params
             .as_object()
             .and_then(|p| p.get(name))
@@ -139,8 +142,11 @@ impl Plan {
         let cap = self.budget.work.min(self.budget.bytes);
         selectors.iter().fold(1_u32, |n, expr| {
             let count = match expr {
-                Expr::Literal(Value::Number(v)) if *v == 0.0 => 2,
-                Expr::Literal(_) => 1,
+                Expr::Literal {
+                    value: Value::Number(v),
+                    ..
+                } if *v == 0.0 => 2,
+                Expr::Literal { .. } => 1,
                 _ => self
                     .expr_schema(expr)
                     .map_or(cap, |(s, _, _)| schema_encodings(s)),

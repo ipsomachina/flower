@@ -296,7 +296,7 @@ async fn post_heartbeat(
 
 async fn post_complete(
     State(state): State<AppState>,
-    TimedJson(body): TimedJson<ReportRequest>,
+    TimedJson(body, _): TimedJson<ReportRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
     // A result keeps the item as completed with it; none deletes it.
     let result = match &body.result {

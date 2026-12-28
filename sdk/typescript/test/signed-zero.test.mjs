@@ -39,3 +39,39 @@ for (const legacy of [false, true]) {
     assert.equal(calls.length, 4);
   });
 }
+
+for (const rawNumbers of [true, false]) {
+  test(`requests encode the exact integer held by a Number (raw numbers: ${rawNumbers})`, async (t) => {
+    if (!rawNumbers && JSON.rawJSON) t.mock.property(JSON, "rawJSON", undefined);
+    const bodies = [];
+    const key = Number(1000000000000000128n);
+    const huge = 2 ** 100;
+    const client = createClient({
+      endpoint: "https://flower.test",
+      db: "db",
+      module: "keys",
+      credentials: () => ({ key }),
+      fetch: async (_url, { body }) => {
+        bodies.push(body);
+        return Response.json({ ok: true, value: null, revision: 1, position: 4 });
+      },
+    });
+
+    const args = { key, tuple: [-huge, -0, 0] };
+    await client.query("read", args);
+    await client.prepareMutation("write", args).send();
+    for (const body of bodies) {
+      assert.ok(
+        body.includes(
+          '"args":{"key":1000000000000000128,"tuple":[-1267650600228229401496703205376,-0,0]}',
+        ),
+        body,
+      );
+      assert.ok(body.includes('"credentials":{"key":1000000000000000128}'), body);
+    }
+    if (JSON.rawJSON) {
+      await client.query("read", { key: JSON.rawJSON("1000000000000000100") });
+      assert.ok(bodies.at(-1).includes('"args":{"key":1000000000000000100}'));
+    }
+  });
+}

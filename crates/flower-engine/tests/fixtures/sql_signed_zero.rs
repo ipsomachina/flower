@@ -1,4 +1,4 @@
-//! Logical SQL equality over the two physical JSON encodings of numeric zero.
+//! SQL equality across canonical numeric keys, including both signs of zero.
 use super::{Fixture, NativeRuntime, Value, ids};
 use flower_sdk::{CollectionRef, ReadCtx, SqlBudget, SqlEndpoint, prelude::*};
 
@@ -43,7 +43,132 @@ pub fn read(ctx: &mut QueryCtx<'_, '_>, statement: String, key: Value) -> Result
     ctx.get_derived("", "matches", &MatchesArgs { statement, key }.encode()?)
 }
 
-static APP: App = App::new(&[&Numbers, &Pairs, &Wide, &SQL, &PUT, &MATCHES, &READ]);
+static SCAN: SqlEndpoint = SqlEndpoint::new(
+    "reference",
+    &[Numbers::NAME, Pairs::NAME],
+    SqlBudget::scan(16, 20_000, 40_000),
+);
+
+#[query]
+pub fn compare(ctx: &mut QueryCtx<'_, '_>, statement: String, key: Value) -> Result<Vec<Value>> {
+    let params = if statement.contains(":key") {
+        Value::Object([(String::from("key"), key)].into())
+    } else {
+        Value::Object(Default::default())
+    };
+    let indexed = SQL.run(ctx, &statement, &params)?;
+    // OR FALSE prevents the planner from extracting an equality for either index.
+    let scan = statement.replace(" ORDER BY", " OR 1 = 0 ORDER BY");
+    let reference = SCAN.run(ctx, &scan, &params)?;
+    Ok(vec![Value::Array(indexed), Value::Array(reference)])
+}
+
+static APP: App = App::new(&[
+    &Numbers, &Pairs, &Wide, &SQL, &SCAN, &PUT, &MATCHES, &READ, &COMPARE,
+]);
+
+#[test]
+fn stored_number_does_not_change_when_decoded_by_a_scan() {
+    let f = Fixture::with_app(
+        "numeric-address",
+        NativeRuntime::new(&APP).manifest().unwrap(),
+        &APP,
+    );
+    // Construct the physical addresses directly, before any typed guest conversion.
+    let write = f.engine.store().begin_write().unwrap();
+    let collection = write
+        .intern(
+            b"db",
+            flower_engine::host::qualify_collection("sql", "numbers").as_bytes(),
+        )
+        .unwrap();
+    for (input, label) in [("1.9999999999999996170", "fraction"), ("2", "integer")] {
+        let address = flower_engine::json::canonicalize_key(input.as_bytes())
+            .unwrap()
+            .unwrap();
+        let row = format!(r#"{{"label":"{label}","x":0,"y":0}}"#);
+        write
+            .put_record(b"db", collection, &address, row.as_bytes())
+            .unwrap();
+    }
+    write.commit().unwrap();
+    let args = CompareArgs {
+        statement: "SELECT label AS id FROM numbers WHERE _key = 2 ORDER BY label LIMIT 4".into(),
+        key: Value::Null,
+    }
+    .encode()
+    .unwrap();
+    let result = f.query("compare", args).unwrap();
+    let plans = result.as_array().unwrap();
+    assert_eq!(ids(&plans[0]), ids(&plans[1]));
+    assert_eq!(ids(&plans[0]), ["integer"]);
+}
+
+#[test]
+fn numeric_keys_agree_with_scans_after_canonical_json_round_trips() {
+    let mut f = Fixture::with_app(
+        "numeric-roundtrip",
+        NativeRuntime::new(&APP).manifest().unwrap(),
+        &APP,
+    );
+    let request: serde_json::Value = serde_json::from_str("1.9999999999999996170").unwrap();
+    let input = flower_protocol::json::from_json(&request).unwrap();
+    let witness = f64::decode(input).unwrap();
+    assert_eq!(witness, 2.0_f64.next_down().next_down());
+    assert!(i64::decode(Value::Number(witness)).is_err());
+    let adjacent = 2.0_f64.next_down();
+    let rows = [
+        (witness, "fraction"),
+        (adjacent, "neighbor"),
+        (2.0, "integer"),
+        (9_007_199_254_740_991.0, "limit"),
+    ];
+    for (x, label) in rows {
+        seed(&mut f, "numbers", Value::Number(x), label, x, -0.0);
+        seed(
+            &mut f,
+            "pairs",
+            (x, -0.0_f64).encode().unwrap(),
+            label,
+            x,
+            0.0,
+        );
+    }
+    // Reload from disk, including the secondary index maintained during the writes.
+    let path = std::mem::take(&mut f.path);
+    drop(f);
+    let mut engine = super::Engine::new(super::GroupStore::open(&path).unwrap());
+    engine
+        .reload_module(b"db", "sql", Box::new(NativeRuntime::new(&APP)))
+        .unwrap();
+    let f = Fixture { engine, path };
+    let check = |table: &str, predicate: &str, key: Value, label: &str| {
+        let statement =
+            format!("SELECT label AS id FROM {table} WHERE {predicate} ORDER BY label LIMIT 4");
+        let args = CompareArgs { statement, key }.encode().unwrap();
+        let result = f.query("compare", args).unwrap();
+        let results = result.as_array().unwrap();
+        assert_eq!(ids(&results[0]), ids(&results[1]), "{predicate}");
+        assert_eq!(ids(&results[0]), [label], "{predicate}");
+    };
+    check("numbers", "_key = 2", Value::Number(2.0), "integer");
+    check(
+        "numbers",
+        "_key = 1.9999999999999996170",
+        Value::Number(witness),
+        "fraction",
+    );
+    for (x, label) in rows {
+        check("numbers", "_key = :key", Value::Number(x), label);
+        check("numbers", "x = :key AND y = 0", Value::Number(x), label);
+        check(
+            "pairs",
+            "_key = :key",
+            (x, 0.0_f64).encode().unwrap(),
+            label,
+        );
+    }
+}
 
 fn find(f: &Fixture, table: &str, predicate: &str, key: Value) -> Result<Value> {
     let statement =

@@ -397,7 +397,7 @@ pub(crate) async fn http_stage<T, E>(
 }
 
 /// A call's JSON body, its extraction timed as the `json_extract` HTTP stage.
-pub(crate) struct TimedJson<T>(pub T);
+pub(crate) struct TimedJson<T>(pub T, pub axum::body::Bytes);
 
 impl<S, T> axum::extract::FromRequest<S> for TimedJson<T>
 where
@@ -425,10 +425,10 @@ where
             }
             let bytes = axum::body::Bytes::from_request(request, state).await?;
             match axum::Json::<T>::from_bytes(&bytes) {
-                Ok(axum::Json(value)) => Ok(TimedJson(value)),
+                Ok(axum::Json(value)) => Ok(TimedJson(value, bytes)),
                 Err(error @ JsonRejection::JsonSyntaxError(_)) => {
                     flower_protocol::json::decode_record(&bytes)
-                        .map(TimedJson)
+                        .map(|value| TimedJson(value, bytes))
                         .map_err(|_| error)
                 }
                 Err(error) => Err(error),

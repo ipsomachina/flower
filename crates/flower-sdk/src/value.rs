@@ -174,17 +174,27 @@ impl Value {
 
     /// Render canonical JSON. See the module documentation for the exact rules.
     pub fn canonical_json(&self) -> Result<String> {
-        self.validate()?;
-        let mut out = String::new();
+        if let Value::Number(number) = self {
+            if !number.is_finite() {
+                return Err(fail(codes::INVALID_VALUE, "non-finite number"));
+            }
+            return Ok(number.to_string());
+        }
+        let mut out = if let Value::String(text) = self {
+            // Strings are already valid. Reserve the quotes and UTF-8 bytes.
+            String::with_capacity(text.len() + 2)
+        } else {
+            self.validate()?;
+            String::new()
+        };
         render_into(&mut out, self);
         Ok(out)
     }
 
     /// Encode the tagged binary form.
     pub fn encode_binary(&self) -> Result<Vec<u8>> {
-        self.validate()?;
         let mut out = Vec::new();
-        encode_into(&mut out, self)?;
+        encode_into(&mut out, self, 0)?;
         Ok(out)
     }
 
@@ -357,25 +367,68 @@ fn render_into(out: &mut String, value: &Value) {
     }
 }
 
-fn encode_into(out: &mut Vec<u8>, value: &Value) -> Result<()> {
+/// Build [module, collection, key, ...] directly from borrowed operands.
+pub(crate) fn encode_key_call(
+    module: &str,
+    collection: &str,
+    key: &Value,
+    extra: &[&Value],
+) -> Result<Vec<u8>> {
+    // Existing hosts expect quoted JSON for string keys except in raw
+    // namespaces. Size the call after quoting, including any escapes.
+    let quoted;
+    let key = match (collection.starts_with("$raw/"), key) {
+        (false, Value::String(_)) => {
+            quoted = Value::String(key.canonical_json()?);
+            &quoted
+        }
+        (true, Value::String(_)) | (false, _) => key,
+        (true, _) => return Err(fail(codes::TYPE_MISMATCH, "raw storage keys are strings")),
+    };
+    // Array header, two string headers, names, one scalar key and optional
+    // scalar arguments. Composite payloads grow as needed.
+    let key_size = key.as_str().map_or(9, |text| 5 + text.len());
+    let mut out =
+        Vec::with_capacity(15 + module.len() + collection.len() + key_size + 9 * extra.len());
+    out.push(0x05);
+    push_len(&mut out, 3 + extra.len())?;
+    encode_string(&mut out, module)?;
+    encode_string(&mut out, collection)?;
+    encode_into(&mut out, key, 1)?;
+    for arg in extra {
+        encode_into(&mut out, arg, 1)?;
+    }
+    Ok(out)
+}
+
+fn encode_string(out: &mut Vec<u8>, text: &str) -> Result<()> {
+    out.push(0x04);
+    push_len(out, text.len())?;
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn encode_into(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<()> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(fail(codes::DEPTH_LIMIT, "value exceeds maximum depth"));
+    }
     match value {
         Value::Null => out.push(0x00),
         Value::Bool(false) => out.push(0x01),
         Value::Bool(true) => out.push(0x02),
         Value::Number(value) => {
+            if !value.is_finite() {
+                return Err(fail(codes::INVALID_VALUE, "non-finite number"));
+            }
             out.push(0x03);
             out.extend_from_slice(&value.to_le_bytes());
         }
-        Value::String(value) => {
-            out.push(0x04);
-            push_len(out, value.len())?;
-            out.extend_from_slice(value.as_bytes());
-        }
+        Value::String(value) => encode_string(out, value)?,
         Value::Array(items) => {
             out.push(0x05);
             push_len(out, items.len())?;
             for item in items {
-                encode_into(out, item)?;
+                encode_into(out, item, depth + 1)?;
             }
         }
         Value::Object(map) => {
@@ -384,7 +437,7 @@ fn encode_into(out: &mut Vec<u8>, value: &Value) -> Result<()> {
             for (key, value) in map {
                 push_len(out, key.len())?;
                 out.extend_from_slice(key.as_bytes());
-                encode_into(out, value)?;
+                encode_into(out, value, depth + 1)?;
             }
         }
     }
@@ -392,10 +445,9 @@ fn encode_into(out: &mut Vec<u8>, value: &Value) -> Result<()> {
 }
 
 fn push_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
-    if len > u32::MAX as usize {
-        return Err(fail(codes::INVALID_VALUE, "value too large to encode"));
-    }
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    let count =
+        u32::try_from(len).map_err(|_| fail(codes::INVALID_VALUE, "value too large to encode"))?;
+    out.extend_from_slice(&count.to_le_bytes());
     Ok(())
 }
 

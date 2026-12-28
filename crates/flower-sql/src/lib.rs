@@ -366,7 +366,9 @@ impl Plan {
                         _ => redactable,
                     };
                 let fits = match expr {
-                    Expr::Literal(v) => field.schema.is(v),
+                    Expr::Literal { value: v, .. } => {
+                        expr.exact_for(field.schema) && field.schema.is(v)
+                    }
                     _ => field.schema.accepts(&schema),
                 };
                 if (!field.optional && (absent || may_redact))
@@ -398,14 +400,18 @@ impl Plan {
         if !numeric(limit_schema)
             || !matches!(
                 plan.ast.limit,
-                Expr::Param(_) | Expr::Literal(Value::Number(_))
+                Expr::Param(_)
+                    | Expr::Literal {
+                        value: Value::Number(_),
+                        exact_integer: true
+                    }
             )
         {
             return Err(invalid(
                 "LIMIT requires an integer literal or named numeric parameter",
             ));
         }
-        if matches!(plan.ast.limit, Expr::Literal(_)) {
+        if matches!(plan.ast.limit, Expr::Literal { .. }) {
             plan.limit(&Value::Null)?;
         }
         Ok(plan)
@@ -557,7 +563,7 @@ impl Plan {
 
     fn limit(&self, params: &Value) -> Result<usize> {
         let value = match &self.ast.limit {
-            Expr::Literal(value) => Some(value),
+            Expr::Literal { value, .. } => Some(value),
             Expr::Param(name) => match params {
                 Value::Object(map) => map.get(name),
                 _ => None,
@@ -574,7 +580,7 @@ impl Plan {
 
     fn expr_schema(&self, expr: &Expr) -> Result<(Schema, bool, bool)> {
         match expr {
-            Expr::Literal(v) => Ok((
+            Expr::Literal { value: v, .. } => Ok((
                 match v {
                     Value::Null => Schema::Null,
                     Value::Bool(_) => Schema::Boolean,
@@ -670,8 +676,16 @@ impl Plan {
             Predicate::Not(p) => self.bind_predicate(p),
             Predicate::IsNull(expr, _) => self.expr_schema(expr).map(|_| ()),
             Predicate::Compare(a, op, b) => {
-                let a = self.expr_schema(a)?.0;
-                let b = self.expr_schema(b)?.0;
+                let left = self.expr_schema(a)?.0;
+                let right = self.expr_schema(b)?.0;
+                if matches!(op, parse::Compare::Eq | parse::Compare::Ne)
+                    && !(a.exact_for(right) && b.exact_for(left))
+                {
+                    return Err(invalid(
+                        "integer equality requires an exact integer literal",
+                    ));
+                }
+                let (a, b) = (left, right);
                 if !compatible(a, b) {
                     return Err(invalid(
                         "comparison operands have incompatible logical types",
@@ -798,7 +812,7 @@ struct Records<'a> {
 
 fn eval<'a>(expr: &'a Expr, records: Records<'a>, params: &'a Value) -> Option<&'a Value> {
     match expr {
-        Expr::Literal(v) => Some(v),
+        Expr::Literal { value: v, .. } => Some(v),
         Expr::Param(name) => params.as_object()?.get(name),
         Expr::Path(parts) => eval_path(parts, records.key, records.left),
         Expr::RightPath(parts) => {
@@ -830,6 +844,16 @@ fn eval_path<'a>(parts: &[parse::Part], key: &'a Value, row: &'a Value) -> Optio
 /// Logical comparison, independent of legacy canonical-JSON index bytes.
 /// NULL sorts first; decimal strings compare exactly across their full range.
 pub fn compare(a: &Value, b: &Value, schema: Schema) -> Result<Ordering> {
+    value_order(a, b, schema).map_err(invalid)
+}
+
+// A predicate can treat an incomparable historical value as UNKNOWN. ORDER BY
+// needs a total order and reports the original comparison error.
+fn value_order(
+    a: &Value,
+    b: &Value,
+    schema: Schema,
+) -> core::result::Result<Ordering, &'static str> {
     match (a, b) {
         (Value::Null, Value::Null) => return Ok(Ordering::Equal),
         (Value::Null, _) => return Ok(Ordering::Less),
@@ -839,34 +863,33 @@ pub fn compare(a: &Value, b: &Value, schema: Schema) -> Result<Ordering> {
     match (a, b, inner(schema)) {
         (Value::String(a), Value::String(b), Schema::DecimalI64) => Ok(a
             .parse::<i64>()
-            .map_err(|_| invalid("invalid signed decimal"))?
-            .cmp(
-                &b.parse::<i64>()
-                    .map_err(|_| invalid("invalid signed decimal"))?,
-            )),
+            .map_err(|_| "invalid signed decimal")?
+            .cmp(&b.parse::<i64>().map_err(|_| "invalid signed decimal")?)),
         (Value::String(a), Value::String(b), Schema::DecimalU64) => Ok(a
             .parse::<u64>()
-            .map_err(|_| invalid("invalid unsigned decimal"))?
-            .cmp(
-                &b.parse::<u64>()
-                    .map_err(|_| invalid("invalid unsigned decimal"))?,
-            )),
+            .map_err(|_| "invalid unsigned decimal")?
+            .cmp(&b.parse::<u64>().map_err(|_| "invalid unsigned decimal")?)),
         (Value::String(a), Value::String(b), _) => Ok(a.cmp(b)),
-        (Value::Number(a), Value::Number(b), _) => a
-            .partial_cmp(b)
-            .ok_or_else(|| invalid("nonfinite SQL value")),
+        (Value::Number(a), Value::Number(b), _) => a.partial_cmp(b).ok_or("nonfinite SQL value"),
         (Value::Bool(a), Value::Bool(b), _) => Ok(a.cmp(b)),
         (Value::Array(a), Value::Array(b), Schema::Tuple { elements }) => {
             for ((a, b), schema) in a.iter().zip(b).zip(elements) {
-                let order = compare(a, b, *schema)?;
+                let order = value_order(a, b, *schema)?;
                 if order != Ordering::Equal {
                     return Ok(order);
                 }
             }
+            // A redeployment may have removed tuple components. They have no
+            // current comparison schema. Two distinct historical tails cannot
+            // be declared equal merely because all known components matched.
+            let common = a.len().min(b.len());
+            if common > elements.len() && a[elements.len()..common] != b[elements.len()..common] {
+                return Err("tuple components have no current comparison schema");
+            }
             Ok(a.len().cmp(&b.len()))
         }
         _ if a == b => Ok(Ordering::Equal),
-        _ => Err(invalid("values cannot be compared with this logical type")),
+        _ => Err("values cannot be compared with this logical type"),
     }
 }
 
@@ -985,16 +1008,23 @@ impl<S> Evaluator<'_, S> {
                         let cost = weight(a_value).saturating_add(weight(b_value));
                         self.spend(cost)?;
                         let schema = self.plan.comparison_schema(a, b)?;
-                        let order = || compare(a_value, b_value, schema);
-                        let yes = match op {
-                            parse::Compare::Eq if !ordered(schema) => a_value == b_value,
-                            parse::Compare::Ne if !ordered(schema) => a_value != b_value,
-                            parse::Compare::Eq => order()? == Ordering::Equal,
-                            parse::Compare::Ne => order()? != Ordering::Equal,
-                            parse::Compare::Lt => order()? == Ordering::Less,
-                            parse::Compare::Le => order()? != Ordering::Greater,
-                            parse::Compare::Gt => order()? == Ordering::Greater,
-                            parse::Compare::Ge => order()? != Ordering::Less,
+                        let yes = if matches!(op, parse::Compare::Eq | parse::Compare::Ne)
+                            && (access::indexed_equality(schema, true) || !ordered(schema))
+                        {
+                            // Structural equality is defined even for different shapes.
+                            (a_value == b_value) == (*op == parse::Compare::Eq)
+                        } else {
+                            let Ok(order) = value_order(a_value, b_value, schema) else {
+                                return Ok(Truth::Unknown);
+                            };
+                            match op {
+                                parse::Compare::Eq => order.is_eq(),
+                                parse::Compare::Ne => order.is_ne(),
+                                parse::Compare::Lt => order.is_lt(),
+                                parse::Compare::Le => order.is_le(),
+                                parse::Compare::Gt => order.is_gt(),
+                                parse::Compare::Ge => order.is_ge(),
+                            }
                         };
                         if yes { Truth::True } else { Truth::False }
                     }

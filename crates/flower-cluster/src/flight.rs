@@ -273,6 +273,10 @@ impl Flights {
         args: &Value,
         options: &CallOptions,
     ) -> Option<Vec<u8>> {
+        // A flight can answer before per-call schema validation.
+        if options.numeric_inputs.contains_key(db) {
+            return None;
+        }
         let mut key = Vec::new();
         let mut push = |bytes: &[u8]| {
             key.extend_from_slice(&(bytes.len() as u64).to_be_bytes());

@@ -1,6 +1,10 @@
 //! Conversion between JSON and the guest's bounded, canonical value model.
+mod integers;
 mod literal;
 use flower_sdk::{Value, value::MAX_VALUE_DEPTH};
+pub use integers::{
+    argument_source, check_integer_args, needs_integer_source, transaction_sources,
+};
 pub use literal::{literal_object, parse_json, parse_value, parse_value_object, parse_wire_json};
 
 /// Read a typed wire or journal record. Its application fields use

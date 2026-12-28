@@ -1,11 +1,14 @@
 //! Atomic compare-and-swap storage. Backends must make a successful mutation durable before returning.
+mod legacy;
+pub use legacy::{LegacyJournalRecord, LegacyRecordJson};
+
 use super::CommandRecord;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -65,7 +68,7 @@ fn insert(
     record.validate()?;
     let id = record.request_id()?.to_owned();
     if let Some(previous) = records.get(&id) {
-        if previous.command != record.command {
+        if !super::same_command(&previous.command, &record.command) {
             return Err(StoreError::message(
                 "command identity reused for different work",
             ));
@@ -91,7 +94,9 @@ fn compare_exchange(
     if previous.generation != expected {
         return Ok(false);
     }
-    if expected.checked_add(1) != Some(record.generation) || previous.command != record.command {
+    if expected.checked_add(1) != Some(record.generation)
+        || !super::same_command(&previous.command, &record.command)
+    {
         return Err(StoreError::message(
             "CAS must increment generation and preserve the original command",
         ));
@@ -200,36 +205,19 @@ impl FileCommandStore {
             .open(self.path())?;
         file.lock()?;
         let mut records: BTreeMap<String, CommandRecord> = BTreeMap::new();
-        let mut offset = 0u64;
-        let mut partial = false;
-        {
-            let mut reader = BufReader::new(&mut file);
-            loop {
-                let mut bytes = Vec::new();
-                let count = reader.read_until(b'\n', &mut bytes)?;
-                if count == 0 {
-                    break;
+        let torn = read_entries(&mut file, |line| {
+            let record = decode_entry(line)?;
+            let id = record.request_id()?.to_owned();
+            if let Some(generation) = records.get(&id).map(|record| record.generation) {
+                if !compare_exchange(&mut records, generation, record)? {
+                    return Err(StoreError::message("invalid journal generation"));
                 }
-                if bytes.len() > MAX_ENTRY_BYTES {
-                    return Err(StoreError::message("journal entry exceeds 16 MiB"));
-                }
-                if bytes.last() != Some(&b'\n') {
-                    partial = true;
-                    break;
-                }
-                let record = decode_entry(&bytes)?;
-                let id = record.request_id()?.to_owned();
-                if let Some(generation) = records.get(&id).map(|record| record.generation) {
-                    if !compare_exchange(&mut records, generation, record)? {
-                        return Err(StoreError::message("invalid journal generation"));
-                    }
-                } else {
-                    insert(&mut records, record)?;
-                }
-                offset += count as u64;
+            } else {
+                insert(&mut records, record)?;
             }
-        }
-        if partial {
+            Ok(())
+        })?;
+        if let Some(offset) = torn {
             file.set_len(offset)?;
         }
         file.seek(SeekFrom::End(0))?;
@@ -250,6 +238,33 @@ impl FileCommandStore {
         tokio::task::spawn_blocking(move || store.transact(operation))
             .await
             .map_err(StoreError::new)?
+    }
+}
+// Return the start of an incomplete final line. Only the writable store repairs it.
+fn read_entries(
+    file: &mut File,
+    mut visit: impl FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<Option<u64>, StoreError> {
+    let mut reader = BufReader::new(file);
+    let mut offset = 0;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let count = reader
+            .by_ref()
+            .take(MAX_ENTRY_BYTES as u64 + 1)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if count > MAX_ENTRY_BYTES {
+            return Err(StoreError::message("journal entry exceeds 16 MiB"));
+        }
+        if bytes.last() != Some(&b'\n') {
+            return Ok(Some(offset));
+        }
+        visit(&bytes)?;
+        offset += count as u64;
     }
 }
 fn append(file: &mut File, record: CommandRecord) -> Result<(), StoreError> {

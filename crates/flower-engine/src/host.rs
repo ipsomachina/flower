@@ -195,6 +195,47 @@ impl From<Error> for OpError {
 
 pub(crate) type OpResult<T> = Result<T, OpError>;
 
+/// Earlier guests pass every key as canonical text. The current SDK keeps
+/// strings in that form and passes numeric and structured keys as binary
+/// values. Distinct binary64 values have distinct canonical addresses even
+/// when their whole-number magnitudes exceed the safe integer interval.
+fn guest_key_part(value: &Value, remaining: &mut usize) -> OpResult<Vec<u8>> {
+    let exhausted = || {
+        fail(
+            codes::INVALID_VALUE,
+            "canonical key exceeds host message limit",
+        )
+    };
+    let limit = remaining.checked_sub(4).ok_or_else(exhausted)?;
+    let bytes = match value {
+        Value::String(text) => canonicalize_key(text.as_bytes())
+            .map_err(|_| fail(codes::INVALID_VALUE, "record key is not canonical JSON"))?
+            .ok_or_else(|| {
+                fail(
+                    codes::INVALID_VALUE,
+                    "record key holds an integer beyond the safe range",
+                )
+            })?,
+        value => {
+            // A compact array or object can grow considerably on rendering.
+            // A scalar fits in a bounded decimal buffer.
+            if matches!(value, Value::Array(_) | Value::Object(_))
+                && !crate::json::key_fits(value, limit)
+            {
+                return Err(exhausted().into());
+            }
+            render(value)?
+        }
+    };
+    *remaining = limit.checked_sub(bytes.len()).ok_or_else(exhausted)?;
+    Ok(bytes)
+}
+
+fn guest_key(value: &Value) -> OpResult<Vec<u8>> {
+    let mut remaining = crate::runtime::wasm::MAX_HOST_MESSAGE;
+    guest_key_part(value, &mut remaining)
+}
+
 /// Envelope payload: a plain value wraps in `ok`, a prebuilt envelope
 /// (savepoint calls) passes through.
 enum Payload {
@@ -624,30 +665,12 @@ impl<'a> Host<'a> {
         Ok(self.read.get_record(&self.session.db, collection, key)?)
     }
 
-    /// Normalize key text to canonical bytes, rejecting non-JSON and
-    /// integers beyond the safe range, which would collapse onto their
-    /// neighbours' keys.
-    fn canon_key(&self, key: &str) -> OpResult<Vec<u8>> {
-        match canonicalize_key(key.as_bytes()) {
-            Ok(Some(canonical)) => Ok(canonical),
-            Ok(None) => Err(OpError::from(fail(
-                codes::INVALID_VALUE,
-                "record key holds an integer beyond the safe range",
-            ))),
-            Err(_) => Err(OpError::from(fail(
-                codes::INVALID_VALUE,
-                "record key is not canonical JSON",
-            ))),
-        }
-    }
-
     fn op_get(&mut self, args: Value, raw: bool) -> OpResult<Value> {
         let args = expect_array(args, 3, "get takes [module, name, key]")?;
         let module = self.normalize(expect_str(&args[0], "get module")?)?;
         let name = expect_str(&args[1], "get collection")?.to_string();
         self.check_read(&module, &name, raw)?;
-        let key_text = expect_str(&args[2], "get key")?.to_string();
-        let (collection, key) = self.row_key(&module, &name, &key_text, raw)?;
+        let (collection, key) = self.row_key(&module, &name, &args[2], raw)?;
         let dep = encode_record_dep(collection, &key)?;
         self.session.record_dep(dep);
         self.session.spend(FUEL_ROW)?;
@@ -670,15 +693,24 @@ impl<'a> Host<'a> {
     /// Resolve a row address: collection ID plus stored key bytes. Raw
     /// namespaces fold into the shared `$raw` collection; descriptor keys
     /// normalize to canonical bytes.
-    fn row_key(&self, module: &str, name: &str, key: &str, raw: bool) -> OpResult<(u32, Vec<u8>)> {
+    fn row_key(
+        &self,
+        module: &str,
+        name: &str,
+        key: &Value,
+        raw: bool,
+    ) -> OpResult<(u32, Vec<u8>)> {
         if raw {
             let collection = self.raw_collection()?;
             let namespace = qualify_raw(module, name);
-            let key = raw_key(namespace.as_bytes(), key.as_bytes())?;
+            let key = raw_key(
+                namespace.as_bytes(),
+                expect_str(key, "raw storage key")?.as_bytes(),
+            )?;
             Ok((collection, key))
         } else {
             let collection = self.collection_id(module, name)?;
-            let key = self.canon_key(key)?;
+            let key = guest_key(key)?;
             Ok((collection, key))
         }
     }
@@ -1066,22 +1098,15 @@ impl<'a> Host<'a> {
         let index_name = expect_str(&args[2], "range index")?.to_string();
         let (index, arity) = self.index_id(&module, &name, &index_name)?;
         let bounds = as_object(&args[3], "range bounds")?;
-        let prefix = as_array(get_member(bounds, "prefix")?, "range prefix")?
+        let mut remaining = crate::runtime::wasm::MAX_HOST_MESSAGE;
+        let canon_prefix = as_array(get_member(bounds, "prefix")?, "range prefix")?
             .iter()
-            .map(|item| as_str(item, "range prefix component"))
+            .map(|part| guest_key_part(part, &mut remaining))
             .collect::<OpResult<Vec<_>>>()?;
-        let mut canon_prefix = Vec::with_capacity(prefix.len());
-        for component in prefix {
-            canon_prefix.push(self.canon_key(component)?);
-        }
-        let bound = |key: &str| -> OpResult<Option<Vec<u8>>> {
+        let mut bound = |key: &str| -> OpResult<Option<Vec<u8>>> {
             match get_member(bounds, key)? {
                 Value::Null => Ok(None),
-                Value::String(text) => Ok(Some(self.canon_key(text)?)),
-                _ => Err(OpError::from(fail(
-                    codes::TYPE_MISMATCH,
-                    "range bound is not text",
-                ))),
+                part => guest_key_part(part, &mut remaining).map(Some),
             }
         };
         let range = RangeDep {
@@ -1396,7 +1421,6 @@ impl<'a> Host<'a> {
         let module = self.normalize(expect_str(&args[0], "set module")?)?;
         let name = expect_str(&args[1], "set collection")?.to_string();
         self.check_write_target(&module, &name)?;
-        let key_text = expect_str(&args[2], "set key")?.to_string();
         let value = args[3].clone();
         let clear = crate::access::cleared_fields(args.get(4))?;
         self.session.check_write()?;
@@ -1410,16 +1434,23 @@ impl<'a> Host<'a> {
                     "raw values must be strings",
                 )));
             };
-            let (collection, framed) = self.row_key(&module, &name, &key_text, true)?;
+            let (collection, framed) = self.row_key(&module, &name, &args[2], true)?;
             self.session
                 .staged
                 .stage_record(collection, framed, Some(text.into_bytes()));
             return Ok(());
         }
         let def = self.collection_def(&module, &name)?.clone();
-        let key = self.canon_key(&key_text)?;
-        let parsed_key = parse_value(&key)?;
-        if !def.key_schema.is(&parsed_key) {
+        let key = guest_key(&args[2])?;
+        let decoded;
+        let parsed_key = match &args[2] {
+            Value::String(_) => {
+                decoded = parse_value(&key)?;
+                &decoded
+            }
+            typed => typed,
+        };
+        if !def.key_schema.is(parsed_key) {
             return Err(OpError::from(schema_failure("key", &name)));
         }
         // Policy admission first: it may carry hidden fields over from the
@@ -1436,7 +1467,7 @@ impl<'a> Host<'a> {
                     &module,
                     &name,
                     &policy,
-                    &parsed_key,
+                    parsed_key,
                     previous.as_ref(),
                     value,
                     &clear,
@@ -1546,18 +1577,17 @@ impl<'a> Host<'a> {
         let module = self.normalize(expect_str(&args[0], "delete module")?)?;
         let name = expect_str(&args[1], "delete collection")?.to_string();
         self.check_write_target(&module, &name)?;
-        let key_text = expect_str(&args[2], "delete key")?.to_string();
         self.session.check_write()?;
         self.policy
             .allow_write(self.session.principal.as_ref(), &module, &name)
             .map_err(OpError::from)?;
         if name.starts_with("$raw/") {
-            let (collection, framed) = self.row_key(&module, &name, &key_text, true)?;
+            let (collection, framed) = self.row_key(&module, &name, &args[2], true)?;
             self.session.staged.stage_record(collection, framed, None);
             return Ok(());
         }
         let def = self.collection_def(&module, &name)?.clone();
-        let key = self.canon_key(&key_text)?;
+        let key = guest_key(&args[2])?;
         let collection = self.collection_id(&module, &name)?;
         if let Some(policy) = self.guard(&module, &name) {
             let previous = self
@@ -1583,7 +1613,6 @@ impl<'a> Host<'a> {
         let module = self.normalize(expect_str(&args[0], "delete_if_match module")?)?;
         let name = expect_str(&args[1], "delete_if_match collection")?.to_string();
         self.check_write_target(&module, &name)?;
-        let key_text = expect_str(&args[2], "delete_if_match key")?.to_string();
         let expected = args[3].clone();
         self.session.check_write()?;
         self.policy
@@ -1596,7 +1625,7 @@ impl<'a> Host<'a> {
                     "raw expected values must be strings",
                 )));
             };
-            let (collection, framed) = self.row_key(&module, &name, &key_text, true)?;
+            let (collection, framed) = self.row_key(&module, &name, &args[2], true)?;
             let matched = self.read_record(collection, &framed)? == Some(text.into_bytes());
             if matched {
                 self.session.staged.stage_record(collection, framed, None);
@@ -1604,7 +1633,7 @@ impl<'a> Host<'a> {
             return Ok(Value::Bool(matched));
         }
         let def = self.collection_def(&module, &name)?.clone();
-        let key = self.canon_key(&key_text)?;
+        let key = guest_key(&args[2])?;
         let expected = render(&expected).map_err(|_| {
             OpError::from(fail(codes::INVALID_VALUE, "expected value is not storable"))
         })?;
@@ -2310,7 +2339,7 @@ impl<'a> Host<'a> {
         let module = self.normalize(expect_str(&args[0], "history module")?)?;
         let name = expect_str(&args[1], "history collection")?.to_string();
         self.check_read(&module, &name, false)?;
-        let key = self.canon_key(expect_str(&args[2], "history key")?)?;
+        let key = guest_key(&args[2])?;
         let limit = scan_limit(&args[3])?;
         let collection = self.collection_id(&module, &name)?;
         // Retained versions also age out of the log tail without any
@@ -2601,10 +2630,6 @@ fn as_array<'a>(value: &'a Value, what: &str) -> OpResult<&'a Vec<Value>> {
     }
 }
 
-fn as_str<'a>(value: &'a Value, what: &str) -> OpResult<&'a str> {
-    expect_str(value, what)
-}
-
 fn get_member<'a>(map: &'a BTreeMap<String, Value>, key: &str) -> OpResult<&'a Value> {
     map.get(key)
         .ok_or_else(|| OpError::from(fail(codes::TYPE_MISMATCH, "range bounds are incomplete")))
@@ -2613,6 +2638,27 @@ fn get_member<'a>(map: &'a BTreeMap<String, Value>, key: &str) -> OpResult<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_keys_preserve_legacy_text_and_share_a_canonical_byte_limit() {
+        assert_eq!(guest_key(&Value::from("2")).unwrap(), b"2");
+        assert!(guest_key(&Value::from("9007199254740993")).is_err());
+        assert_eq!(
+            guest_key(&Value::Number(f64::MAX)).unwrap(),
+            f64::MAX.to_string().as_bytes()
+        );
+        let tuple = Value::Array(vec![Value::Number(f64::MAX), Value::Number(-0.0)]);
+        let encoded = render(&tuple).unwrap();
+        let mut limit = 4 + encoded.len() + 4 + 1;
+        assert_eq!(guest_key_part(&tuple, &mut limit).unwrap(), encoded);
+        assert!(guest_key_part(&Value::Number(-0.0), &mut limit).is_err());
+        assert!(guest_key_part(&tuple, &mut limit).is_err());
+        assert_eq!(
+            guest_key_part(&Value::Number(0.0), &mut limit).unwrap(),
+            b"0"
+        );
+        assert_eq!(limit, 0);
+    }
 
     #[test]
     fn cursors_decode_as_hex_or_fail_as_guest_errors() {

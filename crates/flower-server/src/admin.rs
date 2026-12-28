@@ -274,7 +274,7 @@ fn staged_json(staged: &StagedDeployment) -> serde_json::Value {
 /// Drive a staged deployment one step.
 async fn post_deployments(
     State(state): State<AppState>,
-    TimedJson(body): TimedJson<DeploymentBody>,
+    TimedJson(body, _): TimedJson<DeploymentBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let node = &state.node;
     let staged = match body.step {

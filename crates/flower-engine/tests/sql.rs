@@ -1475,3 +1475,6 @@ mod joins;
 
 #[path = "fixtures/sql_signed_zero.rs"]
 mod signed_zero;
+
+#[path = "fixtures/sql_numeric_keys.rs"]
+mod numeric_keys;

@@ -135,6 +135,54 @@ async fn a_transaction_across_groups_commits_everywhere_or_nowhere() {
     hosts.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_participant_checks_the_original_decimal_against_its_integer_schema() {
+    use flower_protocol::json;
+    use flower_sdk::schema::{Schema, v};
+
+    const ARGS: Schema = v::object(&[
+        v::field("key", v::string().build()),
+        v::field("integer", v::int().build()),
+    ]);
+    let hosts = two_groups().await;
+    // Only the remote participant knows the second argument is an integer.
+    let mut manifest = json::to_json(&counters::manifest()).unwrap();
+    let incr = manifest["definitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|def| def["name"] == "incr")
+        .unwrap();
+    incr["args"] = json::to_json(&ARGS.to_value().unwrap()).unwrap();
+    hosts
+        .deploy_with("b", [8; 32], &json::from_json(&manifest).unwrap())
+        .await;
+
+    let host = hosts.host(1);
+    let mut steps = [step("a", "incr"), step("b", "incr")];
+    steps[1].args = obj(vec![("key", s("k")), ("integer", Value::Number(2.0))]);
+    for (token, expected) in [("1.99999999999999999999", 0.0), ("20e-1", 1.0)] {
+        let mut options = MutationOptions::default();
+        options.call.numeric_inputs.insert(
+            b"b".to_vec(),
+            format!(r#"{{"key":"k","integer":{token}}}"#).into(),
+        );
+        let response = host
+            .distributed_transaction(&steps, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            failure_code(&response).as_deref(),
+            (expected == 0.0).then_some(TXN_ABORTED)
+        );
+        for db in ["a", "b"] {
+            assert_eq!(read(&hosts.owner(db).await, db).await, expected);
+        }
+    }
+    drop(host);
+    hosts.stop().await;
+}
+
 /// Participants decide for themselves: the coordinator forwards the caller's
 /// credentials untouched and every step's module runs its own authorization
 /// hook on them, so no group ever vouches for a caller to another. A caller

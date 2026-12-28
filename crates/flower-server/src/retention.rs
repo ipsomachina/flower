@@ -119,7 +119,7 @@ struct SessionRequest {
 async fn post_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    TimedJson(body): TimedJson<SessionRequest>,
+    TimedJson(body, _): TimedJson<SessionRequest>,
 ) -> Result<Json<Outcome>, ApiError> {
     let options = state.trust(&headers).call_options(
         body.principal.as_ref(),

@@ -9,7 +9,33 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
 };
-pub use store::{CommandStore, FileCommandStore, MemoryCommandStore, StoreError};
+pub use store::{
+    CommandStore, FileCommandStore, LegacyJournalRecord, LegacyRecordJson, MemoryCommandStore,
+    StoreError,
+};
+
+// SQL equality admits both signs of zero, but the canonical row addresses
+// differ. A recorded command must keep the original sign, even in a tuple.
+// Compare integers as integers so full-width metadata never passes through f64.
+fn same_command(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            // A downstream arbitrary_precision build can distinguish decimals
+            // that round to the same float. Keep that distinction, too.
+            a == b && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_command(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, a)| b.get(k).is_some_and(|b| same_command(a, b)))
+        }
+        _ => a == b,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,7 +279,7 @@ impl<T: FlowerType, E: BusinessError> CommandHandle<T, E> {
     }
     fn check_record(&self, record: &CommandRecord) -> Result<(), StoreError> {
         record.validate()?;
-        if record.command != serde_json::to_value(&self.command)? {
+        if !same_command(&record.command, &serde_json::to_value(&self.command)?) {
             return Err(StoreError::message("store changed the immutable command"));
         }
         Ok(())
