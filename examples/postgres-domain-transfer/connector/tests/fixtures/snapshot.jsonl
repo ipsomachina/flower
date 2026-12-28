@@ -1,0 +1,4 @@
+{"boundary":{"generation":"1-initial","position":"1/B","snapshot":"1/A","source":"original"},"format":"flower.delivery","kind":"snapshot","schema":{"plans":[["id","text:key"],["route","nullable:text"],["stops","int64:string"]],"receipts":[["command_id","text:key"],["id","text"],["version","positive:int32"]]},"serial":1,"version":1}
+{"row":{"command_id":"cmd","id":"start-📦","route":"café","stops":"9007199254740993","version":1}}
+{"receipt":{"command_id":"cmd","id":"start-📦","version":1}}
+{"commit":{"records":2,"sha256":"4d85323443f082047da3e67bc3d1b9f00cb16b7b9771c3f9dc661e2d84ce30db"}}
