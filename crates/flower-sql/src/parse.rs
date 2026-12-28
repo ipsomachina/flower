@@ -46,6 +46,7 @@ pub(crate) struct Ast {
     pub predicate: Option<Predicate>,
     pub order: Vec<(Expr, bool)>,
     pub limit: Expr,
+    pub limit_all: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -516,7 +517,12 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             }
         }
         p.need("LIMIT")?;
-        let limit = p.expr(None)?;
+        let limit_all = p.word("ALL");
+        let limit = if limit_all {
+            Expr::Literal(Value::Number(10_000.0))
+        } else {
+            p.expr(None)?
+        };
         p.symbol(';');
         if p.at != p.tokens.len() {
             return Err(invalid("unsupported SQL clause or additional statement"));
@@ -530,6 +536,7 @@ pub(crate) fn parse(sql: &str) -> Result<Ast> {
             predicate,
             order,
             limit,
+            limit_all,
         })
     })();
     result.map_err(|error| {

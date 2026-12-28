@@ -456,20 +456,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_sync_versions_cannot_seed_a_fresh_replica() {
+    async fn incompatible_sync_cannot_seed_a_fresh_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let mut client = device(&dir);
-        for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
-            incompatible.version = flower_protocol::SYNC_VERSION + 1;
-            assert!(matches!(
-                client.apply_batch(&incompatible).await,
-                Err(FlowerError::Unsupported(_))
-            ));
-            assert_eq!(client.position().await.unwrap(), 0);
-            assert_eq!(client.incarnation().await.unwrap(), 0);
-            let read = client.engine.lock().await.store().begin_read().unwrap();
-            assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+        let snapshot = image(&source, &[b"one"], 9, false);
+        // State machine 17 advertised versions 1 and 2 for both kinds
+        // of sync response. A fresh replica cannot rely on history checks.
+        for version in [
+            1,
+            2,
+            18,
+            26,
+            27,
+            0x5826,
+            0x5827,
+            0x5837,
+            0x5926,
+            0x5927,
+            0x5937,
+            flower_protocol::SYNC_VERSION + 1,
+        ] {
+            for with_snapshot in [false, true] {
+                let mut header = batch::<()>(9, Vec::new());
+                header.version = version;
+                if !with_snapshot {
+                    header.snapshot = None;
+                }
+                let mut body = transport::batch_prefix(&header).unwrap();
+                if with_snapshot {
+                    body.extend_from_slice(&snapshot);
+                }
+                client.transport = MockTransport::scripted([MockReply {
+                    body: MockBody::Full(body),
+                    ..MockReply::ok(serde_json::Value::Null)
+                }]);
+                assert!(matches!(
+                    client.sync_once(32).await,
+                    Err(FlowerError::Unsupported(_))
+                ));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert_eq!(client.incarnation().await.unwrap(), 0);
+                let read = client.engine.lock().await.store().begin_read().unwrap();
+                assert_eq!(read.meta(b"one", b"data").unwrap(), None);
+            }
         }
         client.transport = replacement(&source, &[b"one"], 9);
         assert!(client.sync_once(32).await.unwrap().snapshot);
@@ -478,16 +508,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_version_one_snapshot_can_continue_with_version_two_deltas() {
+    async fn only_matching_snapshots_and_deltas_can_seed_and_advance_a_replica() {
         let dir = tempfile::tempdir().unwrap();
         let source = source(&dir);
         let client = device(&dir);
-        let mut snapshot = batch(7, image(&source, &[b"one"], 7, false));
-        snapshot.version = 1;
+        let snapshot = batch(7, image(&source, &[b"one"], 7, false));
+        for version in [1, 2] {
+            for mut incompatible in [delta(), batch(9, image(&source, &[b"one"], 9, false))] {
+                incompatible.version = version;
+                assert!(matches!(
+                    client.apply_batch(&incompatible).await,
+                    Err(FlowerError::Unsupported(_))
+                ));
+                assert_eq!(client.position().await.unwrap(), 0);
+                assert_eq!(client.incarnation().await.unwrap(), 0);
+            }
+        }
         client.apply_batch(&snapshot).await.unwrap();
         let mut next = delta();
         next.since = 7;
-        assert_eq!(next.version, 2);
+        assert_eq!(next.version, flower_protocol::SYNC_VERSION);
         assert_eq!(client.apply_batch(&next).await.unwrap().current, 9);
         assert_eq!(client.position().await.unwrap(), 9);
         assert_eq!(client.incarnation().await.unwrap(), 11);
@@ -527,8 +567,7 @@ mod tests {
             let write = source.begin_write().unwrap();
             write.set_meta_u64(db, meta::APPLIED_LOG, 2).unwrap();
             write.commit().unwrap();
-            let mut initial = batch(2, image(&source, names, 2, false));
-            initial.version = 1;
+            let initial = batch(2, image(&source, names, 2, false));
             client.apply_batch(&initial).await.unwrap();
             assert!(client.apply_batch(&rollback).await.is_err());
             assert_eq!(client.position().await.unwrap(), 2);
@@ -577,9 +616,6 @@ mod tests {
             }
             let mut next = batch(5, image(&source, names, 5, false));
             next.since = 2;
-            if !moved {
-                next.version = 1;
-            }
             client.apply_batch(&next).await.unwrap();
             assert_eq!(client.position().await.unwrap(), 5);
             let read = client.engine.lock().await.store().begin_read().unwrap();
@@ -628,15 +664,17 @@ mod tests {
             .unwrap();
         write.commit().unwrap();
 
-        let mut snapshot = batch(7, image(&source, &[b"one"], 7, false));
-        snapshot.version = 1;
+        // Only a persisted install journal can still deliver a legacy image.
+        let journal = image(&source, &[b"one"], 7, false);
         let fresh = device(&dir);
         let at_boundary = SyncClient::test_device(source);
         let mut next = delta();
         next.since = 7;
         let upgraded = GroupStore::create(dir.path().join("upgraded.redb")).unwrap();
-        for (client, incoming, position) in [(&fresh, snapshot, 0), (&at_boundary, next, 7)] {
-            let err = client.apply_batch(&incoming).await.unwrap_err();
+        let replay = fresh.finish_journal(&mut *fresh.engine.lock().await, 7, 11, &journal, false);
+        let advance = at_boundary.apply_batch(&next).await.map(drop);
+        for (client, result, position) in [(&fresh, replay, 0), (&at_boundary, advance, 7)] {
+            let err = result.unwrap_err();
             assert!(
                 matches!(err, FlowerError::Decode(ref message) if message.contains("app.cells.by_v")),
                 "{err}"
@@ -650,7 +688,7 @@ mod tests {
                 position != 0
             );
             drop(read);
-            // A covering wire 11 image can replace either rejected state.
+            // A covering current image can replace either rejected state.
             let mut replacement = batch(10, image(&upgraded, &[b"one"], 10, false));
             replacement.since = position;
             assert!(client.apply_batch(&replacement).await.unwrap().snapshot);

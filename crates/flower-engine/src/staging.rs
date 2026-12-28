@@ -247,7 +247,12 @@ pub fn deployed_versions(
 pub fn check_indexes(read: &ReadTxn, db: &[u8]) -> Result<()> {
     let check = |module: &str, collection: &CollectionPlan, through: Option<&[u8]>| {
         for index in &collection.added {
-            if !read.index_matches(db, collection.id, index.id, through, |json| {
+            // The synthetic descriptor adds a type tag before the partition fields and sort.
+            let partitions = index
+                .name
+                .starts_with(crate::pagination::INTERNAL)
+                .then(|| index.fields.len().saturating_sub(2));
+            if !read.index_matches(db, collection.id, index.id, through, partitions, |json| {
                 index_components(json, &index.fields)
             })? {
                 return Err(Error::corrupt(format!(
@@ -573,8 +578,7 @@ pub enum StagingCommand {
         /// tag and the activation bindings' floor.
         counter_before: u32,
     },
-    /// Build up to `records` more of the index backfill, from the
-    /// replicated cursor.
+    /// Historical inclusive cursor, retained for replay of existing logs.
     Advance {
         /// Module name.
         module: String,
@@ -615,6 +619,15 @@ pub enum StagingCommand {
         /// Most keys to delete.
         keys: u32,
     },
+    /// Build at most `records` rows strictly past the replicated cursor.
+    AdvanceBounded {
+        /// Module name.
+        module: String,
+        /// The staging's target identity.
+        identity: [u8; HASH_LEN],
+        /// Most records to scan.
+        records: u32,
+    },
 }
 
 impl StagingCommand {
@@ -623,6 +636,7 @@ impl StagingCommand {
         match self {
             StagingCommand::Stage { module, .. }
             | StagingCommand::Advance { module, .. }
+            | StagingCommand::AdvanceBounded { module, .. }
             | StagingCommand::Graph { module, .. }
             | StagingCommand::Cancel { module, .. }
             | StagingCommand::Collect { module, .. } => module,
@@ -675,6 +689,7 @@ impl StagingCommand {
                     + 64
             }
             StagingCommand::Advance { module, .. }
+            | StagingCommand::AdvanceBounded { module, .. }
             | StagingCommand::Cancel { module, .. }
             | StagingCommand::Collect { module, .. } => module.len() + 48,
         }
@@ -1011,14 +1026,12 @@ impl StagedIndexes {
             if let Some(old) = &old
                 && let Some(components) = index_components(old, &index.fields)?
             {
-                let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-                write.delete_index_entry(db, index.id, &refs, key)?;
+                crate::patch::apply_index(write, db, index.id, &components, key, false)?;
             }
             if let Some(new) = new
                 && let Some(components) = index_components(new, &index.fields)?
             {
-                let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
-                write.put_index_entry(db, index.id, &refs, key)?;
+                crate::patch::apply_index(write, db, index.id, &components, key, true)?;
             }
         }
         Ok(())

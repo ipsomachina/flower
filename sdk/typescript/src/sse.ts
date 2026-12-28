@@ -67,7 +67,10 @@ class EventParser {
   private firstBlock = true;
   private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-  constructor(limit: number) {
+  constructor(
+    limit: number,
+    private readonly onHeartbeat?: () => void,
+  ) {
     this.buffer = new ByteBuffer(limit);
   }
 
@@ -100,6 +103,7 @@ class EventParser {
     } catch {
       throw new InvalidEventStream("Watch event contains invalid UTF-8");
     }
+    this.onHeartbeat?.();
   }
 
   *push(chunk: Uint8Array): Generator<EventFrame> {
@@ -167,8 +171,9 @@ export async function* readEvents(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   limit = defaultMaxWatchEventBytes,
+  onHeartbeat?: () => void,
 ) {
-  const parser = new EventParser(limit);
+  const parser = new EventParser(limit, onHeartbeat);
   for await (const chunk of readChunks(body, signal)) {
     if (signal.aborted) return;
     for (const frame of parser.push(chunk)) {

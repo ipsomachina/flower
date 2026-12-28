@@ -90,6 +90,21 @@ pub struct CollectionDef {
     pub access: Option<Arc<CollectionPolicy>>,
 }
 
+impl CollectionDef {
+    /// The public manifest indexes and their rank capability, in declaration
+    /// order. The loader places a ranked companion immediately before its index.
+    pub fn declared_indexes(&self) -> impl Iterator<Item = (&IndexDescriptor, bool)> {
+        let mut companion = None;
+        self.indexes.iter().filter_map(move |index| {
+            if let Some(name) = index.name.strip_prefix(crate::pagination::INTERNAL) {
+                companion = Some(name);
+                return None;
+            }
+            Some((index, companion.take() == Some(index.name.as_str())))
+        })
+    }
+}
+
 /// A definition kind for call routing and capability checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefKind {
@@ -428,6 +443,41 @@ fn as_f64(value: &Value, what: &str) -> Result<f64> {
         Value::Number(number) if number.is_finite() => Ok(*number),
         _ => Err(manifest_error(what)),
     }
+}
+
+/// Check the logical names that form interned index keys at admission. Older manifests
+/// remain decodable when an existing log, backup or active bundle is opened.
+pub fn validate_collection_index_names(manifest: &Value) -> Result<()> {
+    let root = as_object(manifest, "manifest is not an object")?;
+    for collection in as_array(get(root, "collections")?, "collections is not an array")? {
+        let collection = as_object(collection, "collection is not an object")?;
+        let name = as_str(get(collection, "name")?, "collection without a name")?;
+        if name.contains('\0') {
+            return Err(manifest_error(
+                "collection name contains the reserved NUL separator",
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for index in as_array(get(collection, "indexes")?, "indexes is not an array")? {
+            let index = as_object(index, "index is not an object")?;
+            let name = as_str(get(index, "name")?, "index without a name")?;
+            if name.is_empty() || name.contains('\0') {
+                return Err(manifest_error(
+                    "index name is empty or contains the reserved NUL separator",
+                ));
+            }
+            if !names.insert(name) {
+                return Err(manifest_error(&format!("duplicate index name `{name}`")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Load a contract for inspection or a new deployment.
+pub fn load_deployment_module(manifest: &Value) -> Result<ModuleDef> {
+    validate_collection_index_names(manifest)?;
+    load_module(manifest)
 }
 
 /// Load owned module descriptors out of a manifest value, validating
@@ -911,7 +961,10 @@ fn load_collection(item: &Value) -> Result<CollectionDef> {
     if name.is_empty() {
         return Err(manifest_error("empty collection name"));
     }
+    let key_schema = load_schema(get(def, "key")?)?;
+    let value_schema = load_schema(get(def, "value")?)?;
     let mut indexes = Vec::new();
+    let mut ranked_names = BTreeSet::new();
     for item in as_array(get(def, "indexes")?, "indexes is not an array")? {
         let index = as_object(item, "index is not an object")?;
         let mut fields = Vec::new();
@@ -921,8 +974,29 @@ fn load_collection(item: &Value) -> Result<CollectionDef> {
         if fields.is_empty() {
             return Err(manifest_error("index without fields"));
         }
+        let index_name = as_str(get(index, "name")?, "index without a name")?;
+        if index_name.starts_with(crate::pagination::INTERNAL)
+            || fields
+                .iter()
+                .any(|f| f.starts_with(crate::pagination::INTERNAL))
+        {
+            return Err(manifest_error("reserved pagination index identifier"));
+        }
+        match index.get("ranked") {
+            Some(Value::Bool(true)) => {
+                let ranked =
+                    crate::pagination::companion(index_name, &fields, key_schema, value_schema)
+                        .map_err(manifest_error)?;
+                if !ranked_names.insert(index_name) {
+                    return Err(manifest_error("duplicate ranked index"));
+                }
+                indexes.push(ranked);
+            }
+            Some(Value::Bool(false)) | None => {}
+            _ => return Err(manifest_error("ranked must be boolean")),
+        }
         indexes.push(IndexDescriptor {
-            name: as_str(get(index, "name")?, "index without a name")?.to_string(),
+            name: index_name.to_owned(),
             fields,
         });
     }
@@ -940,8 +1014,8 @@ fn load_collection(item: &Value) -> Result<CollectionDef> {
         .transpose()?;
     Ok(CollectionDef {
         name,
-        key_schema: load_schema(get(def, "key")?)?,
-        value_schema: load_schema(get(def, "value")?)?,
+        key_schema,
+        value_schema,
         indexes,
         references,
         access,

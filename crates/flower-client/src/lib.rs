@@ -37,6 +37,7 @@ pub mod lease;
 pub mod membership;
 pub mod options;
 pub mod outbox;
+pub mod pagination;
 pub mod partitions;
 pub mod protocol;
 #[cfg(feature = "replica")]

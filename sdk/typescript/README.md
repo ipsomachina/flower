@@ -159,6 +159,46 @@ The browser stores the journal and saved views in separate object stores in vers
 
 Use `queue.forget(alias, id, { coveredBy: subscription })` with the active offline watch for a confirmed action whose receipt protects that view. The SDK checks the displayed revision, the saved payload, the history and the current view generation in the transaction that removes the receipt. A missing, evicted or replaced view leaves the receipt in the journal. The application still chooses which view establishes the outcome. Use the two-argument form only when the entry can be discarded unconditionally.
 
+## SQL pagination
+
+Use a client configured for the deployed `dispatch/parcels` module and its generated `Queries` contract. The example supplies the signed-in courier’s token through the client’s `credentials` callback. The row type comes from the declared result of `route`. [Typed dispatch screen](../../examples/sql-pagination/dispatch.ts)
+
+```ts
+const args = { org: "north", driver: "Alice" };
+const first = await client.cursorPage("route", args, { mode: "moving", pageSize: 25 });
+if (first.ok && first.value.cursor) {
+  const next = await client.cursorPage("route", args, {
+    mode: "moving",
+    pageSize: 25,
+    cursor: first.value.cursor,
+  });
+}
+const view = client.watchPage("route", args, { page: 1, pageSize: 25 }, (state) => {
+  if (state.status === "live") renderPage(state.value);
+  else clearPage(state.status);
+});
+view.goTo(9);
+```
+
+A moving continuation seeks past the last ordered key. A parcel moved ahead of that key can disappear from the traversal. An already returned parcel moved behind it can appear again. Reopening at the first page starts a new traversal.
+
+`await client.numberedPage("route", args, { page: 9, pageSize: 25 })` reads one exact window. `watchPage` delivers whole page models, including rows, authorized total, navigation flags, history and exact revision. The revision identifies the read that last established or visibly changed the screen. A change to another courier’s inventory can leave that revision unchanged. For Next, pass the displayed `page + 1` to `goTo` when `hasNext` is true. A later gesture supersedes the earlier one. When the result shrinks the view follows the clamped page until the next gesture. `resize` starts at page one. The empty view has effective page one, page count zero and two disabled navigation buttons.
+
+A watch reports `synchronizing` during navigation, `offline` while recovering a lost stream, `denied` on loss of scope, `error` on terminal failures and `closed` on cancellation. Only `live` carries rows or counts. On every other state, clear the rendered rows, counters and buttons. A host `503 page_resync` on opening or inside the stream produces `offline`. The SDK backs off and opens a fresh subscription for a complete authorized window. Call `cancel()` when removing the view or changing its query, arguments, sort or filters. On account changes call `invalidateIdentity()`, clear rendered data and create a fresh view. The page watch keeps its active patch base in memory. The example also closes the watch on `pagehide` and reopens its saved effective page on a matching back/forward cache return. [Browser lifecycle example](../../examples/sql-pagination/README.md)
+
+Use `exportSql` with a destination that stages each attempt privately. Its receipt contains the opening history and revision of the successful attempt. A browser app might append a page to a new IndexedDB object, then publish its key in a single transaction. Its `discard` method removes the failed attempt. The SDK captures the `begin` factory once. Each attempt receives a fresh abort signal shared by `begin`, `append` and `publish`. The SDK aborts that signal before calling `discard`. `begin` must create an isolated attempt, and `publish` must switch readers to its content atomically. An asynchronous publisher must check the supplied signal at its commit point.
+
+```ts
+const receipt = await client.exportSql("route", args, {
+  pageSize: 25,
+  maxAttempts: 4,
+  signal: controller.signal,
+  begin: (signal) => staging.createPrivateAttempt(signal),
+});
+```
+
+The final page validates the entire attempt at that read. A later commit can immediately change the inventory. `exportSql` replays a transiently failed page at most twice. It waits for server retry delays up to two seconds and rejects a longer delay with the refusal in `error.cause`, including `retryAfterMs`. Only a host 409 `cursor_restart` or 410 `cursor_expired` restarts the full attempt. Persistent writes can exhaust the attempt budget. To manage durable checkpoints explicitly, use `cursorPage` with `mode: "export"`. Store a page's bytes and its returned continuation together before fetching again. Reuse the previous continuation after losing a response. An expiry, a restart refusal, or a terminal loss of access invalidates the provisional output. The [native inventory exporter](../../crates/flower-client/examples/inventory_export.rs) demonstrates recovery.
+
 ## Coordinate tabs with a SharedWorker
 
 Set `sharedWorker: true` on `createClient` and `createActionQueue`, or once on `mountDeliveryScreen` to coordinate both and run the Rust model in the worker. The tasks demo enables it. Without this option, clients and queues run locally. The asynchronous `loadWorkerModel` loader uses the worker by default. Serve the installed ESM files together, including `shared-worker.js`, or pass a same-origin URL for your worker module. Bundlers can use `@ipsomachina/flower-browser/shared-worker.js` as a separate module entry point. Include the worker and its imports in your offline shell.

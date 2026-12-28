@@ -38,7 +38,7 @@ use crate::storage::keys::{Reader, push_count, push_sized, push_u32, push_u64};
 use crate::storage::{GroupStore, ReadTxn, SnapshotTable, WriteTxn, meta};
 
 /// Snapshot payload tag.
-const SNAPSHOT_TAG: u8 = 0x01;
+const SNAPSHOT_TAG: u8 = flower_protocol::VALUE_FORMAT;
 /// Snapshot file framing tag.
 const FILE_TAG: u8 = 0x01;
 /// Default chunk payload length.

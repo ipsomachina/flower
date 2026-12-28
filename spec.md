@@ -531,7 +531,7 @@ Guest ABI/value contracts are explicit: key encoding, number rendering, request 
 
 ## Values, schemas and errors
 
-Flower treats every JSON field name literally, including `$serde_json::private::RawValue`. It also preserves distinct finite `f64` values across JSON round trips. Both fixes keep the state machine 17 storage contract. Older builds can fail to apply a committed mutation result or build different indexes from the same rows. Peer wire 11 excludes those builds. Pause device sync, check that any current Raft snapshot is in the default binary format, stop writes and let every member apply its full log. Then [restart the group together](web/docs/guides/operations.html#upgrades) on its existing files. Upgrade all device clients before resuming sync.
+Flower treats every JSON field name literally, including `$serde_json::private::RawValue`. It also preserves distinct finite `f64` values across JSON round trips. Older builds can fail to apply a committed mutation result or build different indexes from the same rows. The preview requires checksummed binary Raft snapshots and a coordinated [offline upgrade](web/docs/guides/operations.html#upgrades).
 
 ### `FlowerType`: the typed wire contract
 
@@ -681,7 +681,7 @@ let page = flower_sdk::typed::decode_page::<String, Task>(
 )?;
 ```
 
-Live pagination can skip/repeat records changed between pages. It is not snapshot pagination. Index and record updates publish atomically; phantom dependencies include insertions into empty windows and rows crossing bounds.
+Live index continuation can skip or repeat records that move between reads. Index and record updates publish atomically. Phantom dependencies include insertions into empty windows and rows crossing bounds. Declared SQL queries also have a numbered live window and an optimistic export. [SQL page contracts](#sql-pages-and-live-windows)
 
 ### Capability contexts
 
@@ -730,8 +730,11 @@ uses primary-key reads, complete secondary-index equality buckets or a bounded
 scan. Numeric equality probes both physical encodings of zero, including zeros
 in tuple keys and compound index selectors. The probes share the statement's
 ceilings. `require_index()` requires a proven indexed path on the driving
-collection. Each execution returns its full, limited result at one snapshot.
-Pagination and value-ordered index ranges remain outside this dialect.
+collection. An ordinary bounded execution returns its full, limited result at
+one snapshot. A declared single-collection SELECT invoked through
+`SqlQuery::page` may also use `LIMIT ALL` and a compatible ranked secondary
+index. The alias's existing access rules apply on every page.
+[SQL page contracts](#sql-pages-and-live-windows)
 
 A named plan can `INNER JOIN` or `LEFT JOIN` two distinct collections in the
 same module on a declared single-field String reference to the right primary
@@ -753,10 +756,12 @@ one-row bound. Numeric keys can have several physical matches, and equality
 buckets have no proven cardinality.
 
 Host operation 35 and decimal schemas were introduced in state machine
-contract 10. Named INNER and LEFT JOINs use contract 17. The stored value
-format is 4. Indexed equality checks driving selectors against the encoded-byte
+contract 10. Named INNER and LEFT JOINs arrived in contract 17. See the
+[compatibility table](SQL.md#compatibility-and-deployment) for the contract
+of each build. Indexed equality checks driving selectors against the encoded-byte
 budget and accounts for signed zeros in JSON records written under an earlier
-schema. Members must share the same compatibility contract. A storage contract change requires restoring a backup into a fresh directory.
+schema. Members must share the same compatibility contract. Use a fresh directory
+and a supported migration when the storage contract changes.
 A wire-only change requires a coordinated restart on the existing files.
 See [SQL.md](SQL.md) for exact semantics, compatibility and deferred features.
 
@@ -1705,6 +1710,54 @@ When the server cannot admit a refresh after the stream opens, its terminal `err
 
 Fresh reads require a quorum-backed proof and local apply on whichever member serves them; replica-local reads do not, and report their staleness instead (see [Read consistency, leases and routing](#read-consistency-leases-and-routing)). With five-plus voters, a follower hearing an isolated minority leader can understate its staleness until learning the new term. The authorization and cache contracts must retain these distinctions.
 
+### SQL pages and live windows
+
+Discovery advertises `sql_pagination`. The client sends the declared HTTP
+query alias, its arguments and credentials to the serving Raft group. Every
+page opening, navigation and refresh requires a quorum-backed read fence and
+locally applied state, including for aliases that otherwise permit replica-local
+reads. The authorizing principal, data and counters come from the same read
+view. The member releases that view before sending bytes.
+
+| API | Consistency and navigation |
+| --- | --- |
+| `POST /v1/page`, `moving` | Continue strictly after the complete ordering key, up to the remaining SQL limit, on the newest fenced view. Concurrent moves can repeat or skip a row. |
+| `POST /v1/page`, `export` | Validate the entire opening result on every page by checking the database revision, history, authorization and plan. Stage bytes privately and publish only after the final `done: true` reply. Any database commit can require a new attempt. |
+| `POST /v1/page` or `POST /v1/watch-page`, `numbered` | Resolve a one-based absolute target on the newest fenced view. Return the ordered rows, exact authorized total after the SQL limit, page count, effective number, size and previous/next flags. A zero total gives page one of zero with both flags false. |
+
+Unary success includes `history` and `revision`. A numbered SSE snapshot
+carries the window in `value`. Each patch updates the whole model from a
+verified frame ID. The displayed revision marks the read that opened or last
+visibly changed the window. Changes to an authorized total or rank can update
+it without changing any visible record directly. Reconnects and gaps start
+with a full snapshot. A contraction delivers the last effective page and
+closes the stream when the transport takes that snapshot. The SDKs reopen on
+that number. A new navigation intention retires the previous subscription.
+
+While numbered streams are active the member also checks its read authority
+about once a second, even without commits. Missing proof at registration or
+an obsolete clamped window yields retryable 503 `page_resync`. A known denial
+or failed fence discards unread frames before signaling the terminal error.
+A changed principal or declared page binding ends the stream with 503
+`watch_scope_changed` and clears the old screen. Only a member hosting the serving group can open a
+numbered watch. A nonhosting gateway can forward the unary page RPC.
+
+The complete unary reply and each numbered SSE data frame fit in 256 KiB.
+The window budget includes the largest possible snapshot envelope.
+The serving member and forwarding gateway charge unary reply buffers against
+query admission until the transport releases them. The encoded cursor fits in
+16 KiB and expires ten minutes after opening. Its authenticated scope, request
+and history are checked before reporting expiry. Inactive cursors retain their
+state at the client.
+
+HTTP and terminal SSE failures preserve their structured `problem.origin`.
+The host reports a work or output ceiling as 422 `page_budget` and an
+unprovable plan as 422 `page_unsupported`. A guest error with the same code
+remains 422 `application`, with `execution: decided`. Only the host's 409
+`cursor_restart` and 410 `cursor_expired` mean to discard and restart an
+export. Lost access returns an authorization failure and clears the old
+scope. Continuous changes can prevent a successful export. [Wire fields and recovery](crates/flower-protocol/README.md#sql-pages) · [Plan eligibility and compatibility](SQL.md#page-a-declared-select)
+
 ## Operator and artifact APIs
 
 Admin calls use the same client with admin credentials set from the operator secret. Ordinary admin calls do not silently retry.
@@ -1995,7 +2048,15 @@ The member probes its directory every second: its file system must have `--stora
 
 ### Raft log, snapshots and startup recovery
 
-A member keeps two redb files, `group.redb` (the engine's ten tables) and `raft.redb` (vote, log entries, purge point, committed index, and the current snapshot's record), plus snapshot images in `snapshots/` beside them. Two files are deliberate: the files compact independently, restore and point-in-time recovery write only the group file (a fresh Raft log beside it starts a new history), and Raft appends never wait behind apply transactions on one redb write lock. Both record the storage contract they were written under when they are created (`flower_cluster::compat::storage_contract`, `state<n>-snapshot<n>-value<n>`: how entries apply and how snapshots and values encode), the group file in an eleventh table of its own (`store`, which no snapshot, move or backup carries), the Raft file in its meta table, and a restore records it in the group file it writes. A member refuses to start over a file another contract wrote, or one that holds rows but records none (a build from before files recorded theirs), naming both contracts (`incompatible_store`): it would otherwise read values, or apply logged entries again, as they were not written. A change to the base contract requires restoring a compatible backup into a fresh directory. The local record and log formats below migrate in place under the same base contract. Two files still cost one fsync per write: a follower syncs each append before it answers (Raft's one fsync), the leader replicates before its own flush and defers it while its followers commit, and applies commit deferred, flushed every second (see **Deferred flushes** below). OpenRaft's storage conformance suite (`openraft::testing::Suite`, storage-v2) runs against `LogStore` plus `StateMachine` as a member opens them (`flower-cluster/tests/conformance.rs`).
+A member keeps two redb files, `group.redb` (the engine's ten tables) and `raft.redb` (vote, log entries, purge point, committed index, and the current snapshot's record), plus snapshot images in `snapshots/` beside them. Two files are deliberate: the files compact independently, restore and point-in-time recovery write only the group file (a fresh Raft log beside it starts a new history), and Raft appends never wait behind apply transactions on one redb write lock. Both record the storage contract they were written under when they are created (`flower_cluster::compat::storage_contract`, `state<n>-snapshot<n>-value<n>`: how entries apply and how snapshots and values encode), the group file in an eleventh table of its own (`store`, which no snapshot, move or backup carries), the Raft file in its meta table, and a restore records it in the group file it writes.
+
+All peers must
+share this state machine, value format, snapshot format and wire version.
+The storage contract is checked on open. Incompatible populated files retain
+their markers and return `incompatible_store`. Use a matching build for old
+backups. [Storage compatibility](SQL.md#compatibility-and-deployment)
+
+Two files still cost one fsync per write: a follower syncs each append before it answers (Raft's one fsync), the leader replicates before its own flush and defers it while its followers commit, and applies commit deferred, flushed every second (see **Deferred flushes** below). OpenRaft's storage conformance suite (`openraft::testing::Suite`, storage-v2) runs against `LogStore` plus `StateMachine` as a member opens them (`flower-cluster/tests/conformance.rs`).
 
 **Deferred flushes: one fsync per write.** Without them a write paid three fsyncs in a row on its way to an answer: the leader's append (registry OpenRaft awaits it in `RaftCore::append_to_log` before replicating), a follower's, then the leader's apply into the group file. Now it pays one, a follower's (`flower-cluster/src/flush.rs`):
 
@@ -2023,15 +2084,15 @@ By default `FLOWER_RAFT_KEEP_LOGS` keeps 10,000 entries behind a snapshot, plus 
 
 Each collection batch holds up to 8,192 rows or 2 MiB of keys, packed and decoded values. A larger single row uses raw frames. Each Parquet file has one row group, level-1 Zstandard, no dictionaries, `DELTA_BYTE_ARRAY` keys and byte columns and `DELTA_BINARY_PACKED` integer columns. A batch of objects with the same fields uses one column per field when the canonical JSON and packed bytes round-trip exactly. Values outside signed 64-bit integers keep their original JSON tokens. Other batches retain a packed value column. This preserves nulls, missing fields, nested values, escaping and number spelling. Restoration yields the existing binary engine stream including indexes, staged work and receipts.
 
-Wire 11 carries snapshot requests as a zero byte, a Postcard tuple of vote, metadata, offset and final-segment flag, then the raw segment up to the existing frame limit. Offsets and retries refer to the compressed file. Raft builds, transfers and installs stream with bounded payload buffers. Device sync uses the binary format below.
+The peer protocol carries snapshot requests as a zero byte, a Postcard tuple of vote, metadata, offset and final-segment flag, then the raw segment up to the existing frame limit. Offsets and retries refer to the compressed file. Raft builds, transfers and installs stream with bounded payload buffers. Device sync uses the binary format below.
 
 A nonempty `AppendEntries` request starts with byte 1 and the exact CBOR length as a big-endian u64. A single checksummed level-1 Zstandard frame carries the CBOR request with binary payloads. Both the wire frame and decoded CBOR must fit the frame cap. The receiver limits the decoder window to 8 MiB and rejects a length mismatch, truncation or trailing data. Empty heartbeats and control requests keep their JSON encoding.
 
 Both builds and transfers write `snapshots/<n>.zst.part`. A receiver verifies framing, checksum, position and membership before installing. The member syncs and renames a complete file to `<n>.zst.snapshot`. It commits the new name and metadata in `raft.redb` before retiring the previous image. A newer install takes precedence over an older build. The install marker and image record commit together. Installation checks each database’s fencing metadata and restores the group position before clearing the marker. Startup removes abandoned parts and unrecorded images, then resumes any pending install.
 
-`FLOWER_STORAGE_FORMAT` selects the local record and log encoding (`compact` by default, or `legacy`). Both modes require checksummed `FLRSNP03` snapshots. Startup refuses a recorded JSON file or a snapshot embedded in `raft.redb`. Before upgrading a member with an older snapshot, run wire 10 with `FLOWER_STORAGE_FORMAT=compact` and let it publish a fresh snapshot. Restarting alone can leave the old image in place.
+`FLOWER_STORAGE_FORMAT` selects the local record and log encoding (`compact` by default, or `legacy`). Both modes require checksummed `FLRSNP03` snapshots. Startup refuses a recorded JSON file or a snapshot embedded in `raft.redb`. Before upgrading a member with an older snapshot, run the matching build with `FLOWER_STORAGE_FORMAT=compact` and let it publish a fresh snapshot. Restarting alone can leave the old image in place.
 
-Before starting Raft on a wire 10 log, a wire 11 member refuses an unapplied tail. For a retained prefix it publishes a snapshot at the applied position, advances the purge point with the existing backup holds, then records completion in `raft.redb`. This prevents a joining member or a device from replaying earlier staging steps with different JSON rules. A restart during the upgrade can repeat the build or observe the completed purge. Roll back only from the saved wire 10 directories. Start a fresh backup on wire 11 before relying on point-in-time recovery with the new decoder.
+Before starting Raft on an unmarked log, a ranked member refuses an unapplied tail. For a retained prefix it publishes a snapshot at the applied position, advances the purge point with the existing backup holds, then records completion in `raft.redb`. This prevents a joining member or a device from replaying earlier staging steps with different JSON rules. A restart during the upgrade can repeat the build or observe the completed purge. Roll back only from the saved directories with their matching build. Start a fresh backup after upgrading before relying on point-in-time recovery with the new decoder.
 
 **Startup recovery.** The log store remembers the committed index OpenRaft reports and records it with its next log write, so the Raft core never waits for an extra fsync; OpenRaft re-applies up to that record before `Node::open` returns. A member whose log still runs past its state after that is *recovering* (`flower-cluster/src/recovery.rs`) until it has applied its whole open-time log or a commit index learned since it opened. Until then `/health/ready` answers 503 with the reason, `GET /v1/sync` answers 503 `recovering`, and linearizable reads (queries, watch subscriptions and refreshes, queue and timer operations) wait up to 10 s for the fence and then answer 503 `recovering`. A member whose log ends at its applied position has no fence. Applies defer their flush (above), so after a crash the group file is commonly behind its log: the fence is what keeps such a member from serving a floor older than what it served before. A leader that stopped without a clean shutdown may also have lost its unflushed log tail, so its open-time log proves nothing: it is recovering, whatever its log, until it applied a commit of its current leader's own term, which covers every entry committed before.
 
@@ -2146,7 +2207,7 @@ A synced replica is a device deployment running the engine core without the repl
 
 ### Sync position and sync-down
 
-Successful `GET /v1/sync` replies use `application/vnd.flower.sync.v2`. The eight bytes `FLSYNC02` precede one checksummed Zstandard frame containing a version 2 CBOR batch with coverage fields and typed writes. This batch version requires literal JSON keys and round-tripping floats. It is independent of HTTP discovery. Devices accept version 2, plus version 1 snapshots and ranges without data entries. They reject version 1 writes and unknown versions before applying anything. When the batch announces a snapshot, a second checksummed Zstandard frame follows immediately. It contains `FLDSNP02`, a CBOR pair of covered index and database metadata, then the same raw and Parquet frames used by Raft. The device header omits Raft membership.
+Successful `GET /v1/sync` replies use `application/vnd.flower.sync.v2`. Upgrade the server and device client together. The eight bytes `FLSYNC02` precede one checksummed Zstandard frame containing a CBOR batch with coverage fields and typed writes. Its `version` is the state machine version. A device rejects a mismatch before adopting a history, applying a delta or installing a snapshot. Devices built for versions 1 or 2 reject these batches. HTTP discovery remains at version 1. When the batch announces a snapshot, a second checksummed Zstandard frame follows immediately. It contains `FLDSNP02`, a CBOR pair of covered index and database metadata, then the same raw and Parquet frames used by Raft. The device header omits Raft membership.
 
 A member serving a locally hosted group opens the Raft image from the same view that established coverage. It keeps that file open while streaming the device image, even if a newer snapshot replaces it. The HTTP producer queues one 256 KiB chunk and withholds the final chunk until the source checksum passes. A late error fails the response body. Each download has a dedicated encoder thread. At most as many threads as the available parallelism encode at once, and a thread gives up its turn while it waits for a slow reader. A process serves up to 64 snapshot downloads. Further requests get a retryable 503 with a one-second retry hint, which `SyncClient::run_forever` waits out. Each download may spend up to 15 minutes in total waiting for the HTTP consumer. Reading and compressing the image do not count against this allowance. Each blocked send expires after 60 seconds, when the allowance runs out, or at the request deadline, whichever comes first. An image ahead of the applied position also gets a retryable 503. TCP forwarding buffers the response in a single peer frame. The serving peer subtracts the encoded header from its frame limit and stops reading an oversized sync body with a 502 (`sync_too_large`). Contact a member hosting the group directly for large images. The receiving peer enforces its own frame limit.
 

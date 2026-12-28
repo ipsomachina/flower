@@ -433,7 +433,7 @@ async fn declared_instants_refresh_without_commits() {
     let (first, mut watch) = served
         .watch("gate", obj(vec![("at", n(at as f64))]), false)
         .await;
-    assert_eq!(first.value, b"false");
+    assert_eq!(first.value.as_ref(), b"false");
     assert_eq!(snapshot(&mut watch).await, serde_json::json!(true));
     assert!(flower_cluster::exec::now_ms() >= at);
     // Open, it declares nothing more: no further refreshes.
@@ -472,7 +472,7 @@ async fn a_subscribers_deadline_bounds_its_first_snapshot_only() {
         .subscribe_with(b"db", "app", "get", &key("a"), &options, false)
         .await
         .unwrap();
-    assert_eq!(first.value, br#""first""#);
+    assert_eq!(first.value.as_ref(), br#""first""#);
     let (_, mut sharing) = served.watch("get", key("a"), false).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     served.put("a", "second").await;
@@ -607,14 +607,14 @@ async fn joining_before_a_commit_notice_cannot_hide_the_change_from_an_existing_
     served.hub = Arc::new(Hub::new(served.node.clone()));
     served.put("a", "first").await;
     let (first, mut old) = served.watch("get", key("a"), false).await;
-    assert_eq!(first.value, br#""first""#);
+    assert_eq!(first.value.as_ref(), br#""first""#);
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let mut pump = std::pin::pin!(served.hub.clone().run(stopped));
     assert!(futures_util::poll!(&mut pump).is_pending());
 
     served.put("a", "second").await;
     let (second, mut new) = served.watch("get", key("a"), false).await;
-    assert_eq!(second.value, br#""second""#);
+    assert_eq!(second.value.as_ref(), br#""second""#);
     tokio::select! {
         () = &mut pump => panic!("pump stopped"),
         value = snapshot(&mut old) => assert_eq!(value, serde_json::json!("second")),
@@ -644,7 +644,7 @@ async fn commits_handled_before_a_subscriber_registers_still_reach_it() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     served.put("a", "second").await;
     let (first, mut watch) = subscribing.await.unwrap();
-    assert_eq!(first.value, br#""first""#);
+    assert_eq!(first.value.as_ref(), br#""first""#);
     assert_eq!(snapshot(&mut watch).await, serde_json::json!("second"));
 }
 

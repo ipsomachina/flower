@@ -101,6 +101,34 @@ impl<Options> Incoming<Options> {
     }
 }
 
+/// A page and its optional watch flags share ordinary query authorization.
+#[derive(Deserialize)]
+#[serde(from = "Incoming<PageOptions>")]
+pub struct PageRequest {
+    pub call: QueryRequest,
+    pub fields: crate::pagination::PageFields,
+    pub deltas: bool,
+}
+
+#[derive(Deserialize)]
+struct PageOptions {
+    #[serde(flatten)]
+    fields: crate::pagination::PageFields,
+    #[serde(default)]
+    deltas: bool,
+}
+
+impl From<Incoming<PageOptions>> for PageRequest {
+    fn from(request: Incoming<PageOptions>) -> Self {
+        let (call, options) = request.split();
+        Self {
+            call,
+            fields: options.fields,
+            deltas: options.deltas,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct MutationOptions {
     idempotency_key: Option<String>,

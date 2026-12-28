@@ -1477,6 +1477,28 @@ async fn device_get(engine: &Arc<tokio::sync::Mutex<Engine>>, key: &str) -> Valu
 }
 
 #[tokio::test]
+async fn device_refuses_old_sync_before_applying_history_or_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device_engine(dir.path(), "old-sync");
+    let sync = sync_client("http://127.0.0.1:9", device, device_builder());
+    for old in [1, 2, 18, 26, 27, 0x5826, 0x5827, 0x5926, 0x5927, 0x5937] {
+        let batch = serde_json::from_value(serde_json::json!({
+            "version": old, "since": 0, "incarnation": 42,
+            "entries": [], "current": 3, "snapshot": null
+        }))
+        .unwrap();
+        let expected = format!(
+            "sync state machine version {old}, expected {}",
+            flower_protocol::SYNC_VERSION
+        );
+        assert!(matches!(sync.apply_batch(&batch).await,
+            Err(flower_client::FlowerError::Unsupported(message)) if message.contains(&expected)));
+        assert_eq!(sync.position().await.unwrap(), 0);
+        assert_eq!(sync.incarnation().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn sync_reopens_an_activation_committed_before_its_first_position() {
     use flower_client::sync::WireWrite;
     use flower_engine::{engine::Activation, storage::meta};
@@ -1533,6 +1555,52 @@ async fn sync_reopens_an_activation_committed_before_its_first_position() {
     assert_eq!(device_get(&engine, "a").await, Value::Null);
     let read = engine.lock().await.store().begin_read().unwrap();
     assert_eq!(read.meta_u64(db, meta::CODE_ERAS).unwrap(), era);
+}
+
+#[tokio::test]
+async fn mixed_snapshot_formats_are_refused_before_journaling_any_view() {
+    use flower_engine::snapshot::transport::{frames::Frames, image};
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let device = device_engine(dir.path(), "device.redb");
+    let source = GroupStore::create(dir.path().join("source.redb")).unwrap();
+    let (first, current) = flower_engine::snapshot::encode_snapshot(&source, b"first").unwrap();
+    let (old, mut incompatible) =
+        flower_engine::snapshot::encode_snapshot(&source, b"old").unwrap();
+    incompatible[0] = 1;
+    let views = [first, old];
+    let bytes = image(3, &views, |out| {
+        for (meta, data) in views.iter().zip([current, incompatible]) {
+            let mut frames = Frames::new(&mut *out, &meta.db);
+            frames.write_all(&data)?;
+            frames.finish()?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let batch = flower_client::sync::WireBatch {
+        version: flower_protocol::SYNC_VERSION,
+        since: 0,
+        incarnation: 42,
+        entries: Vec::new(),
+        current: 3,
+        snapshot: Some(flower_protocol::SyncSnapshot {
+            last_index: 3,
+            bytes,
+        }),
+    };
+    let write = device.lock().await.store().begin_write().unwrap();
+    write.set_meta_u64(b"first", b"sentinel", 42).unwrap();
+    write.commit().unwrap();
+    let sync = sync_client("http://127.0.0.1:9", device.clone(), device_builder());
+    let refused = sync.apply_batch(&batch).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("unknown snapshot tag"),
+        "{refused}"
+    );
+    let read = device.lock().await.store().begin_read().unwrap();
+    assert_eq!(read.meta_u64(b"first", b"sentinel").unwrap(), 42);
+    assert!(read.meta(b"$sync", b"install").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1670,7 +1738,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
         device_image(reached, &meta, &payload)
     };
     let mut batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -1699,7 +1767,7 @@ async fn sync_resumes_interrupted_snapshot_install() {
     // Whatever arrives next, the interrupted install finishes first.
     unavailable.store(false, Ordering::SeqCst);
     let empty: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -2394,7 +2462,7 @@ async fn sync_adopts_the_server_incarnation_with_its_first_write() {
         device_image(reached, &meta, &payload)
     };
     let mut snapshot: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
         "incarnation": 0,
         "entries": [],
@@ -3205,7 +3273,7 @@ async fn sync_applies_module_removals_and_purge_pages_as_members_do() {
         device_image(reached, &meta, &payload)
     };
     let mut batch: flower_client::sync::WireBatch = serde_json::from_value(serde_json::json!({
-        "version": 1,
+        "version": flower_protocol::SYNC_VERSION,
         "since": 0,
                 "entries": [],
         "current": reached,

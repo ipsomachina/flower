@@ -14,6 +14,17 @@ export { defaultOfflineModelBytes, loadOfflineModel, type OfflineModel } from ".
 export type { OfflineTransitions } from "./offline-transitions.js";
 export type { OfflineSubscription, OfflineView, OfflineWatchOptions } from "./offline-watch.js";
 export type {
+  CursorOptions,
+  CursorPage,
+  ExportAttempt,
+  ExportOptions,
+  NumberedOptions,
+  NumberedPage,
+  PageNavigation,
+  PageState,
+  PageVersion,
+} from "./pagination.js";
+export type {
   CallError,
   CallMetadata,
   CallResult,

@@ -49,7 +49,8 @@ pub const MAX_STALENESS: &str = "x-flower-max-staleness-ms";
 pub const STALENESS: &str = "x-flower-staleness-ms";
 
 /// The request headers a forwarded request carries.
-const REQUEST_HEADERS: [&str; 5] = [
+const REQUEST_HEADERS: [&str; 6] = [
+    "x-flower-page-explain",
     "authorization",
     "content-type",
     "accept",
@@ -57,8 +58,9 @@ const REQUEST_HEADERS: [&str; 5] = [
     flower_protocol::AT_LEAST_HEADER,
 ];
 /// The response headers relayed from the leader.
-const RESPONSE_HEADERS: [&str; 11] = [
+const RESPONSE_HEADERS: [&str; 12] = [
     crate::protocol::VERSION_HEADER,
+    "cache-control",
     flower_protocol::AT_LEAST_HEADER,
     flower_protocol::TOKEN_HEADER,
     flower_protocol::CONSISTENCY_HEADER,
@@ -128,6 +130,8 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
         return name_leader(&state.node, response);
     }
     // Kept for a forward: the body is shared, not copied.
+    let page = parts.uri.path() == "/v1/page";
+    let page_stream = parts.uri.path() == "/v1/watch-page";
     let method = parts.method.to_string();
     let path = parts
         .uri
@@ -144,7 +148,7 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes.clone())))
         .await;
-    let forwardable = response.extensions().get::<NotLeader>().is_some();
+    let forwardable = !page_stream && response.extensions().get::<NotLeader>().is_some();
     let response = match std::str::from_utf8(&bytes) {
         Ok(body) if forwardable => {
             let mut headers = headers;
@@ -164,7 +168,13 @@ pub(crate) async fn layer(State(state): State<AppState>, request: Request, next:
             let started = std::time::Instant::now();
             match state.node.forward(request).await {
                 Ok(forwarded) => {
-                    let mut response = relay(forwarded);
+                    let mut response = if page {
+                        relay_with(forwarded, |status, bytes| {
+                            page_reply(&state.node, status, bytes)
+                        })
+                    } else {
+                        relay(forwarded)
+                    };
                     response.extensions_mut().insert(Forwarded {
                         elapsed: started.elapsed(),
                     });
@@ -285,6 +295,21 @@ pub(crate) async fn buffer(
     Ok((axum::body::Bytes::from(buffered), Some(lease)))
 }
 
+pub(crate) fn page_reply(node: &Node, status: StatusCode, body: Vec<u8>) -> Response {
+    let bytes = match crate::api::pagination::page_output(node.admission(), status, body) {
+        Ok(bytes) => bytes,
+        Err(error) => return ApiError::node(error).into_response(),
+    };
+    let mut response = (status, bytes).into_response();
+    if status.is_client_error() || status.is_server_error() {
+        // The owner already encoded this error. Keep its output reservation alive.
+        response
+            .extensions_mut()
+            .insert(crate::watch::error::EncodedProblem);
+    }
+    response
+}
+
 /// Add the leader's API URL, when known.
 fn name_leader(node: &Node, mut response: Response) -> Response {
     if let Some(url) = node
@@ -300,6 +325,18 @@ fn name_leader(node: &Node, mut response: Response) -> Response {
 
 /// The leader's answer, as the client gets it.
 pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
+    relay_with(forwarded, plain)
+}
+
+pub(crate) fn plain(status: StatusCode, body: Vec<u8>) -> Response {
+    (status, body).into_response()
+}
+
+/// Decode refusal metadata before handing ownership to the route's output budget.
+pub(crate) fn relay_with(
+    forwarded: ForwardedResponse,
+    render: impl FnOnce(StatusCode, Vec<u8>) -> Response,
+) -> Response {
     let status = StatusCode::from_u16(forwarded.status).unwrap_or(StatusCode::BAD_GATEWAY);
     // Peer RPCs carry no response extensions. Restore the owner's refusal
     // marker for a retry through either a local follower or a remote group.
@@ -317,7 +354,7 @@ pub(crate) fn relay(forwarded: ForwardedResponse) -> Response {
     } else {
         None
     };
-    let mut response = (status, forwarded.body).into_response();
+    let mut response = render(status, forwarded.body);
     if let Some(failure) = failure {
         response.extensions_mut().insert(failure);
     }

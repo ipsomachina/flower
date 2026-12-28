@@ -382,7 +382,7 @@ pub(crate) struct Call<'a> {
 
 /// A successful HTTP exchange or a 422 call envelope.
 pub(crate) struct Reply {
-    status: u16,
+    pub(crate) status: u16,
     /// Transport delay, including for errors decoded from a call envelope.
     retry_after_ms: Option<u64>,
     /// Attempt count if an earlier write attempt may have committed.
@@ -561,8 +561,11 @@ impl LeaderRouting {
     }
 }
 
+pub(crate) type AttemptCheck<'a> = &'a (dyn Fn() -> Result<(), FlowerError> + Sync);
+
 /// What bounds one call's retry loop besides its policy.
 pub(crate) struct Bounds<'a> {
+    pub(crate) before_attempt: Option<AttemptCheck<'a>>,
     /// Timeout of each attempt, before the deadline cuts it.
     pub(crate) attempt_timeout: Duration,
     /// Whole-call deadline, if any.
@@ -798,6 +801,9 @@ pub(crate) async fn send_call(
         let transport = routed
             .as_ref()
             .map_or(main, |(_, transport)| transport.as_ref());
+        if let Some(check) = bounds.before_attempt {
+            check()?;
+        }
         let mut refusal = None;
         let request = transport.unary_with_headers(
             call.path,
@@ -1263,8 +1269,6 @@ impl FlowerClient {
         headers: &[(&'static str, String)],
         options: &RequestOptions,
     ) -> Result<Reply, FlowerError> {
-        let policy = options.retry.as_ref().unwrap_or(&self.retry).policy();
-        let timeout = self.delivery_timeout(options)?;
         let credentials = options.credentials.as_ref().or(self.credentials.as_ref());
         let bytes = match body {
             Some(body) => {
@@ -1287,7 +1291,19 @@ impl FlowerClient {
             credentials,
             db,
         };
+        self.send_request(&call, options, None).await
+    }
+
+    pub(crate) async fn send_request(
+        &self,
+        call: &Call<'_>,
+        options: &RequestOptions,
+        before_attempt: Option<AttemptCheck<'_>>,
+    ) -> Result<Reply, FlowerError> {
+        let policy = options.retry.as_ref().unwrap_or(&self.retry).policy();
+        let timeout = self.delivery_timeout(options)?;
         let bounds = Bounds {
+            before_attempt,
             attempt_timeout: timeout,
             deadline: options.deadline,
             cancel: options.cancel.as_ref(),
@@ -1296,7 +1312,7 @@ impl FlowerClient {
         send_call(
             self.transport.as_ref(),
             self.routing.as_deref(),
-            &call,
+            call,
             policy.as_ref(),
             &bounds,
         )

@@ -329,7 +329,8 @@ fn reads_body(method: &axum::http::Method, path: &str) -> bool {
 pub(crate) struct Prebuffered;
 
 /// The request headers a cross-group forward copies. The deadline is recomputed.
-const FORWARD_HEADERS: [&str; 6] = [
+const FORWARD_HEADERS: [&str; 7] = [
+    "x-flower-page-explain",
     flower_protocol::AT_LEAST_HEADER,
     "authorization",
     "content-type",
@@ -358,13 +359,13 @@ async fn dispatch(State(api): State<Arc<HostApi>>, request: Request) -> Response
         (None, Some(db)) => Target::Database(db),
         (None, None) => Target::Root,
     };
-    // A body is read here, under the process's lease, whenever the
-    // request may need routing by it or a second attempt; one that names
-    // its group passes through untouched.
+    // Check route-specific body caps even when a group was named explicitly.
+    let inspect = !matches!(target, Target::Named(_));
     let mut bytes = None;
     let mut lease = None;
+    let inspect = inspect || path == "/v1/page";
     let mut untouched = Some(body);
-    if !matches!(target, Target::Named(_)) && parts.method == axum::http::Method::POST {
+    if inspect && parts.method == axum::http::Method::POST {
         let body = untouched.take().expect("the body is still here");
         match buffer(&root.state, &parts, body).await {
             Ok((read, held)) => {
@@ -501,6 +502,15 @@ async fn serve(
             Err(never) => match never {},
         };
     }
+    if request.uri().path() == "/v1/watch-page" {
+        // The peer forwarding channel carries one bounded response, never an SSE
+        // stream. Clients can connect to any member hosting this group.
+        return ApiError::Failure {
+            code: "page_group_unavailable".into(),
+            message: format!("open the watch on a member hosting group {}", route.group),
+        }
+        .into_response();
+    }
     if forwarded {
         // Never forwarded twice: the sender routed by a stale view.
         return ApiError::Failure {
@@ -526,6 +536,7 @@ async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request
     };
     // The peer protocol carries text headers. Silently dropping a value
     // it cannot represent could turn a bounded query into an unbounded one.
+    let render = crate::forward::plain;
     let mut headers = Vec::new();
     for name in FORWARD_HEADERS {
         if let Some(value) = parts.headers.get(name) {
@@ -546,6 +557,13 @@ async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request
             left.as_millis().max(1).to_string(),
         ));
     }
+    let render = |status, bytes| {
+        if parts.uri.path() == "/v1/page" {
+            crate::forward::page_reply(&root.node, status, bytes)
+        } else {
+            render(status, bytes)
+        }
+    };
     let request = ForwardedRequest {
         method: parts.method.to_string(),
         path: parts
@@ -560,7 +578,7 @@ async fn forward(api: &HostApi, root: &AppState, route: &Route, request: Request
         .send(&route.group, MemberRequest::Forward(request), true)
         .await
     {
-        Ok(MemberResponse::Forward(response)) => crate::forward::relay(response),
+        Ok(MemberResponse::Forward(response)) => crate::forward::relay_with(response, render),
         Ok(_) => ApiError::Fatal("a group's leader answered a forward with another kind".into())
             .into_response(),
         Err(error) => ApiError::node(error).into_response(),

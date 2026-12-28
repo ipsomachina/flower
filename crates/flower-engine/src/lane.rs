@@ -236,7 +236,9 @@ fn run_query_with(
                 .map(|limit| observed_graph(&mut host, limit))
                 .transpose()
                 .map_err(Failure::from)?;
-            commit_query_caches(store, &mut host, current);
+            if !host.session.ephemeral() {
+                commit_query_caches(store, &mut host, current);
+            }
             Ok((value, observation))
         }
         // Failed top levels commit nothing, caches included.

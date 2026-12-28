@@ -348,7 +348,10 @@ impl Node {
         let (Some(status), Some(identity)) = (staged.status, staged.identity) else {
             return Err(NodeError::coded("deployment", "nothing is staged"));
         };
-        let budget = max_records.clamp(1, MAX_ADVANCE_RECORDS);
+        if max_records == 0 {
+            return Ok(staged);
+        }
+        let budget = max_records.min(MAX_ADVANCE_RECORDS);
         if !status.replicated {
             // A one-call deployment's staging this member left behind:
             // it drains here alone, as it always did.
@@ -366,7 +369,7 @@ impl Node {
         let answer = match status.phase {
             StagingPhase::Ready | StagingPhase::Gc => return Ok(staged),
             StagingPhase::Building => {
-                let command = StagingCommand::Advance {
+                let command = StagingCommand::AdvanceBounded {
                     module: module.to_string(),
                     identity,
                     records: budget as u32,
@@ -732,7 +735,7 @@ impl Node {
 
     /// Validate a module as every member builds it on apply, so a broken
     /// one never reaches the log.
-    async fn validate_module(
+    pub(super) async fn validate_module(
         &self,
         db: &[u8],
         module: &str,
@@ -746,14 +749,18 @@ impl Node {
             manifest.clone(),
         );
         let runtimes = self.runtimes.clone();
-        tokio::task::spawn_blocking(move || runtimes.build(&db, &module, &wasm, &manifest))
-            .await
-            .map_err(|error| NodeError::Fatal(error.to_string()))?
-            .map(drop)
-            .map_err(|message| NodeError::Failure {
-                code: "invalid_module".to_string(),
-                message,
-            })
+        tokio::task::spawn_blocking(move || {
+            flower_engine::descriptors::validate_collection_index_names(&manifest)
+                .map_err(|e| e.to_string())?;
+            runtimes.build(&db, &module, &wasm, &manifest)
+        })
+        .await
+        .map_err(|error| NodeError::Fatal(error.to_string()))?
+        .map(drop)
+        .map_err(|message| NodeError::Failure {
+            code: "invalid_module".to_string(),
+            message,
+        })
     }
 
     /// The staging row and target identity of the module, from one

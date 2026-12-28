@@ -21,7 +21,12 @@ pub async fn decorate(request: Request, next: Next) -> Response {
     let status = response.status().as_u16();
     // Queue, timer and retry-session refusals carry their problem in
     // Outcome. Never buffer successful responses to look for one.
-    if status < 400 {
+    if status < 400
+        || response
+            .extensions()
+            .get::<crate::watch::error::EncodedProblem>()
+            .is_some()
+    {
         return response;
     }
     let (mut parts, body) = response.into_parts();

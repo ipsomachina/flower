@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dispatch routes · Flower</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+  body { max-width: 62rem; margin: 3rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .4rem; }
+  form, nav, header { display:flex; flex-wrap:wrap; align-items:end; gap:.7rem; margin:1.2rem 0; }
+  nav form { margin:0; }
+  label { display:grid; gap:.25rem; }
+  input, button { font:inherit; padding:.45rem; }
+  input[type=number] { width:5rem; }
+  #credential { width:12rem; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { padding:.45rem .7rem; border-bottom:1px solid #8886; text-align:left; }
+  header { align-items:baseline; }
+  output { font-weight:600; }
+</style>
+<h1>Dispatch routes</h1>
+<form id="route">
+  <label>Organization <input id="org" value="north" required></label>
+  <label>Courier <input id="driver" value="Alice" required></label>
+  <label>Access token <input id="credential" type="password" autocomplete="off" required></label>
+  <button id="connect">Open route</button>
+</form>
+<header><strong id="status" role="status">Closed</strong>
+  <span>Parcels <output id="total">—</output></span>
+  <span>Page <output id="effective">—</output> of <output id="pages">—</output></span>
+  <span>Revision <output id="revision">—</output></span>
+</header>
+<nav aria-label="Page navigation">
+  <form id="navigation">
+    <button type="button" id="first" disabled>First</button>
+    <button type="button" id="previous" disabled>Previous</button>
+    <button type="button" id="next" disabled>Next</button>
+    <button type="button" id="last" disabled>Last</button>
+    <label>Go to page <input type="number" id="page" step="1" min="1" max="9007199254740991" value="1" required></label>
+    <button id="go" disabled>Go</button>
+  </form>
+  <label>Rows per page <input type="number" id="size" min="1" max="256" value="25" required></label>
+</nav>
+<table><thead><tr><th>Parcel</th><th>Priority</th><th>Label</th></tr></thead><tbody id="rows"></tbody></table>
+<script type="module" src="./dispatch.js"></script>
+</html>

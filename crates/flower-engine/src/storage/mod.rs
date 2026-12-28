@@ -20,6 +20,7 @@ pub mod compact;
 mod fields;
 pub mod keys;
 pub mod overlay;
+pub(crate) mod rank;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -311,6 +312,26 @@ impl SnapshotTable {
     }
 }
 
+/// Compatibility marker for group files and standalone replicas.
+pub use flower_protocol::{STATE_MACHINE_VERSION, VALUE_FORMAT};
+
+/// File marker recognized by every reader of group data, including recovery tools.
+pub fn storage_contract(state_machine: u32, snapshot: u32, value: u32) -> String {
+    format!("state{state_machine}-snapshot{snapshot}-value{value}")
+}
+
+/// This build's marker for standalone, restored and replicated files.
+pub fn current_storage_contract() -> &'static str {
+    static CONTRACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        storage_contract(
+            STATE_MACHINE_VERSION,
+            flower_protocol::SYNC_SNAPSHOT_VERSION,
+            u32::from(VALUE_FORMAT),
+        )
+    })
+}
+
 /// Page cache budget per file. A Raft group opens two files and a host
 /// can run many groups. Leave cold pages to the OS after a full scan.
 pub const DEFAULT_STORAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -349,17 +370,37 @@ impl GroupStore {
     /// backend, creating any missing tables. `path` names its file, for
     /// online compaction; without one the store never compacts.
     pub fn from_database(db: redb::Database, path: Option<&Path>) -> Result<Self> {
+        Self::from_database_checked(db, path)?.map_err(|other| {
+            Error::Storage(format!(
+                "incompatible store: found {}, expected {}",
+                other.as_deref().unwrap_or("an unmarked populated store"),
+                current_storage_contract()
+            ))
+        })
+    }
+
+    /// Open under this build's contract, returning the original marker on mismatch.
+    pub fn from_database_checked(
+        db: redb::Database,
+        path: Option<&Path>,
+    ) -> Result<std::result::Result<Self, Option<String>>> {
+        let mut store = Self::unclaimed(db, path);
+        let claimed = store.claim_contract(current_storage_contract())?;
+        if claimed.is_ok() {
+            store.field_ids = store.fields_on_disk()?;
+        }
+        Ok(claimed.map(|()| store))
+    }
+
+    fn unclaimed(db: redb::Database, path: Option<&Path>) -> Self {
         let db = Arc::new(db);
         let hook = Arc::new(DurableHook::default());
-        let mut store = GroupStore {
+        Self {
             field_ids: false,
             compactor: path.map(|path| Compactor::hooked(db.clone(), path, hook.clone())),
             db,
             hook,
-        };
-        store.ensure_tables()?;
-        store.field_ids = store.fields_on_disk()?;
-        Ok(store)
+        }
     }
 
     /// Run `hook` before every later durable commit of this file, the
@@ -416,15 +457,18 @@ impl GroupStore {
                 }
                 Some(stored) => Err(Some(stored)),
                 None => {
-                    let meta = txn.open_table(META).map_err(storage)?;
-                    if ReadableTable::first(&meta).map_err(storage)?.is_some() {
-                        Err(None)
-                    } else {
-                        table
-                            .insert(STORE_CONTRACT, contract.as_bytes())
-                            .map_err(storage)?;
-                        Ok(())
+                    // Initialize every table atomically with the file marker.
+                    // A standalone store may have records but no metadata.
+                    for name in SnapshotTable::ALL {
+                        let data = txn.open_table(name.def()).map_err(storage)?;
+                        if ReadableTable::first(&data).map_err(storage)?.is_some() {
+                            return Ok(Err(None));
+                        }
                     }
+                    table
+                        .insert(STORE_CONTRACT, contract.as_bytes())
+                        .map_err(storage)?;
+                    Ok(())
                 }
             }
         };
@@ -432,27 +476,6 @@ impl GroupStore {
         self.hook.run()?;
         txn.commit().map_err(storage)?;
         Ok(claimed)
-    }
-
-    fn ensure_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write().map_err(storage)?;
-        for table in [
-            STORE,
-            META,
-            INTERN_ID,
-            INTERN_NAME,
-            RECORDS,
-            INDEX_ENTRIES,
-            DERIVED,
-            DEP_EDGES,
-            DEPENDENT_EDGES,
-            RECEIPTS,
-            CODE,
-        ] {
-            txn.open_table(table).map_err(storage)?;
-        }
-        txn.commit().map_err(storage)?;
-        Ok(())
     }
 
     /// Begin a read transaction: a pinned snapshot.
@@ -846,6 +869,12 @@ impl ReadTxn {
         self.reads.as_deref().map(|set| (set, table))
     }
 
+    pub(super) fn rank_node(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        with_table!(self, SnapshotTable::IndexEntries, |table| get_bytes(
+            &table, key
+        ))
+    }
+
     /// Whether this is a plain pinned snapshot of committed state that
     /// records nothing: neither a staged transaction's view nor an
     /// overlay, whose state no change journal follows, nor a recording
@@ -962,6 +991,7 @@ impl ReadTxn {
         collection: u32,
         index: u32,
         through: Option<&[u8]>,
+        rank_partitions: Option<usize>,
         components: impl Fn(&[u8]) -> Result<Option<Vec<Vec<u8>>>>,
     ) -> Result<bool> {
         let prefix = index_prefix(db, index, &[])?;
@@ -972,8 +1002,13 @@ impl ReadTxn {
             self.visit_records(db, collection, |primary, json| {
                 if let Some(parts) = components(json)? {
                     let refs: Vec<_> = parts.iter().map(Vec::as_slice).collect();
-                    let key = encode_index_key(db, index, &refs, primary)?;
-                    if entries.get(&key)?.is_some() {
+                    let present = if rank_partitions.is_some() {
+                        rank::contains(&entries, db, index, &refs, primary)?
+                    } else {
+                        let key = encode_index_key(db, index, &refs, primary)?;
+                        entries.get(&key)?.is_some()
+                    };
+                    if present {
                         matched += 1;
                     } else if through.is_none_or(|cursor| {
                         !cursor.is_empty() && keys::component_cmp(primary, cursor).is_le()
@@ -983,12 +1018,16 @@ impl ReadTxn {
                 }
                 Ok(())
             })?;
-            let mut actual = 0u64;
-            entries.walk(&prefix, end.as_deref(), false, &mut |_, _| {
-                actual += 1;
-                Ok(actual <= matched)
-            })?;
-            Ok(!missing && actual == matched)
+            if let Some(partitions) = rank_partitions {
+                Ok(!missing && rank::count_entries(&entries, &prefix, partitions)? == matched)
+            } else {
+                let mut actual = 0u64;
+                entries.walk(&prefix, end.as_deref(), false, &mut |_, _| {
+                    actual += 1;
+                    Ok(actual <= matched)
+                })?;
+                Ok(!missing && actual == matched)
+            }
         })
     }
 
@@ -2593,7 +2632,12 @@ mod tests {
     #[test]
     fn a_failed_durability_hook_rolls_back_the_contract_claim() {
         let dir = tempfile::tempdir().unwrap();
-        let store = GroupStore::create(dir.path().join("claim.redb")).unwrap();
+        // Public constructors already claim the current contract. Install the
+        // failing hook before the very first claim, while the file is empty.
+        let db = database_builder()
+            .create(dir.path().join("claim.redb"))
+            .unwrap();
+        let store = GroupStore::unclaimed(db, None);
         store.set_before_durable(Arc::new(|| Err(Error::Io("log flush failed".into()))));
         assert!(matches!(store.claim_contract("first"), Err(Error::Io(_))));
         store.set_before_durable(Arc::new(|| Ok(())));

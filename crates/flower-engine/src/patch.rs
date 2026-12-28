@@ -393,6 +393,9 @@ pub(crate) fn apply_index(
     primary: &[u8],
     present: bool,
 ) -> Result<()> {
+    if components.first().map(Vec::as_slice) == Some(crate::pagination::MARKER) {
+        return write.update_rank(db, index, components, primary, present);
+    }
     let refs: Vec<&[u8]> = components.iter().map(Vec::as_slice).collect();
     if present {
         write.put_index_entry(db, index, &refs, primary)

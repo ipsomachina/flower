@@ -381,6 +381,11 @@ async fn prepared_read_footprints_allow_independent_writes_and_commit_after_them
 async fn a_prepared_database_holds_writes_and_an_orphan_prepare_is_aborted() {
     let hosts = two_groups().await;
     let east = hosts.owner("b").await;
+    // Keep Raft serving reads and writes while the orphan resolver is stopped.
+    // Its grace period and the write's lock wait can expire together.
+    for host in hosts.hosts.iter().flatten() {
+        host.stop_following().await;
+    }
     // A prepare whose coordinator never began the transaction: what a
     // delayed duplicate leaves after its transaction was collected.
     east.prepare_txn(prepare_request("0f", "b", 1))
@@ -391,11 +396,16 @@ async fn a_prepared_database_holds_writes_and_an_orphan_prepare_is_aborted() {
     let started = Instant::now();
     let refused = incr(&east, "b").await.unwrap_err();
     assert!(refused.to_string().contains(TXN_PREPARED), "{refused}");
-    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() >= flower_cluster::node::LOCK_WAIT);
     // Reads still answer committed state.
     assert_eq!(read(&east, "b").await, 0.0);
+    let (_, prepared) = east.txn_records().unwrap();
+    assert!(prepared.iter().any(|record| record.id == "0f"));
     // Its coordinator has no record of it: the participant's resolver
     // aborts it, and the database takes writes again.
+    for host in hosts.hosts.iter().flatten() {
+        host.start();
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (_, prepared) = east.txn_records().unwrap();
@@ -413,6 +423,7 @@ async fn a_prepared_database_holds_writes_and_an_orphan_prepare_is_aborted() {
         .unwrap()
         .unwrap_err();
     assert_eq!(late.code, TXN_FINISHED);
+    drop(east);
     hosts.stop().await;
 }
 

@@ -514,7 +514,8 @@ fn apply_patch(
 }
 
 /// One step of a watch connection.
-enum Frame {
+pub(crate) enum Frame {
+    Resynchronizing(u32),
     /// A dispatched event, or a decode or transport failure.
     Event(Result<WatchEvent, FlowerError>),
     /// Bytes arrived without completing an event: heartbeats,
@@ -529,12 +530,17 @@ struct Connecting {
     headers: futures_util::future::BoxFuture<'static, Result<StreamResponse, FlowerError>>,
 }
 
+use std::sync::Arc;
+pub(crate) enum WatchArgs {
+    Json(serde_json::Value),
+    Page(crate::pagination::PageRequest),
+}
 struct Reopen {
     client: FlowerClient,
     db: String,
     module: String,
     name: String,
-    args: serde_json::Value,
+    args: Arc<WatchArgs>,
     options: WatchOptions,
     connecting: Option<Connecting>,
     // A dropped poll releases a refusal body but must keep the status and delay.
@@ -547,7 +553,7 @@ impl Reopen {
         db: &str,
         module: &str,
         name: &str,
-        args: &serde_json::Value,
+        args: Arc<WatchArgs>,
         options: &WatchOptions,
     ) -> Self {
         Self {
@@ -555,7 +561,7 @@ impl Reopen {
             db: db.to_string(),
             module: module.to_string(),
             name: name.to_string(),
-            args: args.clone(),
+            args,
             options: options.clone(),
             connecting: None,
             interrupted: None,
@@ -569,7 +575,13 @@ impl Reopen {
         });
         let headers = async {
             if self.connecting.is_none() {
-                let body = watch_body(&self.db, &self.module, &self.name, &self.args, deltas)?;
+                let (path, body) = match &*self.args {
+                    WatchArgs::Json(value) => (
+                        "/v1/watch",
+                        watch_body(&self.db, &self.module, &self.name, value, deltas)?,
+                    ),
+                    WatchArgs::Page(page) => ("/v1/watch-page", page.encode(Some(deltas))?),
+                };
                 let transport = self.client.transport.clone();
                 let credentials = self
                     .options
@@ -581,7 +593,7 @@ impl Reopen {
                     started: tokio::time::Instant::now(),
                     headers: Box::pin(async move {
                         transport
-                            .post_stream("/v1/watch", &body, credentials.as_ref())
+                            .post_stream(path, &body, credentials.as_ref())
                             .await
                     }),
                 });
@@ -709,7 +721,10 @@ impl DeltaStream {
     /// Poll one step: a buffered event, else the next chunk read.
     /// Cancel-safe while reading and reconnecting. Record the gap before
     /// awaiting a new stream so a dropped poll cannot reuse the old one.
-    async fn next_frame(&mut self) -> Option<Frame> {
+    pub(crate) fn history(&self) -> Option<&flower_protocol::WatchHistory> {
+        self.history.as_ref()
+    }
+    pub(crate) async fn next_frame(&mut self) -> Option<Frame> {
         if let Some(wire) = self.parser.pop() {
             // After repeated gaps we explicitly request snapshots only.
             // Another patch would otherwise reopen the same broken stream forever.
@@ -726,6 +741,14 @@ impl DeltaStream {
                         self.finish();
                     }
                     Some(Frame::Event(Err(error)))
+                }
+                Err(Gap::Resync(_))
+                    if self
+                        .reopen
+                        .as_ref()
+                        .is_some_and(|r| matches!(&*r.args, WatchArgs::Page(_))) =>
+                {
+                    Some(Frame::Resynchronizing(self.gaps.saturating_add(1)))
                 }
                 Err(Gap::Resync(reason)) => {
                     if self.reopen.is_none() {
@@ -1006,7 +1029,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
                 }
             };
             let event = match frame {
-                Some(Frame::Activity) => continue,
+                Some(Frame::Activity | Frame::Resynchronizing(_)) => continue,
                 None => {
                     // Recover immediately after a previously live stream
                     // closes. Back off if it ended before a usable snapshot.
@@ -1091,7 +1114,7 @@ impl<T: DeserializeOwned + 'static> Subscription<T> {
             &request.db,
             &request.module,
             &request.name,
-            &request.args,
+            request.args.clone(),
             &request.options,
         );
         Ok(DeltaStream::new(stream, Some(reopen), true))
@@ -1133,9 +1156,31 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &WatchOptions,
     ) -> Result<DeltaStream, FlowerError> {
+        self.open_delta_stream(
+            db,
+            module,
+            name,
+            Arc::new(WatchArgs::Json(args.clone())),
+            options,
+            0,
+        )
+        .await
+    }
+    pub(crate) async fn open_delta_stream(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: Arc<WatchArgs>,
+        options: &WatchOptions,
+        gaps: u32,
+    ) -> Result<DeltaStream, FlowerError> {
         let mut request = Reopen::new(self, db, module, name, args, options);
-        let stream = request.open(true).await?;
-        Ok(DeltaStream::new(stream, Some(request), true))
+        let deltas = gaps < MAX_GAPS;
+        let stream = request.open(deltas).await?;
+        let mut stream = DeltaStream::new(stream, Some(request), deltas);
+        stream.gaps = gaps;
+        Ok(stream)
     }
 
     /// Open one typed watch: yields decoded values until it ends.
@@ -1168,7 +1213,14 @@ impl FlowerClient {
         options: &SubscribeOptions,
     ) -> Subscription<T> {
         Subscription {
-            request: Reopen::new(self, db, module, name, args, &options.watch),
+            request: Reopen::new(
+                self,
+                db,
+                module,
+                name,
+                Arc::new(WatchArgs::Json(args.clone())),
+                &options.watch,
+            ),
             options: options.clone(),
             deltas: None,
             max_revision: None,

@@ -142,14 +142,24 @@ impl<P: FlowerType, R: FlowerType> SqlQuery<P, R> {
     }
 
     /// Execute at the invocation's pinned snapshot, including staged writes.
-    /// Returns the complete limited result; this version has no continuation cursor.
+    /// Returns the complete limited result.
     pub fn run(&self, ctx: &mut impl ReadCtx, params: &P) -> Result<Vec<R>> {
+        self.rows(ctx, params, Value::Bool(false))
+    }
+
+    /// Opt in to server-bound pagination. Ordinary query invocations return the
+    /// usual bounded result. A paginated invocation must return these rows verbatim.
+    pub fn page(&self, ctx: &mut impl ReadCtx, params: &P) -> Result<Vec<R>> {
+        self.rows(ctx, params, Value::String(String::from("page")))
+    }
+
+    fn rows(&self, ctx: &mut impl ReadCtx, params: &P, mode: Value) -> Result<Vec<R>> {
         let value = ctx.host_op(
             HostOp::Sql,
             vec![
                 Value::String(String::from(self.definition.name)),
                 params.encode()?,
-                Value::Bool(false),
+                mode,
             ]
             .into(),
         )?;

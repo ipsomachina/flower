@@ -95,6 +95,66 @@ fn contract_inspect_prints_summary() {
 }
 
 #[test]
+fn contract_reports_declared_rank_capability_and_rejects_ambiguous_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut manifest = manifest_v1();
+    let mut unindexed = manifest.clone();
+    unindexed["collections"][0]["indexes"] = serde_json::json!([]);
+    let unindexed = write(dir.path(), "none.json", &unindexed);
+    let plain = write(dir.path(), "plain.json", &manifest);
+    manifest["collections"][0]["indexes"][0]["ranked"] = true.into();
+    let ranked = write(dir.path(), "ranked.json", &manifest);
+    for (args, expected) in [
+        (
+            vec!["contract", "inspect", "--manifest", &ranked],
+            "index by_title (ranked): title",
+        ),
+        (
+            vec!["contract", "diff", "--from", &plain, "--to", &ranked],
+            "index by_title ranked enabled",
+        ),
+        (
+            vec!["contract", "diff", "--from", &ranked, "--to", &plain],
+            "index by_title ranked disabled",
+        ),
+        (
+            vec!["contract", "diff", "--from", &unindexed, "--to", &ranked],
+            "+ collection tasks index by_title (ranked)",
+        ),
+        (
+            vec!["contract", "diff", "--from", &ranked, "--to", &unindexed],
+            "- collection tasks index by_title (ranked) removed",
+        ),
+    ] {
+        let output = common::authenticated_command().args(args).output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("$flower.sql.rank"), "{text}");
+    }
+
+    let indexes = manifest["collections"][0]["indexes"]
+        .as_array_mut()
+        .unwrap();
+    indexes.push(serde_json::json!({"name":"by_title","fields":["title"]}));
+    for _ in 0..2 {
+        let bad = write(dir.path(), "ambiguous.json", &manifest);
+        let output = common::authenticated_command()
+            .args(["contract", "inspect", "--manifest", &bad])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("duplicate index name `by_title`")
+        );
+        manifest["collections"][0]["indexes"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+    }
+}
+
+#[test]
 fn contract_inspect_rejects_garbage() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bad.json");

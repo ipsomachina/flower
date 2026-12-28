@@ -1,10 +1,10 @@
 <h1>Error codes and limits</h1>
-<p class="lede">Every failure carries a stable code. <code>UPPER_SNAKE_CASE</code> codes come from guests and the SDK — yours among them; lowercase codes come from the engine and server. The HTTP status tells a client what to do.</p>
+<p class="lede">Every failure carries a code. Read it alongside <code>problem.origin</code>, the HTTP status and the retry advice. Applications can choose a code that also occurs in the engine or server.</p>
 
 <h2 id="reading-a-failure">Reading a failure</h2>
 
 <ul>
-  <li><strong>422</strong> is the call's own answer: a code its code chose, bad arguments, a limit it ran out of, its code trapping, and every failure a mutation or transaction recorded. The body is <code>{"ok":false,"code","message","details"?}</code>, plus <code>revision</code>, <code>position</code> and <code>duplicate</code> for a recorded write. Final: show it, don't retry it.</li>
+  <li><strong>422</strong> on an ordinary method call carries the call’s own answer: a code its code chose, bad arguments, a limit it ran out of, its code trapping, and every failure a mutation or transaction recorded. The body is <code>{"ok":false,"code","message","details"?}</code>, plus <code>revision</code>, <code>position</code> and <code>duplicate</code> for a recorded write. Final: show it, don't retry it.</li>
   <li><strong>503</strong> means nothing ran, or the outcome is unknown and another attempt may get through; retry, writes with the same request ID.</li>
   <li><strong>400</strong>, <strong>404</strong>, <strong>413</strong> and <strong>415</strong> refuse the request itself; <strong>403</strong> refuses the caller; <strong>409</strong> refuses an operator change; <strong>500</strong> is any other host failure.</li>
   <li>The authorization component's refusals are wrapped: code <code>unauthorized</code>, message <code>"&lt;HOOK CODE&gt;: &lt;message&gt;"</code>.</li>
@@ -90,6 +90,18 @@
 <tr><td><code>SQL_BUDGET</code></td><td>422</td><td>A configured candidate, byte or work ceiling was exhausted. Evaluator failures identify the dimension in <code>details.budget</code>. No partial result is returned.</td></tr>
 </tbody></table>
 <p>Parameter contract mismatches use <code>INVALID_ARGUMENT</code>; reading a collection outside an endpoint's scope uses <code>ACCESS_DENIED</code>. SQL failures are separate from the invocation's host-fuel exhaustion. See <a href="../guides/sql.html#budgets">SQL budgets and limits</a>.</p>
+
+<h3 id="sql-page-errors">Pagination outcomes</h3>
+<p>For <a href="http.html#sql-pages">page requests</a> and <a href="http.html#watch-page">numbered subscriptions</a>, inspect <code>problem.origin</code> together with the status and code. On an established SSE connection, the status below is carried by the terminal problem. A guest business failure can share a host code or the HTTP status 422.</p>
+<table><thead><tr><th>Page code</th><th>HTTP</th><th>Client action</th></tr></thead><tbody>
+<tr><td><code>page_unsupported</code></td><td>422</td><td>The engine cannot prove the requested plan. A sequential cursor may still be eligible when exact rank or visibility cannot be established.</td></tr>
+<tr><td><code>page_budget</code></td><td>422</td><td>The page exceeded its work or size budget. Change the request or declared budget. A single oversized row needs a smaller projection.</td></tr>
+<tr><td><code>cursor_restart</code></td><td>409</td><td>Discard the attempt and open again. Its history, plan or result can no longer be validated, or the cursor cannot be authenticated.</td></tr>
+<tr><td><code>cursor_expired</code></td><td>410</td><td>Restart after the traversal’s ten-minute lifetime. The server verifies the caller’s scope before reporting expiry.</td></tr>
+<tr><td><code>cursor_scope</code></td><td>403</td><td>The caller cannot use this continuation. Clear the view or discard the provisional export.</td></tr>
+<tr><td><code>page_resync</code></td><td>503</td><td>The server needs a fresh authorized read. Clear the window, back off and reopen the subscription.</td></tr>
+<tr><td><code>page_group_unavailable</code>, <code>page_history_unavailable</code></td><td>503</td><td>Use a hosting member for a watch and retry when the group can prove the database history.</td></tr>
+</tbody></table>
 <h2 id="retries">Retries and receipts</h2>
 
 <p>Recorded outcomes of a write, answered 422: <code>identity_conflict</code>, <code>epoch_retired</code>, <code>epoch_not_admitted</code>, <code>wrong_history</code>, <code>receipt_released</code>, <code>receipt_budget_exceeded</code>, <code>retry_session_unknown</code>, <code>retry_session_mismatch</code>, <code>retry_session_closed</code>, <code>retry_session_forbidden</code>, <code>retention_not_initialized</code>, <code>already_acknowledged</code>, <code>retry_ack_gap</code>, <code>retry_ack_budget</code>, <code>retention_epoch_moved</code>. See <a href="../concepts/retries.html#refusals">Retries and receipts</a>.</p>

@@ -1340,6 +1340,9 @@ fn collection_value(collection: &Collection) -> Result<Value> {
             Value::String(String::from(index.name)),
         );
         map.insert(String::from("fields"), Value::Array(fields));
+        if index.ranked {
+            map.insert(String::from("ranked"), Value::Bool(true));
+        }
         indexes.push(Value::Object(map));
     }
     let mut references = Vec::with_capacity(collection.references.len());

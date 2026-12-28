@@ -8,8 +8,10 @@ extern crate alloc;
 
 mod access;
 mod dynamic;
+mod pagination;
 mod parse;
 pub use access::{Access, Index};
+pub use pagination::PageOrder;
 
 use alloc::{
     boxed::Box,
@@ -277,6 +279,11 @@ impl Plan {
             ));
         }
         let mut ast = parse::parse(statement)?;
+        if ast.limit_all && (matches!(params, Parameters::Inferred(_)) || ast.join.is_some()) {
+            return Err(invalid(
+                "LIMIT ALL is available only in named single-collection plans",
+            ));
+        }
         match (&ast.join, right) {
             (Some(join), Some(right)) => {
                 let foreign_type = source_fields(value, true)
@@ -731,6 +738,7 @@ impl Plan {
             rows: Vec::new(),
             work: input_work,
             work_limit: self.budget.work,
+            byte_limit: self.budget.bytes as usize,
             bytes,
             candidates: 0,
         })
@@ -745,6 +753,7 @@ pub struct Evaluator<'a, S = ()> {
     rows: Vec<Output>,
     work: u32,
     work_limit: u32,
+    byte_limit: usize,
     bytes: usize,
     candidates: u32,
 }
@@ -871,6 +880,35 @@ pub fn compare(a: &Value, b: &Value, schema: Schema) -> Result<Ordering> {
 }
 
 impl Evaluator<'_> {
+    /// Apply the page service's byte ceiling independently of expression
+    /// work. Bound parameters already count against the same allowance.
+    pub fn limit_page_bytes(&mut self, maximum: usize) -> Result<()> {
+        self.byte_limit = self.byte_limit.min(maximum);
+        if self.bytes > self.byte_limit {
+            return Err(exhausted("bytes"));
+        }
+        Ok(())
+    }
+
+    /// Number of visible matching rows retained from the current ordered walk.
+    pub fn page_len(&self) -> usize {
+        self.rows.len()
+    }
+    /// Finish an already ordered page whose caller proved the index order.
+    pub fn finish_page(self) -> Vec<Value> {
+        self.rows.into_iter().map(|r| r.row).collect()
+    }
+    /// Test a visible candidate for a continuation without projecting or
+    /// retaining it. Only a matching row can establish another visible page.
+    pub fn matches_candidate(&mut self, key: &Value, row: &Value) -> Result<bool> {
+        self.candidate(key, row)?;
+        self.matches(Records {
+            key,
+            left: row,
+            right: None,
+        })
+    }
+
     /// Supply one visible row, after the host applies row and field policy.
     pub fn push(&mut self, key: Value, row: Value) -> Result<()> {
         self.candidate(&key, &row)?;
@@ -883,24 +921,6 @@ impl JoinEvaluator<'_> {
     /// hidden key or value into the evaluator.
     pub fn reject_candidate(&mut self) -> Result<()> {
         self.count_candidate()
-    }
-
-    /// Retained input/cache bytes still available. A bounded right record read
-    /// must honor both this allowance and the invocation's remaining fuel.
-    pub fn remaining_input_bytes(&self) -> usize {
-        (self.plan.budget.bytes as usize)
-            .saturating_sub(self.bytes)
-            .min(self.work_limit.saturating_sub(self.work) as usize)
-    }
-
-    /// Charge input and cache entries, including refused/absent parent probes.
-    pub fn charge_input(&mut self, bytes: usize) -> Result<()> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.spend(bytes.min(u32::MAX as usize) as u32)?;
-        if self.bytes > self.plan.budget.bytes as usize {
-            return Err(exhausted("bytes"));
-        }
-        Ok(())
     }
 
     /// Supply a visible left row whose reference is NULL, absent or redacted,
@@ -1004,6 +1024,24 @@ impl<S> Evaluator<'_, S> {
         })
     }
 
+    /// Retained input/cache bytes still available. A bounded right record read
+    /// must honor both this allowance and the invocation's remaining fuel.
+    pub fn remaining_input_bytes(&self) -> usize {
+        self.byte_limit
+            .saturating_sub(self.bytes)
+            .min(self.work_limit.saturating_sub(self.work) as usize)
+    }
+
+    /// Charge input and cache entries, including refused/absent parent probes.
+    pub fn charge_input(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.spend(bytes.min(u32::MAX as usize) as u32)?;
+        if self.bytes > self.byte_limit {
+            return Err(exhausted("bytes"));
+        }
+        Ok(())
+    }
+
     fn candidate(&mut self, key: &Value, row: &Value) -> Result<()> {
         key.validate()?;
         row.validate()?;
@@ -1018,15 +1056,20 @@ impl<S> Evaluator<'_, S> {
         self.spend(1)
     }
 
+    fn matches(&mut self, records: Records<'_>) -> Result<bool> {
+        match &self.plan.ast.predicate {
+            Some(predicate) => Ok(self.predicate(predicate, records)? == Truth::True),
+            None => Ok(true),
+        }
+    }
+
     fn project(&mut self, key: Value, row: &Value, right: Option<(&Value, &Value)>) -> Result<()> {
         let records = Records {
             key: &key,
             left: row,
             right,
         };
-        if let Some(predicate) = &self.plan.ast.predicate
-            && self.predicate(predicate, records)? != Truth::True
-        {
+        if !self.matches(records)? {
             return Ok(());
         }
         self.spend((self.plan.ast.projection.len() + self.plan.ast.order.len()) as u32)?;
@@ -1044,7 +1087,7 @@ impl<S> Evaluator<'_, S> {
             size = size.saturating_add(eval(expr, records, self.params).map_or(1, payload_size));
         }
         let bytes = self.bytes.saturating_add(size);
-        if bytes > self.plan.budget.bytes as usize {
+        if bytes > self.byte_limit {
             return Err(exhausted("bytes"));
         }
         self.spend(size.min(u32::MAX as usize) as u32)?;

@@ -47,6 +47,64 @@ async fn single_node(
     node
 }
 
+#[tokio::test]
+async fn ranked_backup_refuses_foreign_payload_before_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = fixture(dir.path());
+    let (_, mut payload) = flower_engine::snapshot::encode_snapshot(engine.store(), b"db").unwrap();
+    let memory = Arc::new(InMemory::new());
+    let keys = dir.path().join("keystore.json");
+    let driver = Driver::new(
+        memory.clone(),
+        &keys,
+        kek(),
+        Arc::new(tokio::sync::Mutex::new(engine)),
+        LogStore::open(&dir.path().join("source.redb")).unwrap(),
+        builder(),
+    )
+    .unwrap();
+    driver.backup_now().await.unwrap();
+    let key = BackupKey::open(&keys, kek()).unwrap();
+    let (name, mut manifest) = stored_manifests(&*memory, &key).await.pop().unwrap();
+    let target = restore_target(dir.path(), "destination");
+    let logs = target.with_file_name("raft.redb");
+    std::fs::write(&target, b"existing group").unwrap();
+    std::fs::write(&logs, b"existing log").unwrap();
+
+    // A previous manifest and a current manifest carrying an older payload
+    // must both fail before install_views removes the group or Raft file.
+    payload[0] = 1;
+    let object = &mut manifest.objects[0];
+    object.plaintext_sha256 = flower_crypto::hash::sha256(&payload).to_vec();
+    let compressed = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+    let (_, sealed) = key.seal_current(&compressed).unwrap();
+    object.compressed_len = compressed.len() as u64;
+    object.ciphertext_len = sealed.len() as u64;
+    memory
+        .put(&ObjPath::from(object.name.as_str()), sealed.into())
+        .await
+        .unwrap();
+
+    for version in [1, 26, flower_backup::manifest::MANIFEST_VERSION] {
+        manifest.version = version;
+        let (_, sealed) = key
+            .seal_current(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        memory
+            .put(&ObjPath::from(name.as_str()), sealed.into())
+            .await
+            .unwrap();
+        let error = driver.restore_backup(&target, &name).await.unwrap_err();
+        if version != flower_backup::manifest::MANIFEST_VERSION {
+            assert!(matches!(error, BackupError::Format(_)), "{error}");
+        } else {
+            assert!(matches!(error, BackupError::Refused(_)), "{error}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing group");
+        assert_eq!(std::fs::read(&logs).unwrap(), b"existing log");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_restore_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
@@ -424,7 +482,7 @@ struct Hooked {
     /// A name prefix whose next put waits for `resume`.
     pause_put: std::sync::Mutex<Option<String>>,
     /// Signalled when the paused put is reached.
-    paused: tokio::sync::Notify,
+    paused: Arc<tokio::sync::Notify>,
     /// Lets the paused put proceed.
     resume: tokio::sync::Notify,
     /// Whether every delete fails, as without delete permission.
@@ -440,6 +498,7 @@ struct Hooked {
 struct HookedUpload {
     inner: Box<dyn object_store::MultipartUpload>,
     stall: bool,
+    paused: Arc<tokio::sync::Notify>,
     parts: usize,
     aborted: Arc<AtomicUsize>,
 }
@@ -449,6 +508,7 @@ impl object_store::MultipartUpload for HookedUpload {
     fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
         self.parts += 1;
         if self.stall && self.parts > 1 {
+            self.paused.notify_one();
             return Box::pin(futures::future::pending());
         }
         self.inner.put_part(data)
@@ -534,6 +594,7 @@ impl object_store::ObjectStore for Hooked {
         Ok(Box::new(HookedUpload {
             inner,
             stall: self.stall_parts.load(SeqCst),
+            paused: self.paused.clone(),
             parts: 0,
             aborted: self.aborted.clone(),
         }))
@@ -3098,8 +3159,13 @@ async fn an_upload_dropped_midway_aborts() {
     )
     .unwrap()
     .with_part_bytes(PART);
-    let dropped = tokio::time::timeout(Duration::from_millis(500), driver.backup_now()).await;
-    assert!(dropped.is_err(), "{dropped:?}");
+    // Cancel only once the upload is in flight, even on a busy runner.
+    tokio::select! {
+        result = driver.backup_now() => panic!("upload did not stall: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(20), store.paused.notified()) => {
+            result.expect("second upload part");
+        }
+    }
     wait_until("the abort", || store.aborted.load(SeqCst) == 1).await;
     assert!(stored_objects(&store.inner).await.is_empty());
 }

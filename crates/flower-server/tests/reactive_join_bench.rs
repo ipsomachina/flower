@@ -634,7 +634,7 @@ async fn subscriptions() {
         .subscribe(b"db", "app", "point", &point, &options)
         .await
         .unwrap();
-    assert_eq!(initial.value, b"null");
+    assert_eq!(initial.value.as_ref(), b"null");
     let mut views = Vec::new();
     for view in 0..width {
         let (initial, rx) = hub

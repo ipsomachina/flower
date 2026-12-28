@@ -27,6 +27,7 @@ members = [
     "examples/typed-modules-consumer",
     "examples/sql-queries",
     "sdk/typescript/integration/route-model",
+    "examples/sql-pagination/guest",
     "sdk/typescript/integration/routes",
 ]
 # Vendored dependency forks are patches, not members: the workspace lint

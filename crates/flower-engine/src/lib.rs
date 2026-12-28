@@ -64,6 +64,7 @@ pub mod intent;
 pub mod json;
 pub mod lane;
 pub mod movement;
+pub mod pagination;
 pub mod patch;
 pub mod placement;
 pub mod preview;

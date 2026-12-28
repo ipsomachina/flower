@@ -48,7 +48,7 @@ pub(crate) enum Path {
     },
 }
 
-fn equality<'a>(
+pub(super) fn equality<'a>(
     plan: &Plan,
     predicate: &'a Predicate,
     field: &str,
@@ -123,7 +123,7 @@ fn schema_encodings(schema: Schema) -> u32 {
     }
 }
 
-fn value<'a>(expr: &'a Expr, params: &'a Value) -> Result<&'a Value> {
+pub(super) fn value<'a>(expr: &'a Expr, params: &'a Value) -> Result<&'a Value> {
     match expr {
         Expr::Literal(value) => Ok(value),
         Expr::Param(name) => params

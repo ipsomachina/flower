@@ -1,0 +1,144 @@
+{
+  "open": {
+    "rows": [
+      {
+        "id": "a",
+        "priority": 1,
+        "label": "A"
+      },
+      {
+        "id": "b",
+        "priority": 1,
+        "label": "B"
+      }
+    ],
+    "revision": 20,
+    "history": {
+      "group": "dispatch",
+      "incarnation": "7"
+    },
+    "cursor": "sealed-after-1-b",
+    "done": false
+  },
+  "after_move": {
+    "rows": [
+      {
+        "id": "c",
+        "priority": 2,
+        "label": "C"
+      }
+    ],
+    "revision": 21,
+    "history": {
+      "group": "dispatch",
+      "incarnation": "7"
+    },
+    "cursor": null,
+    "done": true
+  },
+  "after_delete": {
+    "rows": [
+      {
+        "id": "a",
+        "priority": 1,
+        "label": "A"
+      },
+      {
+        "id": "b",
+        "priority": 1,
+        "label": "B"
+      }
+    ],
+    "total": 2,
+    "page_count": 1,
+    "page": 1,
+    "page_size": 2,
+    "has_previous": false,
+    "has_next": false,
+    "revision": 22,
+    "history": {
+      "group": "dispatch",
+      "incarnation": "7"
+    }
+  },
+  "page2": {
+    "rows": [
+      {
+        "id": "c",
+        "priority": 2,
+        "label": "C"
+      },
+      {
+        "id": "d",
+        "priority": 3,
+        "label": "D"
+      }
+    ],
+    "total": 4,
+    "page_count": 2,
+    "page": 2,
+    "page_size": 2,
+    "has_previous": true,
+    "has_next": false,
+    "revision": 20,
+    "history": {
+      "group": "dispatch",
+      "incarnation": "7"
+    }
+  },
+  "page1": {
+    "rows": [
+      {
+        "id": "a",
+        "priority": 1,
+        "label": "A"
+      },
+      {
+        "id": "b",
+        "priority": 1,
+        "label": "B"
+      }
+    ],
+    "total": 4,
+    "page_count": 2,
+    "page": 1,
+    "page_size": 2,
+    "has_previous": false,
+    "has_next": true,
+    "revision": 20,
+    "history": {
+      "group": "dispatch",
+      "incarnation": "7"
+    }
+  },
+  "empty": {
+    "rows": [],
+    "total": 0,
+    "page_count": 0,
+    "page": 1,
+    "page_size": 2,
+    "has_previous": false,
+    "has_next": false,
+    "revision": 30,
+    "history": {
+      "group": "dispatch",
+      "incarnation": "7"
+    }
+  },
+  "expired": {
+    "status": 410,
+    "body": {
+      "ok": false,
+      "code": "cursor_expired",
+      "message": "Cursor expired"
+    }
+  },
+  "restart": {
+    "status": 409,
+    "body": {
+      "ok": false,
+      "code": "cursor_restart",
+      "message": "Restart traversal"
+    }
+  }
+}

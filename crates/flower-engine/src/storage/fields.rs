@@ -401,7 +401,6 @@ mod tests {
     fn raw_imports_reject_file_local_field_ids_in_both_modes() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
         let db = b"db";
         let key = encode_record_key(db, 1, b"k").unwrap();
         let packed = {
@@ -410,7 +409,9 @@ mod tests {
         };
         assert!(packed.starts_with(TAG));
         for enabled in [false, true] {
-            store.migrate_record_fields("demo", enabled).unwrap();
+            store
+                .migrate_record_fields(super::super::current_storage_contract(), enabled)
+                .unwrap();
             let write = store.begin_write().unwrap();
             assert!(
                 write
@@ -440,7 +441,6 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
         let mut imported = Digest::default();
         for compact in [false, true] {
             let write = store.begin_write().unwrap();
@@ -448,7 +448,9 @@ mod tests {
             write.commit().unwrap();
             let snapshot = encode_snapshot(&store, db).unwrap();
             assert_eq!(digest(&store.begin_read().unwrap(), db).unwrap(), imported);
-            store.migrate_record_fields("demo", !compact).unwrap();
+            store
+                .migrate_record_fields(super::super::current_storage_contract(), !compact)
+                .unwrap();
             assert_eq!(encode_snapshot(&store, db).unwrap(), snapshot);
         }
         change.value = None;
@@ -494,7 +496,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("group.redb");
         let mut store = GroupStore::create(&path).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
         let write = store.begin_write().unwrap();
         for n in 0..PAGE_ROWS + 5 {
             write.put_record(b"a", 1, &n.to_be_bytes(), ROW).unwrap();
@@ -507,11 +508,17 @@ mod tests {
             .unwrap();
         write.commit().unwrap();
         let portable = crate::snapshot::encode_snapshot(&store, b"a").unwrap();
-        assert!(!store.rewrite_page("demo", true).unwrap());
+        assert!(
+            !store
+                .rewrite_page(super::super::current_storage_contract(), true)
+                .unwrap()
+        );
         drop(store);
         store = GroupStore::open(&path).unwrap();
         assert!(store.claim_contract("other").unwrap().is_err());
-        store.migrate_record_fields("demo", true).unwrap();
+        store
+            .migrate_record_fields(super::super::current_storage_contract(), true)
+            .unwrap();
         let write = store.begin_write().unwrap();
         let first = encode_record_key(b"a", 1, &0usize.to_be_bytes()).unwrap();
         let packed = table_get(&write.table(RECORDS).unwrap(), &first)
@@ -557,7 +564,9 @@ mod tests {
             portable
         );
         drop(read);
-        store.migrate_record_fields("demo", false).unwrap();
+        store
+            .migrate_record_fields(super::super::current_storage_contract(), false)
+            .unwrap();
         let write = store.begin_write().unwrap();
         assert_eq!(
             table_get(&write.table(RECORDS).unwrap(), &first)
@@ -565,15 +574,19 @@ mod tests {
                 .unwrap(),
             pack_value(ROW)
         );
-        assert_eq!(write.lookup(STORE_CONTRACT).unwrap().unwrap(), b"demo");
+        assert_eq!(
+            write.lookup(STORE_CONTRACT).unwrap().unwrap(),
+            super::super::current_storage_contract().as_bytes()
+        );
     }
 
     #[test]
     fn overlays_and_aborted_writes_never_expose_uncommitted_ids() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
-        store.migrate_record_fields("demo", true).unwrap();
+        store
+            .migrate_record_fields(super::super::current_storage_contract(), true)
+            .unwrap();
         let staged = store.begin_scratch().unwrap();
         staged.log_writes();
         staged.write().put_record(b"db", 1, b"k", ROW).unwrap();

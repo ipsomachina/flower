@@ -50,7 +50,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, BufWriter, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::ops::Bound::Unbounded;
 use std::path::Path;
 use std::sync::Arc;
@@ -2240,11 +2240,6 @@ impl Driver {
         let staging = tempfile::tempdir_in(restore_dir(group_path)).map_err(io_error)?;
         let store =
             GroupStore::create(staging.path().join("group.redb")).map_err(BackupError::engine)?;
-        // The member that opens it checks what it was written under.
-        store
-            .claim_contract(flower_cluster::compat::storage_contract())
-            .map_err(BackupError::engine)?
-            .map_err(|_| BackupError::Refused("a new group file holds rows".to_string()))?;
         if replay {
             // Registering labels each database with it.
             let txn = store.begin_write().map_err(BackupError::engine)?;
@@ -2556,6 +2551,15 @@ impl Driver {
             let mut file = file
                 .into_inner()
                 .map_err(|error| io_error(error.into_error()))?;
+            file.rewind().map_err(io_error)?;
+            // Reject mixed images before removing any destination files.
+            let mut tag = [0];
+            file.read_exact(&mut tag).map_err(io_error)?;
+            if tag[0] != manifest.payload_tag() {
+                return Err(BackupError::Refused(
+                    "snapshot tag disagrees with backup manifest".into(),
+                ));
+            }
             file.rewind().map_err(io_error)?;
             views.push(SpooledView {
                 meta: SnapshotMeta {

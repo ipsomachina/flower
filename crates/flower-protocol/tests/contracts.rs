@@ -152,6 +152,16 @@ fn requests_decode_numbers_and_literal_keys_before_any_buffering() {
     let duplicate = format!(r#"{{{call},"args":null}}"#);
     assert!(serde_json::from_str::<MutationRequest>(&duplicate).is_err());
     assert!(serde_json::from_str::<WatchRequest>(&duplicate).is_err());
+    let page = format!(r#"{{{call},"mode":"numbered","page_size":25,"page":2,"deltas":true}}"#);
+    let page: request::PageRequest = serde_json::from_str(&page).unwrap();
+    assert!(page.deltas);
+    assert_eq!(page.fields.page, Some(2));
+    assert_eq!(page.call.args, expected);
+    assert_eq!(page.call.credentials.as_ref(), Some(&expected));
+    assert_eq!(
+        page.call.principal.unwrap().claims.as_ref(),
+        Some(&expected)
+    );
     let txn = format!(
         r#"{{"steps":[{{"db":"d","module":"m","method":"n","args":{data}}}],"credentials":{data}}}"#
     );
@@ -244,9 +254,7 @@ fn sync_coverage_is_checked_even_for_empty_batches() {
     });
     assert!(batch.validate(4).is_err());
     batch.entries.clear();
-    batch.version = 1;
-    assert!(batch.validate(4).is_ok());
-    for version in [0, SYNC_VERSION + 1] {
+    for version in [0, 1, 2, 26, 27, 0x5926, 0x5927, 0x5937, SYNC_VERSION + 1] {
         batch.version = version;
         assert!(batch.validate(4).is_err());
     }
@@ -317,4 +325,46 @@ fn retry_advice_and_execution_certainty_are_independent() {
     assert!(rejected.retryable);
     assert_eq!(rejected.execution, Execution::NotStarted);
     assert_eq!(rejected.retry_after_ms, Some(1200));
+    let business = Problem::from_body(
+        422,
+        br#"{"ok":false,"code":"overloaded","message":"route full","problem":{"code":"overloaded","message":"route full","status":422,"origin":"application","execution":"decided","retryable":false}}"#,
+        None,
+    );
+    assert_eq!(business.origin, Origin::Application);
+    assert_eq!(business.execution, Execution::Decided);
+    assert!(!business.retryable);
+}
+
+#[test]
+fn sql_page_requests_separate_size_number_and_sequential_position() {
+    use flower_protocol::pagination::{MAX_CURSOR_BYTES, PageFields};
+    let check = |json| {
+        serde_json::from_value::<PageFields>(json)
+            .ok()
+            .is_some_and(|fields| fields.validate().is_ok())
+    };
+    for mode in ["moving", "export"] {
+        assert!(check(
+            serde_json::json!({"mode":mode,"page_size":256,"cursor":"a"})
+        ));
+        assert!(!check(
+            serde_json::json!({"mode":mode,"page":1,"page_size":10})
+        ));
+        assert!(!check(
+            serde_json::json!({"mode":mode,"page_size":1,"cursor":"a".repeat(MAX_CURSOR_BYTES+1)})
+        ));
+    }
+    for number in [1u64, 9, (1u64 << 53) - 1] {
+        assert!(check(
+            serde_json::json!({"mode":"numbered","page_size":25,"page":number})
+        ));
+    }
+    for (size, number) in [(0u32, 1u64), (257, 1), (25, 0), (1, 1u64 << 53)] {
+        assert!(!check(
+            serde_json::json!({"mode":"numbered","page_size":size,"page":number})
+        ));
+    }
+    assert!(!check(
+        serde_json::json!({"mode":"numbered","page_size":25,"page":1,"cursor":"a"})
+    ));
 }

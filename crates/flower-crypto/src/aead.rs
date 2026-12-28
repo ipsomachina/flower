@@ -145,6 +145,11 @@ pub fn peek_version(sealed: &[u8]) -> Result<u32, CryptoError> {
     ]))
 }
 
+/// A fresh process-local key for ephemeral sealed values.
+pub fn ephemeral_key() -> [u8; 32] {
+    rand::random()
+}
+
 /// A fresh random 96-bit nonce.
 pub fn random_nonce() -> [u8; NONCE_LEN] {
     rand::random()
