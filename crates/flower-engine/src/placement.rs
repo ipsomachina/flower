@@ -493,6 +493,9 @@ pub fn label(write: &WriteTxn, db: &[u8], incarnation: u64) -> Result<()> {
     if current == incarnation {
         return Ok(());
     }
+    if incarnation != 0 {
+        crate::entity::resume_history(write, db, incarnation)?;
+    }
     if current == 0 {
         let mut entries = lineage_entries(write, db)?;
         if entries.first() == Some(&0) {
@@ -506,6 +509,7 @@ pub fn label(write: &WriteTxn, db: &[u8], incarnation: u64) -> Result<()> {
 /// A restore ends `db`'s history: whatever incarnations it carried in
 /// through moves no longer bind anything here.
 pub fn forget_lineage(write: &WriteTxn, db: &[u8]) -> Result<()> {
+    crate::entity::end_history(write, db)?;
     write.delete_meta(db, meta::HISTORY_LINEAGE)?;
     Ok(())
 }
@@ -762,9 +766,9 @@ pub fn apply(
                 }
                 let packed = crate::hex::decode(rows)
                     .ok_or_else(|| Error::corrupt("an import page is not hex".to_string()))?;
-                let changes = crate::movement::decode_changes(&packed)?;
+                let (current_format, changes) = crate::movement::decode_page(&packed)?;
                 let mut digest = crate::movement::Digest::parse(digest)?;
-                crate::movement::apply_changes(write, db, &changes, &mut digest)?;
+                crate::movement::apply_page(write, db, current_format, &changes, &mut digest)?;
                 set(
                     Placement::Importing {
                         epoch: held,
@@ -855,6 +859,9 @@ pub fn apply(
                 let incarnation =
                     write.meta_u64(crate::batch::HEAD_DB, meta::HISTORY_INCARNATION)?;
                 record_arrival(write, db, incarnation)?;
+                if incarnation != 0 {
+                    crate::entity::resume_history(write, db, incarnation)?;
+                }
                 write.set_meta_u64(db, meta::HISTORY_INCARNATION, incarnation)?;
                 set(
                     Placement::Active { epoch: held },

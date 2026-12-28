@@ -30,6 +30,72 @@ pub use crate::ctx::{
     CallError, CallOutcome, DerivedCtx, MethodCtx, MutationCtx, QueryCtx, ReadCtx,
 };
 
+/// Opaque strong validator for one storage entity. Transport it unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize, serde::Serialize),
+    serde(transparent)
+)]
+pub struct EntityVersion(pub String);
+
+impl EntityVersion {
+    /// Whether this opaque token fits the public wire and journal representation.
+    pub fn is_valid(&self) -> bool {
+        !self.0.is_empty() && self.0.len() <= 256
+    }
+}
+
+impl FlowerType for EntityVersion {
+    const SCHEMA: Schema = String::SCHEMA;
+    fn encode(&self) -> Result<Value> {
+        self.0.encode()
+    }
+    fn decode(value: Value) -> Result<Self> {
+        String::decode(value).map(Self)
+    }
+}
+
+/// A visible row and the write version captured in its read snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Versioned<T> {
+    /// Value after collection access rules and field redaction.
+    pub value: T,
+    /// Supply this on the save for this edit.
+    pub version: EntityVersion,
+}
+
+impl<T: FlowerType> FlowerType for Versioned<T> {
+    const SCHEMA: Schema = v::object(&[
+        v::field("value", T::SCHEMA),
+        v::field("version", EntityVersion::SCHEMA),
+    ]);
+    fn encode(&self) -> Result<Value> {
+        Ok(Value::Object(
+            [
+                (String::from("value"), self.value.encode()?),
+                (String::from("version"), self.version.encode()?),
+            ]
+            .into(),
+        ))
+    }
+    fn decode(value: Value) -> Result<Self> {
+        let Value::Object(mut object) = value else {
+            return Err(fail(codes::TYPE_MISMATCH, "expected a versioned entity"));
+        };
+        let mut field = |key| {
+            object
+                .remove(key)
+                .ok_or_else(|| fail(codes::MISSING_FIELD, key))
+        };
+        Ok(Self {
+            value: T::decode(field("value")?)?,
+            version: EntityVersion::decode(field("version")?)?,
+        })
+    }
+}
+
 /// Largest magnitude exactly representable for integer duty: `2^53 - 1`.
 pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 

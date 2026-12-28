@@ -23,6 +23,9 @@ import type { Alias, Args, Contract } from "./client.js";
 import { dispatchCoordinator, type SharedWorkerOption } from "./coordinator.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import {
+  checkedEntityVersion,
+  checkPreparedGuards,
+  type EntityVersion,
   encodeExpectedRevision,
   freezeArgs,
   type Json,
@@ -53,6 +56,8 @@ export interface ActionQueueOptions<M extends Contract<M>> {
   db: string;
   module: string;
   contract: string;
+  /** Stable local journal name for independent workers in one account and deployment. */
+  journal?: string;
   /** Return one coherent account, tenant and credential snapshot synchronously. */
   session(): ActionSession | undefined;
   /** Abort synchronously on logout, deployment or account switch. */
@@ -71,6 +76,7 @@ export interface EnqueueOptions {
   expectedRevision?: bigint;
   /** Decimal incarnation of the watch that supplied the data for this action. */
   expectedIncarnation?: string;
+  expectedEntityVersion?: EntityVersion;
 }
 
 type DeclaredCode<E> = E extends { code: infer Code extends string } ? Code : string;
@@ -95,6 +101,7 @@ interface ActionFields<K extends string> {
   readonly requestId?: string;
   readonly expectedRevision?: bigint;
   readonly expectedIncarnation?: string;
+  readonly expectedEntityVersion?: EntityVersion;
   readonly generation: number;
   readonly sequence: number;
   readonly status: StoredAction["status"];
@@ -165,6 +172,8 @@ export interface ActionQueue<M extends Contract<M>> {
   ): () => void;
   waiting(): Promise<ActionGate | undefined>;
   observeWaiting(callback: (gate: ActionGate | undefined) => void): () => void;
+  /** First pending command in this ordering lane, using the journal's lane index. */
+  head(orderKey: string): Promise<ListedAction<M> | undefined>;
   observeHead(
     orderKey: string,
     callback: (action: ListedAction<M> | undefined) => void,
@@ -243,6 +252,7 @@ function frame(row: {
   contract: string;
   precondition?: string;
   expectedIncarnation?: string;
+  expectedEntityVersion?: EntityVersion;
   orderKey?: string;
   intentId?: string;
 }) {
@@ -257,6 +267,7 @@ function frame(row: {
     row.orderKey ?? null,
     row.intentId ?? null,
     ...(row.expectedIncarnation === undefined ? [] : [row.expectedIncarnation]),
+    ...(row.expectedEntityVersion === undefined ? [] : [["entity", row.expectedEntityVersion]]),
   ]);
 }
 
@@ -270,7 +281,14 @@ export function createActionQueue<M extends Contract<M>>(
     throw new TypeError("Missing action destination or contract");
   const first = session();
   if (!first || signal?.aborted) throw new Error("action_session_locked");
-  const scope = scopeKey(endpoint, db, module, first);
+  const accountScope = scopeKey(endpoint, db, module, first);
+  const { journal } = options;
+  if (journal !== undefined && (typeof journal !== "string" || !journal.length))
+    throw new TypeError("Expected a nonempty action journal name");
+  // Ordinary queues keep their exact five-element addresses and command digests.
+  // Never prefix a parcel ID or an account string, both of which are arbitrary.
+  const scope =
+    journal === undefined ? accountScope : JSON.stringify(["journal", journal, accountScope]);
   if (signal?.aborted) throw new Error("action_session_locked");
   let locked = false;
   let paused = false;
@@ -296,13 +314,15 @@ export function createActionQueue<M extends Contract<M>>(
   const retryUrl = new URL("v1/retry", endpoint);
   retryUrl.searchParams.set("db", db);
   const mutateUrl = new URL("v1/mutate", endpoint);
+  const entityUrl = new URL("v1/mutate-entity", endpoint);
 
   function readSession() {
     if (signal?.aborted) lock();
     if (locked) throw new Error("action_session_locked");
     try {
       const current = session();
-      if (current && scopeKey(endpoint, db, module, current) === scope && !locked) return current;
+      if (current && scopeKey(endpoint, db, module, current) === accountScope && !locked)
+        return current;
     } catch {
       /* An unreadable identity cannot own work in this scope. */
     }
@@ -418,6 +438,9 @@ export function createActionQueue<M extends Contract<M>>(
       ...(row.key !== undefined && { requestId: row.key }),
       ...(row.expectedIncarnation !== undefined && {
         expectedIncarnation: row.expectedIncarnation,
+      }),
+      ...(row.expectedEntityVersion !== undefined && {
+        expectedEntityVersion: row.expectedEntityVersion,
       }),
       ...(row.precondition !== undefined && { expectedRevision: BigInt(row.precondition) }),
       generation: row.generation,
@@ -582,7 +605,7 @@ export function createActionQueue<M extends Contract<M>>(
           // A peer may have saved a newer view and removed its receipt between
           // two polls, leaving an apparently unchanged journal. Check the view
           // after this read and before publishing heads or suppressing duplicates.
-          await refreshProjectedViews(scope);
+          await refreshProjectedViews(accountScope);
           readSession();
         }
         const heads = new Map<string, ListedAction<M> | undefined>();
@@ -639,6 +662,8 @@ export function createActionQueue<M extends Contract<M>>(
       if (expectedIncarnation !== undefined && decimalCounter(expectedIncarnation) === "0")
         throw new TypeError("An action requires a nonzero history incarnation");
       const precondition = encodeExpectedRevision(expectedRevision);
+      const version = checkedEntityVersion(opts.expectedEntityVersion);
+      checkPreparedGuards(precondition, version);
       const input = {
         scope,
         id: crypto.randomUUID(),
@@ -649,6 +674,7 @@ export function createActionQueue<M extends Contract<M>>(
         ...(orderKey !== undefined && { orderKey }),
         ...(precondition !== null && { precondition }),
         ...(expectedIncarnation !== undefined && { expectedIncarnation }),
+        ...(version !== undefined && { expectedEntityVersion: version }),
       };
       const [probe, digest] = await Promise.all([
         actionStore.probeScope(scope, owner),
@@ -802,11 +828,12 @@ export function createActionQueue<M extends Contract<M>>(
         key,
         row.precondition ?? null,
         creds,
+        row.expectedEntityVersion,
       );
       readSession();
       worker.throwIfAborted();
       const { response, raw } = await exchange(
-        mutateUrl,
+        row.expectedEntityVersion === undefined ? mutateUrl : entityUrl,
         {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
@@ -817,7 +844,7 @@ export function createActionQueue<M extends Contract<M>>(
           started = true;
         },
       );
-      decision = classifyReply(raw, response, db, prior);
+      decision = classifyReply(raw, response, db, prior, row.expectedEntityVersion !== undefined);
     } catch {
       if (!started) {
         // Only this owner can prove it lost credentials or paused before fetch.
@@ -1022,6 +1049,14 @@ export function createActionQueue<M extends Contract<M>>(
       });
     return running;
   }
+  async function head(orderKey: string) {
+    readSession();
+    const [row] = await actionStore.heads(scope, [orderKey]);
+    readSession();
+    const value = row && snapshot(row);
+    readSession();
+    return value;
+  }
   async function waiting() {
     readSession();
     const gate = await actionStore.gate(scope);
@@ -1101,6 +1136,7 @@ export function createActionQueue<M extends Contract<M>>(
       ),
     waiting,
     observeWaiting: (cb) => observe(waiting, (g) => JSON.stringify(g) ?? "ready", cb),
+    head,
     observeHeads: (keys, cb, size) => observeHeads(keys, (heads) => cb(heads), size),
     observeProjection: (keys, after, cb, size) => {
       encodeExpectedRevision(after);

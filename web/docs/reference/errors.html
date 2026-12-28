@@ -26,6 +26,8 @@
     <tr><td><code>SCHEMA_MISMATCH</code></td><td>422</td><td>A value the engine checks against a contract was refused: arguments another module, a timer, a queue or a transaction plan passed; a stored row; a payload.</td></tr>
     <tr><td><code>UNKNOWN_METHOD</code></td><td>404</td><td>No definition with <code>http</code> has this name in the module, or the module or database does not exist.</td></tr>
     <tr><td><code>INVALID_INVOCATION</code></td><td>422</td><td>A method called as the wrong kind (a mutation through <code>/v1/query</code>), or entropy outside a mutation.</td></tr>
+    <tr><td><code>stale_entity</code></td><td>422</td><td>The bound row no longer matches the original edit. The response omits replacement data, revision and position. A later mismatch after a lost reply only establishes the outcome of the original attempt when its retained decision was replayed.</td></tr>
+    <tr><td><code>incompatible_preconditions</code></td><td>400</td><td>The request specified both the database revision and the entity version. Choose the guard required by the method.</td></tr>
     <tr><td><code>stale_revision</code></td><td>422</td><td><code>expected_revision</code> no longer matches.</td></tr>
     <tr><td><code>cascade_too_deep</code></td><td>422</td><td>Triggers and reference cascades exceeded 16 rounds.</td></tr>
     <tr><td><code>transaction_too_large</code></td><td>413</td><td>The write's committed effects outgrow <code>--max-transaction-bytes</code> (32 MiB); nothing was proposed.</td></tr>
@@ -92,7 +94,8 @@
 <p>Parameter contract mismatches use <code>INVALID_ARGUMENT</code>; reading a collection outside an endpoint's scope uses <code>ACCESS_DENIED</code>. SQL failures are separate from the invocation's host-fuel exhaustion. See <a href="../guides/sql.html#budgets">SQL budgets and limits</a>.</p>
 <h2 id="retries">Retries and receipts</h2>
 
-<p>Recorded outcomes of a write, answered 422: <code>identity_conflict</code>, <code>epoch_retired</code>, <code>epoch_not_admitted</code>, <code>wrong_history</code>, <code>receipt_released</code>, <code>receipt_budget_exceeded</code>, <code>retry_session_unknown</code>, <code>retry_session_mismatch</code>, <code>retry_session_closed</code>, <code>retry_session_forbidden</code>, <code>retention_not_initialized</code>, <code>already_acknowledged</code>, <code>retry_ack_gap</code>, <code>retry_ack_budget</code>, <code>retention_epoch_moved</code>. See <a href="../concepts/retries.html#refusals">Retries and receipts</a>.</p>
+<p>On the ordinary mutation route, retry and retention codes answered with 422 include <code>identity_conflict</code>, <code>epoch_retired</code>, <code>epoch_not_admitted</code>, <code>wrong_history</code>, <code>receipt_released</code>, <code>receipt_budget_exceeded</code>, <code>retry_session_unknown</code>, <code>retry_session_mismatch</code>, <code>retry_session_closed</code>, <code>retry_session_forbidden</code>, <code>retention_not_initialized</code>, <code>already_acknowledged</code>, <code>retry_ack_gap</code>, <code>retry_ack_budget</code>, <code>retention_epoch_moved</code>. See <a href="../concepts/retries.html#refusals">Retries and receipts</a>.</p>
+<p>The <a href="http.html#mutate-entity">guarded route</a> returns HTTP 400 for <code>identity_conflict</code> when a scoped ID is reused with different content. A refusal of current access returns HTTP 403. Neither response proves what happened to a previous delivery with a lost reply.</p>
 
 <h2 id="cluster">Cluster and availability</h2>
 

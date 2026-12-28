@@ -60,6 +60,8 @@ pub fn manifest() -> Value {
             "definitions",
             arr(vec![
                 definition("incr", "mutation"),
+                definition("guarded_incr", "mutation"),
+                definition("open_counter", "query"),
                 definition("read", "query"),
                 definition("fill", "mutation"),
                 definition("big", "mutation"),
@@ -174,7 +176,27 @@ impl RuntimeFactory for Counters {
                     _ => return Err(fail("TYPE_MISMATCH", "args take an object")),
                 };
                 match (kind, name) {
-                    (CallKind::Mutation, "incr") => {
+                    (CallKind::Query, "open_counter") => hc(
+                        host,
+                        HostOp::GetVersioned,
+                        vec![
+                            s(""),
+                            s("counters"),
+                            flower_engine::json::parse_value(key.as_bytes()).unwrap(),
+                        ],
+                    ),
+                    (CallKind::Mutation, "incr" | "guarded_incr") => {
+                        if name == "guarded_incr" {
+                            hc(
+                                host,
+                                HostOp::RequireEntityVersion,
+                                vec![
+                                    s(""),
+                                    s("counters"),
+                                    flower_engine::json::parse_value(key.as_bytes()).unwrap(),
+                                ],
+                            )?;
+                        }
                         let next = count(host, &key)? + 1.0;
                         hc(
                             host,

@@ -138,6 +138,7 @@ pub struct Intent {
     pub fingerprint: [u8; HASH_LEN],
     /// Revision the intent was written against, if any.
     pub expected_revision: Option<u64>,
+    pub expected_entity_version: Option<flower_protocol::EntityVersion>,
     /// Lifecycle status.
     pub status: IntentStatus,
     /// Enqueue timestamp in milliseconds.
@@ -216,7 +217,7 @@ impl Intent {
     /// same ID for authorization, but stop previewing it and dependent work.
     pub fn awaiting_authorization(&self, read: &crate::storage::ReadTxn) -> Result<bool> {
         Ok(self.status == IntentStatus::Submitted
-            && self.identity.starts_with(b"f1:")
+            && (self.identity.starts_with(b"f1:") || self.expected_entity_version.is_some())
             && read
                 .with_meta(INTENT_DB, &self.arrival_key(), |_| ())?
                 .is_some())
@@ -270,7 +271,21 @@ pub fn encode_intent(intent: &Intent) -> Result<Vec<u8>> {
     );
     map.insert(
         "expected_revision",
-        intent.expected_revision.map_or(Value::Null, counter),
+        if let Some(version) = &intent.expected_entity_version {
+            // Older submitters reject an object in this required member. They cannot
+            // decode the row and lose its entity guard by ignoring an unknown field.
+            Value::Object(std::collections::BTreeMap::from([
+                ("entity".into(), Value::String(version.0.clone())),
+                (
+                    "revision".into(),
+                    intent
+                        .expected_revision
+                        .map_or(Value::Null, |v| Value::String(v.to_string())),
+                ),
+            ]))
+        } else {
+            intent.expected_revision.map_or(Value::Null, counter)
+        },
     );
     map.insert("status", encode_status(&intent.status)?);
     map.insert("enqueued_ms", counter(intent.enqueued_ms));
@@ -301,9 +316,23 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
     let fingerprint = hex_decode(text("fingerprint")?)?
         .try_into()
         .map_err(|_| Error::corrupt("intent fingerprint has the wrong length"))?;
-    let expected_revision = match get("expected_revision")? {
-        Json::Null => None,
-        revision => Some(decode_counter(revision)?),
+    let (expected_revision, expected_entity_version) = match get("expected_revision")? {
+        Json::Null => (None, None),
+        Json::Object(guard) if guard.len() == 2 => {
+            let version = guard
+                .get("entity")
+                .and_then(Json::as_str)
+                .map(|s| flower_protocol::EntityVersion(s.to_owned()))
+                .filter(|v| v.is_valid())
+                .ok_or_else(|| Error::corrupt("invalid guarded intent"))?;
+            let revision = match guard.get("revision") {
+                Some(Json::Null) => None,
+                Some(r @ Json::String(_)) => Some(decode_counter(r)?),
+                _ => return Err(Error::corrupt("missing guarded revision")),
+            };
+            (revision, Some(version))
+        }
+        revision => (Some(decode_counter(revision)?), None),
     };
     let status = decode_status(get("status")?)?;
     let enqueued_ms = decode_counter(get("enqueued_ms")?)?;
@@ -315,6 +344,7 @@ pub fn decode_intent(bytes: &[u8]) -> Result<Intent> {
         identity,
         fingerprint,
         expected_revision,
+        expected_entity_version,
         status,
         enqueued_ms,
     })
@@ -461,6 +491,7 @@ mod tests {
             identity: vec![1, 2, 3],
             fingerprint: [9u8; HASH_LEN],
             expected_revision: Some(12),
+            expected_entity_version: None,
             status: IntentStatus::Committed { revision: 40 },
             enqueued_ms: 1_700_000_000_000,
         }
@@ -551,6 +582,7 @@ mod tests {
         // Receipt details arrive as a separately encoded application value.
         let details = (0..MAX_VALUE_DEPTH).fold(Value::Null, |v, _| Value::Array(vec![v]));
         let receipt = Receipt {
+            entity_target: None,
             result: Some(Outcome::Failure(FailureData {
                 code: "rejected".into(),
                 message: "nested receipt details".into(),
@@ -662,6 +694,21 @@ mod tests {
         ] {
             assert!(decode_counter(&invalid).is_err());
         }
+    }
+    #[test]
+    fn guarded_intents_persist_both_guards_in_a_legacy_incompatible_slot() {
+        let intent = Intent {
+            expected_revision: Some(u64::MAX),
+            expected_entity_version: Some(flower_protocol::EntityVersion("opaque".into())),
+            ..sample()
+        };
+        let bytes = encode_intent(&intent).unwrap();
+        assert_eq!(decode_intent(&bytes).unwrap(), intent);
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(wire["expected_revision"].is_object());
+        let ordinary = encode_intent(&sample()).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&ordinary).unwrap();
+        assert_eq!(wire["expected_revision"], 12);
     }
 
     #[test]

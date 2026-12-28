@@ -36,6 +36,20 @@ node web/docs/tools/check-protocol.mjs
 The exporter writes local static assets; it does not deploy the website. CI can
 use `--check` to prevent source and published artifacts from drifting.
 
+## Editing a versioned row
+
+An application query returns a value with an opaque version. Send the original
+token in `expected_entity_version` on `/v1/mutate-entity`. The server binds the
+row inside the method. A database revision and an entity version are mutually
+exclusive. A client must keep the original endpoint, arguments, token and
+identity on retry. Only a recorded decision can settle an uncertain outcome.
+
+Sync batches carry the state machine version. Database snapshots identify the value format.
+Peer and local file checks also fence incompatible members.
+[Edit and upgrade contract](../../ENTITY-PRECONDITIONS.md)
+
+## Native transports
+
 Custom native transports can enable `flower-client/conformance` and run the
 reusable loopback `ProbeServer` suite. It verifies headers and credentials at the
 receiver, response metadata and retry advice, streaming before EOF, and release

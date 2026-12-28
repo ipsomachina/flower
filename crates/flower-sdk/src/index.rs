@@ -315,6 +315,21 @@ impl<K: FlowerType, V: FlowerType> Source<K, V> {
         }
     }
 
+    /// Read the authorized value and version in one committed query snapshot.
+    pub fn get_versioned(
+        &self,
+        ctx: &mut crate::QueryCtx<'_, '_>,
+        key: &K,
+    ) -> Result<Option<crate::Versioned<V>>> {
+        ctx.get_versioned(self.reference(), &key.encode()?)
+    }
+
+    /// Bind the outer mutation to this row before staging writes. A Rust helper
+    /// may share its context. Use the same key for the subsequent edit.
+    pub fn require_version(&self, ctx: &mut crate::MutationCtx<'_, '_>, key: &K) -> Result<()> {
+        ctx.require_version(self.reference(), &key.encode()?)
+    }
+
     /// One page of at most `limit` rows in host order, after `cursor`:
     /// a complete inventory when walked to the end, rows the caller may
     /// not read left out. Cursors from other collections fail.

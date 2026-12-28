@@ -1,7 +1,8 @@
 // Version 5 adds local views to the existing journal. No pending action,
 // retry, or dispatch lease needs copying or re-encoding during this upgrade.
 const DATABASE = "flower.offline-actions";
-const VERSION = 5;
+// Version 7 fences workers that could submit an edit without its guard.
+const VERSION = 7;
 const LEGACY_VIEWS = "flower.offline-views";
 const TIMEOUT_MS = 5_000;
 export const BINDINGS = "bindings";
@@ -15,7 +16,7 @@ export const VIEWS = "views";
 export const CONFIRMATIONS = "confirmations";
 export const viewStores = [GUARDS, LEASES, VIEWS];
 
-function upgrade(db: IDBDatabase, previous: number) {
+function upgrade(db: IDBDatabase, previous: number, tx: IDBTransaction) {
   if (previous === 0) {
     const records = db.createObjectStore(RECORDS, { keyPath: ["scope", "id"] });
     records.createIndex("page", ["scope", "sequence"], { unique: true });
@@ -26,16 +27,30 @@ function upgrade(db: IDBDatabase, previous: number) {
     records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
     db.createObjectStore(META);
     db.createObjectStore(BINDINGS);
-  } else if (
-    previous !== 4 ||
-    ![RECORDS, META, BINDINGS].every((s) => db.objectStoreNames.contains(s))
-  ) {
+  } else {
+    // v6 has projection blocks, v7 has guarded commands. Only v8 understands
+    // both layouts. Reject unknown indexes without touching pending commands.
+    if (
+      previous < 4 ||
+      (previous > 5 && db.version !== 8) ||
+      ![RECORDS, META, BINDINGS].every((s) => db.objectStoreNames.contains(s))
+    )
+      return false;
+    const records = tx.objectStore(RECORDS);
+    if (
+      !records.indexNames.contains("due") ||
+      JSON.stringify(records.index("due").keyPath) !==
+        JSON.stringify(["scope", "data.contract", "due", "sequence"])
+    )
+      return false;
+  }
+  if (previous < 5) {
+    db.createObjectStore(GUARDS);
+    db.createObjectStore(LEASES);
+    db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
+  } else if (![GUARDS, LEASES, VIEWS].every((name) => db.objectStoreNames.contains(name))) {
     return false;
   }
-  db.createObjectStore(GUARDS);
-  // Leases and views are keyed by [scope, view]. Only views hold payloads.
-  db.createObjectStore(LEASES);
-  db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
   return true;
 }
 
@@ -51,7 +66,8 @@ function connect(name: string, version: number, initialize: typeof upgrade) {
     const timer = setTimeout(fail, TIMEOUT_MS);
     req.onerror = req.onblocked = fail;
     req.onupgradeneeded = ({ oldVersion }) => {
-      if (abandoned || !initialize(req.result, oldVersion)) req.transaction?.abort();
+      if (abandoned || !req.transaction || !initialize(req.result, oldVersion, req.transaction))
+        req.transaction?.abort();
     };
     req.onsuccess = () => {
       clearTimeout(timer);

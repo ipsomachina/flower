@@ -332,7 +332,8 @@
       "type": "object",
       "properties": {
         "version": {
-          "enum": [1, 2]
+          "enum": [23041, 23042, 23043, 23044, 23045, 23046, 23047],
+          "description": "A peer accepts only its exact compiled state machine version."
         },
         "since": {
           "type": "integer",
@@ -394,21 +395,7 @@
         "current",
         "incarnation",
         "entries"
-      ],
-      "if": {
-        "properties": {
-          "version": {
-            "const": 1
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "entries": {
-            "maxItems": 0
-          }
-        }
-      }
+      ]
     },
     "WatchSnapshot": {
       "type": "object",
@@ -560,6 +547,9 @@
         },
         "contract": {
           "$ref": "#/$defs/CommandContract"
+        },
+        "expected_entity_version": {
+          "$ref": "#/$defs/EntityVersion"
         }
       },
       "required": [
@@ -668,6 +658,9 @@
                   "type": "null"
                 }
               ]
+            },
+            "expected_entity_version": {
+              "type": "null"
             }
           },
           "required": []
@@ -702,7 +695,13 @@
         "method": {
           "type": "string"
         },
-        "args": {}
+        "args": {},
+        "expected_entity_version": {
+          "type": "null"
+        },
+        "expected_revision": {
+          "type": "null"
+        }
       },
       "required": [
         "db",
@@ -751,7 +750,13 @@
             }
           ]
         },
-        "credentials": {}
+        "credentials": {},
+        "expected_entity_version": {
+          "type": "null"
+        },
+        "expected_revision": {
+          "type": "null"
+        }
       },
       "required": [
         "steps"
@@ -779,6 +784,207 @@
               "maximum": 18446744073709551615
             }
           }
+        }
+      ]
+    },
+    "EntityVersion": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Opaque strong validator for one storage entity in one logical database history. Valid inputs occupy 1 to 256 UTF-8 bytes.",
+      "x-maxUtf8Bytes": 256
+    },
+    "Versioned": {
+      "type": "object",
+      "required": [
+        "value",
+        "version"
+      ],
+      "properties": {
+        "value": {},
+        "version": {
+          "$ref": "#/$defs/EntityVersion"
+        }
+      }
+    },
+    "EntityMutationRequest": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/QueryRequest"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "idempotency_key": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_revision": {
+              "type": "null"
+            },
+            "expected_entity_version": {
+              "$ref": "#/$defs/EntityVersion"
+            }
+          },
+          "required": [
+            "expected_entity_version"
+          ]
+        }
+      ]
+    },
+    "EntityConflict": {
+      "type": "object",
+      "required": [
+        "ok",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "code": {
+          "const": "stale_entity"
+        },
+        "message": {
+          "type": "string"
+        },
+        "duplicate": {
+          "type": "boolean"
+        },
+        "receipt_recorded": {
+          "type": "boolean"
+        },
+        "problem": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Problem"
+            },
+            {
+              "properties": {
+                "status": {
+                  "const": 422
+                },
+                "code": {
+                  "const": "stale_entity"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "origin": {
+                  "const": "application"
+                },
+                "execution": {
+                  "const": "decided"
+                },
+                "retryable": {
+                  "const": false
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "duplicate": {
+            "const": true
+          }
+        },
+        "required": [
+          "duplicate"
+        ]
+      },
+      "then": {
+        "properties": {
+          "receipt_recorded": {
+            "const": true
+          }
+        },
+        "required": [
+          "receipt_recorded"
+        ]
+      }
+    },
+    "EntityMutationEnvelope": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/MutationEnvelope",
+          "not": {
+            "properties": {
+              "code": {
+                "const": "stale_entity"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "position": {
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "ok",
+                  "position"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "duplicate": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "duplicate"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "ok": {
+                    "const": false
+                  },
+                  "duplicate": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "ok",
+                  "duplicate"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "receipt_recorded": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "receipt_recorded"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "$ref": "#/$defs/EntityConflict"
         }
       ]
     }

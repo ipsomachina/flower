@@ -72,6 +72,27 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
           rustup default 1.99.1
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Check out the pre-entity host and browser journal
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ipsomachina/flower
+          ref: e7feee9f73f14da42b4eb244d791e1f7f8cf7761
+          path: .legacy-entity
+          persist-credentials: false
+      - name: Build the previous node, route guest and browser SDK
+        working-directory: .legacy-entity
+        run: |
+          export CARGO_TARGET_DIR
+          CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/flower-legacy-target.XXXXXXXX")
+          cargo build --locked -p cargo-flower
+          cli="$CARGO_TARGET_DIR/debug/cargo-flower"
+          "$cli" build --locked --package sdk-test-routes --out-dir "$RUNNER_TEMP/pre-entity"
+          mv "$cli" "$RUNNER_TEMP/pre-entity/cargo-flower"
+          rm -rf "$CARGO_TARGET_DIR"
+          pnpm --dir sdk/typescript install --frozen-lockfile
+          pnpm --dir sdk/typescript run build
+          echo "FLOWER_LEGACY_CLI=$RUNNER_TEMP/pre-entity/cargo-flower" >> "$GITHUB_ENV"
+          echo "FLOWER_LEGACY_BROWSER_DIST=$PWD/sdk/typescript/dist" >> "$GITHUB_ENV"
       - name: Verify Flower server and watch hub behavior
         run: |
           cargo test --locked -p flower-server --lib
@@ -84,6 +105,7 @@ jobs:
         run: |
           pnpm run test:integration
           pnpm run test:browsers
+          pnpm run test:entity-editor
       - name: Check the Process Compose demo across restarts
         working-directory: .
         run: PATH="$PWD/target/debug:$PATH" node sdk/typescript/integration/demo/demo.mjs

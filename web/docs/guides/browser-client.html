@@ -27,6 +27,13 @@ bash integration/run.sh --sql</code></pre>
 
 <p><code>empty</code> means this view has no usable local result. <code>cached</code> carries the last known snapshot and the device time when it arrived. Permissions or records may have changed since then. <code>confirmed</code> carries a full server response. Replace the whole display even when the response is an empty list or a valid <code>null</code>. On a first offline visit there is nothing to restore. Fetching more data or getting a mutation receipt requires a connection.</p>
 
+<h2 id="entity-edit">Keep a draft while a live page changes</h2>
+<p>When the user selects a parcel on a live route, open its authorized point query. Keep the returned <code>Versioned&lt;T&gt;</code> value and version together until the user reloads. A page refresh can move the parcel or change its displayed fields while the user is typing.</p>
+<p>Pass <code>expectedEntityVersion: draft.version</code> when enqueueing the save. The action queue persists that version with the original arguments and command identity. A confirmed conflict keeps the draft available for explicit reload. After a lost reply, recover the original command. If its receipt expired, reconcile the outcome before choosing another save. On access revocation, clear the protected view. See the <a href="../reference/http.html#mutate-entity">guarded mutation contract</a>.</p>
+<p>Run the parcel editor from the repository root and open its session links in two browser profiles. Open A in both, save in the first, then save in the second and reload the authorized note. Repeat with A and B to edit independently.</p>
+<pre><code class="language-bash">pnpm --dir sdk/typescript install --frozen-lockfile
+pnpm --dir sdk/typescript run example:entity-editor</code></pre>
+
 <h2 id="sign-out">Close a view or sign out</h2>
 <p>When leaving the page, call <code>cancel()</code> on the subscription returned by <code>watchShop</code>. Its saved result remains available for the same scope. When signing out or switching accounts, retire the client identity and await erasure of the old scope before opening views for the next account.</p>
 

@@ -61,10 +61,18 @@ export async function profile(t, url) {
 
 export async function startQueue(
   page,
-  { session = sessionAlice, mount = "/a", contract = "routes-delivery-v2", db = "sdk", fault } = {},
+  {
+    session = sessionAlice,
+    mount = "/a",
+    contract = "routes-delivery-v2",
+    journal,
+    db = "sdk",
+    fault,
+    paused = false,
+  } = {},
 ) {
   await page.evaluate(
-    async ({ session, mount, contract, db, fault }) => {
+    async ({ session, mount, contract, journal, db, fault, paused }) => {
       const { createActionQueue } = await import("/sdk/actions.js");
       window.session = session;
       window.events ??= [];
@@ -85,6 +93,7 @@ export async function startQueue(
         module: "routes",
         db,
         contract,
+        journal,
         session: () => window.session,
         onError: (e) => window.errors.push(String(e)),
         async fetch(url, options) {
@@ -119,8 +128,9 @@ export async function startQueue(
           return fetch(url, options);
         },
       });
+      if (paused) window.q.pause();
     },
-    { session, mount, contract, db, fault },
+    { session, mount, contract, journal, db, fault, paused },
   );
 }
 

@@ -524,6 +524,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/query", post(post_query))
         .route("/v1/mutate", post(post_mutate))
+        .route(
+            flower_protocol::ENTITY_MUTATION_PATH,
+            post(post_mutate_entity),
+        )
         .route("/v1/transaction", post(post_transaction))
         .route("/v1/watch", post(post_watch))
         .merge(crate::retention::routes())
@@ -718,6 +722,23 @@ pub(crate) enum ApiError {
     },
 }
 
+impl From<flower_protocol::request::MutationRequestError> for ApiError {
+    fn from(error: flower_protocol::request::MutationRequestError) -> Self {
+        use flower_protocol::request::MutationRequestError;
+        let code = match error {
+            MutationRequestError::VersionRequired => "entity_version_required",
+            MutationRequestError::IncompatiblePreconditions => "incompatible_preconditions",
+            MutationRequestError::EntityEndpointRequired | MutationRequestError::InvalidVersion => {
+                return Self::BadRequest(error.to_string());
+            }
+        };
+        Self::Refused {
+            code: code.into(),
+            message: error.to_string(),
+        }
+    }
+}
+
 impl ApiError {
     pub(crate) fn deadline_exceeded() -> Self {
         Self::Failure {
@@ -743,7 +764,18 @@ impl ApiError {
         }
     }
 
-    /// Keep a call's own payload and preserve placement routing for host refusals.
+    fn mutation(error: NodeError, entity_guarded: bool) -> Self {
+        if entity_guarded
+            && let NodeError::Failure { code, .. } | NodeError::Call { code, .. } = &error
+            && let Some(redacted) = entity_refusal(code)
+        {
+            return redacted;
+        }
+        Self::node(error)
+    }
+
+    /// Map a node error: forwards stay forwards, everything else is
+    /// a host failure with its code.
     pub(crate) fn node(error: NodeError) -> Self {
         if let Some(failure) = application_failure(&error)
             && let Some(Ok(details)) = failure.details.as_ref().map(value_to_json)
@@ -1360,22 +1392,73 @@ async fn post_mutate(
     headers: HeaderMap,
     TimedJson(body): TimedJson<MutateRequest>,
 ) -> Result<CallResponse, ApiError> {
-    let args = args_from_json(&body.call.args)?.unwrap_or(Value::Null);
-    let call = body.call.call_options(&state.trust(&headers))?;
+    let request = body;
+    mutate(
+        state,
+        headers,
+        request.call,
+        request.idempotency_key,
+        request.expected_revision,
+        None,
+    )
+    .await
+}
+
+async fn post_mutate_entity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    TimedJson(body): TimedJson<flower_protocol::request::WireMutation>,
+) -> Result<CallResponse, ApiError> {
+    let request = flower_protocol::request::EntityMutationRequest::try_from(body)?;
+    mutate(
+        state,
+        headers,
+        request.call,
+        request.idempotency_key,
+        None,
+        Some(request.expected_entity_version),
+    )
+    .await
+}
+
+// Admission and committed outcomes take different paths through the node.
+// Both must expose the same response when access or command identity fails.
+fn entity_refusal(code: &str) -> Option<ApiError> {
+    match code {
+        codes::ACCESS_DENIED | UNAUTHORIZED => Some(ApiError::Forbidden("access denied".into())),
+        "identity_conflict" => Some(ApiError::Refused {
+            code: code.into(),
+            message: "the scoped identity belongs to a different command".into(),
+        }),
+        _ => None,
+    }
+}
+
+async fn mutate(
+    state: AppState,
+    headers: HeaderMap,
+    body: flower_protocol::request::QueryRequest,
+    idempotency_key: Option<String>,
+    expected_revision: Option<u64>,
+    expected_entity_version: Option<flower_protocol::EntityVersion>,
+) -> Result<CallResponse, ApiError> {
+    let call = body.call_options(&state.trust(&headers))?;
+    let args = args_from_json(&body.args)?.unwrap_or(Value::Null);
     // An `f1:`/`f2:` request ID is a scoped retry identity, whose
     // receipt pins the call's business intent; any other key is the
     // caller's own.
-    let (retry, idempotency_key) = match body.idempotency_key {
+    let (retry, idempotency_key) = match idempotency_key {
         None => (None, None),
         Some(key) => match flower_engine::retention::parse_request_id(&key) {
             None => (None, Some(key.into_bytes())),
             Some(identity) => {
                 let identity = identity.map_err(|failure| ApiError::BadRequest(failure.message))?;
-                let fingerprint = flower_engine::retention::request_fingerprint(
-                    &body.call.module,
-                    &body.call.name,
+                let fingerprint = flower_engine::retention::request_fingerprint_with_entity(
+                    &body.module,
+                    &body.name,
                     &args,
-                    body.expected_revision,
+                    expected_revision,
+                    expected_entity_version.as_ref(),
                 )
                 .map_err(|failure| ApiError::BadRequest(failure.message))?;
                 let retry = flower_engine::engine::RetryIdentity {
@@ -1390,24 +1473,39 @@ async fn post_mutate(
         call,
         retry,
         idempotency_key,
-        expected_revision: body.expected_revision,
+        expected_revision,
+        expected_entity_version,
     };
     let response = state
         .node
         .mutate(
-            body.call.db.as_bytes(),
-            &body.call.module,
-            &body.call.name,
+            body.db.as_bytes(),
+            &body.module,
+            &body.name,
             &args,
             &options,
         )
         .await
-        .map_err(ApiError::node)?;
+        .map_err(|error| ApiError::mutation(error, options.expected_entity_version.is_some()))?;
     let mut result = mutation_response_from(&response)?;
+    if options.expected_entity_version.is_some() {
+        if let Some(refused) = result.code.as_deref().and_then(entity_refusal) {
+            return Err(refused);
+        }
+        if result.code.as_deref() == Some("stale_entity") {
+            result.revision = None;
+            result.position = None;
+            result.revisions = None;
+            result.positions = None;
+            result.details = None;
+            result.message = Some("the edit is stale".into());
+            return Ok(result);
+        }
+    }
     result.read_token = state
         .node
         .read_token(
-            body.call.db.as_bytes(),
+            body.db.as_bytes(),
             response.revision,
             if response.duplicate {
                 0
@@ -1451,6 +1549,7 @@ async fn post_transaction(
         retry: None,
         idempotency_key: body.idempotency_key.map(String::into_bytes),
         expected_revision: None,
+        expected_entity_version: None,
     };
     // On a host, steps in several groups commit by two-phase commit
     // from this, the first step's group (see `flower_cluster::txn`).
@@ -2392,6 +2491,43 @@ async fn post_backup(State(state): State<AppState>) -> Result<Json<serde_json::V
 mod tests {
     use super::*;
     use flower_engine::json::render;
+
+    #[test]
+    fn protected_admission_redacts_failures_before_decoding_details() {
+        for code in [codes::ACCESS_DENIED, UNAUTHORIZED, "identity_conflict"] {
+            for error in [
+                NodeError::Failure {
+                    code: code.into(),
+                    message: "private parcel A".into(),
+                },
+                NodeError::Call {
+                    code: code.into(),
+                    message: "private parcel A".into(),
+                    details: vec![0xff],
+                },
+            ] {
+                match (code, ApiError::mutation(error, true)) {
+                    ("identity_conflict", ApiError::Refused { code, message }) => {
+                        assert_eq!(code, "identity_conflict");
+                        assert_eq!(
+                            message,
+                            "the scoped identity belongs to a different command"
+                        );
+                    }
+                    (_, ApiError::Forbidden(message)) => assert_eq!(message, "access denied"),
+                    _ => panic!("guarded error lost its admission status"),
+                }
+            }
+        }
+        let ordinary = NodeError::Failure {
+            code: "APP_ERROR".into(),
+            message: "own explanation".into(),
+        };
+        assert_eq!(
+            ApiError::mutation(ordinary, false).describe(),
+            "APP_ERROR: own explanation"
+        );
+    }
 
     #[test]
     fn identities_decode_hex_and_reject_non_ascii_without_panicking() {

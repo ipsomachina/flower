@@ -1,4 +1,4 @@
-import { frozenMutationBody, type Json, snapshotCredentials } from "./json.js";
+import { type EntityVersion, frozenMutationBody, type Json, snapshotCredentials } from "./json.js";
 import {
   type CallMetadata,
   counter,
@@ -110,6 +110,7 @@ export function actionBody(
   key: string,
   expectedRevision: string | null,
   credentials: Json | undefined,
+  expectedEntityVersion?: EntityVersion,
 ): string {
   if (!isScopedKey(key)) throw new TypeError("Invalid offline action key");
   if (expectedRevision !== null) decimalCounter(expectedRevision);
@@ -119,7 +120,16 @@ export function actionBody(
   // Flower treats a JSON null as absent, including when produced by toJSON.
   const snapshot = snapshotCredentials(credentials);
   if (snapshot == null) throw new TypeError("Offline actions require credentials");
-  return frozenMutationBody(db, module, name, argsWire, key, expectedRevision, snapshot);
+  return frozenMutationBody(
+    db,
+    module,
+    name,
+    argsWire,
+    key,
+    expectedRevision,
+    snapshot,
+    expectedEntityVersion,
+  );
 }
 
 export interface ActionRefusal {
@@ -260,7 +270,14 @@ export function isActionDecision(value: unknown): value is ActionDecision {
     const meta = value.metadata;
     return (
       value.uncertain === false &&
-      ((isActionMetadata(meta) && hasReceipt(meta)) ||
+      ((isActionMetadata(meta) &&
+        (hasReceipt(meta) ||
+          (value.state === "rejected" &&
+            value.reason === "stale_entity" &&
+            meta.receiptRecorded === true &&
+            Object.keys(meta).every((key) => key === "receiptRecorded" || key === "duplicate") &&
+            record(value.refusal) &&
+            value.refusal.details === undefined))) ||
         (value.reason === "business_evidence" && !("metadata" in value))) &&
       (value.state === "confirmed"
         ? json(value.value) && !("refusal" in value) && !(record(meta) && meta.receiptRecorded)
@@ -342,8 +359,9 @@ export function classifyReply(
   response: Pick<Response, "headers" | "status">,
   db: string,
   previouslyUncertain: boolean,
+  entityGuarded = false,
 ): ActionDecision {
-  const result = decodeCall<Json, ActionRefusal>(raw, response, true);
+  const result = decodeCall<Json, ActionRefusal>(raw, response, true, entityGuarded);
   const metadata = result.ok ? result : result.error;
   const wait =
     !result.ok && result.error.retryAfterMs != null
@@ -387,6 +405,30 @@ export function classifyReply(
     const state = uncertain && response.status !== 401 ? "verify" : "auth";
     return { state, uncertain, reason: "access_denied", ...wait };
   }
+  if (error.kind === "entity-conflict") {
+    if (previouslyUncertain && !error.duplicate)
+      return { state: "verify", uncertain: true, reason: "outcome_unavailable" };
+    if (!error.receiptRecorded)
+      return { state: "blocked", uncertain: false, reason: "stale_entity" };
+    return {
+      state: "rejected",
+      uncertain: false,
+      reason: "stale_entity",
+      metadata: {
+        receiptRecorded: true,
+        ...(error.duplicate !== undefined && { duplicate: error.duplicate }),
+      },
+      refusal: { code: "stale_entity", message: error.message },
+    };
+  }
+  if (
+    entityGuarded &&
+    previouslyUncertain &&
+    !error.duplicate &&
+    error.kind === "business" &&
+    (error.receiptRecorded || !unrecorded(error.code))
+  )
+    return { state: "verify", uncertain: true, reason: "outcome_unavailable" };
   const failureEnvelope = response.status === 422 || response.status === 200;
   // A matching receipt proves a guest refusal even when its code also names
   // an admission error. Some nodes choose the HTTP status from that code.
@@ -397,11 +439,12 @@ export function classifyReply(
   if (
     error.code !== undefined &&
     (error.receiptRecorded ||
-      replay ||
-      (failureEnvelope &&
-        error.kind === "business" &&
-        error.execution === "decided" &&
-        !unrecorded(error.code))) &&
+      (!entityGuarded &&
+        (replay ||
+          (failureEnvelope &&
+            error.kind === "business" &&
+            error.execution === "decided" &&
+            !unrecorded(error.code))))) &&
     hasReceipt(error)
   ) {
     return {
@@ -435,7 +478,9 @@ export function classifyReply(
   if (
     error.kind === "business" &&
     error.execution === "decided" &&
-    (error.position === 0n || (response.status === 422 && error.position === undefined))
+    (entityGuarded ||
+      error.position === 0n ||
+      (response.status === 422 && error.position === undefined))
   ) {
     if (error.code === "ACCESS_DENIED" || error.code === "unauthorized")
       return {

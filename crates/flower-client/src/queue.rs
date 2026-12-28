@@ -106,6 +106,7 @@ pub struct IntentQueue {
     client: FlowerClient,
     engine: Arc<tokio::sync::Mutex<Engine>>,
     capacity: usize,
+    owner: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -154,25 +155,19 @@ impl IntentQueue {
     ) -> Result<IntentHandle, FlowerError> {
         command.validate()?;
         let args = crate::typed::json_value(&command.args)?;
-        let fingerprint = flower_engine::retention::request_fingerprint(
-            &command.module,
-            &command.method,
-            &args,
-            command.expected_revision,
-        )
-        .map_err(engine_err)?;
-        let alias = method_alias(&command.module, &command.method);
         let sequence = self
             .engine
             .lock()
             .await
-            .enqueue_intent(
+            .enqueue_command_with_delivery(
                 command.database.as_bytes(),
-                &alias,
+                &command.module,
+                &command.method,
                 &args,
                 command.request_id.as_bytes(),
-                &fingerprint,
                 command.expected_revision,
+                command.expected_entity_version.as_ref(),
+                command.claim_journal(self.owner),
                 self.capacity,
             )
             .map_err(engine_err)?;
@@ -231,6 +226,7 @@ impl IntentQueue {
             client,
             engine,
             capacity: DEFAULT_INTENT_CAPACITY,
+            owner: uuid::Uuid::new_v4(),
         }
     }
 
@@ -366,6 +362,20 @@ impl IntentQueue {
             if let Some(revision) = intent.expected_revision {
                 options = options.expected_revision(revision);
             }
+            if let Some(version) = &intent.expected_entity_version {
+                if intent.expected_revision.is_some() {
+                    let failure = fail("incompatible_preconditions", "cannot submit both guards");
+                    if intent.status == IntentStatus::Submitted {
+                        self.mark(intent, IntentStatus::Unresolved { failure })
+                            .await?;
+                        break;
+                    }
+                    self.mark(intent, IntentStatus::Failed { failure }).await?;
+                    failed_business += 1;
+                    continue;
+                }
+                options.expected_entity_version = Some(version.clone());
+            }
             // A zero attempt timeout cannot dispatch a request. Marking a
             // queued intent Submitted would turn its first real refusal
             // into a retry of a possibly committed operation.
@@ -419,7 +429,14 @@ impl IntentQueue {
             // within it. Apply the same rules to both kinds of refusal.
             let (error, uncertain) = match self
                 .client
-                .mutate_value(db, module, name, &args, &options)
+                .mutate_intent(
+                    db,
+                    module,
+                    name,
+                    &args,
+                    &options,
+                    intent.status == IntentStatus::Submitted,
+                )
                 .await
             {
                 Ok(result) => {
@@ -466,6 +483,50 @@ impl IntentQueue {
                 }
             }
             match error {
+                FlowerError::UnconfirmedEntitySave
+                | FlowerError::EntityConflict {
+                    receipt_recorded: false,
+                } => {
+                    Self::mark_current(
+                        &mut engine,
+                        &row,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "outcome_unavailable",
+                                "Original save outcome unavailable",
+                            ),
+                        },
+                    )?;
+                    break;
+                }
+                FlowerError::EntityConflict {
+                    receipt_recorded: true,
+                } => {
+                    Self::mark_current(
+                        &mut engine,
+                        &row,
+                        IntentStatus::Failed {
+                            failure: fail("stale_entity", "Entity version changed"),
+                        },
+                    )?;
+                    failed_business += 1;
+                }
+                error
+                    if intent.expected_entity_version.is_some()
+                        && error.code() == Some("identity_conflict") =>
+                {
+                    Self::mark_current(
+                        &mut engine,
+                        &row,
+                        IntentStatus::Unresolved {
+                            failure: fail(
+                                "identity_conflict",
+                                "The scoped identity belongs to another command",
+                            ),
+                        },
+                    )?;
+                    break;
+                }
                 FlowerError::Http(problem) if unavailable => {
                     let failure = fail(problem.code, problem.message);
                     Self::mark_current(&mut engine, &row, IntentStatus::Unresolved { failure })?;
@@ -494,7 +555,10 @@ impl IntentQueue {
                 } => {
                     let mut failure = fail(&code, &message);
                     failure.details = details.as_ref().map(crate::typed::json_value).transpose()?;
-                    if !receipt_recorded && flower_protocol::unresolved_outcome(&code) {
+                    if !receipt_recorded
+                        && (intent.expected_entity_version.is_some()
+                            || flower_protocol::unresolved_outcome(&code))
+                    {
                         Self::mark_current(
                             &mut engine,
                             &row,

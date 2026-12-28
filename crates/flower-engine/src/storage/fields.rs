@@ -13,9 +13,10 @@ use super::{
 };
 use redb::ReadableTable;
 
-// No valid Flower row has a 4 GiB uncompressed length. Inside the LZ4
-// body 0xff cannot occur in UTF-8, even in a JSON string.
-pub(super) const TAG: &[u8] = &[0xff; 4];
+// A zero-length v7 block cannot emit a literal. Escaped stamps always
+// have the high bit set. Fixed-width stamps start with four 0xff bytes.
+pub(super) const TAG: &[u8] = &[0, 0, 0, 0, 0x10];
+
 const REFERENCE: u8 = 0xff;
 const MAX_NAME: usize = 256;
 const MAX_FIELDS: u16 = 4096;
@@ -23,6 +24,35 @@ const FORMAT: &str = "-fields1";
 const PROGRESS: &[u8] = b"fields/progress";
 const PAGE_BYTES: usize = 4 << 20;
 const PAGE_ROWS: usize = 2048;
+
+pub(super) fn is_interned(bytes: &[u8]) -> bool {
+    bytes.starts_with(TAG)
+}
+
+pub(super) fn revision(packed: &[u8]) -> Result<u64> {
+    if is_interned(packed) {
+        Ok(0)
+    } else {
+        Ok(codec::record_frame(packed)?.revision)
+    }
+}
+
+// Stamps and normalized maximum-length blocks must survive local compression,
+// replication and migrations byte for byte.
+pub(super) fn can_intern(packed: &[u8]) -> Result<bool> {
+    Ok(!codec::could_be_v7_max(packed)
+        && codec::record_frame(packed)?.revision == 0
+        && codec::original_v7_parts(packed).is_none())
+}
+
+fn plain(json: &[u8]) -> Result<Vec<u8>> {
+    let size = u32::try_from(json.len()).map_err(|_| Error::corrupt("record too large"))?;
+    let mut packed = pack_value(json);
+    if size == u32::MAX {
+        codec::normalize_v7_record(&mut packed)?;
+    }
+    Ok(packed)
+}
 
 fn key(kind: u8, db: &[u8], suffix: &[u8]) -> Result<Vec<u8>> {
     let mut key = Vec::with_capacity(1 + 4 + db.len() + suffix.len());
@@ -115,13 +145,16 @@ impl WriteTxn {
         {
             return Ok(packed);
         }
-        Ok(pack_value(json))
+        plain(json)
     }
 
     // Movement digests cover the exact portable LZ4 bytes. Some legacy
     // blocks decode to the same JSON but use a different LZ4 encoding.
     // Keep those blocks verbatim, including across a migration.
     pub(super) fn compact_portable(&self, db: &[u8], packed: &[u8]) -> Result<Option<Vec<u8>>> {
+        if !can_intern(packed)? {
+            return Ok(None);
+        }
         let json = unpack_value(packed)?;
         if std::str::from_utf8(&json).is_err() || pack_value(&json) != packed {
             return Ok(None);
@@ -178,7 +211,7 @@ pub(super) trait Fields {
             return Ok(None);
         }
         let db = Reader::new(key).sized()?;
-        Ok(Some(pack_value(&self.unpack_record(&db, value)?)))
+        Ok(Some(plain(&self.unpack_record(&db, value)?)?))
     }
 }
 
@@ -237,7 +270,7 @@ impl<'a, F: Fields + ?Sized> Decoder<'a, F> {
         if table != SnapshotTable::Records || !value.starts_with(TAG) {
             return Ok(None);
         }
-        Ok(Some(pack_value(&self.unpack(value)?)))
+        Ok(Some(plain(&self.unpack(value)?)?))
     }
 
     pub(super) fn unpack(&mut self, packed: &[u8]) -> Result<Vec<u8>> {
@@ -357,7 +390,7 @@ impl GroupStore {
             table_put(&mut write.table(STORE)?, PROGRESS, &progress)?;
             let mut records = write.table(RECORDS)?;
             for (key, value) in rows {
-                if enable == value.starts_with(TAG) {
+                if enable == value.starts_with(TAG) || (enable && !can_intern(&value)?) {
                     continue;
                 }
                 let db = Reader::new(&key).sized()?;
@@ -401,7 +434,6 @@ mod tests {
     fn raw_imports_reject_file_local_field_ids_in_both_modes() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
         let db = b"db";
         let key = encode_record_key(db, 1, b"k").unwrap();
         let packed = {
@@ -410,7 +442,9 @@ mod tests {
         };
         assert!(packed.starts_with(TAG));
         for enabled in [false, true] {
-            store.migrate_record_fields("demo", enabled).unwrap();
+            store
+                .migrate_record_fields(super::super::current_storage_contract(), enabled)
+                .unwrap();
             let write = store.begin_write().unwrap();
             assert!(
                 write
@@ -440,7 +474,6 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
         let mut imported = Digest::default();
         for compact in [false, true] {
             let write = store.begin_write().unwrap();
@@ -448,7 +481,9 @@ mod tests {
             write.commit().unwrap();
             let snapshot = encode_snapshot(&store, db).unwrap();
             assert_eq!(digest(&store.begin_read().unwrap(), db).unwrap(), imported);
-            store.migrate_record_fields("demo", !compact).unwrap();
+            store
+                .migrate_record_fields(super::super::current_storage_contract(), !compact)
+                .unwrap();
             assert_eq!(encode_snapshot(&store, db).unwrap(), snapshot);
         }
         change.value = None;
@@ -490,11 +525,45 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_and_both_stamp_encodings_survive_snapshot_and_repacking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.redb");
+        let mut store = GroupStore::create(&path).unwrap();
+        let contract = super::super::current_storage_contract();
+        store.migrate_record_fields(contract, true).unwrap();
+        let plain = encode_record_key(b"a", 1, b"plain").unwrap();
+        let fixed = encode_record_key(b"a", 1, b"fixed").unwrap();
+        let compact = encode_record_key(b"a", 1, b"compact").unwrap();
+
+        let w = store.begin_write().unwrap();
+        w.put_record(b"a", 1, b"plain", ROW).unwrap();
+        assert_eq!(w.record_stamp(&plain).unwrap(), Some(0));
+        let stamped = [&[0xff; 4][..], &17u64.to_be_bytes(), &pack_value(ROW)].concat();
+        w.put_db_raw(SnapshotTable::Records, &fixed, &stamped)
+            .unwrap();
+        w.put_record_at(b"a", 1, b"compact", ROW, Some(21)).unwrap();
+        w.set_meta_u64(b"a", super::super::meta::REVISION, 21)
+            .unwrap();
+        w.commit().unwrap();
+        let (meta, image) = crate::snapshot::encode_snapshot(&store, b"a").unwrap();
+
+        let mut target = GroupStore::create(dir.path().join("target.redb")).unwrap();
+        target.migrate_record_fields(contract, true).unwrap();
+        crate::snapshot::apply_snapshot(&target, &meta, &image).unwrap();
+        for enable in [true, false, true] {
+            target.migrate_record_fields(contract, enable).unwrap();
+            let read = target.begin_read().unwrap();
+            for (key, stamp) in [(&plain, 0), (&fixed, 17), (&compact, 21)] {
+                assert_eq!(read.get_stamped(key).unwrap(), Some((ROW.to_vec(), stamp)));
+            }
+        }
+    }
+
+    #[test]
     fn migration_resumes_without_changing_logical_rows_or_revisions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("group.redb");
         let mut store = GroupStore::create(&path).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
         let write = store.begin_write().unwrap();
         for n in 0..PAGE_ROWS + 5 {
             write.put_record(b"a", 1, &n.to_be_bytes(), ROW).unwrap();
@@ -507,11 +576,17 @@ mod tests {
             .unwrap();
         write.commit().unwrap();
         let portable = crate::snapshot::encode_snapshot(&store, b"a").unwrap();
-        assert!(!store.rewrite_page("demo", true).unwrap());
+        assert!(
+            !store
+                .rewrite_page(super::super::current_storage_contract(), true)
+                .unwrap()
+        );
         drop(store);
         store = GroupStore::open(&path).unwrap();
         assert!(store.claim_contract("other").unwrap().is_err());
-        store.migrate_record_fields("demo", true).unwrap();
+        store
+            .migrate_record_fields(super::super::current_storage_contract(), true)
+            .unwrap();
         let write = store.begin_write().unwrap();
         let first = encode_record_key(b"a", 1, &0usize.to_be_bytes()).unwrap();
         let packed = table_get(&write.table(RECORDS).unwrap(), &first)
@@ -557,7 +632,9 @@ mod tests {
             portable
         );
         drop(read);
-        store.migrate_record_fields("demo", false).unwrap();
+        store
+            .migrate_record_fields(super::super::current_storage_contract(), false)
+            .unwrap();
         let write = store.begin_write().unwrap();
         assert_eq!(
             table_get(&write.table(RECORDS).unwrap(), &first)
@@ -565,15 +642,19 @@ mod tests {
                 .unwrap(),
             pack_value(ROW)
         );
-        assert_eq!(write.lookup(STORE_CONTRACT).unwrap().unwrap(), b"demo");
+        assert_eq!(
+            write.lookup(STORE_CONTRACT).unwrap().unwrap(),
+            super::super::current_storage_contract().as_bytes()
+        );
     }
 
     #[test]
     fn overlays_and_aborted_writes_never_expose_uncommitted_ids() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = GroupStore::create(dir.path().join("group.redb")).unwrap();
-        store.claim_contract("demo").unwrap().unwrap();
-        store.migrate_record_fields("demo", true).unwrap();
+        store
+            .migrate_record_fields(super::super::current_storage_contract(), true)
+            .unwrap();
         let staged = store.begin_scratch().unwrap();
         staged.log_writes();
         staged.write().put_record(b"db", 1, b"k", ROW).unwrap();

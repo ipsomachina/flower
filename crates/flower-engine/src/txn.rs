@@ -473,7 +473,11 @@ pub fn check_prepared_indexes(store: &crate::storage::GroupStore) -> Result<()> 
             .ok_or_else(|| Error::corrupt("prepared patch is not hex"))?;
         let scratch = store.begin_scratch()?;
         for patch in crate::patch::decode_multi_patch(&bytes)? {
-            crate::patch::apply_rows_and_indexes(scratch.write(), &patch)?;
+            let revision = scratch
+                .read()
+                .meta_u64(&patch.db, crate::storage::meta::REVISION)?
+                .saturating_add(1);
+            crate::patch::apply_rows_and_indexes(scratch.write(), &patch, revision)?;
             crate::staging::check_indexes(&scratch.read(), &patch.db).map_err(
                 |error| match error {
                     Error::Corrupt(message) => {
@@ -849,6 +853,7 @@ mod tests {
             receipts: vec![],
             result: b"null".to_vec(),
             expected_revision: Some(1),
+            entity: Default::default(),
             base_revision: 1,
         }
     }

@@ -125,6 +125,7 @@ fn keyed(key: &str) -> MutationOptions {
         retry: None,
         idempotency_key: Some(key.as_bytes().to_vec()),
         expected_revision: None,
+        expected_entity_version: None,
     }
 }
 
@@ -137,6 +138,7 @@ fn keyed_at(key: &str, timestamp_ms: u64) -> MutationOptions {
         retry: None,
         idempotency_key: Some(key.as_bytes().to_vec()),
         expected_revision: None,
+        expected_entity_version: None,
     }
 }
 
@@ -244,6 +246,7 @@ fn purge_reclaims_expired_unscoped_only() {
         }),
         idempotency_key: None,
         expected_revision: None,
+        expected_entity_version: None,
     };
     engine
         .invoke_mutation(b"db", "app", "put", &put_args("c", s("3")), &scoped)
@@ -297,6 +300,7 @@ fn purge_pages_charge_live_and_scoped_rows_and_resume_past_deleted_keys() {
     let second = unscoped_identity_key(b"expired-receipt-2");
     let receipt = |expires_at| {
         Receipt {
+            entity_target: None,
             result: None,
             fingerprint: [0; 32],
             floor: 0,
@@ -524,6 +528,7 @@ fn duplicate_scoped_patch_skips_at_apply() {
         }),
         idempotency_key: None,
         expected_revision: None,
+        expected_entity_version: None,
     };
     let first = match engine
         .prepare_mutation(b"db", "app", "put", &put_args("a", s("1")), &options)
@@ -569,6 +574,7 @@ fn a_scoped_identity_reused_for_other_content_conflicts_at_apply() {
         }),
         idempotency_key: None,
         expected_revision: None,
+        expected_entity_version: None,
     };
     let prepare = |engine: &mut Engine, value: &str, fingerprint: u8| match engine
         .prepare_mutation(

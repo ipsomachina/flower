@@ -155,7 +155,7 @@ A failed server-triggered erase calls `onStorageError`. When Web Storage and Web
 
 ### Upgrading existing installations
 
-The browser stores the journal and saved views in separate object stores in version 5 of `flower.offline-actions`. Version 4 actions, request IDs and dispatch leases stay in place. The first offline watch freezes the older `flower.offline-views` database, copies one view at a time and clears the old records after the copy commits. An interrupted upgrade resumes on the next open. An old tab can delay the upgrade, and copying can temporarily require as much additional disk space as the old cache. Close old tabs and free space if needed. Keep both databases intact during recovery.
+The browser stores the journal and saved views in separate object stores in `flower.offline-actions`. Version 4 actions, request IDs and dispatch leases stay in place. The first offline watch freezes the older `flower.offline-views` database, copies one view at a time and clears the old records after the copy commits. An interrupted upgrade resumes on the next open. An old tab can delay the upgrade, and copying can temporarily require as much additional disk space as the old cache. Close old tabs and free space if needed. Keep both databases intact during recovery.
 
 Use `queue.forget(alias, id, { coveredBy: subscription })` with the active offline watch for a confirmed action whose receipt protects that view. The SDK checks the displayed revision, the saved payload, the history and the current view generation in the transaction that removes the receipt. A missing, evicted or replaced view leaves the receipt in the journal. The application still chooses which view establishes the outcome. Use the two-argument form only when the entry can be discarded unconditionally.
 
@@ -407,11 +407,56 @@ If the browser cannot erase the cached route, `screen.logout()` rejects. The scr
 
 For a cold start offline the application shell must also be available. The integration harness installs a service worker while online and caches the shell and installed ESM modules. API traffic, credentials and the connectivity probe use the network. The browser tests reopen the same Chromium profile with network access disabled, recover the queued gesture and then reconnect. The harness's drop-after-commit proxy and dispatcher's independent effect counter distinguish a missing reply from a missing write. Run `pnpm run test:integration` with the prerequisites below to reproduce these cases.
 
+## Edit one entity and recover a save
+
+The demo guest exposes `open_note({parcel})` and `save_note({parcel,note})`. An editor must have a current grant for the requested parcel. In the generated query contract the result is `Versioned<string> | null`. Keep the displayed value and opaque version together. An arriving watch snapshot can mark the form as stale while its original token stays attached to the draft.
+
+```ts
+const opened = await client.query("open_note", { parcel: "A" });
+if (opened.ok && opened.value) {
+  const draft = opened.value;
+  const save = client.prepareMutation(
+    "save_note",
+    { parcel: "A", note: draft.value.trim() },
+    {
+      expectedEntityVersion: draft.version,
+    },
+  );
+  const result = await save.send();
+  if (!result.ok && result.error.kind === "entity-conflict") {
+    // Keep the draft. Reload from open_note only when the user requests it.
+  }
+}
+```
+
+Keep the same prepared handle when retrying during a login. Let `prepareMutation` generate the key for a new guarded command. Providing an `idempotencyKey` to a guarded handle starts in recovery, since another sender may already have used it. A standalone `mutate` call reports its own delivery even when given an earlier idempotency key. For offline recovery, persist the command in the action queue before its first send.
+
+For offline delivery pass the same `expectedEntityVersion` to `queue.enqueue` before sending. The IndexedDB command binds the method, arguments, original version, destination and scoped ID. A fresh save after resolution creates a new gesture. Preparation and enqueueing reject combining this token with `expectedRevision` before storing a command. The guarded HTTP endpoint also rejects the pair. An old peer cannot execute this endpoint. Opening the upgraded journal closes v4 and v5 connections and fences older workers. The existing v5 journal on main keeps its contract index, original bytes, IDs and lifecycle. Resolve commands on any earlier prerelease layout with the matching build before upgrading. An incompatible journal stays untouched. New protected rows also bind the token in their command digest. The guarded journal uses v7 with ordinary views or v8 with projection blocks. The combined build upgrades v6 and v7 in place and fences both older workers. A v7-only build refuses a v6 journal.
+
+`pnpm run example:entity-editor` builds the Rust guest and starts a temporary Flower node and loopback web server. Open the two printed session links for A. Type in both tabs, save in one, then save in the other and choose **Reload current note**. Open the link for B to edit independently. The demo retains command arguments in the login-scoped journal, does not cache authorized query results and clears the displayed draft on revocation. A browser without an active grant cannot retrieve the current note or replay a successful receipt. A local journal is application data on a trusted device; purge it when retiring a login or device.
+
+The editor uses `journal: "parcel-notes"` so it can share a login and parcel IDs with the delivery screen. Each named journal has independent ordering, quotas, retry workers and purge operations. Keep its name stable across contract upgrades. Omitting `journal` keeps the original queue and command identities. Abort the login signal to clear the form and lock its worker. Pending commands remain available to that account.
+
+If you used an earlier editor preview with the unnamed journal, settle pending saves there before upgrading or opening the delivery screen. Keep the original request IDs when checking uncertain saves. Copying an old draft into another journal creates a different command.
+
+Run `pnpm run test:entity-editor` with `CHROME_BIN` or the installed Playwright Chromium. A loopback proxy cuts the response after the real node commits. Reopening the browser profile exercises replay, revocation and receipt expiration. An uncertain command whose receipt is lost stays in verification; the queue never invents a second intent to make it succeed.
+
+To include a real old server in the test, build `cargo-flower` from
+`e7feee9f73f14da42b4eb244d791e1f7f8cf7761` in a separate checkout. Use that CLI to build
+`sdk-test-routes` and place `sdk-test-routes.wasm` next to the executable. Set
+`FLOWER_LEGACY_CLI` to its absolute executable path before `pnpm run test:entity-editor`.
+The check assigns a parcel, attempts a guarded reassignment against the old
+node and verifies the parcel stayed with the original driver.
+
+Set `FLOWER_LEGACY_BROWSER_DIST` to the built `sdk/typescript/dist` from the same
+base to test migration with the actual prior SDK. An open old tab is fenced,
+and the new SDK submits both its saved legacy gesture and a guarded command.
+
 ## Contracts and diagnostics
 
 The SDK checks the protocol envelope. Flower checks method arguments on the server. The client trusts the deployed module to produce the result and declared error shapes in its manifest. Generated TypeScript types provide editor completion and compile-time checks. Keep the generated contract aligned with the deployment. Pass JSON values for arguments and credentials. Convert containers such as JavaScript maps and sets to the shape your module expects before calling the SDK. Omit optional fields or send explicit `null` where allowed. A successful response must contain `value`, even when its value is `null`.
 
-A failed call returns `error.kind` (`authorization`, `business`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. Direct calls trust method-specific payloads. The optional action queue also supports application-supplied result decoders.
+A failed call returns `error.kind` (`authorization`, `business`, `entity-conflict`, `unconfirmed`, `server`, `transport` or `invalid-response`), `execution` and `retryable`. When reported, status, headers, code, message, details, ordering, read token and retry delay remain available. On a successful mutation, `revision` and `position` are both present. For conflicting receipt or retry advice, `reportedExecution` and `reportedRetryAfterMs` preserve the server’s values. Local configuration and JSON serialization errors reject the call promise. Invalid inputs to `prepareMutation` throw synchronously. On a business failure, `error.declared("TASK_DONE")` matches a code declared by a typed Rust method and returns its generated error shape or `undefined`. Host or validation codes can also occur. Direct calls trust method-specific payloads. The optional action queue also supports application-supplied result decoders.
 
 Numeric protocol counters (including revision and position) are `bigint`. Decimal strings in read tokens and application wire types stay strings. The decoder reads numeric protocol counters from the original JSON text and preserves the full u64 range. Application values use ordinary JSON number semantics.
 

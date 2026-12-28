@@ -240,6 +240,22 @@ impl<'c, 'r> Ctx<'c, 'r> {
         }
     }
 
+    fn entity_call(
+        &mut self,
+        op: HostOp,
+        collection: CollectionRef<'_>,
+        key: &Value,
+    ) -> Result<Value> {
+        self.call(
+            op,
+            Value::Array(alloc::vec![
+                Value::String(String::from(collection.module)),
+                Value::String(String::from(collection.name)),
+                key.clone(),
+            ]),
+        )
+    }
+
     pub(crate) fn call(&mut self, op: HostOp, args: Value) -> Result<Value> {
         let input = args.encode_binary()?;
         let output = crate::abi::host_call(op, &input)?;
@@ -684,6 +700,32 @@ pub struct MutationCtx<'c, 'r>(Ctx<'c, 'r>);
 /// Derived callback context: reads only.
 #[repr(transparent)]
 pub struct DerivedCtx<'c, 'r>(Ctx<'c, 'r>);
+
+impl QueryCtx<'_, '_> {
+    /// Read one visible entity and its strong validator from the same snapshot.
+    pub fn get_versioned<T: FlowerType>(
+        &mut self,
+        collection: CollectionRef<'_>,
+        key: &Value,
+    ) -> Result<Option<crate::Versioned<T>>> {
+        Option::<crate::Versioned<T>>::decode(self.0.entity_call(
+            HostOp::GetVersioned,
+            collection,
+            key,
+        )?)
+    }
+}
+
+impl MutationCtx<'_, '_> {
+    /// Bind the outer mutation to this entity before staging a write. A Rust
+    /// helper may share its context. The host compares the version at commit.
+    pub fn require_version(&mut self, collection: CollectionRef<'_>, key: &Value) -> Result<()> {
+        <()>::decode(
+            self.0
+                .entity_call(HostOp::RequireEntityVersion, collection, key)?,
+        )
+    }
+}
 
 macro_rules! impl_raw_ctx {
     ($($t:ident),*) => {

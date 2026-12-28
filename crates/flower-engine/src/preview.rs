@@ -85,7 +85,7 @@ pub fn preview_intents(
     {
         let mut host = Host::new(read, &mut session, env);
         for intent in intents {
-            if intent.awaiting_authorization(read)? {
+            if intent.expected_entity_version.is_some() || intent.awaiting_authorization(read)? {
                 break;
             }
             let Some((module, name)) = split_alias(&intent.alias) else {

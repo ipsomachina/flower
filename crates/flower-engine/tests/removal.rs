@@ -972,6 +972,7 @@ fn a_queue_under_purge_takes_no_operation_until_its_purge_ends() {
         receipts: Vec::new(),
         result: b"null".to_vec(),
         expected_revision: None,
+        entity: Default::default(),
         base_revision: late.revision,
     })
     .unwrap();

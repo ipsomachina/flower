@@ -2,6 +2,8 @@
 //! revisions, snapshots, the intent log and intent preview, driven
 //! through [`Engine`] with in-process closure runtimes.
 
+#[path = "replication/entity.rs"]
+mod entity;
 mod fixtures;
 
 use fixtures::{
@@ -22,19 +24,22 @@ use flower_sdk::abi::HostOp;
 use flower_sdk::{Failure, Value, fail};
 
 fn cells_manifest() -> Value {
+    let collection = |name| {
+        obj(vec![
+            ("name", s(name)),
+            ("key", str_schema()),
+            (
+                "value",
+                object_schema(vec![field("v", num_schema(), false)]),
+            ),
+            ("indexes", arr(vec![index("by_v", vec!["v"])])),
+            ("references", arr(vec![])),
+        ])
+    };
     obj(vec![
         (
             "collections",
-            arr(vec![obj(vec![
-                ("name", s("cells")),
-                ("key", str_schema()),
-                (
-                    "value",
-                    object_schema(vec![field("v", num_schema(), false)]),
-                ),
-                ("indexes", arr(vec![index("by_v", vec!["v"])])),
-                ("references", arr(vec![])),
-            ])]),
+            arr(vec![collection("cells"), collection("twins")]),
         ),
         (
             "definitions",
@@ -44,6 +49,19 @@ fn cells_manifest() -> Value {
                 definition("echo", "mutation"),
                 definition("fail_with_details", "mutation"),
                 definition("get", "query"),
+                definition("edit", "query"),
+                definition("edit_fallback", "query"),
+                definition("save", "mutation"),
+                definition("wrong", "mutation"),
+                definition("recreate", "mutation"),
+                definition("noop", "mutation"),
+                definition("counterfeit", "mutation"),
+                definition("nested_save", "mutation"),
+                definition("outer_save", "mutation"),
+                definition("rollback_fee", "mutation"),
+                definition("late", "mutation"),
+                definition("pair", "mutation"),
+                definition("twin", "query"),
             ]),
         ),
         ("triggers", arr(vec![])),
@@ -84,12 +102,16 @@ fn teardown(engine: Engine, path: std::path::PathBuf) {
 }
 
 fn set(host: &mut dyn HostCall, collection: &str, key: &str, value: Value) -> Result<(), Failure> {
-    hc(host, HostOp::Set, vec![s(""), s(collection), s(key), value])?;
+    hc(
+        host,
+        HostOp::Set,
+        vec![s(""), s(collection), s(&k(key)), value],
+    )?;
     Ok(())
 }
 
 fn get(host: &mut dyn HostCall, collection: &str, key: &str) -> Result<Value, Failure> {
-    hc(host, HostOp::Get, vec![s(""), s(collection), s(key)])
+    hc(host, HostOp::Get, vec![s(""), s(collection), s(&k(key))])
 }
 
 fn cells_runtime() -> ClosureRuntime<impl Guest> {
@@ -109,8 +131,122 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                     Some(Value::Number(_)) => map.get("v").unwrap().clone(),
                     _ => return Err(fail("TYPE_MISMATCH", "put v is not a number")),
                 };
-                set(host, "cells", &k(&key), obj(vec![("v", value)]))?;
+                set(host, "cells", &key, obj(vec![("v", value)]))?;
                 Ok(s("put-ok"))
+            }
+            (CallKind::Mutation, "late") => {
+                set(host, "cells", "premature", obj(vec![("v", n(99.0))]))?;
+                let _ = hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("cells"), args.clone()],
+                );
+                Ok(Value::Null)
+            }
+            (CallKind::Mutation, "pair") => {
+                for name in ["cells", "twins"] {
+                    set(host, name, "a", obj(vec![("v", n(1.0))]))?;
+                }
+                Ok(Value::Null)
+            }
+            (CallKind::Query, "twin") => hc(
+                host,
+                HostOp::GetVersioned,
+                vec![s(""), s("twins"), args.clone()],
+            ),
+            (CallKind::Query, "edit_fallback") => match hc(
+                host,
+                HostOp::GetVersioned,
+                vec![s(""), s("cells"), args.clone()],
+            ) {
+                Err(failure) if failure.code == "entity_versions_inactive" => Ok(Value::Null),
+                other => other,
+            },
+            (CallKind::Query, "edit") => hc(
+                host,
+                HostOp::GetVersioned,
+                vec![s(""), s("cells"), args.clone()],
+            ),
+            (CallKind::Mutation, "save" | "wrong") => {
+                hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("cells"), args.clone()],
+                )?;
+                let Value::String(key) = args else {
+                    unreachable!()
+                };
+                set(
+                    host,
+                    "cells",
+                    if name == "wrong" { "neighbor" } else { key },
+                    obj(vec![("v", n(2.0))]),
+                )?;
+                let account = format!("{key}-fees");
+                let charged = match get(host, "cells", &account)? {
+                    Value::Object(previous) => match previous.get("v") {
+                        Some(Value::Number(amount)) => *amount,
+                        _ => 0.0,
+                    },
+                    _ => 0.0,
+                };
+                set(host, "cells", &account, obj(vec![("v", n(charged + 10.0))]))?;
+                Ok(s("saved"))
+            }
+            (CallKind::Mutation, "nested_save" | "outer_save") => {
+                let inner = if name == "nested_save" {
+                    "save"
+                } else {
+                    hc(
+                        host,
+                        HostOp::RequireEntityVersion,
+                        vec![s(""), s("cells"), args.clone()],
+                    )?;
+                    "rollback_fee"
+                };
+                // Deliberately catch the inner result to exercise the savepoint.
+                let _ = hc(
+                    host,
+                    HostOp::Call,
+                    vec![s(""), s(inner), args.clone(), Value::Bool(true)],
+                );
+                let key = args.as_str().unwrap();
+                set(host, "cells", key, obj(vec![("v", n(3.0))]))?;
+                set(
+                    host,
+                    "cells",
+                    &format!("{key}-fees"),
+                    obj(vec![("v", n(10.0))]),
+                )?;
+                Ok(s("saved"))
+            }
+            (CallKind::Mutation, "rollback_fee") => {
+                set(host, "cells", "inner-fees", obj(vec![("v", n(20.0))]))?;
+                Err(fail("insufficient_funds", "the inner transfer failed"))
+            }
+            (CallKind::Mutation, "recreate") => {
+                hc(
+                    host,
+                    HostOp::Delete,
+                    vec![s(""), s("cells"), s(&args.canonical_json().unwrap())],
+                )?;
+                let Value::String(key) = args else {
+                    unreachable!()
+                };
+                set(host, "cells", key, obj(vec![("v", n(1.0))]))?;
+                Ok(Value::Null)
+            }
+            (CallKind::Mutation, "noop") => Ok(Value::Null),
+            (CallKind::Mutation, "counterfeit") => {
+                hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("cells"), args.clone()],
+                )?;
+                Err(fail(
+                    "stale_entity",
+                    "a business error without a comparison",
+                ))
             }
             (CallKind::Mutation, "fail") => Err(fail("BOOM", "it broke")),
             (CallKind::Mutation, "echo") => Ok(args.clone()),
@@ -125,7 +261,7 @@ fn cells_runtime() -> ClosureRuntime<impl Guest> {
                     Some(Value::String(key)) => key.clone(),
                     _ => return Err(fail("TYPE_MISMATCH", "get key is not a string")),
                 };
-                let value = get(host, "cells", &k(&key))?;
+                let value = get(host, "cells", &key)?;
                 match value {
                     Value::Null => Ok(Value::Null),
                     Value::Object(map) => Ok(map.get("v").cloned().unwrap_or(Value::Null)),
@@ -471,6 +607,23 @@ fn position_must_advance() {
 #[test]
 fn intent_lifecycle() {
     let (mut engine, path) = setup("intents");
+    let both = engine
+        .enqueue_command_intent(
+            b"db",
+            "app",
+            "put",
+            &arr(vec![]),
+            b"both",
+            Some(1),
+            Some(&flower_protocol::EntityVersion(format!(
+                "e1.{}",
+                "00".repeat(32)
+            ))),
+            10,
+        )
+        .unwrap_err();
+    assert_eq!(both.code, "incompatible_preconditions");
+    assert!(engine.get_intent(b"both").unwrap().is_none());
     let args = put_args("t1", 1.0);
     let first = engine
         .enqueue_intent(b"db", "app/put", &args, b"id-1", &[7u8; 32], Some(3), 10)

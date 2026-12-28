@@ -177,6 +177,8 @@ pub struct MutationOptions {
     pub request_id: Option<String>,
     /// Revision the submission was written against.
     pub expected_revision: Option<u64>,
+    /// Opaque version returned by the authorized entity query.
+    pub expected_entity_version: Option<flower_protocol::EntityVersion>,
     /// Base call options.
     pub base: RequestOptions,
 }
@@ -210,6 +212,12 @@ impl MutationOptions {
     /// Set the expected revision.
     pub fn expected_revision(mut self, revision: u64) -> Self {
         self.expected_revision = Some(revision);
+        self
+    }
+
+    /// Protect the entity selected inside the mutation handler.
+    pub fn expected_entity_version(mut self, version: flower_protocol::EntityVersion) -> Self {
+        self.expected_entity_version = Some(version);
         self
     }
 
@@ -764,7 +772,10 @@ pub(crate) async fn send_call(
 ) -> Result<Reply, FlowerError> {
     let attempts = policy.map(|policy| policy.attempts.max(1)).unwrap_or(1);
     let write = call.method == Method::Post && call.path != "/v1/query";
-    let track_outcome = matches!(call.path, "/v1/mutate" | "/v1/transaction");
+    let track_outcome = matches!(
+        call.path,
+        "/v1/mutate" | flower_protocol::ENTITY_MUTATION_PATH | "/v1/transaction"
+    );
     // Tokio's clock, so paused-time tests see the budget pass.
     let deadline = bounds.deadline.map(tokio::time::Instant::from_std);
     let started = tokio::time::Instant::now();
@@ -854,15 +865,24 @@ pub(crate) async fn send_call(
                         headers,
                     });
                 }
-                429 | 502 | 504 => (
-                    FlowerError::Http(Box::new(flower_protocol::Problem::from_body(
+                429 | 502 | 504 => {
+                    let problem = flower_protocol::Problem::from_body(
                         response.status,
                         &response.body,
                         response.retry_after_ms,
-                    ))),
-                    response.status != 429,
-                    response.status == 429,
-                ),
+                    );
+                    if call.path == flower_protocol::ENTITY_MUTATION_PATH && !problem.retryable {
+                        return Err(retry_refusal(
+                            FlowerError::Http(Box::new(problem)),
+                            uncertain_attempts,
+                        ));
+                    }
+                    (
+                        FlowerError::Http(Box::new(problem)),
+                        response.status != 429,
+                        response.status == 429,
+                    )
+                }
                 503 => {
                     // Forwards name a leader and never retry on one
                     // URL; other 503s (quorum, overload) retry.
@@ -1134,22 +1154,70 @@ impl FlowerClient {
         args: &serde_json::Value,
         options: &MutationOptions,
     ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
+        self.mutate_intent(db, module, name, args, options, false)
+            .await
+    }
+
+    pub(crate) async fn mutate_intent(
+        &self,
+        db: &str,
+        module: &str,
+        name: &str,
+        args: &serde_json::Value,
+        options: &MutationOptions,
+        previously_uncertain: bool,
+    ) -> Result<MutationResult<serde_json::Value>, FlowerError> {
         crate::options::require_command_options(&options.base)?;
         let request_id = options
             .request_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let body = serde_json::to_value(flower_protocol::request::MutationRequest {
-            call: flower_protocol::request::QueryRequest::new(db, module, name, args.clone()),
-            idempotency_key: Some(request_id.clone()),
-            expected_revision: options.expected_revision,
-        })
-        .map_err(|e| FlowerError::Decode(e.to_string()))?;
+        let call = flower_protocol::request::QueryRequest::new(db, module, name, args.clone());
+        let idempotency_key = Some(request_id.clone());
+        let (path, body) = if let Some(version) = &options.expected_entity_version {
+            if options.expected_revision.is_some() {
+                return Err(FlowerError::IncompatiblePreconditions);
+            }
+            if !version.is_valid() {
+                return Err(FlowerError::Unsupported(
+                    "entity version must be 1 to 256 UTF-8 bytes".into(),
+                ));
+            }
+            (
+                flower_protocol::ENTITY_MUTATION_PATH,
+                serde_json::to_value(flower_protocol::request::EntityMutationRequest {
+                    call,
+                    idempotency_key,
+                    expected_entity_version: version.clone(),
+                }),
+            )
+        } else {
+            (
+                "/v1/mutate",
+                serde_json::to_value(flower_protocol::request::MutationRequest {
+                    call,
+                    idempotency_key,
+                    expected_revision: options.expected_revision,
+                }),
+            )
+        };
+        let body = body.map_err(|why| FlowerError::Decode(why.to_string()))?;
         let reply = self
-            .send_with(Method::Post, "/v1/mutate", Some(&body), &[], &options.base)
-            .await?;
-        let response = decode_call(&reply, CallKind::Mutation(db))?;
-        response.validate(true).map_err(FlowerError::Decode)?;
+            .send_with(Method::Post, path, Some(&body), &[], &options.base)
+            .await
+            .map_err(|error| {
+                preserve_entity_uncertainty(
+                    error,
+                    previously_uncertain && options.expected_entity_version.is_some(),
+                )
+            })?;
+        let response = if options.expected_entity_version.is_some() {
+            decode_call(&reply, CallKind::Entity(db, previously_uncertain))?
+        } else {
+            let response = decode_call(&reply, CallKind::Mutation(db))?;
+            response.validate(true).map_err(FlowerError::Decode)?;
+            response
+        };
         Ok(MutationResult {
             value: response.value.expect("validated value"),
             revision: response.revision.unwrap_or(0),
@@ -1323,8 +1391,10 @@ impl FlowerClient {
     }
 }
 
+#[derive(Clone, Copy)]
 enum CallKind<'a> {
     Mutation(&'a str),
+    Entity(&'a str, bool),
     Transaction,
     Query,
     Other,
@@ -1338,13 +1408,27 @@ fn replayed_size_abort(body: &[u8]) -> Result<bool, FlowerError> {
 }
 
 /// Decode a call envelope and classify the operation's failure.
+fn preserve_entity_uncertainty(mut error: FlowerError, uncertain: bool) -> FlowerError {
+    if uncertain {
+        // Admission and authorization describe this delivery, not a prior attempt.
+        match &mut error {
+            FlowerError::Http(problem) => problem.execution = flower_protocol::Execution::Unknown,
+            FlowerError::RetryFailed { execution, .. } => {
+                *execution = flower_protocol::Execution::Unknown
+            }
+            _ => {}
+        }
+    }
+    error
+}
+
 fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, FlowerError> {
     let mut call = CallResponse::decode(&reply.body)
         .map_err(|error| FlowerError::Decode(format!("call envelope: {error}")))?;
     // Both successes and recorded refusals can settle a durable command.
     // A replay can carry a receipt from the previous group, so Flower
     // may omit its position fence. The revision still names the write.
-    if let CallKind::Mutation(db) = kind {
+    if let CallKind::Mutation(db) | CallKind::Entity(db, _) = kind {
         call.read_token = reply.read_token(db, call.read_token, false)?;
         if let Some(token) = &call.read_token
             && (Some(token.revision.0) != call.revision
@@ -1356,8 +1440,29 @@ fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, Flower
             ));
         }
     }
-    if call.ok {
+    let guarded = matches!(kind, CallKind::Entity(..));
+    let stale = guarded && !call.ok && call.code.as_deref() == Some("stale_entity");
+    if guarded
+        && (call.ok
+            || stale
+            || call.duplicate
+            || call.receipt_recorded
+            || call.revision.is_some()
+            || call.position.is_some())
+    {
+        call.validate_entity().map_err(FlowerError::Decode)?;
+    }
+    let duplicate = call.duplicate;
+    let result = if call.ok {
         Ok(call)
+    } else if stale {
+        if reply.status != 422 {
+            return Err(FlowerError::Decode(
+                "invalid entity conflict response".into(),
+            ));
+        }
+        let receipt_recorded = recorded_refusal(reply.status, &reply.body, &call, kind)?;
+        Err(FlowerError::EntityConflict { receipt_recorded })
     } else {
         let query = matches!(kind, CallKind::Query);
         let receipt_recorded = recorded_refusal(reply.status, &reply.body, &call, kind)?;
@@ -1379,8 +1484,35 @@ fn decode_call(reply: &Reply, kind: CallKind<'_>) -> Result<CallResponse, Flower
             receipt_recorded,
             details: call.details,
         };
-        Err(retry_refusal(error, reply.uncertain_attempts))
+        Err(error)
+    };
+    let CallKind::Entity(_, previously_uncertain) = kind else {
+        return result.map_err(|error| retry_refusal(error, reply.uncertain_attempts));
+    };
+    if (reply.uncertain_attempts.is_some() || previously_uncertain)
+        && let Err(
+            error @ (FlowerError::Business {
+                receipt_recorded, ..
+            }
+            | FlowerError::EntityConflict { receipt_recorded }),
+        ) = &result
+        && !(duplicate && *receipt_recorded)
+        && (*receipt_recorded
+            || !error
+                .code()
+                .is_some_and(flower_protocol::unresolved_outcome))
+    {
+        if error.is_transient() {
+            // Admission may clear while the original receipt is still recoverable.
+            let mut advice = flower_protocol::Problem::from_body(reply.status, &reply.body, None);
+            advice.execution = flower_protocol::Execution::Unknown;
+            advice.retryable = true;
+            return Err(FlowerError::Http(Box::new(advice)));
+        }
+        // Fresh guest refusals can share codes with retention admission failures.
+        return Err(FlowerError::UnconfirmedEntitySave);
     }
+    result
 }
 
 // Before the receipt marker, two guest codes could be reported as
@@ -1395,20 +1527,36 @@ fn recorded_refusal(
     // A precondition refusal can report just the current revision. A
     // replayed coordinator abort needs both coordinates (both can be
     // zero) and a duplicate flag. The receipt marker is mutation-only.
-    let replay = matches!(kind, CallKind::Mutation(_) | CallKind::Transaction) && call.duplicate;
-    call.validate(call.receipt_recorded || replay)
-        .map_err(FlowerError::Decode)?;
+    let entity_conflict =
+        matches!(kind, CallKind::Entity(..)) && call.code.as_deref() == Some("stale_entity");
+    let mutation = matches!(kind, CallKind::Mutation(_) | CallKind::Entity(..));
+    let replay = (mutation || matches!(kind, CallKind::Transaction)) && call.duplicate;
+    if !entity_conflict {
+        call.validate(call.receipt_recorded || replay)
+            .map_err(FlowerError::Decode)?;
+    }
     let invalid = || FlowerError::Decode("contradictory recorded refusal".into());
-    if (call.receipt_recorded && !matches!(kind, CallKind::Mutation(_)))
-        || (status == 413 && (call.receipt_recorded || !replay))
+    if (call.receipt_recorded && !mutation) || (status == 413 && (call.receipt_recorded || !replay))
     {
         return Err(invalid());
     }
-    if !call.receipt_recorded && !replay {
+    if !call.receipt_recorded && !replay && !entity_conflict {
         return Ok(false);
     }
     let body = flower_protocol::json::parse_wire_json(body)
         .map_err(|error| FlowerError::Decode(format!("recorded refusal: {error}")))?;
+    if entity_conflict
+        && body.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "ok" | "code" | "message" | "duplicate" | "receipt_recorded" | "problem"
+                )
+            })
+        })
+    {
+        return Err(invalid());
+    }
     if let Some(value) = body.get("problem") {
         let p: flower_protocol::Problem =
             serde_json::from_value(value.clone()).map_err(|_| invalid())?;
@@ -1419,7 +1567,17 @@ fn recorded_refusal(
                 (422, "overloaded", Origin::Admission)
                     | (413, "transaction_too_large", Origin::Protocol)
             );
-        if p.status != status
+        if (entity_conflict
+            && (p.retryable
+                || value.as_object().is_none_or(|fields| {
+                    fields.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "status" | "code" | "message" | "origin" | "execution" | "retryable"
+                        )
+                    })
+                })))
+            || p.status != status
             || Some(&p.code) != call.code.as_ref()
             || Some(&p.message) != call.message.as_ref()
             || !(old_mapping
@@ -1428,7 +1586,7 @@ fn recorded_refusal(
             return Err(invalid());
         }
     }
-    Ok(true)
+    Ok(call.receipt_recorded || replay)
 }
 
 /// A server's status.

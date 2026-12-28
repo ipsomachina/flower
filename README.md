@@ -29,6 +29,13 @@ You can also install released packages with `cargo install --locked cargo-flower
 and `pnpm add @ipsomachina/flower-browser`. See the [quickstart](web/docs/quickstart.html)
 to build from a checkout.
 
+## Guarded edits
+
+A query can return a parcel with its version. Bind the version in the save
+method to reject an outdated draft even after a delete and recreation.
+Edits to other parcels can still commit.
+[Entity preconditions and the parcel editor](ENTITY-PRECONDITIONS.md)
+
 ## SQL
 
 Typed, read-only SQL plans support reactive `INNER JOIN` and `LEFT JOIN` from

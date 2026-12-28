@@ -1450,6 +1450,7 @@ fn planned_patch(
         receipts: Vec::new(),
         result: b"null".to_vec(),
         expected_revision: guard,
+        entity: Default::default(),
         base_revision: base,
     })
     .unwrap()

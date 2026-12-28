@@ -85,6 +85,37 @@ export function freezeArgs(args: unknown): string {
   return serialize({ args }).slice('{"args":'.length, -1);
 }
 
+/** Opaque storage validator. Store the exact string returned by the query. */
+export type EntityVersion = string;
+
+export interface Versioned<T> {
+  value: T;
+  version: EntityVersion;
+}
+
+export function checkedEntityVersion(value: EntityVersion | undefined): EntityVersion | undefined {
+  if (
+    value !== undefined &&
+    (typeof value !== "string" ||
+      !value ||
+      value.length > 256 ||
+      hasUnpairedSurrogate(value) ||
+      new TextEncoder().encode(value).length > 256)
+  ) {
+    throw new TypeError("Expected an entity version of 1 to 256 UTF-8 bytes");
+  }
+  return value;
+}
+
+/** Prepared and queued commands must have one unambiguous transport contract. */
+export function checkPreparedGuards(revision: string | null, version: EntityVersion | undefined) {
+  if (revision !== null && version !== undefined) {
+    throw Object.assign(new TypeError("Database and entity preconditions cannot be combined"), {
+      code: "incompatible_preconditions",
+    });
+  }
+}
+
 export function encodeExpectedRevision(value: bigint | undefined): string | null {
   if (value === undefined) return null;
   if (typeof value !== "bigint" || value < 0n || value > 0xffffffffffffffffn) {
@@ -102,12 +133,14 @@ export function frozenMutationBody(
   key: string,
   expectedRevision: string | null,
   credentials: Json | undefined,
+  expectedEntityVersion?: EntityVersion,
 ): string {
   const fields = serialize({
     db,
     module,
     name,
     idempotency_key: key,
+    ...(expectedEntityVersion !== undefined && { expected_entity_version: expectedEntityVersion }),
     ...(credentials !== undefined && { credentials }),
   });
   const revision = expectedRevision === null ? "" : `,"expected_revision":${expectedRevision}`;

@@ -7,7 +7,7 @@ import {
   retryIdentityRegressed,
   usableIdentity,
 } from "./action-protocol.js";
-import { parseSortedJson } from "./json.js";
+import { checkedEntityVersion, type EntityVersion, parseSortedJson } from "./json.js";
 import {
   BINDINGS,
   META,
@@ -30,6 +30,7 @@ interface ActionInput {
   digest: string;
   precondition?: string;
   expectedIncarnation?: string;
+  expectedEntityVersion?: EntityVersion;
   intentId?: string;
   orderKey?: string;
 }
@@ -286,6 +287,8 @@ function validInput(r: ActionInput) {
     if (r.precondition !== undefined) decimalCounter(r.precondition);
     if (r.expectedIncarnation !== undefined && decimalCounter(r.expectedIncarnation) === "0")
       return false;
+    if (r.precondition !== undefined && r.expectedEntityVersion !== undefined) return false;
+    checkedEntityVersion(r.expectedEntityVersion);
     JSON.parse(r.argsJson);
     return true;
   } catch {
@@ -616,7 +619,8 @@ function sameContent(a: ActionInput, b: ActionInput, compareObjects = false) {
       (compareObjects && canonicalArgs(a.argsJson) === canonicalArgs(b.argsJson))) &&
     a.orderKey === b.orderKey &&
     a.expectedIncarnation === b.expectedIncarnation &&
-    a.precondition === b.precondition
+    a.precondition === b.precondition &&
+    a.expectedEntityVersion === b.expectedEntityVersion
   );
 }
 

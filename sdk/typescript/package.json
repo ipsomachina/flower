@@ -22,6 +22,10 @@
       "import": "./dist/actions.js"
     },
     "./shared-worker.js": "./dist/shared-worker.js",
+    "./examples/entity-editor": {
+      "types": "./dist/entity-editor.d.ts",
+      "import": "./dist/entity-editor.js"
+    },
     "./examples/mark-delivered": {
       "types": "./dist/mark-delivered.d.ts",
       "import": "./dist/mark-delivered.js"
@@ -41,6 +45,8 @@
     "test:pack": "node test/pack.mjs",
     "test:integration": "bash integration/run.sh",
     "test:browsers": "bash integration/run.sh --browsers",
+    "test:entity-editor": "bash integration/run.sh --test-entity",
+    "example:entity-editor": "bash integration/run.sh --entity-editor",
     "prepack": "pnpm run build"
   },
   "devDependencies": {

@@ -92,7 +92,9 @@ export async function harness(
       return;
     }
     const requested = new URL(req.url, "http://loopback");
-    const api = /^(\/[^/]+)?\/(v1\/(query|mutate|watch|retry))$/.exec(requested.pathname);
+    const api = /^(\/[^/]+)?\/(v1\/(query|mutate(?:-entity)?|watch|retry))$/.exec(
+      requested.pathname,
+    );
     const endpoint = api && mounts[api[1] ?? ""];
     if (!endpoint) {
       res.writeHead(404).end();
@@ -108,7 +110,7 @@ export async function harness(
       if (req.headers[name] !== undefined) headers[name] = req.headers[name];
     }
     if (operation === "retry") retryCount++;
-    if (operation === "mutate") {
+    if (operation === "mutate" || operation === "mutate-entity") {
       mutationCount++;
       const fault = mutationFault;
       mutationFault = undefined;

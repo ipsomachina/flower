@@ -45,7 +45,7 @@
 //! receipt arrives with the corresponding effects or a snapshot of the
 //! same history covers the acknowledged revision and position. Session receipts can
 //! settle a submitted call directly. Standalone f1 receipts require a
-//! successful server acknowledgement because only the server can check
+//! successful server acknowledgement, as do all guarded writes. Only the server can check
 //! the original principal. A receipt that arrives first stops preview
 //! and the device remembers the arrival even if retention collects it.
 //! Retry a lost reply with the same request ID.
@@ -212,6 +212,15 @@ pub enum WireWrite {
         #[serde(default)]
         proposed_ms: u64,
     },
+    /// New histories carry entropy independent of the public numeric incarnation.
+    SaltedIncarnation {
+        /// Public history identifier.
+        incarnation: u64,
+        /// Entity-validator history salt agreed by the group.
+        salt: [u8; 32],
+        /// Leader proposal time in ms.
+        proposed_ms: u64,
+    },
 }
 
 impl WireWrite {
@@ -223,7 +232,8 @@ impl WireWrite {
             | Self::Deploy { proposed_ms, .. }
             | Self::Remove { proposed_ms, .. }
             | Self::Keys { proposed_ms, .. }
-            | Self::Incarnation { proposed_ms, .. } => *proposed_ms,
+            | Self::Incarnation { proposed_ms, .. }
+            | Self::SaltedIncarnation { proposed_ms, .. } => *proposed_ms,
         }
     }
 }
@@ -462,16 +472,10 @@ impl SyncClient {
             snapshot: false,
         };
         if !batch.supported_version() {
-            if batch.version == 1 {
-                return Err(FlowerError::Unsupported(
-                    "version 1 sync writes require the old JSON decoder. Retry from the saved \
-                     position after the server upgrades to wire 11"
-                        .into(),
-                ));
-            }
             return Err(FlowerError::Unsupported(format!(
-                "sync version {}",
-                batch.version
+                "sync state machine version {}, expected {}",
+                batch.version,
+                flower_protocol::SYNC_VERSION
             )));
         }
         let mut position = read_position(engine)?;
@@ -525,7 +529,7 @@ impl SyncClient {
                 snapshot.last_index,
                 adopt.unwrap_or(0),
                 image,
-                batch.version == 1,
+                false,
             )?;
             return Ok(SyncProgress {
                 applied: 0,
@@ -741,11 +745,16 @@ impl SyncClient {
                 check_remote_db(db)?;
                 engine.drop_key_readers(write, db).map_err(engine_err)?;
             }
-            WireWrite::Incarnation { incarnation, .. } => {
+            WireWrite::Incarnation { incarnation, .. }
+            | WireWrite::SaltedIncarnation { incarnation, .. } => {
+                let salt = match &entry.write {
+                    WireWrite::SaltedIncarnation { salt, .. } => Some(salt),
+                    _ => None,
+                };
                 // The batch names the established history. A later
                 // competing proposal can name a different one and lose.
-                let established =
-                    replication::establish(write, *incarnation).map_err(engine_err)?;
+                let established = replication::establish_history(write, *incarnation, salt)
+                    .map_err(engine_err)?;
                 if established != batch_incarnation {
                     return Err(FlowerError::Decode("sync incarnation mismatch".into()));
                 }

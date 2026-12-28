@@ -285,27 +285,55 @@ test("unsupported envelopes are inspectable and cannot block unrelated lanes", a
   });
 });
 
-test("an unsupported journal layout is left untouched", async (t) => {
-  const [page] = await pages(t, 1);
-  const inspect = () =>
-    new Promise((resolve, reject) => {
-      const req = indexedDB.open("flower.offline-actions");
-      req.onupgradeneeded = () => req.result.createObjectStore("other").add("pending", "id");
-      req.onerror = () => reject(req.error);
-      req.onsuccess = () => {
-        const db = req.result;
-        const row = db.transaction("other").objectStore("other").get("id");
-        row.onsuccess = () => resolve([db.version, row.result]);
-        row.onerror = () => reject(row.error);
-        db.close();
-      };
-    });
-  assert.deepEqual(await page.evaluate(inspect), [1, "pending"]);
-  await assert.rejects(
-    page.evaluate(() => store.enqueue(makeInput("new"))),
-    /Cannot open/,
-  );
-  assert.deepEqual(await page.evaluate(inspect), [1, "pending"]);
+test("unsupported journal layouts, legacy dispatch and incomplete projections stay untouched", async (t) => {
+  for (const version of [1, 4, 6]) {
+    const [page] = await pages(t, 1);
+    const inspect = (v) =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open("flower.offline-actions", v);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (v === 1) {
+            db.createObjectStore("other").add("pending", "id");
+            return;
+          }
+          db.createObjectStore("bindings");
+          db.createObjectStore("scopes");
+          const rows = db.createObjectStore("records", { keyPath: ["scope", "id"] });
+          rows.add({ scope: "alice", id: "id", data: "pending" });
+          if (v === 4) {
+            // The old dispatch index cannot isolate workers by contract.
+            rows.createIndex("due", ["scope", "due", "sequence"]);
+            return;
+          }
+          rows.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
+          db.createObjectStore("guards");
+          db.createObjectStore("leases"); // Missing the projection staging index.
+          db.createObjectStore("viewParts");
+          const views = db.createObjectStore("views");
+          views.createIndex("confirmations", "confirmedAt");
+          views.createIndex("projectionScope", "projectionScope");
+        };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const name = v === 1 ? "other" : "records";
+          const row = db
+            .transaction(name)
+            .objectStore(name)
+            .get(v === 1 ? "id" : ["alice", "id"]);
+          row.onsuccess = () => resolve([db.version, v === 1 ? row.result : row.result.data]);
+          row.onerror = () => reject(row.error);
+          db.close();
+        };
+      });
+    assert.deepEqual(await page.evaluate(inspect, version), [version, "pending"]);
+    await assert.rejects(
+      page.evaluate(() => store.enqueue(makeInput("new"))),
+      /Cannot open/,
+    );
+    assert.deepEqual(await page.evaluate(inspect, version), [version, "pending"]);
+  }
 });
 
 test("new journal schema closes old connections and denies old writers", async (t) => {
@@ -314,7 +342,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const upgraded = await b.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("flower.offline-actions", 6);
+        const req = indexedDB.open("flower.offline-actions", 9);
         req.onupgradeneeded = () => req.result.createObjectStore("future");
         req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
         req.onerror = () => reject(req.error);
@@ -332,7 +360,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const count = await b.evaluate(
     () =>
       new Promise((resolve) => {
-        const req = indexedDB.open("flower.offline-actions", 6);
+        const req = indexedDB.open("flower.offline-actions", 9);
         req.onsuccess = () => {
           const db = req.result;
           const count = db.transaction("records").objectStore("records").count();

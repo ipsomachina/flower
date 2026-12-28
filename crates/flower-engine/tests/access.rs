@@ -49,9 +49,13 @@ fn app(
 ) -> impl Fn(CallKind, &str, &str, &Value, &mut dyn HostCall) -> Result<Value, Failure> + Send + Sync
 {
     move |kind, _module, name, args, host| match (kind, name) {
-        (CallKind::Query, "get") => hc(
+        (CallKind::Query, "get" | "edit") => hc(
             host,
-            HostOp::Get,
+            if name == "edit" {
+                HostOp::GetVersioned
+            } else {
+                HostOp::Get
+            },
             vec![
                 s(""),
                 field(args, "coll").clone(),
@@ -143,14 +147,54 @@ fn app(
                 field(args, "expected").clone(),
             ],
         ),
-        (CallKind::Mutation, "retitle") => {
+        (CallKind::Mutation, "retitle" | "save_title") => {
+            if name == "save_title" {
+                hc(
+                    host,
+                    HostOp::RequireEntityVersion,
+                    vec![s(""), s("docs"), field(args, "key").clone()],
+                )?;
+            }
             // Read-modify-write through the caller's view of the row.
-            let key = field(args, "key").clone();
+            let key = if name == "save_title" {
+                s(&field(args, "key").canonical_json().unwrap())
+            } else {
+                field(args, "key").clone()
+            };
             let mut row = hc(host, HostOp::Get, vec![s(""), s("docs"), key.clone()])?;
             if let Value::Object(map) = &mut row {
                 map.insert("title".to_string(), field(args, "title").clone());
             }
-            hc(host, HostOp::Set, vec![s(""), s("docs"), key, row])
+            let result = if name == "save_title" {
+                row.clone()
+            } else {
+                Value::Null
+            };
+            hc(host, HostOp::Set, vec![s(""), s("docs"), key, row])?;
+            Ok(result)
+        }
+        (CallKind::Mutation, "save_and_read") => {
+            let key = field(args, "key").clone();
+            hc(
+                host,
+                HostOp::RequireEntityVersion,
+                vec![s(""), s("docs"), key.clone()],
+            )?;
+            let wire = s(&key.canonical_json().unwrap());
+            let address = || vec![s(""), s("docs"), wire.clone()];
+            let mut set = address();
+            set.push(obj(vec![("title", field(args, "title").clone())]));
+            hc(host, HostOp::Set, set)?;
+            let staged = hc(host, HostOp::Get, address())?;
+            if !field(args, "restore").is_null() {
+                let mut set = address();
+                set.push(obj(vec![
+                    ("title", field(args, "restore").clone()),
+                    ("secret", field(&staged, "secret").clone()),
+                ]));
+                hc(host, HostOp::Set, set)?;
+            }
+            Ok(staged)
         }
         // Trigger on docs: definer code writing a deny-all collection.
         (CallKind::Mutation, "audit") => hc(
@@ -269,6 +313,9 @@ fn app_manifest() -> Value {
             "definitions",
             arr(vec![
                 definition("get", "query", None),
+                definition("edit", "query", None),
+                definition("save_title", "mutation", None),
+                definition("save_and_read", "mutation", None),
                 definition("scan", "query", None),
                 definition("range", "query", None),
                 definition("count", "query", None),
@@ -825,4 +872,271 @@ fn deploys_reject_invalid_policies() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn protected_replay_rechecks_row_membership_without_a_method_hook() {
+    let mut f = fixture("entity-replay-membership");
+    let owner = as_("ada", "user");
+    let editor = as_("ben", "editor");
+    f.put(
+        &owner,
+        "docs",
+        &k("record"),
+        json(r#"{"owner":"ada","title":"original","team":"blue","secret":"private"}"#),
+    )
+    .unwrap();
+    let member = arr(vec![s("blue"), s("ben")]);
+    f.put(
+        &owner,
+        "members",
+        &member.canonical_json().unwrap(),
+        Value::Bool(true),
+    )
+    .unwrap();
+    let query = obj(vec![("coll", s("docs")), ("key", s("record"))]);
+    let row = f.query(&editor, "edit", query.clone()).unwrap();
+    assert!(
+        !field(&row, "value")
+            .as_object()
+            .unwrap()
+            .contains_key("secret")
+    );
+    let version = flower_sdk::EntityVersion(text(&row, "version"));
+    let call = MutationOptions {
+        call: editor.clone(),
+        idempotency_key: Some(b"redacted-title".to_vec()),
+        expected_entity_version: Some(version),
+        ..Default::default()
+    };
+    let save = obj(vec![("key", s("record")), ("title", s("corrected"))]);
+    let mut prepare = || match f
+        .engine
+        .prepare_mutation(b"db", "app", "save_title", &save, &call)
+        .unwrap()
+    {
+        flower_engine::engine::PrepareOutcome::Patch(patch) => patch.patch,
+        _ => panic!("expected an independent proposal"),
+    };
+    let first = prepare();
+    let duplicate = prepare();
+    let original = f.engine.apply_patch(&first, 1).unwrap().result.unwrap();
+    assert_eq!(
+        f.engine
+            .invoke_mutation(b"db", "app", "save_title", &save, &call)
+            .unwrap(),
+        original
+    );
+    f.mutate(
+        &owner,
+        "del",
+        obj(vec![
+            ("coll", s("members")),
+            ("key", s(&member.canonical_json().unwrap())),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(f.query(&editor, "edit", query).unwrap(), Value::Null);
+    let denial = f
+        .engine
+        .invoke_mutation(b"db", "app", "save_title", &save, &call)
+        .unwrap_err();
+    assert_eq!(denial.code, flower_sdk::error::codes::ACCESS_DENIED);
+    // The independently prepared duplicate has no caller credentials at apply.
+    // Even a member that can see the stored result must defer disclosure.
+    let outcome = f.engine.apply_patch(&duplicate, 2).unwrap();
+    assert!(outcome.duplicate);
+    assert_eq!(
+        outcome.result.unwrap_err().code,
+        flower_engine::entity::REPLAY_REQUIRED
+    );
+    assert_eq!(
+        f.engine
+            .replay_entity_mutation(b"db", "app", "save_title", &save, &call)
+            .unwrap_err(),
+        denial
+    );
+    f.mutate(
+        &owner,
+        "del",
+        obj(vec![("coll", s("docs")), ("key", s(&k("record")))]),
+    )
+    .unwrap();
+    assert_eq!(
+        f.engine
+            .invoke_mutation(b"db", "app", "save_title", &save, &call)
+            .unwrap_err(),
+        denial
+    );
+}
+
+#[test]
+fn replay_cannot_return_a_field_the_caller_can_no_longer_read() {
+    let mut f = fixture("entity-field-revocation");
+    let ada = as_("ada", "editor");
+    let bob = as_("bob", "user");
+    let original = json(r#"{"owner":"ada","title":"draft","team":"blue","secret":"private"}"#);
+    f.put(&ada, "docs", &k("record"), original).unwrap();
+    f.put(&bob, "members", r#"["blue","ada"]"#, Value::Bool(true))
+        .unwrap();
+    let query = obj(vec![("coll", s("docs")), ("key", s("record"))]);
+    let row = f.query(&ada, "edit", query.clone()).unwrap();
+    let options = MutationOptions {
+        call: ada.clone(),
+        idempotency_key: Some(b"private-title".to_vec()),
+        expected_entity_version: Some(flower_sdk::EntityVersion(text(&row, "version"))),
+        ..Default::default()
+    };
+    let save = obj(vec![("key", s("record")), ("title", s("done"))]);
+    let result = f
+        .engine
+        .invoke_mutation(b"db", "app", "save_title", &save, &options)
+        .unwrap();
+    assert_eq!(text(&result, "secret"), "private");
+    f.mutate(
+        &ada,
+        "del",
+        obj(vec![("coll", s("docs")), ("key", s(&k("record")))]),
+    )
+    .unwrap();
+    f.put(
+        &bob,
+        "docs",
+        &k("record"),
+        json(r#"{"owner":"bob","title":"public","team":"blue"}"#),
+    )
+    .unwrap();
+    let shown = f.query(&ada, "edit", query).unwrap();
+    assert_eq!(text(field(&shown, "value"), "title"), "public");
+    assert!(field(field(&shown, "value"), "secret") == &Value::Null);
+    let denial = f
+        .engine
+        .invoke_mutation(b"db", "app", "save_title", &save, &options)
+        .unwrap_err();
+    assert_eq!(denial.code, "ACCESS_DENIED");
+    assert!(denial.details.is_none());
+}
+
+#[test]
+fn guarded_replay_covers_every_projection_even_when_the_final_mask_matches_the_initial_one() {
+    // Changing the title makes the existing secret readable. An ordinary
+    // redacted edit carries the unknown field forward into the new row.
+    const POLICY: &str = r#"{
+        "read":{"const":true}, "insert":{"const":true}, "update":{"const":true},
+        "fields":{"secret":{
+            "read":{"eq":[{"ref":["row","title"]},{"value":"open"}]},
+            "write":{"const":true}
+        }}
+    }"#;
+    let mut f = fixture("entity-staged-projection");
+    let mut manifest = app_manifest();
+    if let Value::Object(root) = &mut manifest
+        && let Some(Value::Array(collections)) = root.get_mut("collections")
+    {
+        collections[0] = collection("docs", "string", Some(POLICY), arr(vec![]));
+    }
+    f.engine
+        .deploy(
+            b"db",
+            "app",
+            [9; 32],
+            b"dynamic",
+            &manifest,
+            Box::new(ClosureRuntime::new(app("app"))),
+        )
+        .unwrap();
+    let editor = as_("ada", "editor");
+    for (key, title, restore) in [
+        ("visible", "open", Value::Null),
+        ("temporary", "open", s("closed")),
+        ("masked", "closed", Value::Null),
+        ("legacy", "closed", Value::Null),
+    ] {
+        f.put(
+            &editor,
+            "docs",
+            &k(key),
+            json(r#"{"title":"closed","secret":"private"}"#),
+        )
+        .unwrap();
+        let query = obj(vec![("coll", s("docs")), ("key", s(key))]);
+        let before = f.query(&editor, "edit", query).unwrap();
+        assert_eq!(field(field(&before, "value"), "secret"), &Value::Null);
+        let options = MutationOptions {
+            call: editor.clone(),
+            idempotency_key: Some(key.as_bytes().to_vec()),
+            expected_entity_version: Some(flower_sdk::EntityVersion(text(&before, "version"))),
+            ..Default::default()
+        };
+        let save = obj(vec![
+            ("key", s(key)),
+            ("title", s(title)),
+            ("restore", restore),
+        ]);
+        let invoke = |f: &mut Fixture| {
+            f.engine
+                .invoke_mutation(b"db", "app", "save_and_read", &save, &options)
+        };
+        if key == "legacy" {
+            // Previous receipts proved only the pre-image's mask. An
+            // upgraded reader cannot distinguish a temporary disclosure.
+            use flower_engine::engine::PrepareOutcome;
+            use flower_engine::patch::{decode_patch, encode_patch};
+            use sha2::{Digest, Sha256};
+            let PrepareOutcome::Patch(prepared) = f
+                .engine
+                .prepare_mutation(b"db", "app", "save_and_read", &save, &options)
+                .unwrap()
+            else {
+                panic!("expected a patch")
+            };
+            let mut legacy = decode_patch(&prepared.patch).unwrap();
+            let receipt = &mut legacy.receipts[0].1;
+            let old = Sha256::new()
+                .chain_update(6u64.to_be_bytes())
+                .chain_update(b"secret")
+                .finalize();
+            let offset = receipt.len() - 32;
+            assert_ne!(receipt[offset..], old[..]);
+            receipt[offset..].copy_from_slice(&old);
+            f.engine
+                .apply_patch(&encode_patch(&legacy).unwrap(), 1)
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(invoke(&mut f).unwrap_err().code, "ACCESS_DENIED");
+            continue;
+        }
+        let answer = invoke(&mut f).unwrap();
+        if key == "masked" {
+            assert_eq!(field(&answer, "secret"), &Value::Null);
+            assert_eq!(invoke(&mut f).unwrap(), answer);
+            continue;
+        }
+        assert_eq!(text(&answer, "secret"), "private");
+        if key == "visible" {
+            assert_eq!(invoke(&mut f).unwrap(), answer);
+            f.put(
+                &editor,
+                "docs",
+                &k(key),
+                json(r#"{"title":"closed","secret":"private"}"#),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            field(&f.get(&editor, "docs", &k(key)), "secret"),
+            &Value::Null
+        );
+        let denied = invoke(&mut f).unwrap_err();
+        assert_eq!(denied.code, "ACCESS_DENIED");
+        assert!(denied.details.is_none());
+        assert_eq!(
+            f.engine
+                .replay_entity_mutation(b"db", "app", "save_and_read", &save, &options)
+                .unwrap_err(),
+            denied
+        );
+        assert_eq!(text(&f.get(&editor, "docs", &k(key)), "title"), "closed");
+    }
 }

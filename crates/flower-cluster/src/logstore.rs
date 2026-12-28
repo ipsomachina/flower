@@ -2069,6 +2069,26 @@ mod tests {
     }
 
     #[test]
+    fn unguarded_logs_require_their_original_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = crate::compat::storage_contract();
+        for old in [
+            "state17-snapshot1-value4",
+            "state18-snapshot1-value4",
+            "state22295-snapshot1-value8",
+            "state22296-snapshot1-value11",
+        ] {
+            let path = dir.path().join(old);
+            let log = LogStore::open(&path).unwrap();
+            assert_eq!(log.claim_contract(old).unwrap(), Ok(()));
+            drop(log);
+            let reopened = LogStore::open(&path).unwrap();
+            assert!(reopened.claim_contract(current).unwrap().is_err());
+            assert_eq!(reopened.claim_contract(old).unwrap(), Ok(()));
+        }
+    }
+
+    #[test]
     fn a_purged_log_compacts_while_sync_snapshots_stay_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raft.redb");
@@ -2251,6 +2271,7 @@ mod tests {
             let engine = Engine::new(group);
             let key = br#""row""#;
             let patch = Patch {
+                entity: Default::default(),
                 failed: false,
                 db: b"db".to_vec(),
                 versions: vec![("app".into(), [1; 32])],
