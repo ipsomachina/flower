@@ -142,6 +142,24 @@ function captureFields(text: string, body: WireObject, start: number, root = tru
   }
 }
 
+function validated(value: unknown): unknown {
+  if (typeof value === "number" && !Number.isFinite(value))
+    throw new TypeError("JSON number exceeds the finite Flower number range");
+  if (typeof value === "string" && hasUnpairedSurrogate(value))
+    throw new TypeError("Flower strings must contain Unicode scalar values");
+  if (Array.isArray(value)) {
+    for (const element of value) validated(element);
+  } else if (value !== null && typeof value === "object") {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
+      if (hasUnpairedSurrogate(key))
+        throw new TypeError("Flower strings must contain Unicode scalar values");
+      validated((value as WireObject)[key]);
+    }
+  }
+  return value;
+}
+
 // Unicode-mode character classes match scalar pairs as one code point.
 export function hasUnpairedSurrogate(text: string): boolean {
   return /[\uD800-\uDFFF]/u.test(text);
@@ -149,15 +167,9 @@ export function hasUnpairedSurrogate(text: string): boolean {
 
 export function parseWireObject(text: string): WireObject {
   const body = object(
-    JSON.parse(text, (key, value: unknown) => {
-      if (hasUnpairedSurrogate(key) || (typeof value === "string" && hasUnpairedSurrogate(value))) {
-        throw new TypeError("Flower strings must contain Unicode scalar values");
-      }
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new TypeError("JSON number exceeds the finite Flower number range");
-      }
-      return value;
-    }),
+    // A reviver retains source information even for application fields.
+    // Only the protocol counters below need the original number tokens.
+    validated(JSON.parse(text)),
   );
   captureFields(text, body, text.indexOf("{"));
   return body;

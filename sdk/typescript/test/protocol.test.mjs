@@ -629,3 +629,15 @@ test("wire strings and property names must be Unicode scalar sequences", () => {
   );
   assert.deepEqual(good.value, { "🌻": "🌻" });
 });
+
+test("wire validation visits nested own properties without treating application data as metadata", () => {
+  for (const invalid of ["1e400", String.raw`"\ud800"`, String.raw`{"\udfff":0}`]) {
+    const text = `{"ok":true,"value":[{"__proto__":[${invalid}]}]}`;
+    assert.throws(() => parseWireObject(text), TypeError);
+  }
+  const body = parseWireObject(
+    '{"ok":true,"value":[{"__proto__":[-0,"🌻"],"revision":1.5}],"revision":18446744073709551615}',
+  );
+  assert.equal(counter(body, "revision"), 18446744073709551615n);
+  assert.deepEqual(body.value, [{ ["__proto__"]: [-0, "🌻"], revision: 1.5 }]);
+});
