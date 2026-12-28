@@ -66,10 +66,8 @@ export function watchFailure<E>(error: CallError<E>) {
   return { revoked, retry: !revoked && (error.retryable || gatewayFailure) };
 }
 
-function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
-  const body = parseWireObject(text);
-  if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
-  let history: WatchSnapshot<T>["history"];
+export function watchHistory(body: Record<string, unknown>) {
+  let history: WatchSnapshot<unknown>["history"];
   if (body.history === null) history = null;
   else if (body.history !== undefined) {
     const h = body.history;
@@ -86,6 +84,37 @@ function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
     if (incarnation === "0") throw new TypeError("Watch history has zero incarnation");
     history = { group: h.group, incarnation };
   }
+  return history;
+}
+
+type FrameDecoder<T, E> = (
+  type: string,
+  text: string,
+  response: Response,
+  first: boolean,
+) => WatchSnapshot<T> | CallError<E> | Promise<void> | undefined;
+
+function decodeWatch<T, E>(type: string, data: string, response: Response, first: boolean) {
+  switch (type) {
+    case "error":
+      return eventError<E>(data, response.headers);
+    case "patch":
+      return {
+        ...invalidResponse("Unexpected patch on a snapshot-only watch", response),
+        code: "unexpected_patch",
+      };
+    case "snapshot":
+    case "reset":
+      return snapshot<T>(data, first || type === "reset");
+    default:
+      return; // Ignore future SSE event types.
+  }
+}
+
+function snapshot<T>(text: string, reset: boolean): WatchSnapshot<T> {
+  const body = parseWireObject(text);
+  if (!Object.hasOwn(body, "value")) throw new TypeError("Watch snapshot has no value");
+  const history = watchHistory(body);
   return {
     value: body.value as T,
     revision: counter(body, "revision"),
@@ -132,6 +161,8 @@ async function consume<T, E>(
   signal: AbortSignal,
   maxWatchEventBytes: number,
   deliver: (update: WatchSnapshot<T>) => void,
+  decode: FrameDecoder<T, E> = decodeWatch<T, E>,
+  onHeartbeat?: () => void,
 ): Promise<CallError<E>> {
   try {
     if (typeof response?.status !== "number" || typeof response.headers?.get !== "function") {
@@ -159,21 +190,17 @@ async function consume<T, E>(
     }
     let first = true;
     let history: WatchSnapshot<T>["history"];
-    for await (const frame of readEvents(response.body, signal, maxWatchEventBytes)) {
+    for await (const frame of readEvents(response.body, signal, maxWatchEventBytes, onHeartbeat)) {
       let update: WatchSnapshot<T>;
       try {
-        switch (frame.type) {
-          case "error":
-            return eventError<E>(frame.data, response.headers);
-          case "patch":
-            return invalidResponse("Unexpected patch on a snapshot-only watch", response);
-          case "snapshot":
-          case "reset":
-            update = snapshot<T>(frame.data, first || frame.type === "reset");
-            break;
-          default:
-            continue; // Ignore future SSE event types.
+        const result = decode(frame.type, frame.data, response, first);
+        if (!result) continue;
+        if (result instanceof Promise) {
+          await result;
+          continue;
         }
+        if ("kind" in result) return result;
+        update = result;
       } catch (cause) {
         return invalidResponse(
           cause instanceof Error ? cause.message : "Invalid watch event",
@@ -271,7 +298,15 @@ export function startWatch<T, E>(
     retryDelayMs = 250,
     maxRetryDelayMs = 10_000,
     maxWatchEventBytes = defaultMaxWatchEventBytes,
-  }: { retryDelayMs?: number; maxRetryDelayMs?: number; maxWatchEventBytes?: number } = {},
+    decode,
+    onHeartbeat,
+  }: {
+    retryDelayMs?: number;
+    maxRetryDelayMs?: number;
+    maxWatchEventBytes?: number;
+    decode?: FrameDecoder<T, E>;
+    onHeartbeat?: () => void;
+  } = {},
 ): LiveWatch<T> {
   let latest: WatchSnapshot<T> | undefined;
   let catchUp: (() => void) | undefined;
@@ -385,7 +420,14 @@ export function startWatch<T, E>(
           error = await response.consume(deliver, denied);
         } else {
           if (response?.status === 401 || response?.status === 403) denied(response.status);
-          error = await consume<T, E>(response, request.signal, maxWatchEventBytes, deliver);
+          error = await consume<T, E>(
+            response,
+            request.signal,
+            maxWatchEventBytes,
+            deliver,
+            decode,
+            onHeartbeat,
+          );
         }
       } catch (cause) {
         error = transportError(cause);

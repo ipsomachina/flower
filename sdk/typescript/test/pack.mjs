@@ -33,6 +33,7 @@ try {
   assert.deepEqual(readFileSync(join(installed, "LICENSE")), readFileSync(join(sdk, "LICENSE")));
   for (const file of [
     "example.ts",
+    "projection-types.ts",
     "types.ts",
     "actions-types.ts",
     "routes.ts",
@@ -76,6 +77,11 @@ try {
   const modelExample = modelSection?.match(/```ts\n([\s\S]*?)\n```/)?.[1];
   if (!modelExample) throw new Error("Missing packaged offline model example");
   writeFileSync(join(consumer, "model-example.ts"), modelExample);
+  const projection = readme
+    .split("## Resume a declared projection\n")[1]
+    ?.match(/```ts\n([\s\S]*?)\n```/)?.[1];
+  if (!projection) throw new Error("Missing packaged projection example");
+  writeFileSync(join(consumer, "projection-example.ts"), projection);
   const actionsSection = readme.split("## Record a mutation offline\n")[1]?.split("\n## ")[0];
   const snippets = [...(actionsSection ?? "").matchAll(/```ts\n([\s\S]*?)\n```/g)].map(
     (match) => match[1],
@@ -115,6 +121,8 @@ try {
         "online-example.ts",
         "offline-example.ts",
         "model-example.ts",
+        "projection-example.ts",
+        "projection-types.ts",
         "queue-examples.ts",
         "actions-types.ts",
       ]);
@@ -124,6 +132,8 @@ try {
     "--input-type=module",
     "-e",
     [
+      'import { watchProjection } from "@ipsomachina/flower-browser/projections";',
+      'if (typeof watchProjection !== "function") throw new Error("Missing packaged projection API");',
       'import { createActionQueue } from "@ipsomachina/flower-browser/actions";',
       'import { mountDeliveryScreen } from "@ipsomachina/flower-browser/examples/mark-delivered";',
       'if (typeof createActionQueue !== "function" || typeof mountDeliveryScreen !== "function") throw new Error("Missing packaged action API or screen");',

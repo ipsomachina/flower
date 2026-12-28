@@ -5,6 +5,7 @@
     "noEmit": true,
     "paths": {
       "@ipsomachina/flower-browser": ["./src/index.ts"],
+      "@ipsomachina/flower-browser/projections": ["./src/projections.ts"],
       "@ipsomachina/flower-browser/actions": ["./src/actions.ts"],
       "@ipsomachina/flower-browser/examples/mark-delivered": [
         "./src/mark-delivered.ts"

@@ -308,13 +308,109 @@ test("an unsupported journal layout is left untouched", async (t) => {
   assert.deepEqual(await page.evaluate(inspect), [1, "pending"]);
 });
 
+for (const previous of [5, 6, 7]) {
+  test(`projection storage preserves views and commands from v${previous}`, async (t) => {
+    const [page] = await pages(t, 1);
+    const saved = await page.evaluate(async (version) => {
+      const read = (req) =>
+        new Promise((resolve, reject) => {
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      const name = "flower.offline-actions";
+      const open = indexedDB.open(name, version);
+      const key = ["alice", "route"];
+      open.onupgradeneeded = () => {
+        const db = open.result;
+        db.createObjectStore("scopes");
+        db.createObjectStore("bindings");
+        const records = db.createObjectStore("records", { keyPath: ["scope", "id"] });
+        records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
+        records.put({
+          scope: "alice",
+          id: "pending",
+          data: version === 7 ? { expectedEntityVersion: "original" } : {},
+        });
+        db.createObjectStore("guards").put("1-2-3-4:7", "latest");
+        const leases = db.createObjectStore("leases");
+        const views = db.createObjectStore("views");
+        views.createIndex("confirmations", "confirmedAt");
+        if (version === 6) {
+          leases.createIndex("staging", "staging.started");
+          views.createIndex("projectionScope", "projectionScope");
+          db.createObjectStore("viewParts").put("saved block", key);
+        }
+        leases.put({ generation: "active", staging: { started: 1 } }, key);
+        views.put({ confirmedAt: 12, projectionScope: "alice" }, key);
+      };
+      (await read(open)).close();
+      const { openOfflineDatabase } = await import("/sdk/offline-database.js");
+      const guarded = "checkedEntityVersion" in (await import("/sdk/json.js"));
+      if (version === 7 && !guarded) {
+        // A projection-only worker must not submit an edit without its guard.
+        await openOfflineDatabase(true).then(
+          () => {
+            throw new Error("opened a newer journal");
+          },
+          () => {},
+        );
+        const db = await read(indexedDB.open(name));
+        const row = await read(
+          db.transaction("records").objectStore("records").get(["alice", "pending"]),
+        );
+        return [db.version, row.data.expectedEntityVersion];
+      }
+      const db = await openOfflineDatabase(true);
+      if (db.version !== (guarded ? 8 : 6)) throw new Error("incorrect journal version");
+      if (db.version > version) {
+        await read(indexedDB.open(name, version)).then(
+          () => {
+            throw new Error("old writer reopened");
+          },
+          (error) => {
+            if (error.name !== "VersionError") throw error;
+          },
+        );
+      }
+      const tx = db.transaction(["views", "leases", "guards", "records", "viewParts"]);
+      return Promise.all([
+        db.version,
+        read(tx.objectStore("records").get(["alice", "pending"])),
+        read(tx.objectStore("guards").get("latest")),
+        read(tx.objectStore("leases").index("staging").get(1)),
+        read(tx.objectStore("views").index("projectionScope").get("alice")),
+        read(tx.objectStore("views").index("confirmations").count(12)),
+        read(tx.objectStore("viewParts").get(key)),
+      ]);
+    }, previous);
+    const version = saved.shift();
+    if (version === 7) {
+      assert.equal(previous, 7);
+      assert.deepEqual(saved, ["original"]);
+      return;
+    }
+    assert.deepEqual(saved, [
+      {
+        scope: "alice",
+        id: "pending",
+        data: previous === 7 ? { expectedEntityVersion: "original" } : {},
+      },
+      "1-2-3-4:7",
+      { generation: "active", staging: { started: 1 } },
+      { confirmedAt: 12, projectionScope: "alice" },
+      1,
+      previous === 6 ? "saved block" : undefined,
+    ]);
+  });
+}
+
 test("new journal schema closes old connections and denies old writers", async (t) => {
   const [a, b] = await pages(t, 2);
   await a.evaluate(() => store.enqueue(makeInput("original")));
   const upgraded = await b.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("flower.offline-actions", 6);
+        const req = indexedDB.open("flower.offline-actions", 9);
         req.onupgradeneeded = () => req.result.createObjectStore("future");
         req.onblocked = () => reject(new Error("An old writer blocked the upgrade"));
         req.onerror = () => reject(req.error);
@@ -332,7 +428,7 @@ test("new journal schema closes old connections and denies old writers", async (
   const count = await b.evaluate(
     () =>
       new Promise((resolve) => {
-        const req = indexedDB.open("flower.offline-actions", 6);
+        const req = indexedDB.open("flower.offline-actions", 9);
         req.onsuccess = () => {
           const db = req.result;
           const count = db.transaction("records").objectStore("records").count();

@@ -13,9 +13,13 @@ export const LATEST_ERASURE = "latest";
 export const UNPUBLISHED_ERASURE = "unpublished";
 export const VIEWS = "views";
 export const CONFIRMATIONS = "confirmations";
-export const viewStores = [GUARDS, LEASES, VIEWS];
+export const PARTS = "viewParts";
+export const PROJECTION_SCOPE = "projectionScope";
+export const STAGING = "staging";
+const legacyStores = [GUARDS, LEASES, VIEWS];
+export const viewStores = [...legacyStores, PARTS];
 
-function upgrade(db: IDBDatabase, previous: number) {
+function upgrade(db: IDBDatabase, previous: number, tx: IDBTransaction) {
   if (previous === 0) {
     const records = db.createObjectStore(RECORDS, { keyPath: ["scope", "id"] });
     records.createIndex("page", ["scope", "sequence"], { unique: true });
@@ -26,16 +30,30 @@ function upgrade(db: IDBDatabase, previous: number) {
     records.createIndex("due", ["scope", "data.contract", "due", "sequence"]);
     db.createObjectStore(META);
     db.createObjectStore(BINDINGS);
-  } else if (
-    previous !== 4 ||
-    ![RECORDS, META, BINDINGS].every((s) => db.objectStoreNames.contains(s))
-  ) {
+  } else {
+    // v6 has projection blocks, v7 has guarded commands. Only v8 understands
+    // both layouts. Reject unknown indexes without touching pending commands.
+    if (
+      previous < 4 ||
+      (previous > 5 && db.version !== 8) ||
+      ![RECORDS, META, BINDINGS].every((s) => db.objectStoreNames.contains(s))
+    )
+      return false;
+    const records = tx.objectStore(RECORDS);
+    if (
+      !records.indexNames.contains("due") ||
+      JSON.stringify(records.index("due").keyPath) !==
+        JSON.stringify(["scope", "data.contract", "due", "sequence"])
+    )
+      return false;
+  }
+  if (previous < 5) {
+    db.createObjectStore(GUARDS);
+    db.createObjectStore(LEASES);
+    db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
+  } else if (![GUARDS, LEASES, VIEWS].every((name) => db.objectStoreNames.contains(name))) {
     return false;
   }
-  db.createObjectStore(GUARDS);
-  // Leases and views are keyed by [scope, view]. Only views hold payloads.
-  db.createObjectStore(LEASES);
-  db.createObjectStore(VIEWS).createIndex(CONFIRMATIONS, "confirmedAt");
   return true;
 }
 
@@ -51,7 +69,8 @@ function connect(name: string, version: number, initialize: typeof upgrade) {
     const timer = setTimeout(fail, TIMEOUT_MS);
     req.onerror = req.onblocked = fail;
     req.onupgradeneeded = ({ oldVersion }) => {
-      if (abandoned || !initialize(req.result, oldVersion)) req.transaction?.abort();
+      if (abandoned || !req.transaction || !initialize(req.result, oldVersion, req.transaction))
+        req.transaction?.abort();
     };
     req.onsuccess = () => {
       clearTimeout(timer);
@@ -185,7 +204,7 @@ async function migrateViews(db: IDBDatabase) {
     LEGACY_VIEWS,
     2,
     (legacy, previous) =>
-      previous === 0 || viewStores.every((name) => legacy.objectStoreNames.contains(name)),
+      previous === 0 || legacyStores.every((name) => legacy.objectStoreNames.contains(name)),
   );
   try {
     if (source.objectStoreNames.length) {
@@ -194,10 +213,10 @@ async function migrateViews(db: IDBDatabase) {
       // empty so an old tab cannot create a separate v1 cache again.
       await transact(
         source,
-        viewStores,
+        legacyStores,
         "readwrite",
         async (tx) => {
-          for (const name of viewStores) tx.objectStore(name).clear();
+          for (const name of legacyStores) tx.objectStore(name).clear();
         },
         { strict: true },
       );
@@ -214,12 +233,42 @@ async function migrateViews(db: IDBDatabase) {
   }
 }
 
+export async function mayHaveOfflineViews() {
+  if (typeof indexedDB === "undefined") return false;
+  return (
+    !!connection ||
+    !indexedDB.databases ||
+    (await indexedDB.databases()).some((db) => db.name === DATABASE || db.name === LEGACY_VIEWS)
+  );
+}
+
+function upgradeProjections(db: IDBDatabase, previous: number, tx: IDBTransaction) {
+  if (!upgrade(db, previous, tx)) return false;
+  const leases = tx.objectStore(LEASES);
+  const views = tx.objectStore(VIEWS);
+  if (previous === 6) {
+    return (
+      db.objectStoreNames.contains(PARTS) &&
+      leases.indexNames.contains(STAGING) &&
+      leases.index(STAGING).keyPath === "staging.started" &&
+      views.indexNames.contains(PROJECTION_SCOPE) &&
+      views.index(PROJECTION_SCOPE).keyPath === PROJECTION_SCOPE
+    );
+  }
+  leases.createIndex(STAGING, "staging.started");
+  views.createIndex(PROJECTION_SCOPE, PROJECTION_SCOPE);
+  db.createObjectStore(PARTS);
+  return true;
+}
+
 let connection: Promise<IDBDatabase> | undefined;
 const migrations = new WeakMap<IDBDatabase, Promise<void>>();
 
 export async function openOfflineDatabase(withViews: boolean): Promise<IDBDatabase> {
   if (!connection) {
-    const opening = connect(DATABASE, VERSION, upgrade);
+    // Projection blocks extend the plain journal (5 → 6) or guarded journal
+    // (7 → 8). The upgrade commits in the same versionchange transaction.
+    const opening = connect(DATABASE, VERSION + 1, upgradeProjections);
     connection = opening;
     opening.then(
       (db) => {

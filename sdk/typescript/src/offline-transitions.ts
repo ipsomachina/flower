@@ -2,7 +2,7 @@ import type { ActionDecision } from "./action-protocol.js";
 import type { ViewOrder } from "./offline-store.js";
 import type { WatchSnapshot } from "./watch.js";
 
-type SnapshotOrder = Pick<WatchSnapshot<unknown>, "history" | "revision" | "reset">;
+export type SnapshotOrder = Pick<WatchSnapshot<unknown>, "history" | "revision" | "reset">;
 type Decision = Pick<ActionDecision, "state" | "reason" | "uncertain">;
 
 /** Synchronous decisions with no storage or network access. */
