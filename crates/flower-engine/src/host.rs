@@ -1499,6 +1499,11 @@ impl<'a> Host<'a> {
         key: &[u8],
         new: Option<&[u8]>,
     ) -> OpResult<()> {
+        // Without indexes the old row does not matter, and reading it
+        // would make this write conflict with every earlier one to its key.
+        if def.indexes.is_empty() {
+            return Ok(());
+        }
         let old = self.read_record(collection, key)?;
         for index in &def.indexes {
             let qualified = qualify_index(module, &def.name, &index.name);

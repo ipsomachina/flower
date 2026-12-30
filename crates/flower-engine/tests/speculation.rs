@@ -35,7 +35,8 @@ fn definition(name: &str, kind: &str) -> Value {
 /// `tasks`, keyed by string, `{title, owner}`, indexed by owner; a
 /// derived `title` of one task; mutations reading a task, the whole
 /// collection, an owner's index range or a derived title, each writing
-/// what it read into another task.
+/// what it read into another task. `notes`, strings without an index,
+/// which `note` writes without reading.
 fn manifest() -> Value {
     let field = |name: &str| {
         obj(vec![
@@ -63,8 +64,15 @@ fn manifest() -> Value {
         ),
         ("references", arr(vec![])),
     ]);
+    let notes = obj(vec![
+        ("name", s("notes")),
+        ("key", schema("string")),
+        ("value", schema("string")),
+        ("indexes", arr(vec![])),
+        ("references", arr(vec![])),
+    ]);
     obj(vec![
-        ("collections", arr(vec![tasks])),
+        ("collections", arr(vec![tasks, notes])),
         (
             "definitions",
             arr(vec![
@@ -74,6 +82,7 @@ fn manifest() -> Value {
                 definition("owned", "mutation"),
                 definition("derived", "mutation"),
                 definition("warm", "mutation"),
+                definition("note", "mutation"),
                 definition("title", "derived"),
             ]),
         ),
@@ -192,6 +201,14 @@ fn runtime() -> Box<dyn flower_engine::runtime::Runtime> {
                         obj(vec![("key", s(&arg(args, "key")?))]),
                     ],
                 ),
+                (CallKind::Mutation, "note") => {
+                    let (key, text) = (k(&arg(args, "key")?), arg(args, "text")?);
+                    hc(
+                        host,
+                        HostOp::Set,
+                        vec![s(""), s("notes"), s(&key), s(&text)],
+                    )
+                }
                 (CallKind::Derived, "title") => Ok(s(&title(host, &arg(args, "key")?)?)),
                 _ => Err(fail("UNKNOWN_METHOD", name.to_string())),
             }
@@ -405,6 +422,16 @@ fn certificates_catch_derived_values_through_their_outcomes() {
     );
 }
 
+#[test]
+fn certificates_hold_when_a_row_is_written_unread() {
+    let note = |text: &str| ("note", obj(vec![("key", s("t1")), ("text", s(text))]));
+    assert_eq!(after("unread", note("b"), note("a")), Verdict::Holds);
+    // An indexed row's old entries go with it: that write reads the row.
+    assert!(
+        tables(&after("indexed", put("t1", "b"), put("t1", "a"))).contains(&SnapshotTable::Records)
+    );
+}
+
 /// A tiny deterministic generator.
 struct Random(u64);
 
@@ -421,7 +448,7 @@ impl Random {
     }
 
     fn call(&mut self) -> Call {
-        match self.next(5) {
+        match self.next(6) {
             0 => (
                 "put",
                 obj(vec![
@@ -438,6 +465,7 @@ impl Random {
                     ("to", self.key()),
                 ]),
             ),
+            4 => ("note", obj(vec![("key", self.key()), ("text", self.key())])),
             _ => (
                 "derived",
                 obj(vec![("key", self.key()), ("to", self.key())]),
