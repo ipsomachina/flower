@@ -419,6 +419,7 @@ impl Pool {
     ) -> Vec<T> {
         let count = items.len();
         let (done, results) = mpsc::channel();
+        let mut own = None;
         for (index, mut item) in items.into_iter().enumerate() {
             let (done, work) = (done.clone(), work.clone());
             let task: Task = Box::new(move || {
@@ -426,13 +427,20 @@ impl Pool {
                 drop(work);
                 let _ = done.send((index, item));
             });
-            if let Err(mpsc::SendError(task)) = self.tasks.send(task) {
+            // The last is this thread's: a wave is one wider than the pool,
+            // and the queue's lock may be busy when this thread looks.
+            if index + 1 == count {
+                own = Some(task);
+            } else if let Err(mpsc::SendError(task)) = self.tasks.send(task) {
                 // No thread left to take it: run it here.
                 task();
             }
         }
         drop(done);
         drop(work);
+        if let Some(task) = own {
+            task();
+        }
         // Help while tasks wait; a pool thread blocked on the queue
         // holds its lock, and then there is nothing left to take.
         loop {
@@ -675,6 +683,27 @@ mod tests {
         let placement = policy.placement(&call("z"), &|_: &[u8]| false);
         assert_eq!(placement.exposed, None);
         assert!(placement.serial);
+    }
+
+    #[test]
+    fn a_wave_as_wide_as_the_workers_runs_at_once() {
+        let pool = Pool::new(3);
+        for _ in 0..100 {
+            // Each item waits for the other three to be running too.
+            let running = AtomicU64::new(0);
+            let met = pool.run(
+                vec![false; 4],
+                Arc::new(move |met: &mut bool| {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    let started = std::time::Instant::now();
+                    while running.load(Ordering::SeqCst) < 4 && started.elapsed().as_secs() < 5 {
+                        std::thread::yield_now();
+                    }
+                    *met = running.load(Ordering::SeqCst) == 4;
+                }),
+            );
+            assert_eq!(met, [true; 4]);
+        }
     }
 
     #[test]
