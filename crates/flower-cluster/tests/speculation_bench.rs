@@ -30,6 +30,7 @@ use flower_cluster::network::{InProcessFactory, Registry};
 use flower_cluster::node::Node;
 use flower_cluster::speculation::SpeculationSettings;
 use flower_cluster::statemachine::RuntimeFactory;
+use flower_cluster::types::ResponseOutcome;
 use flower_engine::engine::MutationOptions;
 use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
 use flower_sdk::abi::HostOp;
@@ -223,9 +224,16 @@ async fn run(
                     };
                     let args = obj(vec![("key", s(&key))]);
                     let (method, options) = (workload.method(), MutationOptions::default());
-                    node.mutate(b"db", "app", method, &args, &options)
+                    let response = node
+                        .mutate(b"db", "app", method, &args, &options)
                         .await
                         .unwrap();
+                    // A refused write is not a call to count.
+                    assert!(
+                        matches!(response.outcome, ResponseOutcome::Value(_)),
+                        "{:?}",
+                        response.outcome
+                    );
                     if now >= warm {
                         latencies.push(now.elapsed());
                     }

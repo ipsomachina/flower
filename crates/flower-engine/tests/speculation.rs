@@ -36,7 +36,7 @@ fn definition(name: &str, kind: &str) -> Value {
 /// derived `title` of one task; mutations reading a task, the whole
 /// collection, an owner's index range or a derived title, each writing
 /// what it read into another task. `notes`, strings without an index,
-/// which `note` writes without reading.
+/// which `note` writes without reading and `renote` after reading.
 fn manifest() -> Value {
     let field = |name: &str| {
         obj(vec![
@@ -83,6 +83,7 @@ fn manifest() -> Value {
                 definition("derived", "mutation"),
                 definition("warm", "mutation"),
                 definition("note", "mutation"),
+                definition("renote", "mutation"),
                 definition("title", "derived"),
             ]),
         ),
@@ -201,8 +202,11 @@ fn runtime() -> Box<dyn flower_engine::runtime::Runtime> {
                         obj(vec![("key", s(&arg(args, "key")?))]),
                     ],
                 ),
-                (CallKind::Mutation, "note") => {
+                (CallKind::Mutation, "note" | "renote") => {
                     let (key, text) = (k(&arg(args, "key")?), arg(args, "text")?);
+                    if name == "renote" {
+                        hc(host, HostOp::Get, vec![s(""), s("notes"), s(&key)])?;
+                    }
                     hc(
                         host,
                         HostOp::Set,
@@ -426,6 +430,9 @@ fn certificates_catch_derived_values_through_their_outcomes() {
 fn certificates_hold_when_a_row_is_written_unread() {
     let note = |text: &str| ("note", obj(vec![("key", s("t1")), ("text", s(text))]));
     assert_eq!(after("unread", note("b"), note("a")), Verdict::Holds);
+    // A mutation's own read of the row still counts, even of an absent one.
+    let renote = ("renote", obj(vec![("key", s("t1")), ("text", s("b"))]));
+    assert!(tables(&after("reread", renote, note("a"))).contains(&SnapshotTable::Records));
     // An indexed row's old entries go with it: that write reads the row.
     assert!(
         tables(&after("indexed", put("t1", "b"), put("t1", "a"))).contains(&SnapshotTable::Records)
