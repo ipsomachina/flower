@@ -1,8 +1,9 @@
 //! An in-process measurement of speculative preparation: throughput and
 //! latency of a CPU-bound read-modify-write mutation on one member, with
 //! the writer serial and speculating, under an uncontended workload
-//! (each call on its own counter) and a contended one (most calls on one
-//! hot counter). Ignored by default: run it on a quiet machine, in
+//! (each call on its own counter), a contended one (most calls on one
+//! hot counter) and an overwriting one (the same, but writing the counter
+//! without reading it). Ignored by default: run it on a quiet machine, in
 //! release, with
 //!
 //! ```text
@@ -29,6 +30,7 @@ use flower_cluster::network::{InProcessFactory, Registry};
 use flower_cluster::node::Node;
 use flower_cluster::speculation::SpeculationSettings;
 use flower_cluster::statemachine::RuntimeFactory;
+use flower_cluster::types::ResponseOutcome;
 use flower_engine::engine::MutationOptions;
 use flower_engine::runtime::{CallKind, ClosureRuntime, HostCall};
 use flower_sdk::abi::HostOp;
@@ -53,7 +55,10 @@ fn manifest() -> Value {
         ("collections", Value::Array(vec![counters])),
         (
             "definitions",
-            Value::Array(vec![definition("bump", "mutation")]),
+            Value::Array(vec![
+                definition("bump", "mutation"),
+                definition("overwrite", "mutation"),
+            ]),
         ),
         ("triggers", Value::Array(vec![])),
         ("http", Value::Array(vec![])),
@@ -61,7 +66,7 @@ fn manifest() -> Value {
 }
 
 /// `bump {key}`: read a counter, burn the configured work, write it
-/// plus one.
+/// plus one. `overwrite {key}`: the same work, writing one unread.
 struct Bench {
     work: u64,
 }
@@ -89,12 +94,15 @@ impl RuntimeFactory for Bench {
                 };
                 let key = format!("\"{key}\"");
                 match (kind, name) {
-                    (CallKind::Mutation, "bump") => {
-                        let count =
-                            match hc(host, HostOp::Get, vec![s(""), s("counters"), s(&key)])? {
+                    (CallKind::Mutation, "bump" | "overwrite") => {
+                        let get = vec![s(""), s("counters"), s(&key)];
+                        let count = match name {
+                            "bump" => match hc(host, HostOp::Get, get)? {
                                 Value::Number(count) => count,
                                 _ => 0.0,
-                            };
+                            },
+                            _ => 0.0,
+                        };
                         let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ count.to_bits();
                         for _ in 0..work {
                             state ^= state << 13;
@@ -154,12 +162,36 @@ async fn member(dir: &std::path::Path, work: u64) -> Node {
     node
 }
 
-/// One run: `clients` calling `bump` as fast as answered for
+#[derive(Clone, Copy)]
+enum Workload {
+    Uncontended,
+    Contended,
+    Overwriting,
+}
+
+impl Workload {
+    fn name(self) -> &'static str {
+        match self {
+            Workload::Uncontended => "uncontended",
+            Workload::Contended => "contended",
+            Workload::Overwriting => "overwriting",
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Workload::Overwriting => "overwrite",
+            _ => "bump",
+        }
+    }
+}
+
+/// One run: `clients` calling the workload's method as fast as answered for
 /// `seconds`, after a second of warm-up; calls per second and latency
 /// quantiles in ms.
 async fn run(
     settings: SpeculationSettings,
-    contended: bool,
+    workload: Workload,
     clients: usize,
     seconds: u64,
     work: u64,
@@ -185,15 +217,23 @@ async fn run(
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
                     call += 1;
-                    let key = if contended && seed % 10 < 9 {
+                    let key = if !matches!(workload, Workload::Uncontended) && seed % 10 < 9 {
                         "hot".to_string()
                     } else {
                         format!("c{client}n{call}")
                     };
                     let args = obj(vec![("key", s(&key))]);
-                    node.mutate(b"db", "app", "bump", &args, &MutationOptions::default())
+                    let (method, options) = (workload.method(), MutationOptions::default());
+                    let response = node
+                        .mutate(b"db", "app", method, &args, &options)
                         .await
                         .unwrap();
+                    // A refused write is not a call to count.
+                    assert!(
+                        matches!(response.outcome, ResponseOutcome::Value(_)),
+                        "{:?}",
+                        response.outcome
+                    );
                     if now >= warm {
                         latencies.push(now.elapsed());
                     }
@@ -237,25 +277,25 @@ async fn measure_speculation() {
         ("8 workers, prediction", 8, true),
     ];
     println!("clients {clients}, {seconds} s per run, work {work}, {passes} passes");
-    let workloads = [false, true];
+    let workloads = [
+        Workload::Uncontended,
+        Workload::Contended,
+        Workload::Overwriting,
+    ];
     // Runs interleave across passes, so drift on a shared machine
     // spreads over every configuration.
     let mut results = vec![Vec::new(); workloads.len() * configs.len()];
     for pass in 0..passes {
-        for (w, contended) in workloads.into_iter().enumerate() {
+        for (w, workload) in workloads.into_iter().enumerate() {
             for (c, (name, workers, prediction)) in configs.into_iter().enumerate() {
                 let settings = SpeculationSettings {
                     workers,
                     prediction,
                 };
-                let result = run(settings, contended, clients, seconds, work).await;
+                let result = run(settings, workload, clients, seconds, work).await;
                 println!(
                     "pass {pass} {} {name}: {:.0}/s p50 {:.2} p99 {:.2} {:?}",
-                    if contended {
-                        "contended"
-                    } else {
-                        "uncontended"
-                    },
+                    workload.name(),
                     result.0,
                     result.1,
                     result.2,
@@ -273,7 +313,7 @@ async fn measure_speculation() {
         values.sort_by(f64::total_cmp);
         values[values.len() / 2]
     };
-    for (w, contended) in workloads.into_iter().enumerate() {
+    for (w, workload) in workloads.into_iter().enumerate() {
         for (c, (name, _, _)) in configs.into_iter().enumerate() {
             let runs = &results[w * configs.len() + c];
             let throughputs: Vec<f64> = runs.iter().map(|run| run.0).collect();
@@ -284,11 +324,7 @@ async fn measure_speculation() {
             };
             println!(
                 "| {} | {name} | {:.0} ({low:.0}-{high:.0}) | {:.1} | {:.1} | {} | {} | {} | {} |",
-                if contended {
-                    "contended"
-                } else {
-                    "uncontended"
-                },
+                workload.name(),
                 median(throughputs.clone()),
                 median(runs.iter().map(|run| run.1).collect()),
                 median(runs.iter().map(|run| run.2).collect()),
